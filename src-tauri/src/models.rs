@@ -68,7 +68,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::{io::AsyncWriteExt, sync::watch};
 
-#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Stt,
@@ -80,15 +80,24 @@ pub enum Role {
 
 #[derive(Clone, Copy, Serialize)]
 pub struct ModelSpec {
-    id: &'static str,
-    role: Role,
-    display_name: &'static str,
+    pub id: &'static str,
+    pub role: Role,
+    pub display_name: &'static str,
     url: &'static str,
-    size_bytes: u64,
+    pub size_bytes: u64,
     sha256: Option<&'static str>,
-    ram_estimate: &'static str,
+    pub ram_estimate: &'static str,
     #[serde(skip)]
     archive: bool,
+}
+
+pub fn catalog_specs() -> &'static [ModelSpec] {
+    &CATALOG
+}
+
+pub fn all_installed() -> bool {
+    let models = Models::from_config();
+    CATALOG.iter().all(|spec| spec.installed(&models))
 }
 
 const CATALOG: [ModelSpec; 5] = [
@@ -205,9 +214,20 @@ impl ModelManager {
             let _ = task.send(true);
         }
     }
+
+    pub fn is_downloading(&self, id: &str) -> bool {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
 }
 
 impl ModelSpec {
+    pub fn is_installed(self) -> bool {
+        self.installed(&Models::from_config())
+    }
+
     fn installed(self, models: &Models) -> bool {
         if !self.archive {
             return fs::symlink_metadata(models.0.join(self.id))
@@ -369,6 +389,14 @@ impl ModelJob<'_> {
                         percent,
                     },
                 );
+                crate::onboarding::record_model_progress(
+                    app,
+                    self.spec.id,
+                    bytes,
+                    self.spec.size_bytes,
+                    "downloading",
+                    None,
+                );
                 last_percent = Some(percent);
             }
         }
@@ -389,7 +417,17 @@ impl ModelJob<'_> {
         }
         let spec = self.spec;
         let cancelled = self.cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        if spec.archive {
+            crate::onboarding::record_model_progress(
+                app,
+                spec.id,
+                spec.size_bytes,
+                spec.size_bytes,
+                "extracting",
+                None,
+            );
+        }
+        let result = tokio::task::spawn_blocking(move || {
             // Keep the staging guard alive even if the corresponding UI closes.
             let _cleanup = cleanup;
             if spec.archive {
@@ -432,7 +470,18 @@ impl ModelJob<'_> {
             }
             Ok(())
         })
-        .await?
+        .await?;
+        if result.is_ok() {
+            crate::onboarding::record_model_progress(
+                app,
+                spec.id,
+                spec.size_bytes,
+                spec.size_bytes,
+                "ready",
+                None,
+            );
+        }
+        result
     }
 }
 

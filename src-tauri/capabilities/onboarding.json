@@ -1,0 +1,6 @@
+{
+  "identifier": "onboarding",
+  "description": "First-run onboarding wizard window and targeted model progress events.",
+  "windows": ["onboarding"],
+  "permissions": ["core:default"]
+}

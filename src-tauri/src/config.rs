@@ -82,6 +82,10 @@ impl Default for BrainConfig {
 #[serde(default)]
 pub struct GeneralConfig {
     pub launch_at_login: bool,
+    pub onboarding_completed: bool,
+    /// Saved 1-based onboarding step to resume after an in-wizard app relaunch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding_step: Option<u8>,
 }
 
 impl Default for HudConfig {

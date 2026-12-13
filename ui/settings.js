@@ -692,6 +692,13 @@ async function openChiefDir() {
 
 $("#open-chief-dir").addEventListener("click", openChiefDir);
 $("#sidebar-open-chief").addEventListener("click", openChiefDir);
+$("#btn-run-wizard").addEventListener("click", async () => {
+  try {
+    await invoke("settings_open_onboarding");
+  } catch (error) {
+    announce(String(error), true);
+  }
+});
 
 // ---------------------------------------------------------------- hydration
 

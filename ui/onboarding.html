@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Welcome to Chief</title>
+  <link rel="stylesheet" href="onboarding.css">
+  <script src="onboarding.js" defer></script>
+</head>
+<body>
+  <div class="wizard">
+    <header class="topbar">
+      <div class="brand-steps">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div class="step-dots" role="tablist" aria-label="Setup steps">
+          <span class="dot" data-dot="1"></span>
+          <span class="dot" data-dot="2"></span>
+          <span class="dot" data-dot="3"></span>
+          <span class="dot" data-dot="4"></span>
+        </div>
+        <span class="step-counter" id="step-counter">1 / 4</span>
+      </div>
+      <div class="dl-pill" id="bg-dl-pill" hidden>
+        <span class="dl-dot" aria-hidden="true"></span>
+        <span id="bg-dl-text">Downloading models…</span>
+      </div>
+    </header>
+
+    <main class="stage">
+      <!-- Step 1: API Key -->
+      <section class="step" id="step-1">
+        <div class="step-head">
+          <h1>Connect Anthropic</h1>
+          <p class="subtitle">Your API key stays on this Mac in Apple Keychain.</p>
+        </div>
+
+        <div class="group" id="key-stored-group" hidden>
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Anthropic API key</span>
+              <span class="row-desc status-inline">
+                <span class="dot-ok" aria-hidden="true"></span>
+                <span id="key-stored-label">Stored in Keychain</span>
+              </span>
+            </div>
+            <div class="row-control">
+              <button type="button" class="btn-ghost" id="btn-key-replace">Replace</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="group" id="key-input-group">
+          <div class="row row-stack">
+            <label class="row-label" for="api-key-input">API key</label>
+            <input id="api-key-input" class="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-api03-…">
+          </div>
+          <div class="row row-link">
+            <span class="row-desc">Need a key? Create one in Anthropic Console.</span>
+            <button type="button" class="btn-link" id="btn-console">Anthropic Console ↗</button>
+          </div>
+        </div>
+
+        <p class="inline-error" id="key-error" role="alert" hidden></p>
+      </section>
+
+      <!-- Step 2: macOS Permissions -->
+      <section class="step" id="step-2" hidden>
+        <div class="step-head">
+          <h1>Permissions</h1>
+          <p class="subtitle">Chief processes audio locally and only touches apps you allow.</p>
+        </div>
+
+        <div class="group">
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Microphone <span class="tag tag-req">Required</span></span>
+              <span class="row-desc">Wake word detection and voice commands</span>
+            </div>
+            <div class="row-control" id="perm-mic-ctrl"></div>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Accessibility <span class="tag">Recommended</span></span>
+              <span class="row-desc">Read and interact with apps silently in the background</span>
+            </div>
+            <div class="row-control" id="perm-ax-ctrl"></div>
+          </div>
+
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Screen Recording <span class="tag">Optional</span></span>
+              <span class="row-desc">Window snapshots and interactive screen-region ask</span>
+            </div>
+            <div class="row-control" id="perm-screen-ctrl"></div>
+          </div>
+        </div>
+
+        <div class="restart-bar" id="restart-bar" hidden>
+          <span class="row-desc">macOS sometimes requires restarting Chief after toggling Accessibility or Screen Recording.</span>
+          <button type="button" class="btn-ghost" id="btn-relaunch">Restart Chief</button>
+        </div>
+      </section>
+
+      <!-- Step 3: Local Speech Engine -->
+      <section class="step" id="step-3" hidden>
+        <div class="step-head">
+          <h1>Local Speech Engine</h1>
+          <p class="subtitle">On-device VAD, Whisper transcription, and Piper voices in ~/.chief/models.</p>
+        </div>
+
+        <ul class="group model-list" id="model-list"></ul>
+      </section>
+
+      <!-- Step 4: Ready & First Voice Request -->
+      <section class="step" id="step-4" hidden>
+        <div class="step-head">
+          <h1>You’re ready</h1>
+          <p class="subtitle">Say “Hey Chief” anytime, or trigger Chief quietly with a shortcut.</p>
+        </div>
+
+        <div class="group">
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Push-to-talk</span>
+              <span class="row-desc">Hold to speak and release to send</span>
+            </div>
+            <div class="row-control" id="sc-ptt"></div>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Silent text ask</span>
+              <span class="row-desc">Type inside the HUD with no spoken TTS reply</span>
+            </div>
+            <div class="row-control" id="sc-text"></div>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Screen-region ask</span>
+              <span class="row-desc">Crop any region of the screen and ask about it</span>
+            </div>
+            <div class="row-control" id="sc-region"></div>
+          </div>
+        </div>
+
+        <div class="group try-group">
+          <div class="row">
+            <div class="row-info">
+              <span class="row-label">Try your first voice request</span>
+              <span class="row-desc">Try asking “What’s the weather today?”</span>
+            </div>
+            <div class="row-control">
+              <button type="button" class="btn-ghost" id="btn-try-voice">Speak now</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <div class="foot-left">
+        <button type="button" class="btn-ghost" id="btn-back" hidden>Back</button>
+      </div>
+      <div class="foot-right">
+        <button type="button" class="btn-primary" id="btn-next">Continue</button>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>

@@ -414,6 +414,14 @@ pub fn settings_open_chief_dir(window: WebviewWindow) -> Result<(), String> {
     open::that_detached(&dir).map_err(ui_error)
 }
 
+#[tauri::command]
+pub fn settings_open_onboarding(window: WebviewWindow) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    crate::onboarding::open(window.app_handle(), Some(1))
+        .map(|_| ())
+        .map_err(ui_error)
+}
+
 pub fn ui_error(error: impl std::fmt::Display) -> String {
     error.to_string()
 }

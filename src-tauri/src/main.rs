@@ -7,6 +7,7 @@ mod config;
 mod hud;
 mod memory;
 mod models;
+mod onboarding;
 mod os;
 mod region;
 mod settings;
@@ -474,6 +475,7 @@ fn main() {
         .manage(config::LiveConfig::new(cfg.clone()))
         .manage(audio::RuntimeAudio::new(cfg.audio.enabled))
         .manage(models::ModelManager::default())
+        .manage(onboarding::OnboardingDownloads::default())
         .manage(Confirmations::default())
         .manage(CardActions::default())
         .manage(region::RegionStore::default())
@@ -505,7 +507,18 @@ fn main() {
             settings::settings_save_playbook,
             settings::settings_delete_playbook,
             settings::settings_delete_tool,
-            settings::settings_open_chief_dir
+            settings::settings_open_chief_dir,
+            settings::settings_open_onboarding,
+            onboarding::onboarding_state,
+            onboarding::onboarding_verify_key,
+            onboarding::check_permissions,
+            onboarding::request_permission,
+            onboarding::check_speech_models,
+            onboarding::download_speech_models,
+            onboarding::onboarding_open_url,
+            onboarding::relaunch_app,
+            onboarding::onboarding_try_voice,
+            onboarding::onboarding_finish
         ])
         .setup(move |app| {
             // Menu-bar agent: no Dock icon, no app switcher entry.
@@ -542,6 +555,8 @@ fn main() {
             }
             #[cfg(unix)]
             socket.start(app.handle().clone());
+
+            onboarding::maybe_auto_open(app.handle());
 
             // Visual QA: `CHIEF_DEMO=1 cargo run` plays the sample turn on launch.
             if std::env::var_os("CHIEF_DEMO").is_some() {
