@@ -2,24 +2,67 @@
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
-const $ = (selector) => document.querySelector(selector);
+const $ = (selector, root = document) => root.querySelector(selector);
+
 const tabs = [...document.querySelectorAll('[role="tab"]')];
-const status = $("#status");
+const paneTitle = $("#pane-title");
+const statusPill = $("#status");
+const statusText = $("#status-text");
 const busy = new Set();
 
+let statusTimer = 0;
+let brainDebounce = 0;
+let keyStatus = "Not set";
+let savedMemory = "";
+let recordingSlot = null;
+const shortcuts = { ptt: "", text: "", region: "" };
+
 function announce(text, error = false) {
-  status.hidden = !text;
-  status.textContent = text;
-  status.toggleAttribute("data-error", error);
+  clearTimeout(statusTimer);
+  if (!text) {
+    statusPill.classList.remove("is-visible");
+    statusPill.removeAttribute("data-error");
+    return;
+  }
+  statusText.textContent = text;
+  statusPill.toggleAttribute("data-error", error);
+  statusPill.classList.add("is-visible");
+  statusTimer = setTimeout(() => {
+    statusPill.classList.remove("is-visible");
+  }, error ? 4200 : 1500);
 }
 
+function node(tag, text, className) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (className) el.className = className;
+  return el;
+}
+
+function svgIcon(id, className) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("fill", "currentColor");
+  if (className) svg.setAttribute("class", className);
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `#${id}`);
+  svg.append(use);
+  return svg;
+}
+
+// ---------------------------------------------------------------- navigation
+
 function selectTab(tab) {
+  stopRecording();
   for (const candidate of tabs) {
     const active = candidate === tab;
     candidate.setAttribute("aria-selected", String(active));
     candidate.tabIndex = active ? 0 : -1;
     document.getElementById(candidate.getAttribute("aria-controls")).hidden = !active;
   }
+  paneTitle.textContent = tab.dataset.title || tab.textContent.trim();
+  $(".pane-scroll").scrollTop = 0;
   if (tab.id === "tab-memory") {
     refreshMemory().catch((error) => announce(String(error), true));
   }
@@ -28,22 +71,19 @@ function selectTab(tab) {
 for (const tab of tabs) {
   tab.addEventListener("click", () => selectTab(tab));
   tab.addEventListener("keydown", (event) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     event.preventDefault();
     const index = tabs.indexOf(tab);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
-      : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1;
+    const next = event.key === "Home" ? 0
+      : event.key === "End" ? tabs.length - 1
+      : (index + step + tabs.length) % tabs.length;
     selectTab(tabs[next]);
     tabs[next].focus();
   });
 }
 
-function node(tag, text, className) {
-  const result = document.createElement(tag);
-  if (text) result.textContent = text;
-  if (className) result.className = className;
-  return result;
-}
+// ---------------------------------------------------------------- models & anthropic
 
 const modelNames = [
   ["claude-haiku-5-5", "Claude Haiku 5.5"],
@@ -54,72 +94,195 @@ for (const id of ["#primary", "#escalation"]) {
   for (const [value, name] of modelNames) $(id).add(new Option(name, value));
 }
 
-const labels = {
-  stt: "Transcription", wake_word: "Wake word", vad: "Speech detection",
-  english_tts: "English voice", russian_tts: "Russian voice",
-  active: "Active", downloaded: "Downloaded", not_installed: "Not installed",
+const roleLabels = {
+  stt: "Transcription",
+  wake_word: "Wake word",
+  vad: "Speech detection",
+  english_tts: "English voice",
+  russian_tts: "Russian voice",
 };
+
+const statusLabels = {
+  active: "Active",
+  downloaded: "Ready",
+  not_installed: "Not installed",
+};
+
+function formatSize(bytes) {
+  return `${(bytes / 1e6).toFixed(bytes < 1e6 ? 1 : 0)} MB`;
+}
+
+async function saveBrainNow() {
+  clearTimeout(brainDebounce);
+  const daily = $("#daily").valueAsNumber;
+  const monthly = $("#monthly").valueAsNumber;
+  if (!Number.isFinite(daily) || !Number.isFinite(monthly) || daily < 0 || monthly < 0) {
+    announce("Enter valid non-negative spending caps", true);
+    return;
+  }
+  try {
+    await invoke("settings_save_brain", {
+      brain: {
+        primary: $("#primary").value,
+        escalation: $("#escalation").value,
+        web_search: $("#web-search").checked,
+      },
+      budget: {
+        daily_cap_usd: daily,
+        monthly_cap_usd: monthly,
+      },
+    });
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+  }
+}
+
+function scheduleBrainSave() {
+  clearTimeout(brainDebounce);
+  brainDebounce = setTimeout(saveBrainNow, 400);
+}
+
+$("#primary").addEventListener("change", saveBrainNow);
+$("#escalation").addEventListener("change", saveBrainNow);
+$("#web-search").addEventListener("change", saveBrainNow);
+for (const id of ["#daily", "#monthly"]) {
+  $(id).addEventListener("input", scheduleBrainSave);
+  $(id).addEventListener("blur", () => {
+    if (brainDebounce) saveBrainNow();
+  });
+}
+
+// ---------------------------------------------------------------- keychain API key
+
+function syncKeyRow(editing = false) {
+  const storedInKeychain = keyStatus === "Keychain";
+  const envSet = keyStatus === "Environment";
+  const dot = $("#key-dot");
+  const statusEl = $("#key-status");
+  const replaceBtn = $("#key-replace");
+  const removeBtn = $("#key-remove");
+  const form = $("#key-form");
+  const cancelBtn = $("#key-cancel");
+
+  dot.classList.toggle("is-ok", storedInKeychain || envSet);
+  dot.classList.toggle("is-warn", !storedInKeychain && !envSet);
+
+  if (storedInKeychain) {
+    statusEl.textContent = "Stored in Keychain";
+  } else if (envSet) {
+    statusEl.textContent = "From environment variable";
+  } else {
+    statusEl.textContent = "Not configured";
+  }
+
+  const showEditor = editing || !storedInKeychain;
+  replaceBtn.hidden = showEditor;
+  removeBtn.hidden = !storedInKeychain;
+  form.hidden = !showEditor;
+  cancelBtn.hidden = !storedInKeychain;
+  $("#key-save").disabled = !$("#key").value.trim();
+
+  if (editing) {
+    requestAnimationFrame(() => $("#key").focus());
+  }
+}
+
+$("#key-replace").addEventListener("click", () => {
+  $("#key").value = "";
+  syncKeyRow(true);
+});
+
+$("#key-cancel").addEventListener("click", () => {
+  $("#key").value = "";
+  syncKeyRow(false);
+});
+
+$("#key").addEventListener("input", () => {
+  $("#key-save").disabled = !$("#key").value.trim();
+});
+
+$("#key-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const value = $("#key").value.trim();
+  if (!value) return;
+  const btn = $("#key-save");
+  btn.disabled = true;
+  try {
+    await invoke("settings_key", { key: value });
+    $("#key").value = "";
+    keyStatus = "Keychain";
+    syncKeyRow(false);
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+    btn.disabled = false;
+  }
+});
+
+$("#key-remove").addEventListener("click", async () => {
+  try {
+    await invoke("settings_key", { key: null });
+    await refresh();
+    announce("Key removed");
+  } catch (error) {
+    announce(String(error), true);
+  }
+});
+
+// ---------------------------------------------------------------- local speech models
 
 function showCatalog(models) {
   const list = $("#catalog");
   list.replaceChildren();
   for (const model of models) {
-    const item = node("li", null, "model");
+    const item = node("li", null, "model-item");
     item.dataset.model = model.id;
-    const heading = node("div", null, "row");
-    heading.append(node("span", model.display_name, "model-title"), node("span", labels[model.status], "muted"));
-    const actions = node("div", null, "actions");
-    const add = (label, action, kind) => {
-      const button = node("button", label, kind);
-      button.type = "button";
-      button.disabled = busy.has(model.id) && action !== "cancel";
-      button.addEventListener("click", () => modelAction(model, action));
-      actions.append(button);
+
+    const main = node("div", null, "model-main");
+    const info = node("div", null, "row-info");
+    info.append(
+      node("span", model.display_name, "row-label"),
+      node("span", `${roleLabels[model.role] || model.role} · ${formatSize(model.size_bytes)} · ${model.ram_estimate}`, "row-desc"),
+    );
+
+    const right = node("div", null, "row-control row-actions");
+    const pill = node("span", null, `status-pill${model.status === "active" ? " is-active" : ""}`);
+    if (model.status === "active") pill.append(node("span", null, "pill-dot"));
+    pill.append(node("span", statusLabels[model.status] || model.status));
+    right.append(pill);
+
+    const addBtn = (label, action, cls) => {
+      const btn = node("button", label, cls);
+      btn.type = "button";
+      btn.disabled = busy.has(model.id) && action !== "cancel";
+      btn.addEventListener("click", () => modelAction(model, action));
+      right.append(btn);
     };
+
     if (model.downloading) {
-      add("Cancel download", "cancel");
+      addBtn("Cancel", "cancel", "btn-ghost");
     } else if (model.status === "not_installed") {
-      add("Download", "download", "primary");
+      addBtn("Download", "download", "btn-ghost");
     } else {
-      if (model.status !== "active") add("Use", "use");
-      if (model.role.endsWith("_tts")) add("Test voice", "test");
-      add("Delete model", "delete", "quiet");
+      if (model.status !== "active") addBtn("Use", "use", "btn-ghost");
+      if (model.role.endsWith("_tts")) addBtn("Test", "test", "btn-ghost");
+      addBtn("Delete", "delete", "btn-danger");
     }
-    const progress = document.createElement("progress");
-    progress.max = 100;
-    progress.className = "progress";
-    progress.hidden = !model.downloading;
-    progress.setAttribute("aria-label", `Downloading ${model.display_name}`);
-    const detail = node("p", null, "muted progress-label");
-    detail.hidden = !model.downloading;
-    item.append(heading,
-      node("p", `${labels[model.role]} · ${size(model.size_bytes)} download · ${model.ram_estimate}`, "muted"),
-      progress, detail, actions);
+
+    main.append(info, right);
+
+    const progressBox = node("div", null, "model-progress");
+    progressBox.hidden = !model.downloading;
+    const track = node("div", null, "progress-track");
+    const fill = node("div", null, "progress-fill");
+    track.append(fill);
+    const detail = node("span", "Starting download…", "progress-label");
+    progressBox.append(track, detail);
+
+    item.append(main, progressBox);
     list.append(item);
   }
-}
-
-function size(bytes) {
-  return `${(bytes / 1e6).toFixed(bytes < 1e6 ? 1 : 0)} MB`;
-}
-
-async function refresh(catalogOnly = false) {
-  const view = await invoke("settings_view");
-  showCatalog(view.models);
-  if (catalogOnly) return;
-  const { config } = view;
-  $("#primary").value = config.brain.primary;
-  $("#escalation").value = config.brain.escalation;
-  $("#daily").value = config.budget.daily_cap_usd;
-  $("#monthly").value = config.budget.monthly_cap_usd;
-  $("#web-search").checked = config.brain.web_search;
-  $("#ptt").value = config.shortcuts.push_to_talk;
-  $("#text-shortcut").value = config.shortcuts.text_input;
-  $("#region-shortcut").value = config.shortcuts.screen_region;
-  $("#stop-shortcut").textContent = config.shortcuts.kill_switch;
-  $("#login").checked = view.launch_at_login;
-  $("#key-status").textContent = view.key_status;
-  $("#key-remove").disabled = view.key_status !== "Keychain";
 }
 
 async function modelAction(model, action) {
@@ -132,15 +295,19 @@ async function modelAction(model, action) {
   busy.add(model.id);
   if (action === "download") {
     const item = document.querySelector(`[data-model="${CSS.escape(model.id)}"]`);
-    const actions = item.querySelector(".actions");
-    const cancel = node("button", "Cancel download");
-    cancel.addEventListener("click", () => modelAction(model, "cancel"));
-    actions.replaceChildren(cancel);
-    item.querySelector("progress").hidden = false;
+    if (item) {
+      const actions = item.querySelector(".row-actions");
+      const cancel = node("button", "Cancel", "btn-ghost");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => modelAction(model, "cancel"));
+      actions.replaceChildren(cancel);
+      item.querySelector(".model-progress").hidden = false;
+    }
   }
   try {
     await invoke("settings_model", { id: model.id, action });
-    announce(action === "download" ? `${model.display_name} installed` : "");
+    if (action === "download") announce(`${model.display_name} installed`);
+    else if (action === "use" || action === "delete") announce("Saved");
   } catch (error) {
     announce(String(error), true);
   } finally {
@@ -152,60 +319,240 @@ async function modelAction(model, action) {
 listen("chief:model-progress", ({ payload }) => {
   const item = document.querySelector(`[data-model="${CSS.escape(payload.id)}"]`);
   if (!item) return;
-  const progress = item.querySelector("progress");
-  progress.hidden = false;
-  progress.value = payload.percent;
-  const label = item.querySelector(".progress-label");
-  label.hidden = false;
-  label.textContent = `${size(payload.bytes)} of ${size(payload.total)}`;
+  const box = item.querySelector(".model-progress");
+  box.hidden = false;
+  box.querySelector(".progress-fill").style.width = `${Math.max(0, Math.min(100, payload.percent || 0))}%`;
+  box.querySelector(".progress-label").textContent = `${formatSize(payload.bytes)} of ${formatSize(payload.total)}`;
 }).catch((error) => announce(String(error), true));
 
-function onSave(id, action) {
-  $(id).addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (event.submitter) event.submitter.disabled = true;
-    try {
-      await action();
-      announce("Saved");
-    } catch (error) {
-      announce(String(error), true);
-    } finally {
-      if (event.submitter) event.submitter.disabled = false;
+// ---------------------------------------------------------------- keycap shortcuts (General)
+
+const KEYCAP_MAP = {
+  commandorcontrol: "⌘",
+  cmdorctrl: "⌘",
+  command: "⌘",
+  cmd: "⌘",
+  super: "⌘",
+  meta: "⌘",
+  alt: "⌥",
+  option: "⌥",
+  shift: "⇧",
+  control: "⌃",
+  ctrl: "⌃",
+  escape: "Esc",
+  esc: "Esc",
+  space: "Space",
+  enter: "↩",
+  return: "↩",
+  backspace: "⌫",
+  delete: "⌦",
+  tab: "⇥",
+  up: "↑",
+  arrowup: "↑",
+  down: "↓",
+  arrowdown: "↓",
+  left: "←",
+  arrowleft: "←",
+  right: "→",
+  arrowright: "→",
+};
+
+function renderKeycaps(container, accelerator) {
+  container.replaceChildren();
+  const raw = (accelerator || "").trim();
+  if (!raw) return false;
+  const parts = raw.split("+").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return false;
+  const group = node("span", null, "keycap-group");
+  for (const part of parts) {
+    const glyph = KEYCAP_MAP[part.toLowerCase()] || (part.length === 1 ? part.toUpperCase() : part);
+    group.append(node("kbd", glyph, "keycap"));
+  }
+  container.append(group);
+  return true;
+}
+
+function renderShortcutSlot(slot) {
+  const btn = $(`[data-shortcut="${slot}"]`);
+  const clearBtn = $(`[data-clear="${slot}"]`);
+  const value = shortcuts[slot];
+  if (recordingSlot === slot) {
+    btn.classList.add("is-recording");
+    btn.classList.remove("is-empty");
+    btn.textContent = "Press shortcut…";
+    clearBtn.hidden = false;
+    return;
+  }
+  btn.classList.remove("is-recording");
+  const hasValue = renderKeycaps(btn, value);
+  btn.classList.toggle("is-empty", !hasValue);
+  if (!hasValue) btn.textContent = "Not set";
+  clearBtn.hidden = !hasValue;
+}
+
+function stopRecording() {
+  if (!recordingSlot) return;
+  const prev = recordingSlot;
+  recordingSlot = null;
+  renderShortcutSlot(prev);
+}
+
+function codeToAcceleratorKey(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  const map = {
+    Space: "Space",
+    Escape: "Escape",
+    Enter: "Enter",
+    Tab: "Tab",
+    Backspace: "Backspace",
+    Delete: "Delete",
+    ArrowUp: "Up",
+    ArrowDown: "Down",
+    ArrowLeft: "Left",
+    ArrowRight: "Right",
+    Minus: "Minus",
+    Equal: "Equal",
+    BracketLeft: "BracketLeft",
+    BracketRight: "BracketRight",
+    Backslash: "Backslash",
+    Semicolon: "Semicolon",
+    Quote: "Quote",
+    Comma: "Comma",
+    Period: "Period",
+    Slash: "Slash",
+    Backquote: "Backquote",
+  };
+  return map[code] || null;
+}
+
+async function saveGeneral(prevShortcuts, prevLogin) {
+  try {
+    await invoke("settings_general", {
+      shortcut: shortcuts.ptt,
+      textInput: shortcuts.text,
+      screenRegion: shortcuts.region,
+      launchAtLogin: $("#login").checked,
+    });
+    announce("Saved");
+  } catch (error) {
+    if (prevShortcuts) Object.assign(shortcuts, prevShortcuts);
+    if (typeof prevLogin === "boolean") $("#login").checked = prevLogin;
+    for (const slot of ["ptt", "text", "region"]) renderShortcutSlot(slot);
+    announce(String(error), true);
+  }
+}
+
+for (const slot of ["ptt", "text", "region"]) {
+  $(`[data-shortcut="${slot}"]`).addEventListener("click", () => {
+    if (recordingSlot === slot) {
+      stopRecording();
+      return;
     }
+    stopRecording();
+    recordingSlot = slot;
+    renderShortcutSlot(slot);
+  });
+
+  $(`[data-clear="${slot}"]`).addEventListener("click", () => {
+    const prev = { ...shortcuts };
+    if (recordingSlot === slot) recordingSlot = null;
+    shortcuts[slot] = "";
+    renderShortcutSlot(slot);
+    saveGeneral(prev);
   });
 }
 
-onSave("#brain-form", () => invoke("settings_save_brain", {
-  brain: { primary: $("#primary").value, escalation: $("#escalation").value, web_search: $("#web-search").checked },
-  budget: { daily_cap_usd: $("#daily").valueAsNumber, monthly_cap_usd: $("#monthly").valueAsNumber },
-}));
-onSave("#general-form", () => invoke("settings_general", {
-  shortcut: $("#ptt").value,
-  textInput: $("#text-shortcut").value,
-  screenRegion: $("#region-shortcut").value,
-  launchAtLogin: $("#login").checked,
-}));
-onSave("#key-form", async () => {
-  await invoke("settings_key", { key: $("#key").value });
-  $("#key").value = "";
-  $("#key-status").textContent = "Keychain";
-  $("#key-remove").disabled = false;
-});
-$("#key-remove").addEventListener("click", async () => {
-  try {
-    await invoke("settings_key", { key: null });
-    await refresh();
-    announce("Key removed");
-  } catch (error) {
-    announce(String(error), true);
+window.addEventListener("keydown", (event) => {
+  if (!recordingSlot) return;
+  event.preventDefault();
+  event.stopPropagation();
+
+  // Ignore bare modifier presses until a non-modifier key is pressed.
+  if (["Shift", "Alt", "Control", "Meta"].includes(event.key)) return;
+
+  const hasModifier = event.metaKey || event.ctrlKey || event.altKey || event.shiftKey;
+  if (!hasModifier && event.code === "Escape") {
+    stopRecording();
+    return;
   }
+  if (!hasModifier && (event.code === "Backspace" || event.code === "Delete")) {
+    const slot = recordingSlot;
+    const prev = { ...shortcuts };
+    recordingSlot = null;
+    shortcuts[slot] = "";
+    renderShortcutSlot(slot);
+    saveGeneral(prev);
+    return;
+  }
+  if (!hasModifier) {
+    announce("Include ⌘, ⌥, ⌃, or ⇧ in global shortcuts", true);
+    return;
+  }
+
+  const key = codeToAcceleratorKey(event.code);
+  if (!key) return;
+
+  const mods = [];
+  if (event.metaKey) mods.push("CommandOrControl");
+  if (event.ctrlKey) mods.push("Control");
+  if (event.altKey) mods.push("Alt");
+  if (event.shiftKey) mods.push("Shift");
+
+  const slot = recordingSlot;
+  const prev = { ...shortcuts };
+  recordingSlot = null;
+  shortcuts[slot] = [...mods, key].join("+");
+  renderShortcutSlot(slot);
+  saveGeneral(prev);
+}, true);
+
+window.addEventListener("blur", stopRecording);
+
+$("#login").addEventListener("change", () => {
+  const prevLogin = !$("#login").checked;
+  saveGeneral(null, prevLogin);
 });
 
-function updateMemoryLineCount() {
+// ---------------------------------------------------------------- memory, playbooks & tools
+
+function syncMemoryEditorState() {
   const value = $("#memory-text").value;
-  const count = value ? value.split("\n").length : 0;
-  $("#memory-lines").textContent = `${count} / 100 lines`;
+  const lines = value ? value.split("\n").length : 0;
+  const badge = $("#memory-lines");
+  badge.textContent = `${lines} / 100 lines`;
+  badge.classList.toggle("is-over", lines > 100);
+  $("#memory-save").disabled = value === savedMemory;
 }
+
+async function saveMemory() {
+  const text = $("#memory-text").value;
+  if (text === savedMemory) return;
+  const btn = $("#memory-save");
+  btn.disabled = true;
+  try {
+    await invoke("settings_save_memory", { text });
+    savedMemory = text;
+    syncMemoryEditorState();
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+    syncMemoryEditorState();
+  }
+}
+
+$("#memory-text").addEventListener("input", syncMemoryEditorState);
+$("#memory-text").addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    saveMemory();
+  }
+});
+$("#memory-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveMemory();
+});
 
 function showPlaybooks(playbooks) {
   const list = $("#playbooks-list");
@@ -215,46 +562,72 @@ function showPlaybooks(playbooks) {
     return;
   }
   for (const playbook of playbooks) {
-    const item = node("li", null, "entry");
-    const head = node("div", null, "row");
-    head.append(node("span", playbook.name, "entry-title"), node("span", playbook.trigger || "No trigger", "muted"));
+    const item = node("li", null, "entry-item");
     const details = node("details", null, "entry-details");
-    details.append(node("summary", "View & edit markdown"));
-    const editor = document.createElement("textarea");
-    editor.className = "code-input";
-    editor.rows = 8;
+    const summary = node("summary", null, "entry-summary");
+
+    const left = node("div", null, "entry-left");
+    left.append(svgIcon("ico-chevron", "entry-chevron"));
+    const info = node("div", null, "row-info");
+    info.append(
+      node("span", playbook.name, "row-label"),
+      node("span", playbook.trigger || "No trigger description", "row-desc"),
+    );
+    left.append(info);
+    summary.append(left);
+
+    const body = node("div", null, "entry-body");
+    const editor = node("textarea", null, "entry-editor");
     editor.spellcheck = false;
     editor.value = playbook.content;
-    const actions = node("div", null, "actions");
-    const delBtn = node("button", "Delete", "quiet");
+
+    const actions = node("div", null, "entry-actions");
+    const delBtn = node("button", "Delete", "btn-danger");
     delBtn.type = "button";
+    const saveBtn = node("button", "Save", "btn-save");
+    saveBtn.type = "button";
+    saveBtn.disabled = true;
+
+    let savedContent = playbook.content;
+    const syncDirty = () => { saveBtn.disabled = editor.value === savedContent; };
+    const doSave = async () => {
+      if (editor.value === savedContent) return;
+      saveBtn.disabled = true;
+      try {
+        await invoke("settings_save_playbook", { name: playbook.name, content: editor.value });
+        savedContent = editor.value;
+        syncDirty();
+        announce("Saved");
+      } catch (error) {
+        announce(String(error), true);
+        syncDirty();
+      }
+    };
+
+    editor.addEventListener("input", syncDirty);
+    editor.addEventListener("keydown", (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        doSave();
+      }
+    });
+    saveBtn.addEventListener("click", doSave);
+
     delBtn.addEventListener("click", async () => {
       if (!window.confirm(`Delete playbook “${playbook.name}”?`)) return;
       try {
         await invoke("settings_delete_playbook", { name: playbook.name });
-        announce(`Deleted playbook “${playbook.name}”`);
+        announce("Playbook deleted");
         await refreshMemory();
       } catch (error) {
         announce(String(error), true);
       }
     });
-    const saveBtn = node("button", "Save playbook", "primary");
-    saveBtn.type = "button";
-    saveBtn.addEventListener("click", async () => {
-      saveBtn.disabled = true;
-      try {
-        await invoke("settings_save_playbook", { name: playbook.name, content: editor.value });
-        announce(`Saved playbook “${playbook.name}”`);
-        await refreshMemory();
-      } catch (error) {
-        announce(String(error), true);
-      } finally {
-        saveBtn.disabled = false;
-      }
-    });
+
     actions.append(delBtn, saveBtn);
-    details.append(editor, actions);
-    item.append(head, details);
+    body.append(editor, actions);
+    details.append(summary, body);
+    item.append(details);
     list.append(item);
   }
 }
@@ -267,54 +640,94 @@ function showTools(tools) {
     return;
   }
   for (const tool of tools) {
-    const item = node("li", null, "entry");
-    const head = node("div", null, "row");
-    const meta = [
-      tool.interpreter ? `${tool.kind} (${tool.interpreter})` : tool.kind,
-      tool.needs_confirm ? "confirms" : "auto-run",
-    ].join(" · ");
-    head.append(node("span", tool.name, "entry-title"), node("span", meta, "muted"));
-    const desc = node("p", tool.description, "muted");
+    const item = node("li", null, "entry-item");
     const details = node("details", null, "entry-details");
-    details.append(node("summary", tool.kind === "script" ? "View script" : "View command"));
-    details.append(node("pre", tool.preview, "code-preview"));
-    const actions = node("div", null, "actions");
-    const delBtn = node("button", "Delete tool", "quiet");
+    const summary = node("summary", null, "entry-summary");
+
+    const left = node("div", null, "entry-left");
+    left.append(svgIcon("ico-chevron", "entry-chevron"));
+    const info = node("div", null, "row-info");
+    info.append(
+      node("span", tool.name, "row-label"),
+      node("span", tool.description || "Custom tool", "row-desc"),
+    );
+    left.append(info);
+
+    const meta = [
+      tool.interpreter ? tool.interpreter : tool.kind,
+      tool.needs_confirm ? "confirms" : "auto",
+    ].join(" · ");
+    summary.append(left, node("span", meta, "status-pill"));
+
+    const body = node("div", null, "entry-body");
+    body.append(node("pre", tool.preview, "code-preview"));
+    const actions = node("div", null, "entry-actions");
+    const delBtn = node("button", "Delete tool", "btn-danger");
     delBtn.type = "button";
     delBtn.addEventListener("click", async () => {
       if (!window.confirm(`Delete custom tool “${tool.name}”?`)) return;
       try {
         await invoke("settings_delete_tool", { name: tool.name });
-        announce(`Deleted custom tool “${tool.name}”`);
+        announce("Tool deleted");
         await refreshMemory();
       } catch (error) {
         announce(String(error), true);
       }
     });
     actions.append(delBtn);
-    item.append(head, desc, details, actions);
+    body.append(actions);
+    details.append(summary, body);
+    item.append(details);
     list.append(item);
   }
 }
 
-async function refreshMemory() {
-  const view = await invoke("settings_memory_view");
-  $("#chief-dir-label").textContent = view.chief_dir;
-  $("#memory-text").value = view.memory;
-  updateMemoryLineCount();
-  showPlaybooks(view.playbooks);
-  showTools(view.tools);
-}
-
-$("#memory-text").addEventListener("input", updateMemoryLineCount);
-onSave("#memory-form", () => invoke("settings_save_memory", { text: $("#memory-text").value }));
-$("#open-chief-dir").addEventListener("click", async () => {
+async function openChiefDir() {
   try {
     await invoke("settings_open_chief_dir");
   } catch (error) {
     announce(String(error), true);
   }
-});
+}
+
+$("#open-chief-dir").addEventListener("click", openChiefDir);
+$("#sidebar-open-chief").addEventListener("click", openChiefDir);
+
+// ---------------------------------------------------------------- hydration
+
+async function refresh(catalogOnly = false) {
+  const view = await invoke("settings_view");
+  showCatalog(view.models);
+  if (catalogOnly) return;
+
+  const { config } = view;
+  $("#primary").value = config.brain.primary;
+  $("#escalation").value = config.brain.escalation;
+  $("#daily").value = config.budget.daily_cap_usd;
+  $("#monthly").value = config.budget.monthly_cap_usd;
+  $("#web-search").checked = config.brain.web_search;
+
+  shortcuts.ptt = config.shortcuts.push_to_talk || "";
+  shortcuts.text = config.shortcuts.text_input || "";
+  shortcuts.region = config.shortcuts.screen_region || "";
+  for (const slot of ["ptt", "text", "region"]) renderShortcutSlot(slot);
+
+  renderKeycaps($("#stop-shortcut"), config.shortcuts.kill_switch || "CommandOrControl+Shift+Escape");
+  $("#login").checked = view.launch_at_login;
+
+  keyStatus = view.key_status;
+  syncKeyRow(false);
+}
+
+async function refreshMemory() {
+  const view = await invoke("settings_memory_view");
+  $("#chief-dir-label").title = `${view.chief_dir}/memory.md`;
+  savedMemory = view.memory;
+  $("#memory-text").value = view.memory;
+  syncMemoryEditorState();
+  showPlaybooks(view.playbooks);
+  showTools(view.tools);
+}
 
 refresh().catch((error) => announce(String(error), true));
 refreshMemory().catch((error) => announce(String(error), true));

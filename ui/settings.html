@@ -9,73 +9,256 @@
   <script src="settings.js" defer></script>
 </head>
 <body>
-  <header class="masthead">
-    <h1>Settings</h1>
-    <nav role="tablist" aria-label="Settings">
-      <button role="tab" id="tab-models" aria-controls="panel-models" aria-selected="true">Models</button>
-      <button role="tab" id="tab-memory" aria-controls="panel-memory" aria-selected="false" tabindex="-1">Memory</button>
-      <button role="tab" id="tab-general" aria-controls="panel-general" aria-selected="false" tabindex="-1">General</button>
-    </nav>
-  </header>
-  <main>
-    <p id="status" role="status" hidden></p>
-    <section role="tabpanel" id="panel-models" aria-labelledby="tab-models">
-      <h2>Anthropic</h2>
-      <form class="surface" id="brain-form">
-        <div class="columns">
-          <label>Primary model<select id="primary" required></select></label>
-          <label>Escalation model<select id="escalation" required></select></label>
-          <label>Daily cap (USD)<input id="daily" type="number" step="0.01" min="0" required></label>
-          <label>Monthly cap (USD)<input id="monthly" type="number" step="0.01" min="0" required></label>
+  <svg aria-hidden="true" width="0" height="0" class="glyphs" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="ico-models" viewBox="0 0 16 16">
+      <path d="M8 1.5 14 4.75v6.5L8 14.5 2 11.25v-6.5L8 1.5Zm0 1.45L3.45 5.4 8 7.85l4.55-2.45L8 2.95ZM3.25 6.72v3.78L7.35 12.7V8.92L3.25 6.72Zm9.5 0-4.1 2.2v3.78l4.1-2.2V6.72Z" />
+    </symbol>
+    <symbol id="ico-memory" viewBox="0 0 16 16">
+      <path d="M3.5 2A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14h9a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 12.5 2h-9Zm0 1.25h9a.25.25 0 0 1 .25.25v9a.25.25 0 0 1-.25.25h-9a.25.25 0 0 1-.25-.25v-9a.25.25 0 0 1 .25-.25ZM4.75 5.5a.625.625 0 0 1 .625-.625h5.25a.625.625 0 1 1 0 1.25h-5.25A.625.625 0 0 1 4.75 5.5Zm0 2.5a.625.625 0 0 1 .625-.625h5.25a.625.625 0 1 1 0 1.25h-5.25A.625.625 0 0 1 4.75 8Zm0 2.5a.625.625 0 0 1 .625-.625h3.25a.625.625 0 1 1 0 1.25h-3.25a.625.625 0 0 1-.625-.625Z" />
+    </symbol>
+    <symbol id="ico-general" viewBox="0 0 16 16">
+      <path d="M7.15 1.75h1.7l.32 1.62c.36.11.7.25 1.02.43l1.39-.91 1.2 1.2-.91 1.39c.18.32.32.66.43 1.02l1.62.32v1.7l-1.62.32c-.11.36-.25.7-.43 1.02l.91 1.39-1.2 1.2-1.39-.91c-.32.18-.66.32-1.02.43l-.32 1.62h-1.7l-.32-1.62a4.8 4.8 0 0 1-1.02-.43l-1.39.91-1.2-1.2.91-1.39a4.8 4.8 0 0 1-.43-1.02l-1.62-.32v-1.7l1.62-.32c.11-.36.25-.7.43-1.02l-.91-1.39 1.2-1.2 1.39.91c.32-.18.66-.32 1.02-.43l.32-1.62ZM8 5.75a2.25 2.25 0 1 0 0 4.5 2.25 2.25 0 0 0 0-4.5Z" />
+    </symbol>
+    <symbol id="ico-folder" viewBox="0 0 16 16">
+      <path d="M2.5 3A1.5 1.5 0 0 0 1 4.5v7A1.5 1.5 0 0 0 2.5 13h11a1.5 1.5 0 0 0 1.5-1.5V6A1.5 1.5 0 0 0 13.5 4.5H8.12L6.96 3.34A1.2 1.2 0 0 0 6.1 3H2.5Zm0 1.25h3.55l1.16 1.16c.23.23.54.34.86.34h5.43a.25.25 0 0 1 .25.25v5.5a.25.25 0 0 1-.25.25h-11a.25.25 0 0 1-.25-.25v-7a.25.25 0 0 1 .25-.25Z" />
+    </symbol>
+    <symbol id="ico-chevron" viewBox="0 0 16 16">
+      <path d="M4.22 6.22a.75.75 0 0 1 1.06 0L8 8.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 7.28a.75.75 0 0 1 0-1.06Z" />
+    </symbol>
+    <symbol id="ico-clear" viewBox="0 0 16 16">
+      <path d="M4.72 4.72a.75.75 0 0 1 1.06 0L8 6.94l2.22-2.22a.75.75 0 1 1 1.06 1.06L9.06 8l2.22 2.22a.75.75 0 1 1-1.06 1.06L8 9.06l-2.22 2.22a.75.75 0 0 1-1.06-1.06L6.94 8 4.72 5.78a.75.75 0 0 1 0-1.06Z" />
+    </symbol>
+  </svg>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <nav class="nav" role="tablist" aria-label="Settings" aria-orientation="vertical">
+        <button type="button" class="nav-item" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="true" data-title="Models">
+          <svg class="nav-ico" aria-hidden="true" fill="currentColor"><use href="#ico-models" /></svg>
+          <span>Models</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" id="tab-memory" aria-controls="panel-memory" aria-selected="false" tabindex="-1" data-title="Memory">
+          <svg class="nav-ico" aria-hidden="true" fill="currentColor"><use href="#ico-memory" /></svg>
+          <span>Memory</span>
+        </button>
+        <button type="button" class="nav-item" role="tab" id="tab-general" aria-controls="panel-general" aria-selected="false" tabindex="-1" data-title="General">
+          <svg class="nav-ico" aria-hidden="true" fill="currentColor"><use href="#ico-general" /></svg>
+          <span>General</span>
+        </button>
+      </nav>
+      <footer class="sidebar-foot">
+        <button type="button" class="sidebar-link" id="sidebar-open-chief" title="Reveal ~/.chief in Finder">
+          <svg class="foot-ico" aria-hidden="true" fill="currentColor"><use href="#ico-folder" /></svg>
+          <span>Open ~/.chief</span>
+        </button>
+        <span class="version">Chief v0.1.0</span>
+      </footer>
+    </aside>
+
+    <div class="pane">
+      <header class="pane-head">
+        <h1 id="pane-title">Models</h1>
+        <div id="status" class="save-pill" role="status" aria-live="polite">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span id="status-text"></span>
         </div>
-        <div class="row"><label class="check"><input id="web-search" type="checkbox"> Web search</label><button class="primary">Save model settings</button></div>
-      </form>
-      <form class="surface" id="key-form">
-        <label for="key">API key <span id="key-status" class="muted"></span></label>
-        <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Anthropic API key" required>
-        <div class="actions">
-          <button type="button" class="quiet" id="key-remove">Remove from Keychain</button>
-          <button class="primary">Save to Keychain</button>
-        </div>
-      </form>
-      <h2>Local speech models</h2>
-      <ul class="surface" id="catalog"></ul>
-    </section>
-    <section role="tabpanel" id="panel-memory" aria-labelledby="tab-memory" hidden>
-      <div class="row section-head">
-        <div>
-          <h2>Personal memory</h2>
-          <p class="muted" id="chief-dir-label">~/.chief/memory.md</p>
-        </div>
-        <button type="button" id="open-chief-dir">Open ~/.chief</button>
-      </div>
-      <form class="surface" id="memory-form">
-        <label for="memory-text">memory.md <span id="memory-lines" class="muted"></span></label>
-        <textarea id="memory-text" class="code-input" rows="11" spellcheck="false"></textarea>
-        <div class="row">
-          <span class="muted">Injected into Chief’s cached system prompt (~100 line soft cap).</span>
-          <button class="primary">Save memory</button>
-        </div>
-      </form>
-      <h2>Playbooks</h2>
-      <ul class="surface" id="playbooks-list"></ul>
-      <h2>Custom tools &amp; scripts</h2>
-      <ul class="surface" id="tools-list"></ul>
-    </section>
-    <section role="tabpanel" id="panel-general" aria-labelledby="tab-general" hidden>
-      <h2>Shortcuts</h2>
-      <form class="surface" id="general-form">
-        <label>Push-to-talk shortcut<input id="ptt" autocomplete="off" spellcheck="false" placeholder="Alt+Space"></label>
-        <p class="muted">Hold to listen and release to send. Leave blank to disable.</p>
-        <label>Silent text input shortcut<input id="text-shortcut" autocomplete="off" spellcheck="false" placeholder="Alt+Shift+Space"></label>
-        <p class="muted">Opens inline HUD text input and replies silently without TTS.</p>
-        <label>Screen-region ask shortcut<input id="region-shortcut" autocomplete="off" spellcheck="false" placeholder="Alt+Shift+S"></label>
-        <p class="muted">Select a screen area interactively and attach it to your question.</p>
-        <div class="row"><span>Stop current turn</span><kbd id="stop-shortcut">⌘⇧⎋</kbd></div>
-        <label class="check"><input id="login" type="checkbox"> Launch at login</label>
-        <div class="actions"><button class="primary">Save general settings</button></div>
-      </form>
-    </section>
-  </main>
+      </header>
+
+      <main class="pane-scroll">
+        <section role="tabpanel" id="panel-models" aria-labelledby="tab-models" class="panel">
+          <h2 class="group-label">Anthropic</h2>
+          <div class="group" id="brain-group">
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="primary">Primary model</label>
+                <span class="row-desc">Default model for fast voice and HUD turns</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap">
+                  <select id="primary"></select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="escalation">Escalation model</label>
+                <span class="row-desc">Used automatically for complex reasoning</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap">
+                  <select id="escalation"></select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="daily">Daily cap</label>
+                <span class="row-desc">Maximum daily Anthropic API spend</span>
+              </div>
+              <div class="row-control">
+                <div class="currency-wrap">
+                  <span class="currency-prefix" aria-hidden="true">$</span>
+                  <input id="daily" class="currency-input" type="number" step="0.01" min="0" inputmode="decimal">
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="monthly">Monthly cap</label>
+                <span class="row-desc">Maximum monthly Anthropic API spend</span>
+              </div>
+              <div class="row-control">
+                <div class="currency-wrap">
+                  <span class="currency-prefix" aria-hidden="true">$</span>
+                  <input id="monthly" class="currency-input" type="number" step="0.01" min="0" inputmode="decimal">
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="web-search">Web search</label>
+                <span class="row-desc">Allow live web search citations when needed</span>
+              </div>
+              <div class="row-control">
+                <label class="switch">
+                  <input id="web-search" type="checkbox">
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row key-row" id="key-summary-row">
+              <div class="row-info">
+                <span class="row-label">API key</span>
+                <span class="key-badge" id="key-badge">
+                  <span class="status-dot" id="key-dot" aria-hidden="true"></span>
+                  <span id="key-status">Checking…</span>
+                </span>
+              </div>
+              <div class="row-control row-actions">
+                <button type="button" class="btn-ghost" id="key-replace">Replace</button>
+                <button type="button" class="btn-danger" id="key-remove">Remove</button>
+              </div>
+            </div>
+
+            <form class="setting-row key-editor-row" id="key-form" hidden>
+              <input id="key" class="inline-input" type="password" autocomplete="off" spellcheck="false" placeholder="sk-ant-…" aria-label="Anthropic API key">
+              <div class="row-control row-actions">
+                <button type="button" class="btn-ghost" id="key-cancel" hidden>Cancel</button>
+                <button type="submit" class="btn-save" id="key-save" disabled>Save</button>
+              </div>
+            </form>
+          </div>
+
+          <h2 class="group-label">Local speech models</h2>
+          <ul class="group list-group" id="catalog"></ul>
+        </section>
+
+        <section role="tabpanel" id="panel-memory" aria-labelledby="tab-memory" class="panel" hidden>
+          <h2 class="group-label">Personal memory</h2>
+          <form class="group memory-group" id="memory-form">
+            <div class="editor-head">
+              <div class="editor-meta">
+                <span class="editor-file" id="chief-dir-label" title="~/.chief/memory.md">memory.md</span>
+                <span class="line-badge" id="memory-lines">0 / 100 lines</span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn-icon" id="open-chief-dir" title="Open ~/.chief in Finder" aria-label="Open ~/.chief">
+                  <svg aria-hidden="true" fill="currentColor"><use href="#ico-folder" /></svg>
+                </button>
+                <button type="submit" class="btn-save" id="memory-save" disabled>Save</button>
+              </div>
+            </div>
+            <textarea id="memory-text" class="memory-editor" spellcheck="false" placeholder="# People &amp; Channels&#10;# Projects &amp; Paths&#10;# Preferences"></textarea>
+            <div class="editor-foot">
+              <span class="row-desc">Injected into Chief’s cached system prompt · ⌘S to save</span>
+            </div>
+          </form>
+
+          <h2 class="group-label">Playbooks</h2>
+          <ul class="group list-group" id="playbooks-list"></ul>
+
+          <h2 class="group-label">Custom tools &amp; scripts</h2>
+          <ul class="group list-group" id="tools-list"></ul>
+        </section>
+
+        <section role="tabpanel" id="panel-general" aria-labelledby="tab-general" class="panel" hidden>
+          <h2 class="group-label">Global shortcuts</h2>
+          <div class="group" id="shortcuts-group">
+            <div class="setting-row">
+              <div class="row-info">
+                <span class="row-label">Push-to-talk</span>
+                <span class="row-desc">Hold to speak and release to send</span>
+              </div>
+              <div class="row-control shortcut-control">
+                <button type="button" class="shortcut-btn" id="rec-ptt" data-shortcut="ptt" aria-label="Record push-to-talk shortcut"></button>
+                <button type="button" class="shortcut-clear" data-clear="ptt" title="Disable shortcut" aria-label="Clear push-to-talk shortcut" hidden>
+                  <svg aria-hidden="true" fill="currentColor"><use href="#ico-clear" /></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <span class="row-label">Silent text input</span>
+                <span class="row-desc">Type in HUD without spoken TTS reply</span>
+              </div>
+              <div class="row-control shortcut-control">
+                <button type="button" class="shortcut-btn" id="rec-text" data-shortcut="text" aria-label="Record silent text input shortcut"></button>
+                <button type="button" class="shortcut-clear" data-clear="text" title="Disable shortcut" aria-label="Clear silent text input shortcut" hidden>
+                  <svg aria-hidden="true" fill="currentColor"><use href="#ico-clear" /></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <span class="row-label">Screen-region ask</span>
+                <span class="row-desc">Capture a cropped area and ask about it</span>
+              </div>
+              <div class="row-control shortcut-control">
+                <button type="button" class="shortcut-btn" id="rec-region" data-shortcut="region" aria-label="Record screen-region shortcut"></button>
+                <button type="button" class="shortcut-clear" data-clear="region" title="Disable shortcut" aria-label="Clear screen-region shortcut" hidden>
+                  <svg aria-hidden="true" fill="currentColor"><use href="#ico-clear" /></svg>
+                </button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <span class="row-label">Stop current turn</span>
+                <span class="row-desc">Immediately cancels speech, tools, and active actions</span>
+              </div>
+              <div class="row-control">
+                <span class="keycap-group keycap-static" id="stop-shortcut"></span>
+              </div>
+            </div>
+          </div>
+
+          <h2 class="group-label">System</h2>
+          <div class="group">
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="login">Launch at login</label>
+                <span class="row-desc">Start Chief automatically in the menu bar</span>
+              </div>
+              <div class="row-control">
+                <label class="switch">
+                  <input id="login" type="checkbox">
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
 </body>
 </html>
