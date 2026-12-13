@@ -169,6 +169,60 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
+/// Converts raw PCM RMS into a smoothed, noise-gated perceptual level in `0.0..=1.0`.
+#[derive(Debug, Clone)]
+pub struct RmsMeter {
+    noise_floor: f32,
+    ceiling: f32,
+    smoothed: f32,
+}
+
+impl Default for RmsMeter {
+    fn default() -> Self {
+        Self::new(0.008, 0.22)
+    }
+}
+
+impl RmsMeter {
+    pub fn new(noise_floor: f32, ceiling: f32) -> Self {
+        Self {
+            noise_floor: noise_floor.max(0.0),
+            ceiling: ceiling.max(noise_floor + 0.01),
+            smoothed: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.smoothed = 0.0;
+    }
+
+    pub fn update_samples(&mut self, samples: &[f32]) -> f32 {
+        self.update_rms(rms(samples))
+    }
+
+    pub fn update_rms(&mut self, raw_rms: f32) -> f32 {
+        let raw = if raw_rms.is_finite() {
+            raw_rms.max(0.0)
+        } else {
+            0.0
+        };
+        let target = if raw <= self.noise_floor {
+            0.0
+        } else {
+            let normalized = ((raw - self.noise_floor) / (self.ceiling - self.noise_floor))
+                .clamp(0.0, 1.0);
+            // Perceptual sqrt curve lifts normal conversational speech cleanly while preserving headroom.
+            normalized.sqrt()
+        };
+        let alpha = if target > self.smoothed { 0.55 } else { 0.28 };
+        self.smoothed += alpha * (target - self.smoothed);
+        if target == 0.0 && self.smoothed < 0.015 {
+            self.smoothed = 0.0;
+        }
+        self.smoothed.clamp(0.0, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,5 +236,31 @@ mod tests {
         }
         assert_eq!(output.len(), RATE as usize);
         assert!(output.iter().all(|value| *value == 0.5));
+    }
+
+    #[test]
+    fn rms_meter_gates_noise_floor_normalizes_and_decays_to_flat_zero() {
+        let mut meter = RmsMeter::default();
+        // Silence and sub-floor hum stay flat at 0.0
+        assert_eq!(meter.update_rms(0.0), 0.0);
+        assert_eq!(meter.update_rms(0.005), 0.0);
+        assert_eq!(meter.update_rms(f32::NAN), 0.0);
+
+        // Normal speech lifts quickly with perceptual sqrt curve
+        let mid = meter.update_rms(0.08);
+        assert!(mid > 0.25 && mid < 0.85, "mid speech level was {mid}");
+
+        // Loud peak stays bounded at <= 1.0
+        for _ in 0..10 {
+            let loud = meter.update_rms(0.9);
+            assert!(loud <= 1.0);
+        }
+        assert!(meter.update_rms(0.9) > 0.95);
+
+        // Returns cleanly to 0.0 after silence
+        for _ in 0..25 {
+            meter.update_rms(0.001);
+        }
+        assert_eq!(meter.update_rms(0.0), 0.0);
     }
 }

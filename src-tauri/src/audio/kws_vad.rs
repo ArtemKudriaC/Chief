@@ -14,7 +14,11 @@ const KEYWORD: &str = "▁HE Y ▁CHI E F @HEY_CHIEF";
 const PREROLL: usize = RATE as usize * 7 / 10;
 const QUIET_LIMIT: usize = RATE as usize * 4 / 5;
 const WAKE_ENERGY: f32 = 0.004;
-const FIRST_SPEECH: usize = RATE as usize * 5;
+pub const DEFAULT_GRACE_MS: u32 = 2500;
+pub const FOLLOWUP_GRACE_MS: u32 = 7000;
+pub const PRE_SPEECH_MS: u32 = 300;
+const MIN_SPEECH_MS: u32 = 160;
+const TRAILING_PAD_MS: u32 = 250;
 const MAX_CAPTURE: usize = RATE as usize * 24;
 
 pub struct Wake {
@@ -130,12 +134,108 @@ impl Wake {
     }
 }
 
-pub struct Endpoint {
-    vad: VoiceActivityDetector,
-    frames: usize,
-    heard: bool,
+fn ms_to_samples(ms: u32) -> usize {
+    (RATE as u64 * u64::from(ms) / 1000) as usize
 }
 
+/// Pure-Rust utterance framing state: 300ms pre-speech ring pad, configurable
+/// silence hangover (`min_silence_duration_ms`), and initial wait-for-speech grace window.
+pub struct SpeechTracker {
+    pre_roll: VecDeque<f32>,
+    pre_roll_cap: usize,
+    speech_buf: Vec<f32>,
+    frames: usize,
+    speech_started: bool,
+    silence_after_speech: usize,
+    min_silence_samples: usize,
+    grace_samples: usize,
+}
+
+impl SpeechTracker {
+    pub fn new(min_silence_duration_ms: u32, grace_ms: u32) -> Self {
+        // Retain 300ms pre-speech pad plus Silero's 160ms min_speech_duration onset window
+        // so the very start of the first word is never clipped.
+        let pre_roll_cap = ms_to_samples(PRE_SPEECH_MS + MIN_SPEECH_MS);
+        Self {
+            pre_roll: VecDeque::with_capacity(pre_roll_cap),
+            pre_roll_cap,
+            speech_buf: Vec::new(),
+            frames: 0,
+            speech_started: false,
+            silence_after_speech: 0,
+            min_silence_samples: ms_to_samples(min_silence_duration_ms.clamp(300, 4000)),
+            grace_samples: ms_to_samples(grace_ms),
+        }
+    }
+
+    pub fn reset_with_grace(&mut self, grace_ms: u32) {
+        self.pre_roll.clear();
+        self.speech_buf.clear();
+        self.frames = 0;
+        self.speech_started = false;
+        self.silence_after_speech = 0;
+        self.grace_samples = ms_to_samples(grace_ms);
+    }
+
+    pub fn speech_started(&self) -> bool {
+        self.speech_started
+    }
+
+    /// Accumulated speech PCM (excluding trailing hangover silence beyond 250ms) for live partials.
+    pub fn live_samples(&self) -> &[f32] {
+        &self.speech_buf
+    }
+
+    pub fn push(&mut self, frame: &[f32], vad_detected: bool, vad_segment_ready: bool) -> Utterance {
+        self.frames += frame.len();
+        if !self.speech_started {
+            if vad_detected {
+                self.speech_started = true;
+                self.silence_after_speech = 0;
+                self.speech_buf.reserve(self.pre_roll.len() + frame.len());
+                self.speech_buf.extend(self.pre_roll.drain(..));
+                self.speech_buf.extend_from_slice(frame);
+            } else {
+                let excess = (self.pre_roll.len() + frame.len()).saturating_sub(self.pre_roll_cap);
+                self.pre_roll.drain(..excess.min(self.pre_roll.len()));
+                self.pre_roll.extend(frame.iter().copied());
+            }
+        } else {
+            self.speech_buf.extend_from_slice(frame);
+            if vad_detected {
+                self.silence_after_speech = 0;
+            } else {
+                self.silence_after_speech += frame.len();
+            }
+        }
+
+        let capped = self.frames >= MAX_CAPTURE;
+        let hangover_elapsed =
+            self.speech_started && self.silence_after_speech >= self.min_silence_samples;
+        if self.speech_started && (vad_segment_ready || hangover_elapsed || capped) {
+            let mut audio = std::mem::take(&mut self.speech_buf);
+            // Trim excess trailing silence while keeping a ~250ms natural tail pad.
+            let trailing_pad = ms_to_samples(TRAILING_PAD_MS);
+            let trim = self.silence_after_speech.saturating_sub(trailing_pad);
+            if trim > 0 && audio.len() > trim {
+                audio.truncate(audio.len() - trim);
+            }
+            return Utterance::Speech(audio);
+        }
+        if capped || (!self.speech_started && self.frames >= self.grace_samples) {
+            Utterance::Empty
+        } else {
+            Utterance::Waiting
+        }
+    }
+}
+
+pub struct Endpoint {
+    vad: VoiceActivityDetector,
+    tracker: SpeechTracker,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Utterance {
     Waiting,
     Empty,
@@ -143,14 +243,15 @@ pub enum Utterance {
 }
 
 impl Endpoint {
-    pub fn open(models: &Models) -> Result<Self> {
+    pub fn open(models: &Models, min_silence_duration_ms: u32) -> Result<Self> {
         let model = Some(model_path(models.file(VAD)?)?);
+        let min_silence_ms = min_silence_duration_ms.clamp(300, 4000);
         let config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model,
                 threshold: 0.5,
-                min_silence_duration: 0.55,
-                min_speech_duration: 0.16,
+                min_silence_duration: min_silence_ms as f32 / 1000.0,
+                min_speech_duration: MIN_SPEECH_MS as f32 / 1000.0,
                 window_size: 512,
                 max_speech_duration: 22.0,
             },
@@ -163,34 +264,113 @@ impl Endpoint {
             VoiceActivityDetector::create(&config, 25.0).context("Could not load Silero VAD")?;
         Ok(Self {
             vad,
-            frames: 0,
-            heard: false,
+            tracker: SpeechTracker::new(min_silence_ms, DEFAULT_GRACE_MS),
         })
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_grace(DEFAULT_GRACE_MS);
+    }
+
+    pub fn reset_with_grace(&mut self, grace_ms: u32) {
         self.vad.reset();
-        self.frames = 0;
-        self.heard = false;
+        self.tracker.reset_with_grace(grace_ms);
+    }
+
+    pub fn speech_started(&self) -> bool {
+        self.tracker.speech_started()
+    }
+
+    pub fn live_samples(&self) -> &[f32] {
+        self.tracker.live_samples()
     }
 
     pub fn accept(&mut self, frame: &[f32]) -> Utterance {
-        self.frames += frame.len();
         self.vad.accept_waveform(frame);
-        self.heard |= self.vad.detected();
-        let capped = self.frames >= MAX_CAPTURE;
+        let detected = self.vad.detected();
+        let capped = self.tracker.frames + frame.len() >= MAX_CAPTURE;
         if capped {
             self.vad.flush();
         }
+        let mut segment_ready = false;
+        let mut fallback_segment = None;
         if let Some(segment) = self.vad.front() {
-            let audio = segment.samples().to_vec();
+            segment_ready = true;
+            fallback_segment = Some(segment.samples().to_vec());
             self.vad.pop();
-            return Utterance::Speech(audio);
         }
-        if capped || (!self.heard && self.frames >= FIRST_SPEECH) {
-            Utterance::Empty
-        } else {
-            Utterance::Waiting
+        let outcome = self.tracker.push(frame, detected, segment_ready);
+        if matches!(outcome, Utterance::Waiting | Utterance::Empty) {
+            if let Some(audio) = fallback_segment {
+                if !audio.is_empty() {
+                    return Utterance::Speech(audio);
+                }
+            }
         }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vad_hangover_preserves_mid_sentence_pause_and_ends_after_1100ms() {
+        let mut tracker = SpeechTracker::new(1100, DEFAULT_GRACE_MS);
+        let block = vec![0.1_f32; 512]; // 32ms per block
+        let quiet = vec![0.0_f32; 512];
+
+        // 400ms pre-speech lead-in (tagged with marker value 0.05)
+        let preroll = vec![0.05_f32; 512];
+        for _ in 0..15 {
+            assert_eq!(tracker.push(&preroll, false, false), Utterance::Waiting);
+        }
+
+        // First word (320ms)
+        for _ in 0..10 {
+            assert_eq!(tracker.push(&block, true, false), Utterance::Waiting);
+        }
+        assert!(tracker.speech_started());
+
+        // 800ms pause between words (25 * 32ms = 800ms) must NOT cut off at 1100ms hangover
+        for _ in 0..25 {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+
+        // Second word resumes and resets silence hangover
+        for _ in 0..10 {
+            assert_eq!(tracker.push(&block, true, false), Utterance::Waiting);
+        }
+
+        // Trailing silence: still waiting at 1056ms (33 * 32ms), finishes at 1120ms (35 * 32ms)
+        for _ in 0..34 {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        let Utterance::Speech(audio) = tracker.push(&quiet, false, false) else {
+            panic!("expected utterance completion after 1100ms silence hangover");
+        };
+        // Pre-speech ring buffer preserved at start of audio
+        assert_eq!(audio[0], 0.05_f32);
+        assert!(audio.len() > ms_to_samples(PRE_SPEECH_MS + 600));
+    }
+
+    #[test]
+    fn initial_grace_window_respects_2500ms_default_and_7000ms_followup() {
+        let quiet = vec![0.0_f32; 512]; // 32ms per block
+
+        // Default 2500ms grace (2500 / 32 = 78.125 -> 79 blocks)
+        let mut tracker = SpeechTracker::new(1100, DEFAULT_GRACE_MS);
+        for _ in 0..78 {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        assert_eq!(tracker.push(&quiet, false, false), Utterance::Empty);
+
+        // Follow-up 7000ms grace (7000 / 32 = 218.75 -> 219 blocks)
+        tracker.reset_with_grace(FOLLOWUP_GRACE_MS);
+        for _ in 0..218 {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        assert_eq!(tracker.push(&quiet, false, false), Utterance::Empty);
     }
 }

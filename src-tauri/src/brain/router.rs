@@ -187,6 +187,30 @@ impl Brain {
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
         self.sync_spend(app).await;
+        let should_followup = voice
+            && state.mic_enabled()
+            && !state.cancel.load(Ordering::SeqCst)
+            && result
+                .as_ref()
+                .is_ok_and(|reply| expects_followup(reply, false));
+        drop(_turn);
+        if should_followup {
+            let app_handle = app.clone();
+            let gen = state.stop_generation();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let state = app_handle.state::<AppState>();
+                if state.stop_generation() != gen
+                    || state.phase() != Phase::Idle
+                    || !state.mic_enabled()
+                {
+                    return;
+                }
+                if let Some(audio) = app_handle.try_state::<crate::audio::RuntimeAudio>() {
+                    audio.follow_up();
+                }
+            });
+        }
         result
     }
 
@@ -485,6 +509,48 @@ fn confirmation_word(text: &str) -> Option<bool> {
     }
 }
 
+pub fn expects_followup(reply: &str, has_active_confirm: bool) -> bool {
+    if has_active_confirm {
+        return true;
+    }
+    let body = reply.split("\n\nSources\n").next().unwrap_or(reply).trim();
+    if body.is_empty() {
+        return false;
+    }
+    let trimmed = body.trim_end_matches(['"', '\'', '”', '»', ')', ']']).trim_end();
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    let tail = lower
+        .rsplit(['.', '!', '\n'])
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or(&lower);
+    const CUES: &[&str] = &[
+        "which city",
+        "what city",
+        "which location",
+        "where are you",
+        "tell me your",
+        "let me know",
+        "please clarify",
+        "could you clarify",
+        "please confirm",
+        "would you like",
+        "want me to",
+        "shall i",
+        "should i",
+        "какой город",
+        "в каком городе",
+        "уточни",
+        "подскажи",
+        "подскажите",
+        "скажите",
+        "назовите",
+    ];
+    CUES.iter().any(|cue| tail.contains(cue))
+}
+
 fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
     let calls = content
         .iter()
@@ -602,6 +668,20 @@ mod tests {
             assert_eq!(confirmation_word(no), Some(false));
         }
         assert_eq!(confirmation_word("Yes, and then do more"), None);
+    }
+
+    #[test]
+    fn detects_conversational_followup_triggers() {
+        assert!(expects_followup("Which city are you in?", false));
+        assert!(expects_followup(
+            "В каком городе посмотреть погоду?\n\nSources\nhttps://example.com",
+            false
+        ));
+        assert!(expects_followup("Let me know which city you want me to check.", false));
+        assert!(expects_followup("Уточните, пожалуйста, имя контакта.", false));
+        assert!(expects_followup("Ready to run.", true));
+        assert!(!expects_followup("It is 19°C and clear in Warsaw.", false));
+        assert!(!expects_followup("Done, opened Terminal.", false));
     }
 
     #[test]

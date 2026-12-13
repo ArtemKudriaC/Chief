@@ -11,6 +11,8 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime,
 use crate::state::Phase;
 
 pub const EVENT: &str = "chief:event";
+pub const TRANSCRIPT_PARTIAL_EVENT: &str = "chief:transcript-partial";
+pub const AUDIO_LEVEL_EVENT: &str = "chief:audio-level";
 pub const HUD_LABEL: &str = "hud";
 pub const COMPACT_HEIGHT: f64 = 54.0;
 
@@ -27,7 +29,8 @@ pub enum ChiefEvent {
     Card { card: Card },
     DismissCard { id: String },
     ClearCards,
-    /// Mic RMS level 0..1 for the waveform (emitted by the audio thread in Phase 3).
+    /// Legacy mic RMS level 0..1 (live levels emit on `chief:audio-level`).
+    #[allow(dead_code)]
     Level { rms: f32 },
     VoiceCapture { active: bool },
     Mic { enabled: bool },
@@ -151,6 +154,37 @@ pub fn emit<R: Runtime>(app: &AppHandle<R>, ev: ChiefEvent) {
 
 pub fn emit_state<R: Runtime>(app: &AppHandle<R>, phase: Phase) {
     emit(app, ChiefEvent::State { phase, label: phase.label() });
+}
+
+#[derive(Serialize)]
+struct PartialTranscriptPayload {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct AudioLevelPayload {
+    level: f32,
+}
+
+pub fn emit_partial_transcript<R: Runtime>(app: &AppHandle<R>, text: String) {
+    if let Err(e) = app.emit_to(
+        HUD_LABEL,
+        TRANSCRIPT_PARTIAL_EVENT,
+        &PartialTranscriptPayload { text },
+    ) {
+        tracing::warn!("emit partial transcript failed: {e}");
+    }
+}
+
+pub fn emit_audio_level<R: Runtime>(app: &AppHandle<R>, level: f32) {
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if let Err(e) = app.emit_to(HUD_LABEL, AUDIO_LEVEL_EVENT, &AudioLevelPayload { level }) {
+        tracing::warn!("emit audio level failed: {e}");
+    }
 }
 
 // ---------------------------------------------------------------- confirmations

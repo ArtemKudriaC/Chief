@@ -243,13 +243,13 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
   block-size: 16px;
   border-radius: var(--r-pill);
   background: var(--ink-3);
-  transform: scaleY(calc(var(--base) + var(--l, 0) * 0.65));
+  transform: scaleY(calc(var(--base) + var(--l, 0) * 0.86));
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 
-.wave i:nth-child(1), .wave i:nth-child(5) { --base: 0.18; }
-.wave i:nth-child(2), .wave i:nth-child(4) { --base: 0.26; }
-.wave i:nth-child(3) { --base: 0.34; }
+.wave i:nth-child(1), .wave i:nth-child(5) { --base: 0.14; }
+.wave i:nth-child(2), .wave i:nth-child(4) { --base: 0.14; }
+.wave i:nth-child(3) { --base: 0.14; }
 .hud[data-phase="listening"]:not(.muted) .wave i,
 .hud[data-voice-capture]:not(.muted) .wave i,
 .hud[data-phase="speaking"] .wave i { background: var(--accent-ember); }
@@ -289,7 +289,7 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
 .user { color: var(--ink-2); font-size: 12px; }
 .user::before { content: "“"; }
 .user::after { content: "”"; }
-.user.partial { opacity: 0.8; }
+.user.partial { opacity: 0.65; font-style: italic; }
 .assistant { font-size: 14px; white-space: pre-wrap; }
 .user:empty, .assistant:empty { display: none; }
 

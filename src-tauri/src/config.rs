@@ -47,6 +47,7 @@ pub struct AudioConfig {
     pub initial_prompt: String,
     pub russian_voice: String,
     pub english_voice: String,
+    pub min_silence_duration_ms: u32,
     pub inactive_models: Vec<String>,
 }
 
@@ -105,6 +106,7 @@ impl Default for AudioConfig {
             initial_prompt: "Русский и English. Открой Terminal, IntelliJ IDEA, VS Code или Google Chrome. Проверь git status, pull request, Cargo, Rust, Tauri, API, JSON и clipboard.".into(),
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
+            min_silence_duration_ms: 1100,
             inactive_models: Vec::new(),
         }
     }
@@ -144,6 +146,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut cfg: Config = toml::from_str(text)?;
         cfg.hud.width = cfg.hud.width.clamp(380.0, 420.0);
+        cfg.audio.min_silence_duration_ms = cfg.audio.min_silence_duration_ms.clamp(300, 4000);
         Ok(cfg)
     }
 }

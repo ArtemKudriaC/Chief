@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::sync::oneshot;
 
-use super::capture::Resampler;
+use super::capture::{Resampler, RmsMeter};
 use crate::{
     config::AudioConfig,
-    hud::{self, ChiefEvent},
+    hud,
     models::Models,
 };
 
@@ -220,8 +220,15 @@ struct Output {
     ticket: Ticket,
     samples: Samples,
     level: Arc<AtomicU32>,
+    meter: Mutex<RmsMeter>,
     failed: Arc<AtomicBool>,
     rate: u32,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        hud::emit_audio_level(&self.ticket.app, 0.0);
+    }
 }
 
 impl Output {
@@ -254,6 +261,7 @@ impl Output {
             ticket,
             samples: params.samples,
             level: params.level,
+            meter: Mutex::new(RmsMeter::default()),
             failed: params.failed,
             rate: config.sample_rate,
         })
@@ -261,7 +269,12 @@ impl Output {
 
     fn report_level(&self) {
         let rms = f32::from_bits(self.level.load(Ordering::Relaxed));
-        hud::emit(&self.ticket.app, ChiefEvent::Level { rms });
+        let normalized = self
+            .meter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_rms(rms);
+        hud::emit_audio_level(&self.ticket.app, normalized);
     }
 
     fn wait_below(&self, frames: usize) {
@@ -522,7 +535,7 @@ mod tests {
         let russian = Piper::open(&models, RUSSIAN_VOICE).unwrap();
         let whisper = Whisper::open(&models.file(WHISPER).unwrap()).unwrap();
         let mut wake = Wake::open(&models).unwrap();
-        let mut endpoint = Endpoint::open(&models).unwrap();
+        let mut endpoint = Endpoint::open(&models, 1100).unwrap();
         let silence = vec![0.0; RATE as usize];
         let keyword = samples(&english, "Hey Chief!");
         let noise = samples(&english, "Please open the editor.");

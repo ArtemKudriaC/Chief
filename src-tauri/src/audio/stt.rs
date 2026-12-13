@@ -28,6 +28,25 @@ impl Whisper {
         initial_prompt: &str,
         cancel: Arc<AtomicBool>,
     ) -> Result<String> {
+        self.decode(samples, initial_prompt, cancel, false)
+    }
+
+    pub fn transcribe_partial(
+        &self,
+        samples: &[f32],
+        initial_prompt: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<String> {
+        self.decode(samples, initial_prompt, cancel, true)
+    }
+
+    fn decode(
+        &self,
+        samples: &[f32],
+        initial_prompt: &str,
+        cancel: Arc<AtomicBool>,
+        single_segment: bool,
+    ) -> Result<String> {
         let mut state = self
             .0
             .create_state()
@@ -46,6 +65,8 @@ impl Whisper {
         params.set_translate(false);
         params.set_no_context(true);
         params.set_no_timestamps(true);
+        params.set_single_segment(single_segment);
+        params.set_suppress_blank(true);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);

@@ -92,6 +92,7 @@ enabled = true
 preferred_input = "MacBook Pro Microphone"
 russian_voice = "vits-piper-ru_RU-irina-medium"
 english_voice = "vits-piper-en_US-lessac-medium"
+min_silence_duration_ms = 1100
 # Optional Whisper vocabulary hint:
 # initial_prompt = "Русский и English. Terminal, Git, Cargo, Rust, Tauri, API."
 

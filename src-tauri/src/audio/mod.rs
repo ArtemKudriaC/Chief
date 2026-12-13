@@ -21,12 +21,19 @@ use crate::{
     state::{AppState, Phase},
 };
 
-use kws_vad::{Endpoint, Utterance, Wake};
+use capture::RmsMeter;
+use kws_vad::{Endpoint, Utterance, Wake, DEFAULT_GRACE_MS, FOLLOWUP_GRACE_MS};
 use tts::Playback;
+
+const LEVEL_INTERVAL: Duration = Duration::from_millis(36); // ~28 Hz while active
+const PARTIAL_MIN_SAMPLES: usize = capture::RATE as usize * 6 / 10; // > 0.6s speech
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(500);
+const PARTIAL_MAX_SAMPLES: usize = capture::RATE as usize * 15;
 
 enum Control {
     Mic,
     Push(bool),
+    FollowUp,
 }
 
 struct Audio {
@@ -82,6 +89,13 @@ impl RuntimeAudio {
             let _ = audio.mic.send(Control::Push(pressed));
         }
     }
+
+    /// Triggers an automatic follow-up listening window without requiring the wake word.
+    pub fn follow_up(&self) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::FollowUp);
+        }
+    }
 }
 
 pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &'static str) -> Result<()> {
@@ -94,15 +108,42 @@ impl Audio {
         let playback = Playback::spawn(models.clone(), config.clone())?;
         let (mic, settings) = crossbeam_channel::unbounded();
         let (utterances, speech) = crossbeam_channel::bounded(1);
+        let (partials_tx, partials_rx) = crossbeam_channel::bounded(1);
+        let partial_in_flight = Arc::new(AtomicBool::new(false));
+        let partial_generation = Arc::new(AtomicU64::new(0));
         let worker_app = app.clone();
         let worker_models = models.clone();
         let prompt = config.initial_prompt.clone();
+        let worker_in_flight = partial_in_flight.clone();
+        let worker_generation = partial_generation.clone();
         std::thread::Builder::new()
             .name("chief-stt".into())
-            .spawn(move || transcribe(worker_app, worker_models, prompt, speech, playback))?;
+            .spawn(move || {
+                transcribe(
+                    worker_app,
+                    worker_models,
+                    prompt,
+                    speech,
+                    partials_rx,
+                    worker_in_flight,
+                    worker_generation,
+                    playback,
+                )
+            })?;
         std::thread::Builder::new()
             .name("chief-capture".into())
-            .spawn(move || capture_loop(app, models, config, settings, utterances))?;
+            .spawn(move || {
+                capture_loop(
+                    app,
+                    models,
+                    config,
+                    settings,
+                    utterances,
+                    partials_tx,
+                    partial_in_flight,
+                    partial_generation,
+                )
+            })?;
         Ok(Self { mic })
     }
 }
@@ -117,12 +158,85 @@ struct Recording {
     samples: Vec<f32>,
 }
 
+struct PartialRequest {
+    generation: u64,
+    samples: Vec<f32>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Coordinates at-most-one in-flight partial transcription with coalescing and instant abort.
+struct PartialGate {
+    in_flight: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    last_dispatched: Option<Instant>,
+}
+
+impl PartialGate {
+    fn new(in_flight: Arc<AtomicBool>, generation: Arc<AtomicU64>) -> Self {
+        Self {
+            in_flight,
+            generation,
+            active_cancel: None,
+            last_dispatched: None,
+        }
+    }
+
+    /// Aborts any in-flight partial decode and advances the generation so stale results are dropped.
+    fn reset_and_abort(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.last_dispatched = None;
+    }
+
+    fn try_claim(&mut self, samples_len: usize, now: Instant) -> Option<(u64, Arc<AtomicBool>)> {
+        if samples_len <= PARTIAL_MIN_SAMPLES {
+            return None;
+        }
+        if let Some(last) = self.last_dispatched {
+            if now.duration_since(last) < PARTIAL_INTERVAL {
+                return None;
+            }
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let gen = self.generation.load(Ordering::Acquire);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_cancel = Some(cancel.clone());
+        self.last_dispatched = Some(now);
+        Some((gen, cancel))
+    }
+
+    fn release_claim(&self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+struct InFlightGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     app: AppHandle,
     models: Models,
     config: AudioConfig,
     settings: Receiver<Control>,
     utterances: Sender<Recording>,
+    partials: Sender<PartialRequest>,
+    partial_in_flight: Arc<AtomicBool>,
+    partial_generation: Arc<AtomicU64>,
 ) {
     let state = app.state::<AppState>();
     let (frames_tx, frames_rx) = crossbeam_channel::bounded(24);
@@ -134,14 +248,19 @@ fn capture_loop(
     let mut held = None::<Vec<f32>>;
     let mut pending_since: Option<(String, Instant)> = None;
     let mut last_sequence: Option<u64> = None;
-    let mut level_at = Instant::now();
+    let mut level_at = Instant::now() - LEVEL_INTERVAL;
+    let mut rms_meter = RmsMeter::default();
+    let mut partial_gate = PartialGate::new(partial_in_flight, partial_generation);
 
     loop {
         if stream.is_none() && state.mic_enabled() {
             let mut open = || -> Result<_> {
                 if detectors.is_none() {
                     models.file(WHISPER)?;
-                    detectors = Some((Wake::open(&models)?, Endpoint::open(&models)?));
+                    detectors = Some((
+                        Wake::open(&models)?,
+                        Endpoint::open(&models, config.min_silence_duration_ms)?,
+                    ));
                 }
                 capture::start(
                     &config.preferred_input,
@@ -162,16 +281,20 @@ fn capture_loop(
             recv(settings) -> change => {
                 match change {
                     Err(_) => {
-                        finish_capture(&app, target.take());
+                        partial_gate.reset_and_abort();
+                        finish_capture(&app, target.take(), &mut rms_meter);
                         return;
                     }
                     Ok(Control::Push(true)) if stream.is_some() && held.is_none() && state.mic_enabled() => {
-                        finish_capture(&app, target.take());
+                        partial_gate.reset_and_abort();
+                        finish_capture(&app, target.take(), &mut rms_meter);
                         while frames_rx.try_recv().is_ok() {}
                         last_sequence = None;
                         target = begin_capture(&app);
                         if target.is_some() {
                             held = Some(Vec::new());
+                            rms_meter.reset();
+                            level_at = Instant::now() - LEVEL_INTERVAL;
                         }
                         if let Some((wake, endpoint)) = &mut detectors {
                             wake.reset();
@@ -180,12 +303,27 @@ fn capture_loop(
                     }
                     Ok(Control::Push(false)) => {
                         if let Some(samples) = held.take() {
+                            partial_gate.reset_and_abort();
                             if samples.len() >= capture::RATE as usize / 6 && capture::rms(&samples) > 0.001
                                 && !state.cancel.load(Ordering::Acquire) && state.mic_enabled()
                             {
-                                submit_recording(&app, &utterances, target.take(), samples);
+                                submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
                             } else {
-                                finish_capture(&app, target.take());
+                                finish_capture(&app, target.take(), &mut rms_meter);
+                            }
+                        }
+                    }
+                    Ok(Control::FollowUp) if stream.is_some() && held.is_none() && target.is_none() && state.mic_enabled() => {
+                        while frames_rx.try_recv().is_ok() {}
+                        last_sequence = None;
+                        partial_gate.reset_and_abort();
+                        target = begin_capture(&app);
+                        if target.is_some() {
+                            rms_meter.reset();
+                            level_at = Instant::now() - LEVEL_INTERVAL;
+                            if let Some((wake, endpoint)) = &mut detectors {
+                                wake.reset();
+                                endpoint.reset_with_grace(FOLLOWUP_GRACE_MS);
                             }
                         }
                     }
@@ -197,7 +335,8 @@ fn capture_loop(
                     while frames_rx.try_recv().is_ok() {}
                     while errors_rx.try_recv().is_ok() {}
                     last_sequence = None;
-                    finish_capture(&app, target.take());
+                    partial_gate.reset_and_abort();
+                    finish_capture(&app, target.take(), &mut rms_meter);
                     if let Some((wake, endpoint)) = &mut detectors {
                         wake.reset();
                         endpoint.reset();
@@ -211,7 +350,8 @@ fn capture_loop(
                     held = None;
                     last_sequence = None;
                     while frames_rx.try_recv().is_ok() {}
-                    finish_capture(&app, target.take());
+                    partial_gate.reset_and_abort();
+                    finish_capture(&app, target.take(), &mut rms_meter);
                     if let Some((wake, endpoint)) = &mut detectors {
                         wake.reset();
                         endpoint.reset();
@@ -225,14 +365,16 @@ fn capture_loop(
                 let Some((wake, endpoint)) = &mut detectors else { continue };
                 tracing::trace!(target: "chief::audio::capture", rms = capture::rms(&frame.samples), "Microphone frame");
                 if last_sequence.is_some_and(|last| last.wrapping_add(1) != frame.sequence) {
-                    finish_capture(&app, target.take());
+                    partial_gate.reset_and_abort();
+                    finish_capture(&app, target.take(), &mut rms_meter);
                     held = None;
                     wake.reset();
                     endpoint.reset();
                 }
                 last_sequence = Some(frame.sequence);
                 if target.is_some() && state.cancel.load(Ordering::Acquire) {
-                    finish_capture(&app, target.take());
+                    partial_gate.reset_and_abort();
+                    finish_capture(&app, target.take(), &mut rms_meter);
                     held = None;
                     wake.reset();
                     endpoint.reset();
@@ -241,9 +383,13 @@ fn capture_loop(
 
                 if let Some(samples) = &mut held {
                     samples.extend_from_slice(&frame.samples);
-                    hud::emit(&app, ChiefEvent::Level { rms: capture::rms(&frame.samples) });
+                    emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
+                    if matches!(target, Some(Target::Turn(_))) {
+                        maybe_dispatch_partial(&mut partial_gate, &partials, samples);
+                    }
                     if samples.len() >= capture::RATE as usize * 24 {
-                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples));
+                        partial_gate.reset_and_abort();
+                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), &mut rms_meter);
                         held = None;
                     }
                     continue;
@@ -251,7 +397,8 @@ fn capture_loop(
 
                 let pending = app.state::<Confirmations>().latest_id();
                 if matches!(&target, Some(Target::Confirmation(id)) if Some(id) != pending.as_ref()) {
-                    finish_capture(&app, target.take());
+                    partial_gate.reset_and_abort();
+                    finish_capture(&app, target.take(), &mut rms_meter);
                     endpoint.reset();
                     wake.reset();
                 }
@@ -262,25 +409,34 @@ fn capture_loop(
                     if let Some((id, since)) = &pending_since {
                         // Previous TTS drained before the card appeared. Give the
                         // device and room a short interval before accepting a reply.
-                        if since.elapsed() >= Duration::from_millis(300) {
+                        if since.elapsed() >= Duration::from_millis(250) {
                             target = Some(Target::Confirmation(id.clone()));
-                            endpoint.reset();
+                            rms_meter.reset();
+                            level_at = Instant::now() - LEVEL_INTERVAL;
+                            endpoint.reset_with_grace(FOLLOWUP_GRACE_MS);
                             hud::emit(&app, ChiefEvent::VoiceCapture { active: true });
                         }
                     }
                 }
 
                 let event = if target.is_some() {
-                    if level_at.elapsed() >= Duration::from_millis(32) {
-                        hud::emit(&app, ChiefEvent::Level { rms: capture::rms(&frame.samples) });
-                        level_at = Instant::now();
+                    emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
+                    let outcome = endpoint.accept(&frame.samples);
+                    if matches!(outcome, Utterance::Waiting)
+                        && matches!(target, Some(Target::Turn(_)))
+                        && endpoint.speech_started()
+                    {
+                        maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
-                    endpoint.accept(&frame.samples)
+                    outcome
                 } else if let Some(tail) = wake.accept(&frame.samples) {
                     tracing::debug!("Chief wake word detected");
+                    partial_gate.reset_and_abort();
                     target = begin_capture(&app);
                     if target.is_none() { continue; }
-                    endpoint.reset();
+                    rms_meter.reset();
+                    level_at = Instant::now() - LEVEL_INTERVAL;
+                    endpoint.reset_with_grace(DEFAULT_GRACE_MS);
                     endpoint.accept(&tail)
                 } else {
                     continue;
@@ -289,11 +445,13 @@ fn capture_loop(
                 match event {
                     Utterance::Waiting => {}
                     Utterance::Empty => {
-                        finish_capture(&app, target.take());
+                        partial_gate.reset_and_abort();
+                        finish_capture(&app, target.take(), &mut rms_meter);
                         wake.reset();
                     }
                     Utterance::Speech(samples) => {
-                        submit_recording(&app, &utterances, target.take(), samples);
+                        partial_gate.reset_and_abort();
+                        submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
                         wake.reset();
                     }
                 }
@@ -302,18 +460,57 @@ fn capture_loop(
     }
 }
 
+fn emit_level_throttled(
+    app: &AppHandle,
+    meter: &mut RmsMeter,
+    samples: &[f32],
+    last_emit: &mut Instant,
+) {
+    let level = meter.update_samples(samples);
+    if last_emit.elapsed() >= LEVEL_INTERVAL {
+        hud::emit_audio_level(app, level);
+        *last_emit = Instant::now();
+    }
+}
+
+fn maybe_dispatch_partial(
+    gate: &mut PartialGate,
+    partials: &Sender<PartialRequest>,
+    samples: &[f32],
+) {
+    let Some((generation, cancel)) = gate.try_claim(samples.len(), Instant::now()) else {
+        return;
+    };
+    let slice = if samples.len() > PARTIAL_MAX_SAMPLES {
+        &samples[samples.len() - PARTIAL_MAX_SAMPLES..]
+    } else {
+        samples
+    };
+    let req = PartialRequest {
+        generation,
+        samples: slice.to_vec(),
+        cancel,
+    };
+    if partials.try_send(req).is_err() {
+        gate.release_claim();
+    }
+}
+
 fn submit_recording(
     app: &AppHandle,
     utterances: &Sender<Recording>,
     target: Option<Target>,
     samples: Vec<f32>,
+    rms_meter: &mut RmsMeter,
 ) {
     if let Some(target) = target {
+        rms_meter.reset();
+        hud::emit_audio_level(app, 0.0);
         hud::emit(app, ChiefEvent::VoiceCapture { active: false });
         if let Err(TrySendError::Full(recording) | TrySendError::Disconnected(recording)) =
             utterances.try_send(Recording { target, samples })
         {
-            finish_capture(app, Some(recording.target));
+            finish_capture(app, Some(recording.target), rms_meter);
         }
     }
 }
@@ -346,8 +543,10 @@ fn begin_capture(app: &AppHandle) -> Option<Target> {
     Some(target)
 }
 
-fn finish_capture(app: &AppHandle, target: Option<Target>) {
+fn finish_capture(app: &AppHandle, target: Option<Target>, rms_meter: &mut RmsMeter) {
     if let Some(target) = target {
+        rms_meter.reset();
+        hud::emit_audio_level(app, 0.0);
         hud::emit(app, ChiefEvent::VoiceCapture { active: false });
         let state = app.state::<AppState>();
         if matches!(target, Target::Turn(_))
@@ -366,81 +565,159 @@ fn publish_mic(app: &AppHandle, enabled: bool) {
     crate::tray::refresh(app);
 }
 
+enum SttWork {
+    Final(Recording),
+    Partial(PartialRequest),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn transcribe(
     app: AppHandle,
     models: Models,
     prompt: String,
     recordings: Receiver<Recording>,
+    partials: Receiver<PartialRequest>,
+    partial_in_flight: Arc<AtomicBool>,
+    partial_generation: Arc<AtomicU64>,
     playback: Playback,
 ) {
     let mut whisper = None;
     loop {
-        let recording = if whisper.is_some() {
-            match recordings.recv_timeout(Duration::from_secs(20)) {
-                Ok(recording) => recording,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+        let work = if whisper.is_some() {
+            crossbeam_channel::select_biased! {
+                recv(recordings) -> msg => match msg {
+                    Ok(rec) => SttWork::Final(rec),
+                    Err(_) => return,
+                },
+                recv(partials) -> msg => match msg {
+                    Ok(part) => SttWork::Partial(part),
+                    Err(_) => return,
+                },
+                default(Duration::from_secs(20)) => {
                     whisper = None;
                     continue;
                 }
             }
         } else {
-            let Ok(recording) = recordings.recv() else {
-                return;
-            };
-            recording
+            crossbeam_channel::select_biased! {
+                recv(recordings) -> msg => match msg {
+                    Ok(rec) => SttWork::Final(rec),
+                    Err(_) => return,
+                },
+                recv(partials) -> msg => match msg {
+                    Ok(part) => SttWork::Partial(part),
+                    Err(_) => return,
+                },
+            }
         };
 
         let state = app.state::<AppState>();
-        if state.cancel.load(Ordering::Acquire) || !state.mic_enabled() {
-            finish_capture(&app, Some(recording.target));
-            continue;
-        }
-        let mut run = || -> Result<String> {
-            if whisper.is_none() {
-                whisper = Some(stt::Whisper::open(&models.file(WHISPER)?)?);
-            }
-            let whisper = whisper.as_ref().expect("Whisper initialized");
-            whisper.transcribe(&recording.samples, &prompt, state.cancel.clone())
-        };
-        let text = match run() {
-            Ok(text) if !state.cancel.load(Ordering::Acquire) && state.mic_enabled() => text,
-            Err(error) if !state.cancel.load(Ordering::Acquire) => {
-                tracing::warn!(%error, "Chief could not transcribe the utterance");
-                finish_capture(&app, Some(recording.target));
-                continue;
-            }
-            _ => {
-                finish_capture(&app, Some(recording.target));
-                continue;
-            }
-        };
-        let text = strip_wake_prefix(&text);
-        if text.is_empty() {
-            finish_capture(&app, Some(recording.target));
-            continue;
-        }
-        match recording.target {
-            Target::Confirmation(id) => {
-                Brain::resolve_voice(&app, &id, text);
-            }
-            Target::Turn(guard) => {
-                crate::os::cue(true);
-                let voice = playback.turn(app.clone(), state.cancel.clone());
-                let app = app.clone();
-                let text = text.to_owned();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = app
-                        .state::<Brain>()
-                        .submit_voice(&app, text, guard, voice)
-                        .await
-                    {
-                        tracing::debug!(%error, "Chief voice turn finished with an error");
+        match work {
+            SttWork::Partial(req) => {
+                let _guard = InFlightGuard(partial_in_flight.clone());
+                if req.cancel.load(Ordering::Acquire)
+                    || state.cancel.load(Ordering::Acquire)
+                    || !state.mic_enabled()
+                    || partial_generation.load(Ordering::Acquire) != req.generation
+                {
+                    continue;
+                }
+                if whisper.is_none() {
+                    match models.file(WHISPER).and_then(|path| stt::Whisper::open(&path)) {
+                        Ok(w) => whisper = Some(w),
+                        Err(error) => {
+                            tracing::debug!(%error, "Whisper unavailable for partial");
+                            continue;
+                        }
                     }
-                });
+                }
+                if req.cancel.load(Ordering::Acquire)
+                    || partial_generation.load(Ordering::Acquire) != req.generation
+                {
+                    continue;
+                }
+                let whisper_ref = whisper.as_ref().expect("Whisper initialized");
+                if let Ok(raw) =
+                    whisper_ref.transcribe_partial(&req.samples, &prompt, req.cancel.clone())
+                {
+                    if req.cancel.load(Ordering::Acquire)
+                        || state.cancel.load(Ordering::Acquire)
+                        || partial_generation.load(Ordering::Acquire) != req.generation
+                    {
+                        continue;
+                    }
+                    let cleaned = clean_partial(&raw);
+                    if !cleaned.is_empty() {
+                        hud::emit_partial_transcript(&app, cleaned.to_owned());
+                    }
+                }
+            }
+            SttWork::Final(recording) => {
+                let mut dummy_meter = RmsMeter::default();
+                if state.cancel.load(Ordering::Acquire) || !state.mic_enabled() {
+                    finish_capture(&app, Some(recording.target), &mut dummy_meter);
+                    continue;
+                }
+                let mut run = || -> Result<String> {
+                    if whisper.is_none() {
+                        whisper = Some(stt::Whisper::open(&models.file(WHISPER)?)?);
+                    }
+                    let whisper = whisper.as_ref().expect("Whisper initialized");
+                    whisper.transcribe(&recording.samples, &prompt, state.cancel.clone())
+                };
+                let text = match run() {
+                    Ok(text) if !state.cancel.load(Ordering::Acquire) && state.mic_enabled() => {
+                        text
+                    }
+                    Err(error) if !state.cancel.load(Ordering::Acquire) => {
+                        tracing::warn!(%error, "Chief could not transcribe the utterance");
+                        finish_capture(&app, Some(recording.target), &mut dummy_meter);
+                        continue;
+                    }
+                    _ => {
+                        finish_capture(&app, Some(recording.target), &mut dummy_meter);
+                        continue;
+                    }
+                };
+                let text = strip_wake_prefix(&text);
+                if text.is_empty() {
+                    finish_capture(&app, Some(recording.target), &mut dummy_meter);
+                    continue;
+                }
+                match recording.target {
+                    Target::Confirmation(id) => {
+                        Brain::resolve_voice(&app, &id, text);
+                    }
+                    Target::Turn(guard) => {
+                        crate::os::cue(true);
+                        let voice = playback.turn(app.clone(), state.cancel.clone());
+                        let app = app.clone();
+                        let text = text.to_owned();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = app
+                                .state::<Brain>()
+                                .submit_voice(&app, text, guard, voice)
+                                .await
+                            {
+                                tracing::debug!(%error, "Chief voice turn finished with an error");
+                            }
+                        });
+                    }
+                }
             }
         }
     }
+}
+
+fn clean_partial(raw: &str) -> &str {
+    let text = strip_wake_prefix(raw).trim();
+    if text.is_empty()
+        || (text.starts_with('[') && text.ends_with(']'))
+        || (text.starts_with('(') && text.ends_with(')'))
+    {
+        return "";
+    }
+    text
 }
 
 fn strip_wake_prefix(text: &str) -> &str {
@@ -477,5 +754,52 @@ mod tests {
             "Open Hey Chief notes"
         );
         assert_eq!(strip_wake_prefix("Hey Chieftain"), "Hey Chieftain");
+    }
+
+    #[test]
+    fn partial_gate_enforces_min_duration_single_in_flight_and_interval_coalescing() {
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let gen = Arc::new(AtomicU64::new(0));
+        let mut gate = PartialGate::new(in_flight.clone(), gen.clone());
+        let t0 = Instant::now();
+
+        // <= 0.6s speech must not dispatch
+        assert!(gate.try_claim(PARTIAL_MIN_SAMPLES, t0).is_none());
+
+        // > 0.6s speech dispatches first partial
+        let (g1, c1) = gate
+            .try_claim(PARTIAL_MIN_SAMPLES + 512, t0)
+            .expect("first partial should dispatch");
+        assert_eq!(g1, 0);
+        assert!(!c1.load(Ordering::Acquire));
+
+        // Busy in-flight coalesces/skips even after interval elapses
+        assert!(gate
+            .try_claim(PARTIAL_MIN_SAMPLES + 4096, t0 + Duration::from_millis(700))
+            .is_none());
+
+        // Release in-flight, but interval not yet elapsed -> still skipped
+        gate.release_claim();
+        assert!(gate
+            .try_claim(PARTIAL_MIN_SAMPLES + 4096, t0 + Duration::from_millis(200))
+            .is_none());
+
+        // Interval elapsed and not busy -> dispatches second partial
+        let (g2, c2) = gate
+            .try_claim(PARTIAL_MIN_SAMPLES + 8192, t0 + Duration::from_millis(550))
+            .expect("second partial should dispatch after 500ms");
+        assert_eq!(g2, 0);
+
+        // Reset & abort on utterance end cancels active partial and increments generation
+        gate.reset_and_abort();
+        assert!(c2.load(Ordering::Acquire));
+        assert_eq!(gen.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn clean_partial_filters_blank_whisper_markers() {
+        assert_eq!(clean_partial("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_partial("(music)"), "");
+        assert_eq!(clean_partial("Hey Chief, what's the weather"), "what's the weather");
     }
 }

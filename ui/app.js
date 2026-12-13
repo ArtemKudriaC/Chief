@@ -77,18 +77,30 @@ let phase = "idle";
 let compact = false;
 let micEnabled = true;
 let voiceCapture = false;
-let level = 0;
 let levelAt = -Infinity;
 let raf = 0;
-const shape = [0.55, 0.85, 1, 0.8, 0.5];
+const levelHistory = bars.map(() => 0);
 const amplitudes = bars.map(() => 0);
 
+function pushAudioLevel(raw) {
+  const value = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
+  levelHistory.shift();
+  levelHistory.push(value);
+  levelAt = performance.now();
+  if (reducedMotion.matches) {
+    bars.forEach((bar, index) => {
+      bar.style.setProperty("--l", levelHistory[index].toFixed(3));
+    });
+  }
+}
+
 function waveTick(time) {
-  const hasLevel = time - levelAt < 250;
+  const stale = time - levelAt > 160;
   bars.forEach((bar, index) => {
-    const pulse = 0.24 + 0.36 * Math.abs(Math.sin(time / 180 + index * 1.3));
-    const target = (hasLevel ? Math.min(1, level * 3.2) : pulse) * shape[index];
-    amplitudes[index] += (target - amplitudes[index]) * 0.35;
+    const target = stale ? 0 : levelHistory[index];
+    const rate = target > amplitudes[index] ? 0.55 : 0.25;
+    amplitudes[index] += (target - amplitudes[index]) * rate;
+    if (target === 0 && amplitudes[index] < 0.01) amplitudes[index] = 0;
     bar.style.setProperty("--l", amplitudes[index].toFixed(3));
   });
   raf = requestAnimationFrame(waveTick);
@@ -104,6 +116,7 @@ function syncWave() {
   cancelAnimationFrame(raf);
   raf = 0;
   bars.forEach((bar, index) => {
+    levelHistory[index] = 0;
     amplitudes[index] = 0;
     bar.style.removeProperty("--l");
   });
@@ -116,6 +129,7 @@ function setPhase(next, label) {
     compact = next === "listening" || next === "acting";
     if (next === "listening") {
       userEl.textContent = "";
+      userEl.classList.remove("partial");
       assistantEl.textContent = "";
       content.scrollTop = 0;
     }
@@ -342,6 +356,7 @@ const handlers = {
   transcript(event) {
     userEl.textContent = event.text;
     userEl.classList.toggle("partial", !event.is_final);
+    if (event.text) compact = false;
     syncContent();
   },
   assistant(event) {
@@ -358,8 +373,7 @@ const handlers = {
     syncWave();
   },
   level(event) {
-    level = event.rms;
-    levelAt = performance.now();
+    pushAudioLevel(event.rms);
   },
   mic(event) {
     micEnabled = event.enabled;
@@ -370,10 +384,24 @@ const handlers = {
   },
 };
 
-// Request the initial state only after the listener is ready.
-listen("chief:event", ({ payload }) => {
-  if (Object.prototype.hasOwnProperty.call(handlers, payload.type)) handlers[payload.type](payload);
-}).then(() => invoke("hud_ready")).catch(console.error);
+// Request the initial state only after the listeners are ready.
+Promise.all([
+  listen("chief:event", ({ payload }) => {
+    if (Object.prototype.hasOwnProperty.call(handlers, payload.type)) handlers[payload.type](payload);
+  }),
+  listen("chief:audio-level", ({ payload }) => {
+    if (payload && typeof payload.level === "number") pushAudioLevel(payload.level);
+  }),
+  listen("chief:transcript-partial", ({ payload }) => {
+    if (phase !== "listening" || !payload || typeof payload.text !== "string") return;
+    const text = payload.text.trim();
+    if (!text) return;
+    userEl.textContent = text;
+    userEl.classList.add("partial");
+    compact = false;
+    syncContent();
+  }),
+]).then(() => invoke("hud_ready")).catch(console.error);
 
 stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
 micButton.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
