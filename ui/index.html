@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chief</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main id="hud" class="hud" data-phase="idle">
+    <header class="bar">
+      <div class="wave" aria-hidden="true">
+        <i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <span class="name">Chief</span>
+      <span class="state" id="state">Idle</span>
+      <div class="spacer"></div>
+      <button class="icon stop" id="btn-stop" title="Stop (⌘⇧⎋)" aria-label="Stop">
+        <svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>
+      </button>
+      <button class="icon mic" id="btn-mic" title="Mute mic" aria-label="Toggle microphone" aria-pressed="true">
+        <svg viewBox="0 0 16 16" class="on"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5"/></svg>
+        <svg viewBox="0 0 16 16" class="off"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M2.5 2.5l11 11"/></svg>
+      </button>
+      <button class="icon close" id="btn-close" title="Hide" aria-label="Hide">
+        <svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
+      </button>
+    </header>
+
+    <section class="turn" id="turn" hidden>
+      <p class="user" id="user"></p>
+      <p class="assistant" id="assistant"></p>
+    </section>
+
+    <section class="cards" id="cards"></section>
+  </main>
+
+  <template id="tpl-card">
+    <article class="card">
+      <header class="card-head">
+        <button class="chev" aria-label="Collapse"><svg viewBox="0 0 16 16"><path d="M5 6.5l3 3 3-3"/></svg></button>
+        <span class="card-title"></span>
+        <span class="badge" hidden></span>
+        <span class="spacer"></span>
+        <button class="dismiss" aria-label="Dismiss"><svg viewBox="0 0 16 16"><path d="M5 5l6 6M11 5l-6 6"/></svg></button>
+      </header>
+      <div class="card-body"></div>
+    </article>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,286 @@
+// Chief — Phase 1: Tauri shell, glass HUD, tray, card protocol, debug samples.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod hud;
+mod os;
+mod state;
+mod tray;
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
+
+use crate::config::Config;
+use crate::hud::{CardActions, ChiefEvent, Confirmations, CONFIRM_NO, CONFIRM_YES};
+use crate::os::WindowOverlay;
+use crate::state::{AppState, Phase};
+
+// ---------------------------------------------------------------- commands (ui -> rust)
+
+/// Called by the UI's ResizeObserver whenever content height changes.
+#[tauri::command]
+fn hud_resize(app: AppHandle, height: f64) {
+    let st = app.state::<AppState>();
+    let h = &st.config.hud;
+    if let Some(w) = hud::hud(&app) {
+        hud::place(&w, h.width, height.ceil(), h.margin_top, h.margin_right);
+    }
+}
+
+/// Card button clicks. Confirm buttons go through the same `Confirmations`
+/// path voice "yes"/"да" will use.
+#[tauri::command]
+fn card_action(app: AppHandle, card_id: String, action_id: String) {
+    tracing::info!(%card_id, %action_id, "card action");
+    match action_id.as_str() {
+        CONFIRM_YES | CONFIRM_NO => {
+            let approved = action_id == CONFIRM_YES;
+            if !app.state::<Confirmations>().resolve(&card_id, approved) {
+                tracing::debug!("confirm card {card_id} had no pending request");
+            }
+            hud::emit(&app, ChiefEvent::DismissCard { id: card_id });
+        }
+        _ => {
+            app.state::<CardActions>().dispatch(&card_id, &action_id);
+        }
+    }
+}
+
+#[tauri::command]
+fn card_dismissed(app: AppHandle, card_id: String) {
+    app.state::<CardActions>().forget(&card_id);
+    app.state::<Confirmations>().resolve(&card_id, false);
+}
+
+#[tauri::command]
+fn stop(app: AppHandle) {
+    kill_switch(&app);
+}
+
+#[tauri::command]
+fn mic_toggle(app: AppHandle) {
+    toggle_mic(&app);
+}
+
+#[tauri::command]
+fn hud_hide(app: AppHandle) {
+    if let Some(w) = hud::hud(&app) {
+        os::current().hide(&w);
+    }
+    tray::refresh(&app);
+}
+
+#[tauri::command]
+fn debug_push_samples(app: AppHandle) {
+    push_samples(&app);
+}
+
+/// Initial snapshot so a reloaded webview renders correct header state.
+#[tauri::command]
+fn hud_ready(app: AppHandle) {
+    let st = app.state::<AppState>();
+    hud::emit_state(&app, st.phase());
+    hud::emit(&app, ChiefEvent::Mic { enabled: st.mic_enabled() });
+    hud::emit(&app, ChiefEvent::Spend { today_cents: st.spend_today_cents() });
+}
+
+// ---------------------------------------------------------------- actions (shared by ui / tray / shortcuts)
+
+pub fn kill_switch(app: &AppHandle) {
+    app.state::<AppState>().cancel_all();
+    for id in app.state::<Confirmations>().reject_all() {
+        hud::emit(app, ChiefEvent::DismissCard { id });
+    }
+    hud::emit_state(app, Phase::Idle);
+    tray::refresh(app);
+}
+
+pub fn toggle_mic(app: &AppHandle) {
+    let enabled = app.state::<AppState>().toggle_mic();
+    hud::emit(app, ChiefEvent::Mic { enabled });
+    tray::refresh(app);
+}
+
+pub fn hud_visible(app: &AppHandle) -> bool {
+    hud::hud(app).map(|w| os::current().is_visible(&w)).unwrap_or(false)
+}
+
+/// Shows the HUD. AppKit panel calls must happen on the main thread, so this
+/// is safe to call from any thread.
+pub fn show_hud(app: &AppHandle) {
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = hud::hud(&h) {
+            os::current().show(&w);
+        }
+        tray::refresh(&h);
+    });
+}
+
+pub fn toggle_hud(app: &AppHandle) {
+    if let Some(w) = hud::hud(app) {
+        let ov = os::current();
+        if ov.is_visible(&w) {
+            ov.hide(&w);
+        } else {
+            ov.show(&w);
+        }
+    }
+    tray::refresh(app);
+}
+
+/// Debug: plays a scripted turn through every state with one card of each type.
+/// The confirm card is a real pending confirmation resolved by the card buttons.
+pub fn push_samples(app: &AppHandle) {
+    show_hud(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let st = app.state::<AppState>();
+        st.cancel_all();
+        for (phase, ms) in [(Phase::Listening, 900), (Phase::Thinking, 700), (Phase::Speaking, 0)] {
+            let _ = st.transition(phase);
+            hud::emit_state(&app, phase);
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        for ev in hud::sample_events() {
+            if let ChiefEvent::Card { card } = &ev {
+                if matches!(card.body, hud::CardBody::Confirm { .. }) {
+                    let (tx, rx) = mpsc::channel();
+                    app.state::<Confirmations>().register(card.id.clone(), tx);
+                    let id = card.id.clone();
+                    std::thread::spawn(move || match rx.recv() {
+                        Ok(ok) => tracing::info!("sample confirm {id}: approved={ok}"),
+                        Err(_) => tracing::info!("sample confirm {id}: dropped"),
+                    });
+                }
+            }
+            hud::emit(&app, ev);
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        if st.transition(Phase::Idle).is_ok() {
+            hud::emit_state(&app, Phase::Idle);
+        }
+        tray::refresh(&app);
+    });
+}
+
+// ---------------------------------------------------------------- setup
+
+fn create_hud(app: &AppHandle, cfg: &Config) -> anyhow::Result<()> {
+    let w = WebviewWindowBuilder::new(app, hud::HUD_LABEL, WebviewUrl::App("index.html".into()))
+        .title("Chief")
+        .inner_size(cfg.hud.width, 120.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible_on_all_workspaces(true)
+        .accept_first_mouse(true)
+        .focused(false)
+        .visible(false)
+        .build()?;
+
+    let ov = os::current();
+    if let Err(e) = ov.make_overlay(&w) {
+        tracing::error!("overlay setup failed, falling back to plain window: {e:#}");
+    }
+    hud::place(&w, cfg.hud.width, 120.0, cfg.hud.margin_top, cfg.hud.margin_right);
+    if cfg.hud.show_on_start {
+        ov.show(&w);
+    }
+    Ok(())
+}
+
+fn shortcut_plugin(cfg: &Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    let parse = |s: &str| -> Option<Shortcut> {
+        if s.trim().is_empty() {
+            return None;
+        }
+        s.parse::<Shortcut>().map_err(|e| tracing::warn!("bad shortcut {s:?}: {e}")).ok()
+    };
+    let kill = parse(&cfg.shortcuts.kill_switch);
+    let debug = parse(&cfg.shortcuts.debug_cards);
+    let all: Vec<Shortcut> = [kill, debug].into_iter().flatten().collect();
+
+    let builder = tauri_plugin_global_shortcut::Builder::new().with_handler(move |app, sc, ev| {
+        if ev.state() != ShortcutState::Pressed {
+            return;
+        }
+        if Some(*sc) == kill {
+            kill_switch(app);
+        } else if Some(*sc) == debug {
+            push_samples(app);
+        }
+    });
+    match builder.with_shortcuts(all) {
+        Ok(b) => b.build(),
+        Err(e) => {
+            tracing::error!("global shortcut registration failed: {e}");
+            tauri_plugin_global_shortcut::Builder::new().build()
+        }
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "chief=info,warn".into()),
+        )
+        .init();
+
+    let cfg = Config::load();
+    let shortcuts = shortcut_plugin(&cfg);
+
+    let mut builder = tauri::Builder::default().plugin(shortcuts);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.plugin(tauri_nspanel::init());
+    }
+
+    builder
+        .manage(AppState::new(cfg.clone()))
+        .manage(Confirmations::default())
+        .manage(CardActions::default())
+        .invoke_handler(tauri::generate_handler![
+            hud_resize,
+            card_action,
+            card_dismissed,
+            stop,
+            mic_toggle,
+            hud_hide,
+            debug_push_samples,
+            hud_ready
+        ])
+        .setup(move |app| {
+            // Menu-bar agent: no Dock icon, no app switcher entry.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            create_hud(app.handle(), &cfg)?;
+            tray::build(app.handle())?;
+
+            // Visual QA: `CHIEF_DEMO=1 cargo run` plays the sample turn on launch.
+            if std::env::var_os("CHIEF_DEMO").is_some() {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(800));
+                    push_samples(&h);
+                });
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to build Chief")
+        .run(|_app, ev| {
+            // Closing the HUD must not quit the menu-bar app.
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = ev {
+                api.prevent_exit();
+            }
+        });
+}

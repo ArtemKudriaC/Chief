@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "HUD window: core IPC + event listening only.",
+  "windows": ["hud"],
+  "permissions": ["core:default"]
+}

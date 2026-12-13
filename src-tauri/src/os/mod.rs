@@ -1,0 +1,53 @@
+//! OS abstraction. Everything platform-specific sits behind these traits;
+//! `current()` returns the implementation for the compile target.
+
+use tauri::{Runtime, WebviewWindow};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+/// Corner radius shared by the native backdrop and `ui/style.css` (`--radius`).
+pub const HUD_RADIUS: f64 = 18.0;
+
+/// Turns a plain Tauri window into a floating, non-activating, translucent overlay.
+pub trait WindowOverlay {
+    fn make_overlay<R: Runtime>(&self, window: &WebviewWindow<R>) -> anyhow::Result<()>;
+    /// Shows the overlay without taking keyboard focus from the frontmost app.
+    fn show<R: Runtime>(&self, window: &WebviewWindow<R>);
+    fn hide<R: Runtime>(&self, window: &WebviewWindow<R>);
+    fn is_visible<R: Runtime>(&self, window: &WebviewWindow<R>) -> bool {
+        window.is_visible().unwrap_or(false)
+    }
+}
+
+/// Screen capture for `see_screen` / CUA (Phase 2, backed by `xcap`).
+#[allow(dead_code)]
+pub trait ScreenCapture {
+    /// Returns an RGBA frame of the main display.
+    fn capture_main(&self) -> anyhow::Result<(u32, u32, Vec<u8>)>;
+}
+
+/// Synthetic input for the CUA loop (Phase 2, backed by `enigo`).
+#[allow(dead_code)]
+pub trait InputControl {
+    fn cursor_position(&self) -> anyhow::Result<(i32, i32)>;
+}
+
+#[cfg(target_os = "macos")]
+pub fn current() -> macos::MacOs {
+    macos::MacOs
+}
+
+#[cfg(target_os = "windows")]
+pub fn current() -> windows::Windows {
+    windows::Windows
+}
+
+#[cfg(target_os = "linux")]
+pub fn current() -> linux::Linux {
+    linux::Linux
+}

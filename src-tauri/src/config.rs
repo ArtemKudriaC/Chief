@@ -1,0 +1,136 @@
+//! `~/.chief/config.toml` loader. Every field has a default, so a missing or
+//! partial file is fine. Secrets (API keys) never live here — see Phase 4 keyring.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub hud: HudConfig,
+    pub shortcuts: ShortcutConfig,
+    pub audio: AudioConfig,
+    pub budget: BudgetConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HudConfig {
+    /// Logical width of the HUD in points (clamped to 360..=460).
+    pub width: f64,
+    /// Gap below the menu bar, in points.
+    pub margin_top: f64,
+    /// Gap from the right screen edge, in points.
+    pub margin_right: f64,
+    /// Show the HUD on launch.
+    pub show_on_start: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    pub push_to_talk: String,
+    pub kill_switch: String,
+    /// Pushes sample cards into the HUD (visual QA). Empty string disables it.
+    pub debug_cards: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// Input device name to prefer over the system default, so Bluetooth
+    /// headphones are not forced into HFP/SCO mode.
+    pub preferred_input: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BudgetConfig {
+    pub daily_cap_usd: f64,
+    pub monthly_cap_usd: f64,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self { width: 400.0, margin_top: 8.0, margin_right: 10.0, show_on_start: true }
+    }
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self {
+            push_to_talk: "Alt+Space".into(),
+            kill_switch: "CommandOrControl+Shift+Escape".into(),
+            debug_cards: "CommandOrControl+Alt+Shift+D".into(),
+        }
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self { preferred_input: "MacBook Pro Microphone".into() }
+    }
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self { daily_cap_usd: 5.0, monthly_cap_usd: 100.0 }
+    }
+}
+
+impl Config {
+    pub fn chief_dir() -> PathBuf {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".chief")
+    }
+
+    pub fn path() -> PathBuf {
+        Self::chief_dir().join("config.toml")
+    }
+
+    /// Loads the config. A missing file yields defaults; a malformed file is
+    /// logged and also yields defaults (the HUD must always come up).
+    pub fn load() -> Self {
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text).unwrap_or_else(|e| {
+                tracing::warn!("ignoring malformed {}: {e}", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut cfg: Config = toml::from_str(text)?;
+        cfg.hud.width = cfg.hud.width.clamp(360.0, 460.0);
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_is_all_defaults() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn partial_file_keeps_other_defaults() {
+        let cfg = Config::parse(
+            "[audio]\npreferred_input = \"Studio Display Microphone\"\n[hud]\nwidth = 9999\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.audio.preferred_input, "Studio Display Microphone");
+        assert_eq!(cfg.hud.width, 460.0, "width is clamped");
+        assert_eq!(cfg.hud.margin_top, 8.0);
+        assert_eq!(cfg.shortcuts, ShortcutConfig::default());
+        assert_eq!(cfg.budget.monthly_cap_usd, 100.0);
+    }
+
+    #[test]
+    fn malformed_file_is_an_error() {
+        assert!(Config::parse("[hud\nwidth=").is_err());
+    }
+}
