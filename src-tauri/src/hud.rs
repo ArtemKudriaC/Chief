@@ -35,6 +35,8 @@ pub enum ChiefEvent {
     Card { card: Box<Card> },
     DismissCard { id: String },
     ClearCards,
+    /// Clears non-confirm cards from the previous turn while keeping active confirmations.
+    ClearStaleCards,
     /// Legacy mic RMS level 0..1 (live levels emit on `chief:audio-level`).
     #[allow(dead_code)]
     Level { rms: f32 },
@@ -656,6 +658,8 @@ mod tests {
         let v = serde_json::to_value(ChiefEvent::State { phase: Phase::Listening, label: Phase::Listening.label() })
             .unwrap();
         assert_eq!(v, json!({"type": "state", "phase": "listening", "label": "Hearing you"}));
+        let stale = serde_json::to_value(ChiefEvent::ClearStaleCards).unwrap();
+        assert_eq!(stale, json!({"type": "clear_stale_cards"}));
     }
 
     #[test]

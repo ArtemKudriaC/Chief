@@ -112,9 +112,23 @@ pub async fn capture_window(app_name: String) -> Result<Output> {
             tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
         let target = select_window_for_app(&windows, &app_name)
             .with_context(|| {
-                format!("No visible window found for “{app_name}”. Call list_windows to check running apps.")
+                format!("Application “{app_name}” is not running. Call list_windows to check running apps.")
             })?
             .clone();
+        if !target.has_window || target.window_id == 0 {
+            bail!(
+                "{} IS running (pid {}), but has no open window (closed with Cmd+W). Use borrow_focus_read to reopen its window briefly and inspect it.",
+                target.app_name,
+                target.pid
+            );
+        }
+        if target.hidden {
+            bail!(
+                "{} IS running (pid {}), but is currently hidden (Cmd+H). Use borrow_focus_read to unhide it briefly and inspect it.",
+                target.app_name,
+                target.pid
+            );
+        }
         capture_window_by_info(&target).await
     }
 }
@@ -200,12 +214,14 @@ pub async fn borrow_focus_read(
         use enigo::{Direction, Key, Keyboard};
         use crate::os::desktop::NativeInput;
 
-        let (prev_pid, target_pid, resolved_name) = tokio::task::spawn_blocking({
+        let (prev_pid, target_pid, resolved_name, needs_reopen) = tokio::task::spawn_blocking({
             let name = request.app_name.clone();
-            move || -> Result<(Option<i32>, i32, String)> {
+            move || -> Result<(Option<i32>, i32, String, bool)> {
                 let prev = crate::os::current().frontmost_app().map(|(pid, _)| pid);
                 let (pid, resolved) = crate::os::current().find_app_pid(&name)?;
-                Ok((prev, pid, resolved))
+                let wins = crate::os::current().list_windows().unwrap_or_default();
+                let has_win = wins.iter().any(|w| w.pid == pid && w.has_window);
+                Ok((prev, pid, resolved, !has_win))
             }
         })
         .await??;
@@ -213,7 +229,16 @@ pub async fn borrow_focus_read(
         let _restore = FocusRestoreGuard(prev_pid.filter(|&p| p != target_pid));
         tokio::task::spawn_blocking(move || crate::os::current().activate_pid(target_pid))
             .await??;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        if needs_reopen {
+            // Reopen main window of a running app whose windows were closed with Cmd+W.
+            let _ = tokio::process::Command::new("/usr/bin/open")
+                .args(["-a", &resolved_name])
+                .status()
+                .await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
 
         if cancel.load(Ordering::SeqCst) {
             bail!("Turn stopped");
@@ -253,7 +278,9 @@ pub async fn borrow_focus_read(
 
         let windows =
             tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
-        let captured = if let Some(win) = select_window_for_app(&windows, &resolved_name) {
+        let captured = if let Some(win) = select_window_for_app(&windows, &resolved_name)
+            .filter(|w| w.has_window && w.window_id != 0)
+        {
             capture_window_by_info(win).await.ok()
         } else {
             None
@@ -299,25 +326,41 @@ pub fn select_window_for_app<'a>(
     if needle.is_empty() {
         return None;
     }
-    let exact: Vec<_> = windows
-        .iter()
-        .filter(|w| w.app_name.to_lowercase() == needle)
-        .collect();
-    if let Some(titled) = exact.iter().find(|w| !w.title.trim().is_empty()) {
-        return Some(*titled);
+    let aliases: Vec<&str> = match needle.as_str() {
+        "telegram" | "telegram desktop" => vec!["telegram", "telegram desktop", "telegram lite"],
+        "vscode" | "vs code" | "code" => vec!["visual studio code", "code", "vscode"],
+        "chrome" | "google chrome" => vec!["google chrome", "chrome"],
+        "iterm" | "iterm2" => vec!["iterm2", "iterm"],
+        _ => vec![needle.as_str()],
+    };
+    let best = |mut list: Vec<&'a WindowInfo>| -> Option<&'a WindowInfo> {
+        list.sort_by(|a, b| {
+            b.has_window
+                .cmp(&a.has_window)
+                .then_with(|| b.on_current_space.cmp(&a.on_current_space))
+                .then_with(|| (!b.title.trim().is_empty()).cmp(&(!a.title.trim().is_empty())))
+        });
+        list.into_iter().next()
+    };
+    for alias in &aliases {
+        let exact: Vec<_> = windows
+            .iter()
+            .filter(|w| w.app_name.to_lowercase() == *alias)
+            .collect();
+        if let Some(found) = best(exact) {
+            return Some(found);
+        }
     }
-    if let Some(first) = exact.first() {
-        return Some(*first);
+    for alias in &aliases {
+        let partial: Vec<_> = windows
+            .iter()
+            .filter(|w| w.app_name.to_lowercase().contains(alias))
+            .collect();
+        if let Some(found) = best(partial) {
+            return Some(found);
+        }
     }
-    let partial: Vec<_> = windows
-        .iter()
-        .filter(|w| w.app_name.to_lowercase().contains(&needle))
-        .collect();
-    partial
-        .iter()
-        .find(|w| !w.title.trim().is_empty())
-        .copied()
-        .or_else(|| partial.first().copied())
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -359,6 +402,9 @@ mod tests {
                 window_id: 10,
                 title: "Chats".into(),
                 is_frontmost: false,
+                on_current_space: true,
+                hidden: false,
+                has_window: true,
             },
             WindowInfo {
                 app_name: "Telegram".into(),
@@ -366,6 +412,9 @@ mod tests {
                 window_id: 20,
                 title: String::new(),
                 is_frontmost: false,
+                on_current_space: true,
+                hidden: false,
+                has_window: true,
             },
             WindowInfo {
                 app_name: "Telegram".into(),
@@ -373,6 +422,9 @@ mod tests {
                 window_id: 21,
                 title: "Telegram (3)".into(),
                 is_frontmost: false,
+                on_current_space: true,
+                hidden: false,
+                has_window: true,
             },
         ];
         assert_eq!(select_window_for_app(&windows, "telegram").unwrap().window_id, 21);

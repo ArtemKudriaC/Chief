@@ -501,6 +501,9 @@ const handlers = {
   card: (event) => upsertCard(event.card),
   dismiss_card: (event) => removeCard(event.id, false),
   clear_cards: () => [...cardsEl.children].forEach((card) => removeCard(card.dataset.id, false)),
+  clear_stale_cards: () => [...cardsEl.children]
+    .filter((card) => card.dataset.kind !== "confirm")
+    .forEach((card) => removeCard(card.dataset.id, false)),
   voice_capture(event) {
     voiceCapture = event.active;
     hud.toggleAttribute("data-voice-capture", voiceCapture);

@@ -182,6 +182,7 @@ impl Brain {
                 reset: true,
             },
         );
+        hud::emit(app, ChiefEvent::ClearStaleCards);
         self.sync_spend(app).await;
 
         let result = tokio::select! {

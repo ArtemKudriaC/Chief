@@ -189,6 +189,7 @@
   function cardStackReducer(stack, event, maxCards = 4) {
     const next = [...stack];
     if (event.type === "clear") return [];
+    if (event.type === "clear_stale") return next.filter((c) => c.kind === "confirm");
     if (event.type === "dismiss") return next.filter((c) => c.id !== event.id);
     if (event.type === "upsert") {
       const idx = next.findIndex((c) => c.id === event.card.id);

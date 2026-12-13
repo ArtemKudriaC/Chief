@@ -29,6 +29,25 @@ pub struct WindowInfo {
     pub window_id: u32,
     pub title: String,
     pub is_frontmost: bool,
+    pub on_current_space: bool,
+    pub hidden: bool,
+    pub has_window: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningAppRecord {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub pid: i32,
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawWindowRecord {
+    pub app_name: String,
+    pub pid: i32,
+    pub window_id: u32,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -46,6 +65,9 @@ pub struct AxNode {
 pub struct AxSnapshot {
     pub app_name: String,
     pub pid: i32,
+    pub hidden: bool,
+    pub has_window: bool,
+    pub on_current_space: bool,
     pub nodes: Vec<AxNode>,
     pub truncated: bool,
 }
@@ -102,16 +124,134 @@ pub trait AppAutomation {
     }
 }
 
+/// Merges `NSWorkspace.runningApplications` (regular apps) with `CGWindowList(OptionAll)`
+/// and `OnScreenOnly` window IDs so apps on other Spaces, minimized, hidden (`Cmd+H`), or
+/// windowless (`Cmd+W`) are all accurately represented.
+pub fn merge_running_apps_and_windows(
+    running_apps: &[RunningAppRecord],
+    all_windows: &[RawWindowRecord],
+    on_screen_ids: &std::collections::HashSet<u32>,
+    frontmost_pid: i32,
+) -> Vec<WindowInfo> {
+    let app_by_pid: HashMap<i32, &RunningAppRecord> =
+        running_apps.iter().map(|a| (a.pid, a)).collect();
+    let mut seen_pids = std::collections::HashSet::new();
+    let mut result = Vec::new();
+
+    for win in all_windows {
+        let app = app_by_pid.get(&win.pid).copied();
+        let app_name = app
+            .map(|a| a.app_name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| win.app_name.clone());
+        let hidden = app.is_some_and(|a| a.hidden);
+        seen_pids.insert(win.pid);
+        result.push(WindowInfo {
+            app_name,
+            pid: win.pid,
+            window_id: win.window_id,
+            title: win.title.clone(),
+            is_frontmost: win.pid == frontmost_pid,
+            on_current_space: !hidden && on_screen_ids.contains(&win.window_id),
+            hidden,
+            has_window: true,
+        });
+    }
+
+    // Include running regular GUI apps that currently have no open layer-0 window
+    // (e.g., closed with Cmd+W or hidden with Cmd+H).
+    for app in running_apps {
+        if !seen_pids.contains(&app.pid) {
+            result.push(WindowInfo {
+                app_name: app.app_name.clone(),
+                pid: app.pid,
+                window_id: 0,
+                title: String::new(),
+                is_frontmost: app.pid == frontmost_pid,
+                on_current_space: false,
+                hidden: app.hidden,
+                has_window: false,
+            });
+        }
+    }
+
+    result.sort_by(|a, b| {
+        b.is_frontmost
+            .cmp(&a.is_frontmost)
+            .then_with(|| b.on_current_space.cmp(&a.on_current_space))
+            .then_with(|| b.has_window.cmp(&a.has_window))
+            .then_with(|| a.app_name.to_lowercase().cmp(&b.app_name.to_lowercase()))
+    });
+    result
+}
+
+/// Resolves a target running app by localized name, bundle identifier, or common alias.
+pub fn match_running_app<'a>(
+    apps: &'a [RunningAppRecord],
+    query: &str,
+) -> Option<&'a RunningAppRecord> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let aliases: Vec<&str> = match needle.as_str() {
+        "telegram" | "telegram desktop" => vec!["telegram", "telegram desktop", "telegram lite"],
+        "vscode" | "vs code" | "code" => vec!["visual studio code", "code", "vscode"],
+        "chrome" | "google chrome" => vec!["google chrome", "chrome"],
+        "iterm" | "iterm2" => vec!["iterm2", "iterm"],
+        "whatsapp" | "whatsapp desktop" => vec!["whatsapp", "whatsapp desktop"],
+        _ => vec![needle.as_str()],
+    };
+
+    // 1. Exact localized name match against query or alias.
+    for candidate in &aliases {
+        if let Some(app) = apps.iter().find(|a| a.app_name.to_lowercase() == *candidate) {
+            return Some(app);
+        }
+    }
+    // 2. Substring match on localized name or bundle identifier.
+    for candidate in &aliases {
+        if let Some(app) = apps.iter().find(|a| {
+            let name = a.app_name.to_lowercase();
+            let bundle = a.bundle_id.to_lowercase();
+            name.contains(candidate) || bundle.contains(candidate)
+        }) {
+            return Some(app);
+        }
+    }
+    None
+}
+
 /// Formats an `AxSnapshot` into a compact, token-efficient numbered list capped to `max_bytes`.
 pub fn format_snapshot(snapshot: &AxSnapshot, max_bytes: usize) -> String {
+    let mut state_flags = Vec::new();
+    if snapshot.hidden {
+        state_flags.push("hidden");
+    }
+    if !snapshot.has_window {
+        state_flags.push("no_open_window");
+    } else if !snapshot.on_current_space {
+        state_flags.push("other_space_or_minimized");
+    }
+    let state_note = if state_flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", state_flags.join(", "))
+    };
     let mut out = format!(
-        "App: {} (pid {})\n",
+        "App: {} (pid {}){state_note}\n",
         snapshot.app_name, snapshot.pid
     );
     if snapshot.nodes.is_empty() {
-        out.push_str(
-            "(No accessible UI elements exposed in background. The app may use custom rendering such as Qt/Canvas — try capture_window or borrow_focus_read.)",
-        );
+        if snapshot.hidden || !snapshot.has_window {
+            out.push_str(
+                "(App IS running, but its window is currently hidden or closed — use borrow_focus_read to unhide/reopen it briefly and inspect it.)",
+            );
+        } else {
+            out.push_str(
+                "(No accessible UI elements exposed in background. The app may use custom rendering such as Qt/Canvas — try capture_window or borrow_focus_read.)",
+            );
+        }
         return out;
     }
     let marker = "\n...truncated";
@@ -230,6 +370,7 @@ pub mod macos_impl {
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
     const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
     const K_AX_ERROR_SUCCESS: i32 = 0;
@@ -483,6 +624,10 @@ pub mod macos_impl {
             if app.is_null() {
                 bail!("No running application with pid {pid}");
             }
+            let hidden: bool = msg_send![app, isHidden];
+            if hidden {
+                let _: bool = msg_send![app, unhide];
+            }
             // NSApplicationActivateIgnoringOtherApps = 1 << 1
             let ok: bool = msg_send![app, activateWithOptions: 2usize];
             if !ok {
@@ -492,16 +637,61 @@ pub mod macos_impl {
         })
     }
 
-    pub fn list_windows() -> Result<Vec<WindowInfo>> {
-        let front_pid = frontmost_app().map(|(pid, _)| pid).unwrap_or(-1);
+    fn running_regular_apps() -> Vec<RunningAppRecord> {
+        let self_pid = std::process::id() as i32;
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if ws.is_null() {
+                return Vec::new();
+            }
+            let apps: *mut NSArray<AnyObject> = msg_send![ws, runningApplications];
+            if apps.is_null() {
+                return Vec::new();
+            }
+            let mut result = Vec::new();
+            for app in (&*apps).iter() {
+                let pid: i32 = msg_send![&*app, processIdentifier];
+                if pid <= 0 || pid == self_pid {
+                    continue;
+                }
+                // NSApplicationActivationPolicyRegular = 0
+                let policy: isize = msg_send![&*app, activationPolicy];
+                if policy != 0 {
+                    continue;
+                }
+                let name: *mut NSString = msg_send![&*app, localizedName];
+                let app_name = if name.is_null() {
+                    String::new()
+                } else {
+                    (&*name).to_string()
+                };
+                if app_name.is_empty() {
+                    continue;
+                }
+                let bundle: *mut NSString = msg_send![&*app, bundleIdentifier];
+                let bundle_id = if bundle.is_null() {
+                    String::new()
+                } else {
+                    (&*bundle).to_string()
+                };
+                let hidden: bool = msg_send![&*app, isHidden];
+                result.push(RunningAppRecord {
+                    app_name,
+                    bundle_id,
+                    pid,
+                    hidden,
+                });
+            }
+            result
+        })
+    }
+
+    fn cg_windows(option: u32) -> Vec<RawWindowRecord> {
         let self_pid = std::process::id() as i32;
         unsafe {
-            let raw = CGWindowListCopyWindowInfo(
-                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-                0,
-            );
+            let raw = CGWindowListCopyWindowInfo(option, 0);
             let Some(arr) = CfRef::wrap_owned(raw) else {
-                return Ok(Vec::new());
+                return Vec::new();
             };
             let count = CFArrayGetCount(arr.as_ptr());
             let mut windows = Vec::new();
@@ -537,65 +727,52 @@ pub mod macos_impl {
                     }
                 }
                 let title = cf_to_string(dict_val(dict, "kCGWindowName")).unwrap_or_default();
-                windows.push(WindowInfo {
+                windows.push(RawWindowRecord {
                     app_name,
                     pid,
                     window_id,
                     title,
-                    is_frontmost: pid == front_pid,
                 });
             }
-            Ok(windows)
+            windows
         }
     }
 
+    pub fn list_windows() -> Result<Vec<WindowInfo>> {
+        let front_pid = frontmost_app().map(|(pid, _)| pid).unwrap_or(-1);
+        let running = running_regular_apps();
+        let on_screen: std::collections::HashSet<u32> = cg_windows(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        )
+        .into_iter()
+        .map(|w| w.window_id)
+        .collect();
+        let all = cg_windows(K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS);
+        Ok(merge_running_apps_and_windows(
+            &running, &all, &on_screen, front_pid,
+        ))
+    }
+
     pub fn find_app_pid(app_name: &str) -> Result<(i32, String)> {
-        let needle = app_name.trim().to_lowercase();
-        if needle.is_empty() {
-            bail!("Provide an application name");
+        let running = running_regular_apps();
+        if let Some(app) = match_running_app(&running, app_name) {
+            return Ok((app.pid, app.app_name.clone()));
         }
-        // Prefer visible windows first so we pick the exact GUI process.
-        if let Ok(windows) = list_windows() {
-            if let Some(w) = windows
+        // Fallback to CGWindowList owners in case of non-regular helper apps with visible windows.
+        let needle = app_name.trim().to_lowercase();
+        if !needle.is_empty() {
+            let all = cg_windows(
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            );
+            if let Some(win) = all
                 .iter()
                 .find(|w| w.app_name.to_lowercase() == needle)
-                .or_else(|| {
-                    windows
-                        .iter()
-                        .find(|w| w.app_name.to_lowercase().contains(&needle))
-                })
+                .or_else(|| all.iter().find(|w| w.app_name.to_lowercase().contains(&needle)))
             {
-                return Ok((w.pid, w.app_name.clone()));
+                return Ok((win.pid, win.app_name.clone()));
             }
         }
-        // Fall back to NSWorkspace runningApplications (e.g., app on another Space or minimized).
-        let found = objc2::rc::autoreleasepool(|_| unsafe {
-            let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-            if ws.is_null() {
-                return None;
-            }
-            let apps: *mut NSArray<AnyObject> = msg_send![ws, runningApplications];
-            if apps.is_null() {
-                return None;
-            }
-            let mut partial = None;
-            for app in (&*apps).iter() {
-                let name: *mut NSString = msg_send![&*app, localizedName];
-                if name.is_null() {
-                    continue;
-                }
-                let name_str = (&*name).to_string();
-                let pid: i32 = msg_send![&*app, processIdentifier];
-                if name_str.to_lowercase() == needle {
-                    return Some((pid, name_str));
-                }
-                if partial.is_none() && name_str.to_lowercase().contains(&needle) {
-                    partial = Some((pid, name_str));
-                }
-            }
-            partial
-        });
-        found.with_context(|| format!("Application “{app_name}” is not running"))
+        bail!("Application “{app_name}” is not running")
     }
 
     fn host_app_hint() -> String {
@@ -655,6 +832,11 @@ pub mod macos_impl {
     pub fn inspect_app_ui(app_name: &str, max_nodes: usize) -> Result<AxSnapshot> {
         ensure_accessibility_trusted()?;
         let (pid, resolved_name) = find_app_pid(app_name)?;
+        let win_list = list_windows().unwrap_or_default();
+        let pid_wins: Vec<_> = win_list.iter().filter(|w| w.pid == pid).collect();
+        let hidden = pid_wins.iter().any(|w| w.hidden);
+        let has_window = pid_wins.iter().any(|w| w.has_window);
+        let on_current_space = pid_wins.iter().any(|w| w.on_current_space);
         let limit = max_nodes.clamp(20, MAX_NODES_CAP);
 
         unsafe {
@@ -761,6 +943,9 @@ pub mod macos_impl {
             Ok(AxSnapshot {
                 app_name: resolved_name,
                 pid,
+                hidden,
+                has_window,
+                on_current_space,
                 nodes,
                 truncated,
             })
@@ -916,6 +1101,9 @@ mod tests {
         let snap = AxSnapshot {
             app_name: "Slack".into(),
             pid: 4242,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
             nodes,
             truncated: false,
         };
@@ -979,5 +1167,92 @@ mod tests {
             actions: vec!["AXConfirm".into()],
         };
         assert!(is_destructive_ax_element(&msg_input, AxActionKind::Confirm));
+    }
+
+    #[test]
+    fn merges_apps_across_spaces_hidden_and_windowless_states() {
+        let running = vec![
+            RunningAppRecord {
+                app_name: "Dia".into(),
+                bundle_id: "company.thebrowser.dia".into(),
+                pid: 100,
+                hidden: false,
+            },
+            RunningAppRecord {
+                app_name: "Telegram".into(),
+                bundle_id: "ru.keepcoder.Telegram".into(),
+                pid: 200,
+                hidden: false,
+            },
+            RunningAppRecord {
+                app_name: "Slack".into(),
+                bundle_id: "com.tinyspeck.slackmacgap".into(),
+                pid: 300,
+                hidden: true,
+            },
+            RunningAppRecord {
+                app_name: "Notes".into(),
+                bundle_id: "com.apple.Notes".into(),
+                pid: 400,
+                hidden: false,
+            },
+        ];
+        let all_windows = vec![
+            RawWindowRecord {
+                app_name: "Dia".into(),
+                pid: 100,
+                window_id: 1,
+                title: "Docs".into(),
+            },
+            // Telegram window exists on another Space (not in on_screen_ids)
+            RawWindowRecord {
+                app_name: "Telegram".into(),
+                pid: 200,
+                window_id: 2,
+                title: "Telegram".into(),
+            },
+            // Slack is hidden (Cmd+H)
+            RawWindowRecord {
+                app_name: "Slack".into(),
+                pid: 300,
+                window_id: 3,
+                title: "Workspace".into(),
+            },
+            // Notes has NO window (closed with Cmd+W)
+        ];
+        let on_screen: std::collections::HashSet<u32> = [1].into_iter().collect();
+
+        let merged = merge_running_apps_and_windows(&running, &all_windows, &on_screen, 100);
+        assert_eq!(merged.len(), 4);
+
+        let dia = merged.iter().find(|w| w.app_name == "Dia").unwrap();
+        assert!(dia.is_frontmost && dia.on_current_space && dia.has_window && !dia.hidden);
+
+        let tg = merged.iter().find(|w| w.app_name == "Telegram").unwrap();
+        assert!(!tg.on_current_space && tg.has_window && !tg.hidden && tg.window_id == 2);
+
+        let slack = merged.iter().find(|w| w.app_name == "Slack").unwrap();
+        assert!(slack.hidden && !slack.on_current_space && slack.has_window);
+
+        let notes = merged.iter().find(|w| w.app_name == "Notes").unwrap();
+        assert!(!notes.has_window && !notes.hidden && notes.window_id == 0);
+
+        // Alias matching resolves Telegram Desktop -> Telegram and vscode -> Visual Studio Code
+        assert_eq!(match_running_app(&running, "Telegram Desktop").unwrap().pid, 200);
+        assert_eq!(match_running_app(&running, "slack").unwrap().pid, 300);
+
+        // Snapshot formatting reports hidden/windowless clearly instead of claiming not running
+        let hidden_snap = AxSnapshot {
+            app_name: "Notes".into(),
+            pid: 400,
+            hidden: false,
+            has_window: false,
+            on_current_space: false,
+            nodes: vec![],
+            truncated: false,
+        };
+        let formatted = format_snapshot(&hidden_snap, MAX_AX_OUTPUT_BYTES);
+        assert!(formatted.contains("no_open_window"));
+        assert!(formatted.contains("App IS running"));
     }
 }
