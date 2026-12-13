@@ -35,8 +35,8 @@ Install it (`cargo install tauri-cli --version '^2'`, then `cargo tauri build`) 
 
 ```toml
 [hud]
-width = 400          # 360..460 pt
-margin_top = 8
+width = 400          # 380..420 pt
+margin_top = 10
 margin_right = 10
 show_on_start = true
 
@@ -60,7 +60,7 @@ ui/                 index.html · style.css · app.js (served directly, frontend
 src-tauri/src/
   main.rs           setup, commands, shortcuts, actions
   config.rs         ~/.chief/config.toml
-  state.rs          Idle → Listening → Thinking → Speaking, cancel token, mic, spend
+  state.rs          Idle → Listening → Thinking → Acting → Speaking, cancel token, mic, spend
   hud.rs            event/card protocol, confirmations, window placement, samples
   tray.rs           menu-bar tray
   os/               WindowOverlay (+ future ScreenCapture/InputControl) per platform

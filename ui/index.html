@@ -7,42 +7,70 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <svg aria-hidden="true" width="0" height="0" class="glyphs" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="glyph-stop" viewBox="0 0 16 16">
+      <rect x="3.5" y="3.5" width="9" height="9" rx="2" />
+    </symbol>
+    <symbol id="glyph-mic" viewBox="0 0 16 16">
+      <path d="M8 1.4a2.6 2.6 0 0 0-2.6 2.6v3.3a2.6 2.6 0 1 0 5.2 0V4A2.6 2.6 0 0 0 8 1.4Zm-4.1 5a.8.8 0 0 1 .8.8 3.3 3.3 0 0 0 6.6 0 .8.8 0 1 1 1.6 0 4.9 4.9 0 0 1-4.1 4.8v1.3h1.4a.8.8 0 0 1 0 1.6H5.8a.8.8 0 0 1 0-1.6h1.4V12a4.9 4.9 0 0 1-4.1-4.8.8.8 0 0 1 .8-.8Z" />
+    </symbol>
+    <symbol id="glyph-mic-off" viewBox="0 0 16 16">
+      <path d="M5.8 2.5a2.6 2.6 0 0 1 4.8 1.5v3.3ZM3.9 6.4a.8.8 0 0 1 .8.8 3.3 3.3 0 0 0 4.8 2.9l1.18 1.18A4.9 4.9 0 0 1 8.8 12v1.3h1.4a.8.8 0 0 1 0 1.6H5.8a.8.8 0 0 1 0-1.6h1.4V12a4.9 4.9 0 0 1-4.1-4.8.8.8 0 0 1 .8-.8Zm7.4.8a.8.8 0 1 1 1.6 0 4.9 4.9 0 0 1-.7 2.5l-1.18-1.18c.18-.4.28-.85.28-1.32ZM2.2 2.2a.8.8 0 0 1 1.13 0l10.47 10.47a.8.8 0 0 1-1.13 1.13L2.2 3.33a.8.8 0 0 1 0-1.13Z" />
+    </symbol>
+    <symbol id="glyph-close" viewBox="0 0 16 16">
+      <path d="M4.2 4.2a1 1 0 0 1 1.4 0L8 6.6l2.4-2.4a1 1 0 1 1 1.4 1.4L9.4 8l2.4 2.4a1 1 0 0 1-1.4 1.4L8 9.4l-2.4 2.4a1 1 0 1 1-1.4-1.4L6.6 8 4.2 5.6a1 1 0 0 1 0-1.4Z" />
+    </symbol>
+    <symbol id="glyph-chevron" viewBox="0 0 16 16">
+      <path d="M3.3 5.4a1 1 0 0 1 1.4 0L8 8.7l3.3-3.3a1 1 0 1 1 1.4 1.4l-4 4a1 1 0 0 1-1.4 0l-4-4a1 1 0 0 1 0-1.4Z" />
+    </symbol>
+  </svg>
+
   <main id="hud" class="hud" data-phase="idle">
-    <header class="bar">
-      <div class="wave" aria-hidden="true">
-        <i></i><i></i><i></i><i></i><i></i>
+    <div id="hud-content" class="hud-content">
+      <header class="bar">
+        <div class="wave" aria-hidden="true">
+          <i></i><i></i><i></i><i></i><i></i>
+        </div>
+        <span class="name">Chief</span>
+        <span class="state" id="state" role="status">Idle</span>
+        <div class="bar-controls">
+          <button type="button" class="icon stop" id="btn-stop" title="Stop (⌘⇧⎋)" aria-label="Stop" disabled>
+            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-stop" /></svg>
+          </button>
+          <button type="button" class="icon mic" id="btn-mic" title="Mute mic" aria-label="Microphone" aria-pressed="true">
+            <svg class="on" aria-hidden="true" fill="currentColor"><use href="#glyph-mic" /></svg>
+            <svg class="off" aria-hidden="true" fill="currentColor"><use href="#glyph-mic-off" /></svg>
+          </button>
+          <button type="button" class="icon close" id="btn-close" title="Hide HUD" aria-label="Hide HUD">
+            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="content" id="content" hidden>
+        <section class="turn" id="turn" aria-label="Current turn" hidden>
+          <p class="user" id="user" dir="auto"></p>
+          <p class="assistant" id="assistant" dir="auto"></p>
+        </section>
+
+        <section class="cards" id="cards" aria-label="Cards"></section>
       </div>
-      <span class="name">Chief</span>
-      <span class="state" id="state">Idle</span>
-      <div class="spacer"></div>
-      <button class="icon stop" id="btn-stop" title="Stop (⌘⇧⎋)" aria-label="Stop">
-        <svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>
-      </button>
-      <button class="icon mic" id="btn-mic" title="Mute mic" aria-label="Toggle microphone" aria-pressed="true">
-        <svg viewBox="0 0 16 16" class="on"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5"/></svg>
-        <svg viewBox="0 0 16 16" class="off"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5M2.5 2.5l11 11"/></svg>
-      </button>
-      <button class="icon close" id="btn-close" title="Hide" aria-label="Hide">
-        <svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>
-      </button>
-    </header>
-
-    <section class="turn" id="turn" hidden>
-      <p class="user" id="user"></p>
-      <p class="assistant" id="assistant"></p>
-    </section>
-
-    <section class="cards" id="cards"></section>
+    </div>
   </main>
 
   <template id="tpl-card">
     <article class="card">
       <header class="card-head">
-        <button class="chev" aria-label="Collapse"><svg viewBox="0 0 16 16"><path d="M5 6.5l3 3 3-3"/></svg></button>
-        <span class="card-title"></span>
-        <span class="badge" hidden></span>
-        <span class="spacer"></span>
-        <button class="dismiss" aria-label="Dismiss"><svg viewBox="0 0 16 16"><path d="M5 5l6 6M11 5l-6 6"/></svg></button>
+        <h2 class="card-heading">
+          <button type="button" class="card-toggle" aria-expanded="true">
+            <span class="card-title" dir="auto"></span>
+            <span class="badge" hidden></span>
+            <svg class="chevron" aria-hidden="true" fill="currentColor"><use href="#glyph-chevron" /></svg>
+          </button>
+        </h2>
+        <button type="button" class="icon dismiss" aria-label="Dismiss card" title="Dismiss card">
+          <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
+        </button>
       </header>
       <div class="card-body"></div>
     </article>

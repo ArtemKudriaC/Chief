@@ -10,8 +10,8 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-/// Corner radius shared by the native backdrop and `ui/style.css` (`--radius`).
-pub const HUD_RADIUS: f64 = 18.0;
+/// Corner radius shared by the native backdrop and `ui/style.css` (`--r-hud`).
+pub const HUD_RADIUS: f64 = 22.0;
 
 /// Turns a plain Tauri window into a floating, non-activating, translucent overlay.
 pub trait WindowOverlay {

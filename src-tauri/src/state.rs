@@ -1,4 +1,4 @@
-//! Assistant state machine: Idle -> Listening -> Thinking -> Speaking.
+//! Assistant state machine: idle, listening, thinking, acting and speaking.
 //!
 //! Shared runtime flags (cancel token, mic toggle, spend) live here too, so
 //! the UI, tray, shortcuts and (later) audio/brain threads use one source of truth.
@@ -15,6 +15,7 @@ pub enum Phase {
     Idle,
     Listening,
     Thinking,
+    Acting,
     Speaking,
 }
 
@@ -25,12 +26,13 @@ impl Phase {
             Phase::Idle => "Idle",
             Phase::Listening => "Hearing you",
             Phase::Thinking => "Thinking",
+            Phase::Acting => "Acting",
             Phase::Speaking => "Speaking",
         }
     }
 
     /// Allowed transitions. Any phase may drop to Idle (stop / kill-switch / error).
-    /// Speaking -> Listening is barge-in. Idle -> Thinking is typed input.
+    /// Speaking or acting may return to Listening on barge-in.
     pub fn can_go(self, next: Phase) -> bool {
         use Phase::*;
         matches!(
@@ -40,6 +42,10 @@ impl Phase {
                 | (Idle, Thinking)
                 | (Listening, Thinking)
                 | (Thinking, Speaking)
+                | (Thinking, Acting)
+                | (Acting, Thinking)
+                | (Acting, Speaking)
+                | (Acting, Listening)
                 | (Speaking, Thinking)
                 | (Speaking, Listening)
         ) || self == next
@@ -117,7 +123,13 @@ mod tests {
     #[test]
     fn happy_path_and_barge_in() {
         let s = AppState::new(Config::default());
-        for p in [Phase::Listening, Phase::Thinking, Phase::Speaking, Phase::Listening] {
+        for p in [
+            Phase::Listening,
+            Phase::Thinking,
+            Phase::Acting,
+            Phase::Speaking,
+            Phase::Listening,
+        ] {
             assert_eq!(s.transition(p), Ok(p));
         }
     }

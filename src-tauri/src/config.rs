@@ -16,7 +16,7 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct HudConfig {
-    /// Logical width of the HUD in points (clamped to 360..=460).
+    /// Logical width of the HUD in points (clamped to 380..=420).
     pub width: f64,
     /// Gap below the menu bar, in points.
     pub margin_top: f64,
@@ -52,7 +52,7 @@ pub struct BudgetConfig {
 
 impl Default for HudConfig {
     fn default() -> Self {
-        Self { width: 400.0, margin_top: 8.0, margin_right: 10.0, show_on_start: true }
+        Self { width: 400.0, margin_top: 10.0, margin_right: 10.0, show_on_start: true }
     }
 }
 
@@ -102,7 +102,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut cfg: Config = toml::from_str(text)?;
-        cfg.hud.width = cfg.hud.width.clamp(360.0, 460.0);
+        cfg.hud.width = cfg.hud.width.clamp(380.0, 420.0);
         Ok(cfg)
     }
 }
@@ -123,8 +123,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.audio.preferred_input, "Studio Display Microphone");
-        assert_eq!(cfg.hud.width, 460.0, "width is clamped");
-        assert_eq!(cfg.hud.margin_top, 8.0);
+        assert_eq!(cfg.hud.width, 420.0, "width is clamped");
+        assert_eq!(cfg.hud.margin_top, 10.0);
         assert_eq!(cfg.shortcuts, ShortcutConfig::default());
         assert_eq!(cfg.budget.monthly_cap_usd, 100.0);
     }

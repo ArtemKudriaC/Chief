@@ -1,255 +1,372 @@
-// Chief HUD — renders typed `chief:event` payloads from Rust. No framework,
-// no bundler, no innerHTML from data (textContent only).
 "use strict";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
-const $ = (sel, root = document) => root.querySelector(sel);
+const $ = (selector, root = document) => root.querySelector(selector);
+const root = document.documentElement;
 const hud = $("#hud");
+const hudContent = $("#hud-content");
+const content = $("#content");
 const stateEl = $("#state");
 const turn = $("#turn");
 const userEl = $("#user");
 const assistantEl = $("#assistant");
 const cardsEl = $("#cards");
+const stopButton = $("#btn-stop");
+const micButton = $("#btn-mic");
+const tpl = $("#tpl-card");
 const bars = [...document.querySelectorAll(".wave i")];
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const MAX_CARDS = 4;
 
-if (/Mac/i.test(navigator.platform)) document.documentElement.classList.add("macos");
+if (/Mac/i.test(navigator.platform)) root.classList.add("macos");
 
-// ---------------------------------------------------------------- auto height
+// The webview's viewport is the HUD itself. Use the display height as the
+// initial limit, then use the native monitor and work area returned by Rust.
+root.style.setProperty("--hud-width", `${innerWidth}px`);
+let maxHeight = Math.floor(screen.height * 0.7);
+root.style.setProperty("--hud-max-height", `${maxHeight}px`);
 
-let lastHeight = 0;
-let resizeQueued = false;
-const reportHeight = () => {
-  resizeQueued = false;
-  const h = Math.ceil(hud.getBoundingClientRect().height);
-  if (h !== lastHeight) {
-    lastHeight = h;
-    invoke("hud_resize", { height: h }).catch(() => {});
-  }
-};
+let sentHeight = 0;
+let pendingResize = 0;
+let resizing = false;
+
+function syncScrollEdges() {
+  content.toggleAttribute("data-more-above", content.scrollTop > 1);
+  content.toggleAttribute("data-more-below",
+    content.scrollHeight - content.clientHeight - content.scrollTop > 1);
+}
+
+function reportHeight() {
+  pendingResize = 0;
+  if (resizing) return;
+
+  const height = Math.ceil(hud.getBoundingClientRect().height);
+  if (height === sentHeight) return;
+  sentHeight = height;
+  resizing = true;
+
+  invoke("hud_resize", { height }).then((limit) => {
+    if (Number.isFinite(limit) && limit !== maxHeight) {
+      maxHeight = limit;
+      root.style.setProperty("--hud-max-height", `${limit}px`);
+    }
+  }).catch(console.error).finally(() => {
+    resizing = false;
+    queueResize();
+  });
+}
+
+function queueResize() {
+  if (!pendingResize) pendingResize = requestAnimationFrame(reportHeight);
+}
+
+hud.style.height = `${hudContent.offsetHeight}px`;
 new ResizeObserver(() => {
-  if (!resizeQueued) {
-    resizeQueued = true;
-    requestAnimationFrame(reportHeight);
-  }
-}).observe(hud);
-
-// ---------------------------------------------------------------- waveform
-// Idle: static bars, no animation loop (keeps idle CPU ~0).
-// Active: rAF loop eases toward the latest mic level (Phase 3) or a synthetic pulse.
+  hud.style.height = `${hudContent.offsetHeight}px`;
+  syncScrollEdges();
+}).observe(hudContent);
+new ResizeObserver(queueResize).observe(hud);
+new ResizeObserver(syncScrollEdges).observe(content);
+new ResizeObserver(syncScrollEdges).observe(cardsEl);
+new ResizeObserver(syncScrollEdges).observe(turn);
+content.addEventListener("scroll", syncScrollEdges, { passive: true });
 
 let phase = "idle";
-let level = 0;          // last real RMS 0..1
-let levelAt = 0;        // timestamp of last real level
+let compact = false;
+let micEnabled = true;
+let level = 0;
+let levelAt = -Infinity;
 let raf = 0;
 const shape = [0.55, 0.85, 1, 0.8, 0.5];
-const cur = bars.map(() => 0);
+const amplitudes = bars.map(() => 0);
 
-function waveTick(t) {
-  const real = t - levelAt < 250;
-  bars.forEach((b, i) => {
-    let target;
-    if (real) target = Math.min(1, level * 3.2) * shape[i];
-    else if (phase === "thinking") target = 0.25 + 0.25 * Math.sin(t / 260 + i * 0.9);
-    else target = (0.25 + 0.35 * Math.abs(Math.sin(t / 180 + i * 1.3))) * shape[i];
-    cur[i] += (target - cur[i]) * 0.35;
-    b.style.setProperty("--l", cur[i].toFixed(3));
+function waveTick(time) {
+  const hasLevel = time - levelAt < 250;
+  bars.forEach((bar, index) => {
+    const pulse = 0.24 + 0.36 * Math.abs(Math.sin(time / 180 + index * 1.3));
+    const target = (hasLevel ? Math.min(1, level * 3.2) : pulse) * shape[index];
+    amplitudes[index] += (target - amplitudes[index]) * 0.35;
+    bar.style.setProperty("--l", amplitudes[index].toFixed(3));
   });
   raf = requestAnimationFrame(waveTick);
 }
 
-function setPhase(p, label) {
-  phase = p;
-  hud.dataset.phase = p;
-  stateEl.textContent = label;
-  if (p === "idle") {
-    cancelAnimationFrame(raf);
-    raf = 0;
-    bars.forEach((b, i) => { cur[i] = 0; b.style.setProperty("--l", "0"); });
-    assistantEl.classList.remove("streaming");
-  } else if (!raf) {
-    raf = requestAnimationFrame(waveTick);
+function syncWave() {
+  const voice = phase === "speaking" || (phase === "listening" && micEnabled);
+  if (voice && !reducedMotion.matches) {
+    if (!raf) raf = requestAnimationFrame(waveTick);
+    return;
   }
-  if (p === "listening") {
-    userEl.textContent = "";
-    assistantEl.textContent = "";
-  }
-  syncTurn();
-}
 
-function syncTurn() {
-  turn.hidden = !userEl.textContent && !assistantEl.textContent;
-}
-
-// ---------------------------------------------------------------- cards
-
-const tpl = $("#tpl-card");
-
-function el(tag, cls, text) {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (text != null) n.textContent = text;
-  return n;
-}
-
-function button(cardId, action, small) {
-  const b = el("button", `btn ${action.style}${small ? " sm" : ""}`, action.label);
-  b.addEventListener("click", (e) => {
-    e.stopPropagation();
-    invoke("card_action", { cardId, actionId: action.id }).catch(console.error);
+  cancelAnimationFrame(raf);
+  raf = 0;
+  bars.forEach((bar, index) => {
+    amplitudes[index] = 0;
+    bar.style.removeProperty("--l");
   });
-  return b;
+}
+
+reducedMotion.addEventListener("change", syncWave);
+
+function setPhase(next, label) {
+  if (next !== phase) {
+    compact = next === "listening" || next === "acting";
+    if (next === "listening") {
+      userEl.textContent = "";
+      assistantEl.textContent = "";
+      content.scrollTop = 0;
+    }
+  }
+  phase = next;
+  hud.dataset.phase = next;
+  stateEl.textContent = label;
+  syncWave();
+  syncContent();
+}
+
+function syncContent() {
+  turn.hidden = !userEl.textContent && !assistantEl.textContent;
+  content.hidden = compact || (turn.hidden && !cardsEl.childElementCount);
+  stopButton.disabled = phase === "idle" && !$(".card[data-kind='confirm']:not(.leaving)", cardsEl);
+  syncScrollEdges();
+}
+
+function el(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value != null) node.textContent = value;
+  return node;
+}
+
+function button(cardId, action, confirm = false) {
+  const style = action.style === "danger" ? "danger" : action.style === "primary" ? "primary" : "secondary";
+  const control = el("button", `btn ${style}`, action.label);
+  control.type = "button";
+  control.addEventListener("click", async () => {
+    const peers = confirm ? control.parentElement.querySelectorAll("button") : [];
+    peers.forEach((peer) => { peer.disabled = true; });
+    try {
+      await invoke("card_action", { cardId, actionId: action.id });
+    } catch (error) {
+      console.error(error);
+      peers.forEach((peer) => { peer.disabled = false; });
+    }
+  });
+  return control;
 }
 
 function actionsRow(cardId, actions) {
   const row = el("div", "actions");
-  actions.forEach((a) => row.append(button(cardId, a)));
+  actions.forEach((action) => row.append(button(cardId, action)));
   return row;
 }
 
 function rowText(title, meta) {
-  const t = el("div", "row-text");
-  t.append(el("div", "row-title", title));
-  if (meta) t.append(el("div", "row-meta", meta));
-  return t;
+  const text = el("div", "row-text");
+  text.append(el("div", "row-title", title));
+  if (meta) text.append(el("div", "row-meta", meta));
+  return text;
 }
 
 const renderers = {
-  list(c, body) {
+  list(card, body) {
     const rows = el("div", "rows");
-    for (const r of c.rows) {
+    card.rows.forEach((item, index) => {
       const row = el("div", "row");
-      row.append(rowText(r.title, r.meta));
-      if (r.action) row.append(button(c.id, { ...r.action, id: `${r.action.id}:${c.rows.indexOf(r)}` }, true));
+      row.append(rowText(item.title, item.meta));
+      if (item.action) {
+        row.append(button(card.id, { ...item.action, id: `${item.action.id}:${index}` }));
+      }
       rows.append(row);
-    }
+    });
     body.append(rows);
-    if (c.actions.length) body.append(actionsRow(c.id, c.actions));
+    if (card.actions.length) body.append(actionsRow(card.id, card.actions));
   },
 
-  detail(c, body) {
-    if (c.subtitle) body.append(el("div", "subtitle", c.subtitle));
-    body.append(el("p", "body-text", c.body));
-    if (c.section) {
-      const d = el("details", "section");
-      d.append(el("summary", null, c.section.label), el("pre", null, c.section.body));
-      body.append(d);
+  detail(card, body) {
+    if (card.subtitle) body.append(el("div", "subtitle", card.subtitle));
+    body.append(el("p", "body-text", card.body));
+    if (card.section) {
+      const section = el("details", "section");
+      const summary = el("summary", null);
+      const chevron = $(".chevron", tpl.content).cloneNode(true);
+      summary.append(chevron, el("span", null, card.section.label));
+      const tag = card.section.format === "log" ? "pre" : "p";
+      section.append(summary, el(tag, "inset", card.section.body));
+      body.append(section);
     }
-    if (c.actions.length) body.append(actionsRow(c.id, c.actions));
+    if (card.actions.length) body.append(actionsRow(card.id, card.actions));
   },
 
-  agenda(c, body) {
-    c.groups.forEach((g, gi) => {
-      body.append(el("div", "group-label", g.label));
-      g.slots.forEach((s, si) => {
-        const slot = el("div", "slot");
-        slot.append(el("span", "slot-time", s.time), rowText(s.title, s.meta));
-        if (s.action) slot.append(button(c.id, { ...s.action, id: `${s.action.id}:${gi}.${si}` }, true));
-        body.append(slot);
+  agenda(card, body) {
+    card.groups.forEach((group, groupIndex) => {
+      const section = el("section", "agenda-group");
+      section.append(el("h3", "group-label", group.label));
+      group.slots.forEach((item, index) => {
+        const slot = el("div", "row slot");
+        slot.append(el("span", "slot-time", item.time), rowText(item.title, item.meta));
+        if (item.action) {
+          slot.append(button(card.id, { ...item.action, id: `${item.action.id}:${groupIndex}.${index}` }));
+        }
+        section.append(slot);
       });
+      body.append(section);
     });
   },
 
-  confirm(c, body, card) {
-    card.classList.add("confirm");
-    body.append(el("p", "summary", c.summary));
-    if (c.detail) body.append(el("div", "mono", c.detail));
+  confirm(card, body) {
+    body.append(el("p", "body-text", card.summary));
+    if (card.detail) body.append(el("pre", "inset", card.detail));
     const foot = el("div", "actions");
-    foot.style.alignItems = "center";
-    const hint = el("span", "hint", "Say “Yes” / “Да” or");
-    hint.style.marginRight = "auto";
-    const lock = (b) => b.addEventListener("click", () => foot.querySelectorAll("button").forEach((x) => (x.disabled = true)));
-    const yes = button(c.id, c.primary);
-    const no = button(c.id, c.secondary);
-    lock(yes); lock(no);
-    foot.append(hint, no, yes);
+    foot.append(el("span", "voice-hint", "Say “Yes” or “Да”"),
+      button(card.id, card.secondary, true), button(card.id, card.primary, true));
     body.append(foot);
   },
 };
 
-function renderCard(c) {
-  const card = tpl.content.firstElementChild.cloneNode(true);
-  card.dataset.id = c.id;
-  card.dataset.kind = c.kind;
-  if (c.collapsed) card.classList.add("collapsed");
-  $(".card-title", card).textContent = c.title;
-  const badge = $(".badge", card);
-  if (c.badge) { badge.textContent = c.badge; badge.hidden = false; }
-  const body = $(".card-body", card);
-  (renderers[c.kind] || (() => body.append(el("p", "body-text", `Unknown card: ${c.kind}`))))(c, body, card);
+function setCollapsed(card, collapsed) {
+  $(".card-toggle", card).setAttribute("aria-expanded", String(!collapsed));
+  $(".card-body", card).hidden = collapsed;
+}
 
-  $(".card-head", card).addEventListener("click", () => card.classList.toggle("collapsed"));
-  $(".dismiss", card).addEventListener("click", (e) => {
-    e.stopPropagation();
-    removeCard(c.id, true);
+function syncPrimary() {
+  $(".is-primary", cardsEl)?.classList.remove("is-primary");
+
+  // A pending confirmation takes precedence over routine card actions.
+  const cards = [...cardsEl.children].filter((card) => !card.classList.contains("leaving"));
+  const confirmation = cards.find((card) => card.dataset.kind === "confirm");
+  const candidates = confirmation ? [confirmation] : cards;
+  for (const card of candidates) {
+    const action = $(".card-body:not([hidden]) .btn.primary", card);
+    if (action) {
+      action.classList.add("is-primary");
+      break;
+    }
+  }
+}
+
+function renderCard(data, previous) {
+  const card = tpl.content.firstElementChild.cloneNode(true);
+  card.dataset.id = data.id;
+  card.dataset.kind = data.kind;
+  $(".card-title", card).textContent = data.title;
+
+  const badge = $(".badge", card);
+  badge.textContent = data.kind === "confirm" ? "Needs you" : data.badge ?? "";
+  badge.hidden = !badge.textContent;
+
+  const body = $(".card-body", card);
+  body.id = `card-body-${data.id}`;
+  renderers[data.kind](data, body);
+  setCollapsed(card, previous ? $(".card-body", previous).hidden : data.collapsed);
+  if (previous) {
+    const section = $(".section", card);
+    if (section) section.open = $(".section", previous)?.open ?? false;
+    card.style.animation = "none";
+  }
+
+  const toggle = $(".card-toggle", card);
+  toggle.setAttribute("aria-controls", body.id);
+  toggle.addEventListener("click", () => {
+    setCollapsed(card, !body.hidden);
+    syncPrimary();
   });
+  $(".dismiss", card).addEventListener("click", () => removeCard(data.id, true));
   return card;
 }
 
-function upsertCard(c) {
-  const next = renderCard(c);
-  const prev = cardsEl.querySelector(`[data-id="${CSS.escape(c.id)}"]`);
-  if (prev) {
-    if (prev.classList.contains("collapsed") !== !!c.collapsed) next.classList.toggle("collapsed", prev.classList.contains("collapsed"));
-    next.style.animation = "none";
-    prev.replaceWith(next);
-    return;
+function findCard(id) {
+  return cardsEl.querySelector(`[data-id="${CSS.escape(id)}"]`);
+}
+
+function upsertCard(data) {
+  if (!Object.prototype.hasOwnProperty.call(renderers, data.kind)) return;
+
+  const previous = findCard(data.id);
+  const next = renderCard(data, previous);
+  if (previous) previous.replaceWith(next);
+  else cardsEl.prepend(next);
+
+  const live = [...cardsEl.children].filter((card) => !card.classList.contains("leaving"));
+  live.slice(MAX_CARDS).forEach((card) => removeCard(card.dataset.id, true));
+
+  compact = false;
+  syncPrimary();
+  syncContent();
+
+  if (!previous && data.kind === "confirm") {
+    const offset = next.getBoundingClientRect().top - content.getBoundingClientRect().top;
+    if (offset > content.clientHeight / 2 || offset < 0) content.scrollTop += offset;
   }
-  cardsEl.prepend(next);
-  const live = [...cardsEl.children].filter((n) => !n.classList.contains("leaving"));
-  live.slice(MAX_CARDS).forEach((n) => removeCard(n.dataset.id, true));
 }
 
 function removeCard(id, notify) {
-  const card = cardsEl.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  const card = findCard(id);
   if (!card || card.classList.contains("leaving")) return;
   card.classList.add("leaving");
-  card.addEventListener("animationend", () => card.remove(), { once: true });
-  if (notify) invoke("card_dismissed", { cardId: id }).catch(() => {});
+  card.setAttribute("inert", "");
+  // Hidden or reduced-motion views may finish before an animation event is delivered.
+  const finish = () => {
+    card.remove();
+    syncContent();
+  };
+  if (content.hidden || reducedMotion.matches) {
+    finish();
+  } else {
+    const timeout = setTimeout(finish, 200);
+    card.addEventListener("animationend", (event) => {
+      if (event.animationName !== "card-out") return;
+      clearTimeout(timeout);
+      finish();
+    });
+  }
+  syncPrimary();
+  syncContent();
+  if (notify) invoke("card_dismissed", { cardId: id }).catch(console.error);
 }
 
-// ---------------------------------------------------------------- events from rust
-
 const handlers = {
-  state: (e) => setPhase(e.phase, e.label),
-  transcript(e) {
-    userEl.textContent = e.text;
-    userEl.classList.toggle("partial", !e.is_final);
-    syncTurn();
+  state: (event) => setPhase(event.phase, event.label),
+  transcript(event) {
+    userEl.textContent = event.text;
+    userEl.classList.toggle("partial", !event.is_final);
+    syncContent();
   },
-  assistant(e) {
-    if (e.reset) assistantEl.textContent = e.delta;
-    else assistantEl.textContent += e.delta;
-    assistantEl.classList.add("streaming");
-    syncTurn();
+  assistant(event) {
+    if (event.reset) assistantEl.textContent = event.delta;
+    else assistantEl.textContent += event.delta;
+    syncContent();
   },
-  card: (e) => upsertCard(e.card),
-  dismiss_card: (e) => removeCard(e.id, false),
-  clear_cards: () => [...cardsEl.children].forEach((n) => removeCard(n.dataset.id, false)),
-  level(e) { level = e.rms; levelAt = performance.now(); },
-  mic(e) {
-    hud.classList.toggle("muted", !e.enabled);
-    $("#btn-mic").setAttribute("aria-pressed", String(e.enabled));
-    $("#btn-mic").title = e.enabled ? "Mute mic" : "Unmute mic";
+  card: (event) => upsertCard(event.card),
+  dismiss_card: (event) => removeCard(event.id, false),
+  clear_cards: () => [...cardsEl.children].forEach((card) => removeCard(card.dataset.id, false)),
+  level(event) {
+    level = event.rms;
+    levelAt = performance.now();
   },
-  spend() {},
+  mic(event) {
+    micEnabled = event.enabled;
+    hud.classList.toggle("muted", !micEnabled);
+    micButton.setAttribute("aria-pressed", String(micEnabled));
+    micButton.title = micEnabled ? "Mute mic" : "Unmute mic";
+    syncWave();
+  },
 };
 
-// Ask Rust for a state snapshot only once the listener is live (no lost events).
+// Request the initial state only after the listener is ready.
 listen("chief:event", ({ payload }) => {
-  const h = handlers[payload.type];
-  if (h) h(payload);
+  if (Object.prototype.hasOwnProperty.call(handlers, payload.type)) handlers[payload.type](payload);
 }).then(() => invoke("hud_ready")).catch(console.error);
 
-// ---------------------------------------------------------------- header buttons
+stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
+micButton.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
+$("#btn-close").addEventListener("click", () => invoke("hud_hide").catch(console.error));
 
-$("#btn-stop").addEventListener("click", () => invoke("stop"));
-$("#btn-mic").addEventListener("click", () => invoke("mic_toggle"));
-$("#btn-close").addEventListener("click", () => invoke("hud_hide"));
+// Also available from the tray and the global debug shortcut.
+$(".name").addEventListener("click", (event) => {
+  if (event.altKey) invoke("debug_push_samples").catch(console.error);
+});
 
-// Debug: ⌥-click the name pushes sample cards (also: tray menu / global shortcut).
-$(".name").addEventListener("click", (e) => { if (e.altKey) invoke("debug_push_samples"); });
-
-reportHeight();
+queueResize();

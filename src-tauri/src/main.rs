@@ -22,12 +22,11 @@ use crate::state::{AppState, Phase};
 
 /// Called by the UI's ResizeObserver whenever content height changes.
 #[tauri::command]
-fn hud_resize(app: AppHandle, height: f64) {
+fn hud_resize(app: AppHandle, height: f64) -> Option<f64> {
     let st = app.state::<AppState>();
     let h = &st.config.hud;
-    if let Some(w) = hud::hud(&app) {
-        hud::place(&w, h.width, height.ceil(), h.margin_top, h.margin_right);
-    }
+    let w = hud::hud(&app)?;
+    hud::place(&w, h.width, height, h.margin_top, h.margin_right)
 }
 
 /// Card button clicks. Confirm buttons go through the same `Confirmations`
@@ -139,10 +138,16 @@ pub fn push_samples(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
-        st.cancel_all();
-        for (phase, ms) in [(Phase::Listening, 900), (Phase::Thinking, 700), (Phase::Speaking, 0)] {
+        kill_switch(&app);
+        for (phase, ms) in [
+            (Phase::Listening, 900),
+            (Phase::Thinking, 700),
+            (Phase::Acting, 700),
+            (Phase::Speaking, 0),
+        ] {
             let _ = st.transition(phase);
             hud::emit_state(&app, phase);
+            tray::refresh(&app);
             std::thread::sleep(Duration::from_millis(ms));
         }
         for ev in hud::sample_events() {
@@ -173,7 +178,7 @@ pub fn push_samples(app: &AppHandle) {
 fn create_hud(app: &AppHandle, cfg: &Config) -> anyhow::Result<()> {
     let w = WebviewWindowBuilder::new(app, hud::HUD_LABEL, WebviewUrl::App("index.html".into()))
         .title("Chief")
-        .inner_size(cfg.hud.width, 120.0)
+        .inner_size(cfg.hud.width, hud::COMPACT_HEIGHT)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -190,7 +195,7 @@ fn create_hud(app: &AppHandle, cfg: &Config) -> anyhow::Result<()> {
     if let Err(e) = ov.make_overlay(&w) {
         tracing::error!("overlay setup failed, falling back to plain window: {e:#}");
     }
-    hud::place(&w, cfg.hud.width, 120.0, cfg.hud.margin_top, cfg.hud.margin_right);
+    hud::place(&w, cfg.hud.width, hud::COMPACT_HEIGHT, cfg.hud.margin_top, cfg.hud.margin_right);
     if cfg.hud.show_on_start {
         ov.show(&w);
     }

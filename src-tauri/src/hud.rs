@@ -12,7 +12,7 @@ use crate::state::Phase;
 
 pub const EVENT: &str = "chief:event";
 pub const HUD_LABEL: &str = "hud";
-pub const MIN_HEIGHT: f64 = 40.0;
+pub const COMPACT_HEIGHT: f64 = 54.0;
 
 // ---------------------------------------------------------------- protocol
 
@@ -85,6 +85,15 @@ pub struct ListRow {
 pub struct Section {
     pub label: String,
     pub body: String,
+    pub format: SectionFormat,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionFormat {
+    #[allow(dead_code)] // Used for prose sections supplied by Phase 2 tools.
+    Text,
+    Log,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -224,18 +233,27 @@ impl CardActions {
 
 // ---------------------------------------------------------------- window geometry
 
-/// Pins the HUD to the top-right of the work area (below the menu bar) at `height` points.
-pub fn place<R: Runtime>(win: &WebviewWindow<R>, width: f64, height: f64, mt: f64, mr: f64) {
-    let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten());
-    let Some(m) = monitor else { return };
-    let scale = m.scale_factor();
-    let wa = m.work_area();
-    let max_h = (wa.size.height as f64 / scale) - mt * 2.0;
-    let h = height.clamp(MIN_HEIGHT, max_h.max(MIN_HEIGHT));
-    let _ = win.set_size(LogicalSize::new(width, h));
-    let x = wa.position.x + wa.size.width as i32 - ((width + mr) * scale).round() as i32;
-    let y = wa.position.y + (mt * scale).round() as i32;
+/// Pins the HUD to the work area's top-right and returns the display height cap in points.
+pub fn place<R: Runtime>(
+    win: &WebviewWindow<R>,
+    width: f64,
+    height: f64,
+    margin_top: f64,
+    margin_right: f64,
+) -> Option<f64> {
+    let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten())?;
+    let scale = monitor.scale_factor();
+    let work_area = monitor.work_area();
+    let display_limit = monitor.size().height as f64 / scale * 0.7;
+    let work_area_limit = work_area.size.height as f64 / scale - margin_top;
+    let max_height = display_limit.min(work_area_limit).floor().max(COMPACT_HEIGHT);
+    let height = height.ceil().clamp(COMPACT_HEIGHT, max_height);
+
+    let _ = win.set_size(LogicalSize::new(width, height));
+    let x = work_area.position.x + work_area.size.width as i32 - ((width + margin_right) * scale).round() as i32;
+    let y = work_area.position.y + (margin_top * scale).round() as i32;
     let _ = win.set_position(PhysicalPosition::new(x, y));
+    Some(max_height)
 }
 
 pub fn hud<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
@@ -249,10 +267,9 @@ pub fn sample_events() -> Vec<ChiefEvent> {
     use ActionStyle::*;
     vec![
         ChiefEvent::ClearCards,
-        ChiefEvent::Transcript { text: "What's on my plate today, and any PRs waiting on me?".into(), is_final: true },
+        ChiefEvent::Transcript { text: "Что у меня сегодня? Any PRs waiting for review?".into(), is_final: true },
         ChiefEvent::Assistant {
-            delta: "You have three meetings and two pull requests waiting for your review. \
-                    The design sync starts in 12 minutes."
+            delta: "Design sync через 12 минут. Два pull request ждут ревью."
                 .into(),
             reset: true,
         },
@@ -270,7 +287,7 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                                 time: "10:00".into(),
                                 title: "Design sync".into(),
                                 meta: Some("Google Meet · 30 min".into()),
-                                action: Some(Action::new("join", "Join", Primary)),
+                                action: Some(Action::new("join", "Join call", Primary)),
                             }],
                         },
                         AgendaGroup {
@@ -280,11 +297,11 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                                     time: "14:30".into(),
                                     title: "1:1 with Maria".into(),
                                     meta: Some("Zoom · 25 min".into()),
-                                    action: Some(Action::new("join", "Join", Secondary)),
+                                    action: Some(Action::new("join", "Join call", Secondary)),
                                 },
                                 AgendaSlot {
                                     time: "17:00".into(),
-                                    title: "Release go/no-go".into(),
+                                    title: "Release decision".into(),
                                     meta: Some("Room 4B".into()),
                                     action: None,
                                 },
@@ -305,16 +322,16 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                         ListRow {
                             title: "chief#14 · Streaming TTS backpressure".into(),
                             meta: Some("+212 −40 · 2h ago".into()),
-                            action: Some(Action::new("open", "Open", Secondary)),
+                            action: Some(Action::new("open", "Open PR", Secondary)),
                         },
                         ListRow {
                             title: "ai-core#88 · Weekly retro command".into(),
                             meta: Some("+96 −3 · yesterday".into()),
-                            action: Some(Action::new("open", "Open", Secondary)),
+                            action: Some(Action::new("open", "Open PR", Secondary)),
                         },
                     ],
                     actions: vec![
-                        Action::new("open_all", "Open all", Primary),
+                        Action::new("open_all", "Open both PRs", Primary),
                         Action::new("later", "Later", Secondary),
                     ],
                 },
@@ -325,17 +342,18 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                 id: new_card_id("detail"),
                 collapsed: true,
                 body: CardBody::Detail {
-                    title: "Build failed · main".into(),
+                    title: "Build failed on main".into(),
                     subtitle: Some("CI · 4 min ago".into()),
                     body: "error[E0599]: no method named `emit_to` found for reference `&App` in the current scope."
                         .into(),
                     section: Some(Section {
                         label: "Full log".into(),
+                        format: SectionFormat::Log,
                         body: "   Compiling chief v0.1.0\n error[E0599]: no method named `emit_to`\n  --> src/hud.rs:42:9\n   |\n42 |     app.emit_to(\"hud\", EVENT, &ev)\n   |         ^^^^^^^ method not found"
                             .into(),
                     }),
                     actions: vec![
-                        Action::new("rerun", "Re-run", Primary),
+                        Action::new("rerun", "Rerun build", Primary),
                         Action::new("copy", "Copy error", Secondary),
                     ],
                 },
@@ -346,10 +364,10 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                 id: new_card_id("confirm"),
                 collapsed: false,
                 body: CardBody::Confirm {
-                    title: "Run command?".into(),
-                    summary: "Delete 14 merged local branches in ~/IdeaProjects/Chief".into(),
-                    detail: Some("git branch --merged main | grep -v main | xargs git branch -d".into()),
-                    primary: Action::new(CONFIRM_YES, "Run  ·  “Yes”", Danger),
+                    title: "Clean up merged branches".into(),
+                    summary: "These local branches in Chief are already merged into main.".into(),
+                    detail: Some("git branch -d feat/hud-layout fix/tray-label docs/setup test/card-actions".into()),
+                    primary: Action::new(CONFIRM_YES, "Delete 4 branches", Danger),
                     secondary: Action::new(CONFIRM_NO, "Cancel", Secondary),
                 },
             },
