@@ -637,7 +637,7 @@ pub mod macos_impl {
         })
     }
 
-    fn running_regular_apps() -> Vec<RunningAppRecord> {
+    fn running_apps_with_policy(include_accessory: bool) -> Vec<RunningAppRecord> {
         let self_pid = std::process::id() as i32;
         objc2::rc::autoreleasepool(|_| unsafe {
             let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -654,9 +654,10 @@ pub mod macos_impl {
                 if pid <= 0 || pid == self_pid {
                     continue;
                 }
-                // NSApplicationActivationPolicyRegular = 0
+                // NSApplicationActivationPolicyRegular = 0, Accessory = 1
                 let policy: isize = msg_send![&*app, activationPolicy];
-                if policy != 0 {
+                let allowed = policy == 0 || (include_accessory && policy == 1);
+                if !allowed {
                     continue;
                 }
                 let name: *mut NSString = msg_send![&*app, localizedName];
@@ -684,6 +685,10 @@ pub mod macos_impl {
             }
             result
         })
+    }
+
+    fn running_regular_apps() -> Vec<RunningAppRecord> {
+        running_apps_with_policy(false)
     }
 
     fn cg_windows(option: u32) -> Vec<RawWindowRecord> {
@@ -754,8 +759,14 @@ pub mod macos_impl {
     }
 
     pub fn find_app_pid(app_name: &str) -> Result<(i32, String)> {
-        let running = running_regular_apps();
-        if let Some(app) = match_running_app(&running, app_name) {
+        // Prefer Regular GUI apps first, then fall back to Accessory (menu-bar) apps
+        // so apps sitting in the menu bar after Cmd+W are still recognized as running.
+        let regular = running_regular_apps();
+        if let Some(app) = match_running_app(&regular, app_name) {
+            return Ok((app.pid, app.app_name.clone()));
+        }
+        let all_gui = running_apps_with_policy(true);
+        if let Some(app) = match_running_app(&all_gui, app_name) {
             return Ok((app.pid, app.app_name.clone()));
         }
         // Fallback to CGWindowList owners in case of non-regular helper apps with visible windows.

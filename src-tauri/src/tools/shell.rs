@@ -23,30 +23,80 @@ pub fn open_url(url: Url) -> Result<String> {
     Ok("Opened the URL".into())
 }
 
-pub async fn open_app(name: String) -> Result<String> {
+pub async fn open_app(name: String, background: bool) -> Result<String> {
     #[cfg(target_os = "macos")]
-    let status = Command::new("/usr/bin/open")
-        .args(["-a", &name])
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    #[cfg(target_os = "linux")]
-    let status = Command::new("gtk-launch")
-        .arg(&name)
-        .kill_on_drop(true)
-        .status()
-        .await?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let status = {
-        let _ = name;
-        bail!("Open app is unavailable on this platform")
-    };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
+        use crate::os::ax::AppAutomation;
+        let mut cmd = Command::new("/usr/bin/open");
+        if background {
+            cmd.arg("-g");
+        }
+        let status = cmd
+            .args(["-a", &name])
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        if !status.success() {
+            bail!("The OS launcher could not open {name}");
+        }
+        // Poll briefly (up to 3s in 200ms steps) until the app's PID and at least one window appear.
+        let mut last_pid = None;
+        for _ in 0..15 {
+            let probe_name = name.clone();
+            let check = tokio::task::spawn_blocking(move || {
+                let os = crate::os::current();
+                let pid = os.find_app_pid(&probe_name).ok();
+                let has_window = pid.as_ref().is_some_and(|(p, _)| {
+                    os.list_windows()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|w| w.pid == *p && w.has_window)
+                });
+                (pid, has_window)
+            })
+            .await?;
+            if let Some((pid, resolved)) = check.0 {
+                last_pid = Some((pid, resolved.clone()));
+                if check.1 {
+                    return Ok(if background {
+                        format!("Opened {resolved} in the background (pid {pid}, window ready)")
+                    } else {
+                        format!("Opened {resolved} (pid {pid}, window ready)")
+                    });
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if let Some((pid, resolved)) = last_pid {
+            return Ok(if background {
+                format!("Opened {resolved} in the background (pid {pid}; window still initializing)")
+            } else {
+                format!("Opened {resolved} (pid {pid}; window still initializing)")
+            });
+        }
+        Ok(if background {
+            format!("Opened {name} in the background")
+        } else {
+            format!("Opened {name}")
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = background;
+        let status = Command::new("gtk-launch")
+            .arg(&name)
+            .kill_on_drop(true)
+            .status()
+            .await?;
         if !status.success() {
             bail!("The OS launcher could not open {name}");
         }
         Ok(format!("Opened {name}"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (name, background);
+        bail!("Open app is unavailable on this platform")
     }
 }
 

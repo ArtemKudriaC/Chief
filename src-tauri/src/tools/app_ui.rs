@@ -212,7 +212,6 @@ pub async fn borrow_focus_read(
     #[cfg(target_os = "macos")]
     {
         use enigo::{Direction, Key, Keyboard};
-        use crate::os::desktop::NativeInput;
 
         let (prev_pid, target_pid, resolved_name, needs_reopen) = tokio::task::spawn_blocking({
             let name = request.app_name.clone();
@@ -245,35 +244,46 @@ pub async fn borrow_focus_read(
         }
 
         if request.shortcut.is_some() || request.query.is_some() {
-            let shortcut = request.shortcut.clone();
-            let query = request.query.clone();
-            let press_enter = request.press_enter;
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let mut input = NativeInput::new()?;
-                if let Some(sc) = shortcut {
-                    let gui::Action::Keys { modifiers, key } = gui::key_combo(&sc)? else {
-                        bail!("Expected key combo");
-                    };
-                    for m in &modifiers {
-                        input.0.key(*m, Direction::Press)?;
-                    }
-                    input.0.key(key, Direction::Click)?;
-                    for m in modifiers.iter().rev() {
-                        let _ = input.0.key(*m, Direction::Release);
-                    }
-                    std::thread::sleep(Duration::from_millis(120));
+            use crate::os::desktop::with_input;
+            if let Some(sc) = request.shortcut.clone() {
+                tokio::task::spawn_blocking(move || {
+                    with_input(move |input| {
+                        let gui::Action::Keys { modifiers, key } = gui::key_combo(&sc)? else {
+                            bail!("Expected key combo");
+                        };
+                        for m in &modifiers {
+                            input.0.key(*m, Direction::Press)?;
+                        }
+                        input.0.key(key, Direction::Click)?;
+                        for m in modifiers.iter().rev() {
+                            let _ = input.0.key(*m, Direction::Release);
+                        }
+                        Ok(())
+                    })
+                })
+                .await??;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            if let Some(q) = request.query.clone() {
+                tokio::task::spawn_blocking(move || {
+                    with_input(move |input| {
+                        input.0.text(&q)?;
+                        Ok(())
+                    })
+                })
+                .await??;
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                if request.press_enter {
+                    tokio::task::spawn_blocking(move || {
+                        with_input(move |input| {
+                            input.0.key(Key::Return, Direction::Click)?;
+                            Ok(())
+                        })
+                    })
+                    .await??;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                if let Some(q) = query {
-                    input.0.text(&q)?;
-                    std::thread::sleep(Duration::from_millis(220));
-                    if press_enter {
-                        input.0.key(Key::Return, Direction::Click)?;
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
-                }
-                Ok(())
-            })
-            .await??;
+            }
         }
 
         let windows =

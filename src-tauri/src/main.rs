@@ -475,6 +475,7 @@ fn main() {
             // Menu-bar agent: no Dock icon, no app switcher entry.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            os::desktop::init_main_thread(app.handle().clone());
 
             #[cfg(unix)]
             let socket = socket::bind()?;

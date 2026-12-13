@@ -48,7 +48,10 @@ pub struct Registry {
 
 pub enum Operation {
     OpenUrl(Url),
-    OpenApp(String),
+    OpenApp {
+        name: String,
+        background: bool,
+    },
     ReadClipboard,
     WriteClipboard(String),
     Command(shell::CommandLine),
@@ -166,7 +169,7 @@ impl Registry {
     ) -> Result<Output> {
         let reply = match op {
             Operation::OpenUrl(url) => shell::open_url(url)?,
-            Operation::OpenApp(name) => shell::open_app(name).await?,
+            Operation::OpenApp { name, background } => shell::open_app(name, background).await?,
             Operation::ReadClipboard => self.clipboard(|clipboard| {
                 clipboard
                     .get_text()
@@ -472,6 +475,21 @@ impl Builtin {
 impl Tool for Builtin {
     fn definition(&self) -> Value {
         match self {
+            Self::OpenApp => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Launch or reopen an installed app by name. Defaults to background=true (macOS `open -g`) so it starts/reopens silently without stealing focus and waits until its window is ready.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Installed app name, e.g. Telegram, Slack, Notes"},
+                            "background": {"type": "boolean", "description": "Launch/reopen in background without stealing focus (default true)"}
+                        },
+                        "required": ["name"],
+                        "additionalProperties": false
+                    }
+                });
+            }
             Self::InspectImages => {
                 return json!({
                     "name": self.name(),
@@ -588,7 +606,8 @@ impl Tool for Builtin {
                             "app_name": {"type": "string", "description": "Target app name from inspect_app_ui"},
                             "element_id": {"type": "integer", "description": "Element number (#id) from the latest inspect_app_ui call"},
                             "action": {"type": "string", "enum": ["press", "set_value", "focus", "confirm"], "description": "AX action to perform"},
-                            "value": {"type": "string", "description": "Text value to write when action is set_value"}
+                            "value": {"type": "string", "description": "Text value to write when action is set_value"},
+                            "confirm_summary": {"type": "string", "description": "Clear human-readable summary for the confirmation card when triggering Send/Delete/Submit/Confirm (e.g. 'Send «тест» to Избранное in Telegram')"}
                         },
                         "required": ["app_name", "element_id", "action"],
                         "additionalProperties": false
@@ -628,10 +647,7 @@ impl Tool for Builtin {
         ];
         let (description, fields): (&str, &[(&str, &str, &str)]) = match self {
             Self::OpenUrl => ("Open a URL in the default browser", &URL),
-            Self::OpenApp => (
-                "Open an installed app by name",
-                &[("name", "string", "Installed app name")],
-            ),
+            Self::OpenApp => unreachable!(),
             Self::ClipboardRead => ("Read clipboard text with the user's approval", &[]),
             Self::ClipboardWrite => (
                 "Replace the contents of the system clipboard",
@@ -773,8 +789,16 @@ impl Tool for Builtin {
                 {
                     bail!("Provide an installed app name");
                 }
-                let summary = format!("Open {name}");
-                approved(Operation::OpenApp(name), summary)
+                let background = match input.get("background") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_bool().context("background must be a boolean")?,
+                };
+                if background {
+                    read(Operation::OpenApp { name, background })
+                } else {
+                    let summary = format!("Open {name}");
+                    approved(Operation::OpenApp { name, background }, summary)
+                }
             }
             Self::ClipboardRead => approved(
                 Operation::ReadClipboard,
@@ -961,19 +985,31 @@ impl Tool for Builtin {
                 if matches!(action, AxActionKind::SetValue) && value.is_none() {
                     bail!("Provide a text value when action is set_value");
                 }
+                let confirm_summary = match input.get("confirm_summary") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("confirm_summary must be text")?.trim();
+                        if s.len() > 240 || s.contains(['\n', '\r', '\0']) {
+                            bail!("confirm_summary must be a short single line");
+                        }
+                        (!s.is_empty()).then(|| s.to_owned())
+                    }
+                };
                 let approval = crate::os::current()
                     .cached_node(&app_name, element_id)
                     .filter(|node| is_destructive_ax_element(node, action))
                     .map(|node| Approval {
-                        summary: format!(
-                            "Trigger “{}” in {}",
-                            if node.label.is_empty() {
-                                format!("#{}", node.id)
-                            } else {
-                                node.label
-                            },
-                            app_name
-                        ),
+                        summary: confirm_summary.unwrap_or_else(|| {
+                            format!(
+                                "Trigger “{}” in {}",
+                                if node.label.is_empty() {
+                                    format!("#{}", node.id)
+                                } else {
+                                    node.label
+                                },
+                                app_name
+                            )
+                        }),
                         detail: value.clone(),
                         section: None,
                     });
@@ -1135,6 +1171,20 @@ mod tests {
             .prepare("get_reminders", &json!({}), &mut session)
             .unwrap();
         assert!(rem.approval.is_none());
+
+        // Background open_app runs silently without confirmation; foreground asks confirmation
+        let bg_open = registry
+            .prepare("open_app", &json!({"name": "Telegram"}), &mut session)
+            .unwrap();
+        assert!(bg_open.approval.is_none());
+        let fg_open = registry
+            .prepare(
+                "open_app",
+                &json!({"name": "Telegram", "background": false}),
+                &mut session,
+            )
+            .unwrap();
+        assert!(fg_open.approval.is_some());
     }
 
     #[tokio::test]

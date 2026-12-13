@@ -9,7 +9,7 @@ use image::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::os::{
-    desktop::{Desktop, NativeInput},
+    desktop::{self, Desktop},
     InputControl, ScreenCapture,
 };
 
@@ -86,7 +86,7 @@ impl Gui {
 
     pub async fn capture(&mut self) -> Result<String> {
         if self.cursor.is_some() {
-            self.check_cursor(&NativeInput::new()?)?;
+            self.check_cursor()?;
         }
         let (data, frame) = tokio::task::spawn_blocking(|| {
             let (width, height, rgba) = Desktop.capture_main()?;
@@ -101,56 +101,71 @@ impl Gui {
 
     pub fn preflight(&mut self, action: &Action) -> Result<()> {
         self.check_grounding(action)?;
-        self.check_cursor(&NativeInput::new()?)
+        self.check_cursor()
     }
 
     pub fn act(&mut self, action: Action, cancel: &AtomicBool) -> Result<String> {
         self.check_grounding(&action)?;
         let frame = self.frame;
-        let mut input = NativeInput::new()?;
-        self.check_cursor(&input)?;
+        self.check_cursor()?;
         check_cancel(cancel)?;
         self.steps += 1;
         self.frame = None;
         self.app_grounded = false;
 
-        match action {
-            Action::Click { x, y, double } => {
-                let frame = frame
-                    .context("Capture a fresh screenshot before another pointer click")?;
-                let (x, y) = frame.project(x, y, input.0.main_display()?)?;
-                input.0.move_mouse(x, y, Coordinate::Abs)?;
-                self.cursor = Some((x, y));
-                for _ in 0..(if double { 2 } else { 1 }) {
-                    self.check_cursor(&input)?;
-                    check_cancel(cancel)?;
-                    input.0.button(Button::Left, Direction::Click)?;
-                }
+        let expected_cursor = self.cursor;
+        let result = desktop::with_input(move |input| -> Result<Option<(i32, i32)>> {
+            let actual = input.cursor_position()?;
+            if expected_cursor.is_some_and(|exp| moved(exp, actual)) {
+                bail!("You moved the pointer. Chief stopped desktop control.");
             }
-            Action::Text(text) => input.0.text(&text)?,
-            Action::Keys { modifiers, key } => {
-                let mut held = Vec::new();
-                let result = (|| -> Result<()> {
-                    for modifier in modifiers {
-                        input.0.key(modifier, Direction::Press)?;
-                        held.push(modifier);
+            match action {
+                Action::Click { x, y, double } => {
+                    let frame = frame
+                        .context("Capture a fresh screenshot before another pointer click")?;
+                    let (x, y) = frame.project(x, y, input.0.main_display()?)?;
+                    input.0.move_mouse(x, y, Coordinate::Abs)?;
+                    for _ in 0..(if double { 2 } else { 1 }) {
+                        input.0.button(Button::Left, Direction::Click)?;
                     }
-                    check_cancel(cancel)?;
-                    input.0.key(key, Direction::Click)?;
-                    Ok(())
-                })();
-                for modifier in held.into_iter().rev() {
-                    let _ = input.0.key(modifier, Direction::Release);
+                    return Ok(Some((x, y)));
                 }
-                result?;
+                Action::Text(text) => input.0.text(&text)?,
+                Action::Keys { modifiers, key } => {
+                    let mut held = Vec::new();
+                    let run = (|| -> Result<()> {
+                        for modifier in modifiers {
+                            input.0.key(modifier, Direction::Press)?;
+                            held.push(modifier);
+                        }
+                        input.0.key(key, Direction::Click)?;
+                        Ok(())
+                    })();
+                    for modifier in held.into_iter().rev() {
+                        let _ = input.0.key(modifier, Direction::Release);
+                    }
+                    run?;
+                }
+                Action::Scroll { lines } => input.0.scroll(lines, Axis::Vertical)?,
             }
-            Action::Scroll { lines } => input.0.scroll(lines, Axis::Vertical)?,
+            Ok(None)
+        });
+
+        match result {
+            Ok(Some(pos)) => self.cursor = Some(pos),
+            Ok(None) => {}
+            Err(err) => {
+                if err.to_string().contains("You moved the pointer") {
+                    self.interrupted = true;
+                }
+                return Err(err);
+            }
         }
         Ok("Desktop action completed. Capture a fresh screenshot before another step.".into())
     }
 
-    fn check_cursor(&mut self, input: &NativeInput) -> Result<()> {
-        let actual = input.cursor_position()?;
+    fn check_cursor(&mut self) -> Result<()> {
+        let actual = desktop::with_input(|input| input.cursor_position())?;
         if self.cursor.is_some_and(|expected| moved(expected, actual)) {
             self.interrupted = true;
         }
