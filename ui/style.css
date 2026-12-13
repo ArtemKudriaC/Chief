@@ -788,7 +788,40 @@ pre.inset { font: 11.5px/1.5 var(--mono); font-variant-numeric: tabular-nums; }
 }
 
 .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
-.voice-hint { margin-inline-end: auto; }
+.voice-hint {
+  margin-inline-end: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  min-block-size: 24px;
+  padding: 2px 7px 2px 5px;
+  border-radius: var(--r-pill);
+  text-align: start;
+}
+.voice-hint .voice-dot {
+  display: none;
+  flex: none;
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--accent-ember);
+}
+.voice-hint.is-listening {
+  color: var(--ink-1);
+  background: var(--accent-ember-glow);
+}
+.voice-hint.is-listening .voice-dot {
+  display: inline-block;
+  animation: confirm-mic-pulse 1.2s ease-in-out infinite;
+}
+.voice-hint.is-hint {
+  color: var(--ink-1);
+}
+@keyframes confirm-mic-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
 
 .btn {
   max-inline-size: 100%;

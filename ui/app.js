@@ -163,7 +163,11 @@ function setPhase(next, label) {
 function syncContent() {
   turn.hidden = !userEl.textContent && !assistantRaw.trim() && !sourceUrls.length;
   content.hidden = compact || (turn.hidden && !cardsEl.childElementCount);
-  stopButton.disabled = phase === "idle" && !$(".card[data-kind='confirm']:not(.leaving)", cardsEl);
+  const hasConfirm = Boolean($(".card[data-kind='confirm']:not(.leaving)", cardsEl));
+  stopButton.disabled = phase === "idle" && !hasConfirm;
+  micButton.title = hasConfirm
+    ? "Speak to confirm (“Yes” / “Да”)"
+    : (micEnabled ? "Mute mic" : "Unmute mic");
   syncScrollEdges();
 }
 
@@ -334,8 +338,18 @@ const renderers = {
       body.append(section);
     }
     const foot = el("div", "actions");
-    foot.append(el("span", "voice-hint", "Say “Yes” or “Да”"),
-      button(card.id, card.secondary, true), button(card.id, card.primary, true));
+    const voiceHint = el("button", "voice-hint");
+    voiceHint.type = "button";
+    voiceHint.dataset.confirmHint = "";
+    voiceHint.title = "Click or press ⌥Space to confirm by voice";
+    voiceHint.append(
+      el("span", "voice-dot"),
+      el("span", "voice-hint-text", "Say “Yes” or “Да”"),
+    );
+    voiceHint.addEventListener("click", () => {
+      invoke("hud_confirm_voice", { cardId: card.id }).catch(console.error);
+    });
+    foot.append(voiceHint, button(card.id, card.secondary, true), button(card.id, card.primary, true));
     body.append(foot);
   },
   ...(window.ChiefCards ? window.ChiefCards.renderers : {}),
@@ -499,6 +513,24 @@ const handlers = {
     syncContent();
   },
   card: (event) => upsertCard(event.card),
+  confirm_status(event) {
+    const card = findCard(event.id);
+    if (!card) return;
+    const hintBtn = $("[data-confirm-hint]", card);
+    if (!hintBtn) return;
+    const label = $(".voice-hint-text", hintBtn);
+    const listening = Boolean(event.listening);
+    hintBtn.classList.toggle("is-listening", listening);
+    hintBtn.classList.toggle("is-hint", !listening && Boolean(event.hint));
+    if (listening) {
+      label.textContent = "Listening for “Yes” / “Да”…";
+    } else if (event.hint) {
+      label.textContent = event.hint;
+    } else {
+      label.textContent = "Say “Yes” or “Да”";
+    }
+    queueResize();
+  },
   dismiss_card: (event) => removeCard(event.id, false),
   clear_cards: () => [...cardsEl.children].forEach((card) => removeCard(card.dataset.id, false)),
   clear_stale_cards: () => [...cardsEl.children]
@@ -516,8 +548,8 @@ const handlers = {
     micEnabled = event.enabled;
     hud.classList.toggle("muted", !micEnabled);
     micButton.setAttribute("aria-pressed", String(micEnabled));
-    micButton.title = micEnabled ? "Mute mic" : "Unmute mic";
     syncWave();
+    syncContent();
   },
 };
 

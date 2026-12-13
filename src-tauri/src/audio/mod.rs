@@ -29,11 +29,16 @@ const LEVEL_INTERVAL: Duration = Duration::from_millis(36); // ~28 Hz while acti
 const PARTIAL_MIN_SAMPLES: usize = capture::RATE as usize * 6 / 10; // > 0.6s speech
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(500);
 const PARTIAL_MAX_SAMPLES: usize = capture::RATE as usize * 15;
+const CONFIRM_WHISPER_PROMPT: &str =
+    "Да, нет, отправляй, отмена, подтверждаю, давай, ок, стоп, yes, no, cancel, confirm, send, stop.";
 
 enum Control {
     Mic,
     Push(bool),
     FollowUp,
+    ConfirmListen { id: String, grace_ms: u32 },
+    ToggleConfirmListen { id: String, grace_ms: u32 },
+    StopConfirmListen(String),
 }
 
 struct Audio {
@@ -94,6 +99,27 @@ impl RuntimeAudio {
     pub fn follow_up(&self) {
         if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = audio.mic.send(Control::FollowUp);
+        }
+    }
+
+    /// Opens a single bounded VAD listening window routed directly to a pending confirmation card.
+    pub fn listen_confirm(&self, id: String, grace_ms: u32) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::ConfirmListen { id, grace_ms });
+        }
+    }
+
+    /// Starts or stops voice confirmation listening for the given pending confirmation card.
+    pub fn toggle_confirm_listen(&self, id: String, grace_ms: u32) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::ToggleConfirmListen { id, grace_ms });
+        }
+    }
+
+    /// Immediately cancels any active voice capture belonging to `id` (e.g. on button click or CLI resolution).
+    pub fn stop_confirm_listen(&self, id: String) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::StopConfirmListen(id));
         }
     }
 }
@@ -246,7 +272,6 @@ fn capture_loop(
     let mut stream = None;
     let mut target = None;
     let mut held = None::<Vec<f32>>;
-    let mut pending_since: Option<(String, Instant)> = None;
     let mut last_sequence: Option<u64> = None;
     let mut level_at = Instant::now() - LEVEL_INTERVAL;
     let mut rms_meter = RmsMeter::default();
@@ -327,6 +352,82 @@ fn capture_loop(
                             }
                         }
                     }
+                    Ok(Control::ConfirmListen { id, grace_ms })
+                        if stream.is_some()
+                            && held.is_none()
+                            && target.is_none()
+                            && state.mic_enabled()
+                            && app.state::<Confirmations>().is_pending(&id) =>
+                    {
+                        while frames_rx.try_recv().is_ok() {}
+                        last_sequence = None;
+                        partial_gate.reset_and_abort();
+                        target = Some(Target::Confirmation(id.clone()));
+                        rms_meter.reset();
+                        level_at = Instant::now() - LEVEL_INTERVAL;
+                        if let Some((wake, endpoint)) = &mut detectors {
+                            wake.reset();
+                            endpoint.reset_with_grace(grace_ms);
+                        }
+                        hud::emit(&app, ChiefEvent::VoiceCapture { active: true });
+                        hud::emit(
+                            &app,
+                            ChiefEvent::ConfirmStatus {
+                                id,
+                                listening: true,
+                                hint: None,
+                            },
+                        );
+                        crate::os::cue(false);
+                    }
+                    Ok(Control::ToggleConfirmListen { id, grace_ms }) => {
+                        if should_abort_confirm_target(target.as_ref(), &id) {
+                            held = None;
+                            partial_gate.reset_and_abort();
+                            finish_capture(&app, target.take(), &mut rms_meter);
+                            if let Some((wake, endpoint)) = &mut detectors {
+                                wake.reset();
+                                endpoint.reset();
+                            }
+                        } else if stream.is_some()
+                            && held.is_none()
+                            && target.is_none()
+                            && state.mic_enabled()
+                            && app.state::<Confirmations>().is_pending(&id)
+                        {
+                            while frames_rx.try_recv().is_ok() {}
+                            last_sequence = None;
+                            partial_gate.reset_and_abort();
+                            target = Some(Target::Confirmation(id.clone()));
+                            rms_meter.reset();
+                            level_at = Instant::now() - LEVEL_INTERVAL;
+                            if let Some((wake, endpoint)) = &mut detectors {
+                                wake.reset();
+                                endpoint.reset_with_grace(grace_ms);
+                            }
+                            hud::emit(&app, ChiefEvent::VoiceCapture { active: true });
+                            hud::emit(
+                                &app,
+                                ChiefEvent::ConfirmStatus {
+                                    id,
+                                    listening: true,
+                                    hint: None,
+                                },
+                            );
+                            crate::os::cue(false);
+                        }
+                    }
+                    Ok(Control::StopConfirmListen(id))
+                        if should_abort_confirm_target(target.as_ref(), &id) =>
+                    {
+                        held = None;
+                        partial_gate.reset_and_abort();
+                        finish_capture(&app, target.take(), &mut rms_meter);
+                        if let Some((wake, endpoint)) = &mut detectors {
+                            wake.reset();
+                            endpoint.reset();
+                        }
+                    }
                     _ => {}
                 }
                 if !state.mic_enabled() {
@@ -381,6 +482,18 @@ fn capture_loop(
                     continue;
                 }
 
+                if matches!(
+                    &target,
+                    Some(Target::Confirmation(id)) if !app.state::<Confirmations>().is_pending(id)
+                ) {
+                    held = None;
+                    partial_gate.reset_and_abort();
+                    finish_capture(&app, target.take(), &mut rms_meter);
+                    endpoint.reset();
+                    wake.reset();
+                    continue;
+                }
+
                 if let Some(samples) = &mut held {
                     samples.extend_from_slice(&frame.samples);
                     emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
@@ -393,30 +506,6 @@ fn capture_loop(
                         held = None;
                     }
                     continue;
-                }
-
-                let pending = app.state::<Confirmations>().latest_id();
-                if matches!(&target, Some(Target::Confirmation(id)) if Some(id) != pending.as_ref()) {
-                    partial_gate.reset_and_abort();
-                    finish_capture(&app, target.take(), &mut rms_meter);
-                    endpoint.reset();
-                    wake.reset();
-                }
-                if pending_since.as_ref().map(|(id, _)| id) != pending.as_ref() {
-                    pending_since = pending.map(|id| (id, Instant::now()));
-                }
-                if target.is_none() {
-                    if let Some((id, since)) = &pending_since {
-                        // Previous TTS drained before the card appeared. Give the
-                        // device and room a short interval before accepting a reply.
-                        if since.elapsed() >= Duration::from_millis(250) {
-                            target = Some(Target::Confirmation(id.clone()));
-                            rms_meter.reset();
-                            level_at = Instant::now() - LEVEL_INTERVAL;
-                            endpoint.reset_with_grace(FOLLOWUP_GRACE_MS);
-                            hud::emit(&app, ChiefEvent::VoiceCapture { active: true });
-                        }
-                    }
                 }
 
                 let event = if target.is_some() {
@@ -496,6 +585,10 @@ fn maybe_dispatch_partial(
     }
 }
 
+fn should_abort_confirm_target(target: Option<&Target>, id: &str) -> bool {
+    matches!(target, Some(Target::Confirmation(current)) if current == id)
+}
+
 fn submit_recording(
     app: &AppHandle,
     utterances: &Sender<Recording>,
@@ -507,6 +600,16 @@ fn submit_recording(
         rms_meter.reset();
         hud::emit_audio_level(app, 0.0);
         hud::emit(app, ChiefEvent::VoiceCapture { active: false });
+        if let Target::Confirmation(id) = &target {
+            hud::emit(
+                app,
+                ChiefEvent::ConfirmStatus {
+                    id: id.clone(),
+                    listening: false,
+                    hint: None,
+                },
+            );
+        }
         if let Err(TrySendError::Full(recording) | TrySendError::Disconnected(recording)) =
             utterances.try_send(Recording { target, samples })
         {
@@ -521,6 +624,14 @@ fn begin_capture(app: &AppHandle) -> Option<Target> {
         return None;
     }
     let target = if let Some(id) = app.state::<Confirmations>().latest_id() {
+        hud::emit(
+            app,
+            ChiefEvent::ConfirmStatus {
+                id: id.clone(),
+                listening: true,
+                hint: None,
+            },
+        );
         Target::Confirmation(id)
     } else {
         let generation = state.stop_generation();
@@ -548,6 +659,16 @@ fn finish_capture(app: &AppHandle, target: Option<Target>, rms_meter: &mut RmsMe
         rms_meter.reset();
         hud::emit_audio_level(app, 0.0);
         hud::emit(app, ChiefEvent::VoiceCapture { active: false });
+        if let Target::Confirmation(id) = &target {
+            hud::emit(
+                app,
+                ChiefEvent::ConfirmStatus {
+                    id: id.clone(),
+                    listening: false,
+                    hint: None,
+                },
+            );
+        }
         let state = app.state::<AppState>();
         if matches!(target, Target::Turn(_))
             && state.phase() == Phase::Listening
@@ -658,12 +779,18 @@ fn transcribe(
                     finish_capture(&app, Some(recording.target), &mut dummy_meter);
                     continue;
                 }
+                let is_confirm = matches!(recording.target, Target::Confirmation(_));
+                let decode_prompt = if is_confirm {
+                    CONFIRM_WHISPER_PROMPT
+                } else {
+                    &prompt
+                };
                 let mut run = || -> Result<String> {
                     if whisper.is_none() {
                         whisper = Some(stt::Whisper::open(&models.file(WHISPER)?)?);
                     }
                     let whisper = whisper.as_ref().expect("Whisper initialized");
-                    whisper.transcribe(&recording.samples, &prompt, state.cancel.clone())
+                    whisper.transcribe(&recording.samples, decode_prompt, state.cancel.clone())
                 };
                 let text = match run() {
                     Ok(text) if !state.cancel.load(Ordering::Acquire) && state.mic_enabled() => {
@@ -679,7 +806,11 @@ fn transcribe(
                         continue;
                     }
                 };
-                let text = strip_wake_prefix(&text);
+                let text = if is_confirm {
+                    clean_partial(&text)
+                } else {
+                    strip_wake_prefix(&text)
+                };
                 if text.is_empty() {
                     finish_capture(&app, Some(recording.target), &mut dummy_meter);
                     continue;
@@ -801,5 +932,37 @@ mod tests {
         assert_eq!(clean_partial("[BLANK_AUDIO]"), "");
         assert_eq!(clean_partial("(music)"), "");
         assert_eq!(clean_partial("Hey Chief, what's the weather"), "what's the weather");
+    }
+
+    #[test]
+    fn manual_confirm_resolution_tears_down_active_confirm_capture() {
+        let confirmations = Confirmations::default();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        confirmations.register("confirm-42".into(), tx);
+
+        // Active confirm capture targets confirm-42.
+        let mut target = Some(Target::Confirmation("confirm-42".into()));
+        let mut held = Some(vec![0.1_f32; 512]);
+        assert!(should_abort_confirm_target(target.as_ref(), "confirm-42"));
+        assert!(!should_abort_confirm_target(target.as_ref(), "confirm-99"));
+
+        // User resolves manually (button click / CLI) while capture is active.
+        assert!(confirmations.resolve("confirm-42", true));
+        assert_eq!(rx.try_recv(), Ok(true));
+
+        // StopConfirmListen tears down target & held PCM immediately.
+        if should_abort_confirm_target(target.as_ref(), "confirm-42") {
+            held = None;
+            target = None;
+        }
+        assert!(target.is_none());
+        assert!(held.is_none());
+        assert!(!confirmations.is_pending("confirm-42"));
+
+        // Any late voice transcript for confirm-42 is ignored cleanly.
+        assert_eq!(
+            crate::brain::confirm::route_voice_confirmation(&confirmations, "confirm-42", "нет"),
+            crate::brain::confirm::VoiceConfirmOutcome::NotPending
+        );
     }
 }

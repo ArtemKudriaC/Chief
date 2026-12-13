@@ -241,6 +241,11 @@ impl SpeechTurn {
             let _ = receiver.await;
         }
     }
+
+    /// Stops any currently playing output buffer for this turn without marking the turn aborted.
+    pub fn stop_playback(&self) {
+        let _ = self.sender.send(Job::Abort(self.ticket.clone()));
+    }
 }
 
 impl Drop for SpeechTurn {

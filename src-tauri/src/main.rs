@@ -49,6 +49,9 @@ fn card_action(app: AppHandle, card_id: String, action_id: String) {
     match action_id.as_str() {
         CONFIRM_YES | CONFIRM_NO => {
             let approved = action_id == CONFIRM_YES;
+            if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                audio.stop_confirm_listen(card_id.clone());
+            }
             if !app.state::<Confirmations>().resolve(&card_id, approved) {
                 tracing::debug!("confirm card {card_id} had no pending request");
             }
@@ -62,6 +65,9 @@ fn card_action(app: AppHandle, card_id: String, action_id: String) {
 
 #[tauri::command]
 fn card_dismissed(app: AppHandle, card_id: String) {
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.stop_confirm_listen(card_id.clone());
+    }
     app.state::<CardActions>().forget(&card_id);
     app.state::<Confirmations>().resolve(&card_id, false);
 }
@@ -73,7 +79,29 @@ fn stop(app: AppHandle) {
 
 #[tauri::command]
 fn mic_toggle(app: AppHandle) {
+    if let Some(id) = app.state::<Confirmations>().latest_id() {
+        if !app.state::<AppState>().mic_enabled() {
+            toggle_mic(&app);
+        }
+        if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+            audio.toggle_confirm_listen(id, brain::confirm::CONFIRM_LISTEN_GRACE_MS);
+        }
+        return;
+    }
     toggle_mic(&app);
+}
+
+#[tauri::command]
+fn hud_confirm_voice(app: AppHandle, card_id: String) {
+    if !app.state::<Confirmations>().is_pending(&card_id) {
+        return;
+    }
+    if !app.state::<AppState>().mic_enabled() {
+        toggle_mic(&app);
+    }
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.toggle_confirm_listen(card_id, brain::confirm::CONFIRM_LISTEN_GRACE_MS);
+    }
 }
 
 #[tauri::command]
@@ -143,7 +171,11 @@ fn hud_start_voice_input(app: AppHandle) {
         toggle_mic(&app);
     }
     if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
-        audio.follow_up();
+        if let Some(id) = app.state::<Confirmations>().latest_id() {
+            audio.listen_confirm(id, brain::confirm::CONFIRM_LISTEN_GRACE_MS);
+        } else {
+            audio.follow_up();
+        }
     }
 }
 
@@ -191,6 +223,9 @@ fn hud_ready(app: AppHandle) {
 pub fn kill_switch(app: &AppHandle) -> u64 {
     let generation = app.state::<AppState>().cancel_all();
     for id in app.state::<Confirmations>().reject_all() {
+        if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+            audio.stop_confirm_listen(id.clone());
+        }
         hud::emit(app, ChiefEvent::DismissCard { id });
     }
     if let Some(store) = app.try_state::<region::RegionStore>() {
@@ -455,6 +490,7 @@ fn main() {
             hud_clear_region,
             hud_open_url,
             hud_card_prompt,
+            hud_confirm_voice,
             hud_start_voice_input,
             hud_submit_text,
             debug_push_samples,

@@ -33,6 +33,13 @@ pub enum ChiefEvent {
     /// Clickable citation URLs rendered in a compact footer row below the reply.
     Sources { urls: Vec<String> },
     Card { card: Box<Card> },
+    /// Updates live voice-confirmation state/hint on an existing confirm card.
+    ConfirmStatus {
+        id: String,
+        listening: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
     DismissCard { id: String },
     ClearCards,
     /// Clears non-confirm cards from the previous turn while keeping active confirmations.
@@ -442,6 +449,10 @@ impl Confirmations {
         self.lock().last().map(|(id, _)| id.clone())
     }
 
+    pub fn is_pending(&self, card_id: &str) -> bool {
+        self.lock().iter().any(|(id, _)| id == card_id)
+    }
+
     /// Resolves the most recent pending confirmation (CLI path).
     pub fn resolve_latest(&self, approved: bool) -> Option<String> {
         let (id, tx) = self.lock().pop()?;
@@ -660,6 +671,13 @@ mod tests {
         assert_eq!(v, json!({"type": "state", "phase": "listening", "label": "Hearing you"}));
         let stale = serde_json::to_value(ChiefEvent::ClearStaleCards).unwrap();
         assert_eq!(stale, json!({"type": "clear_stale_cards"}));
+        let cs = serde_json::to_value(ChiefEvent::ConfirmStatus {
+            id: "confirm-1".into(),
+            listening: true,
+            hint: None,
+        })
+        .unwrap();
+        assert_eq!(cs, json!({"type": "confirm_status", "id": "confirm-1", "listening": true}));
     }
 
     #[test]

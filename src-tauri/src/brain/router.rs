@@ -9,6 +9,10 @@ use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 use super::{
     anthropic::{self, Anthropic, StreamError, MAX_OUTPUT},
     budget::{Budget, Usage},
+    confirm::{
+        parse_voice_confirm, route_voice_confirmation, ConfirmDecision, VoiceConfirmOutcome,
+        CONFIRM_LISTEN_GRACE_MS,
+    },
 };
 use crate::{
     audio::tts::SpeechTurn,
@@ -108,15 +112,28 @@ impl Brain {
     }
 
     pub fn resolve_voice(app: &AppHandle, id: &str, text: &str) -> bool {
-        let Some(approved) = confirmation_word(text) else {
-            return false;
-        };
-        if !app.state::<Confirmations>().resolve(id, approved) {
-            return false;
+        match route_voice_confirmation(&app.state::<Confirmations>(), id, text) {
+            VoiceConfirmOutcome::Resolved { approved } => {
+                if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+                    audio.stop_confirm_listen(id.to_owned());
+                }
+                hud::emit(app, ChiefEvent::DismissCard { id: id.into() });
+                crate::os::cue(approved);
+                true
+            }
+            VoiceConfirmOutcome::Unknown { hint } => {
+                hud::emit(
+                    app,
+                    ChiefEvent::ConfirmStatus {
+                        id: id.into(),
+                        listening: false,
+                        hint: Some(hint),
+                    },
+                );
+                false
+            }
+            VoiceConfirmOutcome::NotPending => false,
         }
-        hud::emit(app, ChiefEvent::DismissCard { id: id.into() });
-        crate::os::cue(true);
-        true
     }
 
     async fn route(
@@ -132,10 +149,21 @@ impl Brain {
             bail!("Prompt must contain between 1 and {MAX_PROMPT_BYTES} bytes of text");
         }
         let confirmations = app.state::<Confirmations>();
-        if let Some(approved) = confirmation_word(prompt).filter(|_| guard.is_none()) {
-            if let Some(id) = confirmations.resolve_latest(approved) {
-                hud::emit(app, ChiefEvent::DismissCard { id });
-                return Ok(if approved { "Approved" } else { "Declined" }.into());
+        if guard.is_none() {
+            let decision = parse_voice_confirm(prompt);
+            let resolved = match decision {
+                ConfirmDecision::Approve => Some(true),
+                ConfirmDecision::Cancel => Some(false),
+                ConfirmDecision::Unknown => None,
+            };
+            if let Some(approved) = resolved {
+                if let Some(id) = confirmations.resolve_latest(approved) {
+                    if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+                        audio.stop_confirm_listen(id.clone());
+                    }
+                    hud::emit(app, ChiefEvent::DismissCard { id });
+                    return Ok(if approved { "Approved" } else { "Declined" }.into());
+                }
             }
         }
 
@@ -428,8 +456,9 @@ impl Brain {
                         });
                     }
                     if let Some(approval) = prepared.approval {
-                        if let Some(speech) = speech { speech.finish().await; }
-                        confirm(app, approval).await.map_err(anyhow::Error::from)?;
+                        confirm(app, approval, speech)
+                            .await
+                            .map_err(anyhow::Error::from)?;
                     }
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }
@@ -640,9 +669,13 @@ impl std::fmt::Display for ConfirmationEnded {
 
 impl std::error::Error for ConfirmationEnded {}
 
-async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), ConfirmationEnded> {
+async fn confirm(
+    app: &AppHandle,
+    approval: Approval,
+    speech: Option<&SpeechTurn>,
+) -> Result<(), ConfirmationEnded> {
     let id = hud::new_card_id("confirm");
-    let (sender, receiver) = oneshot::channel();
+    let (sender, mut receiver) = oneshot::channel();
     let pending = app.state::<Confirmations>();
     pending.register(id.clone(), sender);
     // A kill switch can run on the main thread while this worker prepares a card.
@@ -650,6 +683,7 @@ async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), Confirmation
         pending.resolve(&id, false);
         return Err(ConfirmationEnded::Stopped);
     }
+    let spoken_summary = approval.summary.clone();
     hud::emit(
         app,
         ChiefEvent::Card {
@@ -669,7 +703,41 @@ async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), Confirmation
             }),
         },
     );
-    let answer = tokio::time::timeout(Duration::from_secs(75), receiver).await;
+
+    // For voice-initiated turns: speak the short confirmation summary, wait a brief echo
+    // cooldown, then open a single bounded 8s VAD listening window. For silent/typed turns,
+    // skip TTS and auto-listening so the user chooses buttons, PTT, HUD mic, or CLI.
+    let mut early_answer = None;
+    if let Some(speech) = speech {
+        speech.sentence(&spoken_summary);
+        tokio::select! {
+            biased;
+            res = &mut receiver => {
+                speech.stop_playback();
+                early_answer = Some(res);
+            }
+            () = async {
+                speech.finish().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            } => {}
+        }
+        if early_answer.is_none()
+            && !app.state::<AppState>().cancel.load(Ordering::SeqCst)
+            && app.state::<AppState>().mic_enabled()
+        {
+            if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+                audio.listen_confirm(id.clone(), CONFIRM_LISTEN_GRACE_MS);
+            }
+        }
+    }
+
+    let answer = match early_answer {
+        Some(res) => Ok(res),
+        None => tokio::time::timeout(Duration::from_secs(75), receiver).await,
+    };
+    if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+        audio.stop_confirm_listen(id.clone());
+    }
     pending.resolve(&id, false);
     hud::emit(app, ChiefEvent::DismissCard { id });
     match answer {
@@ -686,16 +754,6 @@ fn normalized_command(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
-}
-
-fn confirmation_word(text: &str) -> Option<bool> {
-    match normalized_command(text).as_str() {
-        "yes" | "confirm" | "go ahead" | "да" | "давай" | "подтверждаю" => {
-            Some(true)
-        }
-        "no" | "cancel" | "stop" | "нет" | "отмена" | "стой" => Some(false),
-        _ => None,
-    }
 }
 
 pub fn expects_followup(reply: &str, has_active_confirm: bool) -> bool {
@@ -849,14 +907,14 @@ mod tests {
 
     #[test]
     fn recognizes_only_standalone_confirmation() {
-        assert_eq!(confirmation_word(" ДА! "), Some(true));
+        assert_eq!(parse_voice_confirm(" ДА! "), ConfirmDecision::Approve);
         for yes in ["yes", "confirm", "Go ahead", "да", "давай", "подтверждаю"] {
-            assert_eq!(confirmation_word(yes), Some(true));
+            assert_eq!(parse_voice_confirm(yes), ConfirmDecision::Approve);
         }
         for no in ["no", "cancel", "Stop", "нет.", "отмена", "стой"] {
-            assert_eq!(confirmation_word(no), Some(false));
+            assert_eq!(parse_voice_confirm(no), ConfirmDecision::Cancel);
         }
-        assert_eq!(confirmation_word("Yes, and then do more"), None);
+        assert_eq!(parse_voice_confirm("Yes, and then do more"), ConfirmDecision::Unknown);
     }
 
     #[test]
