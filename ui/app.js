@@ -76,6 +76,7 @@ content.addEventListener("scroll", syncScrollEdges, { passive: true });
 let phase = "idle";
 let compact = false;
 let micEnabled = true;
+let voiceCapture = false;
 let level = 0;
 let levelAt = -Infinity;
 let raf = 0;
@@ -94,7 +95,7 @@ function waveTick(time) {
 }
 
 function syncWave() {
-  const voice = phase === "speaking" || (phase === "listening" && micEnabled);
+  const voice = phase === "speaking" || ((phase === "listening" || voiceCapture) && micEnabled);
   if (voice && !reducedMotion.matches) {
     if (!raf) raf = requestAnimationFrame(waveTick);
     return;
@@ -342,6 +343,11 @@ const handlers = {
   card: (event) => upsertCard(event.card),
   dismiss_card: (event) => removeCard(event.id, false),
   clear_cards: () => [...cardsEl.children].forEach((card) => removeCard(card.dataset.id, false)),
+  voice_capture(event) {
+    voiceCapture = event.active;
+    hud.toggleAttribute("data-voice-capture", voiceCapture);
+    syncWave();
+  },
   level(event) {
     level = event.rms;
     levelAt = performance.now();

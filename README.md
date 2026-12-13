@@ -3,7 +3,7 @@
 A fast, minimal, native desktop voice & computer-use assistant ("Siri for developers").
 Rust + Tauri v2, with a frontend in plain HTML, CSS and JS (no Node, no bundler).
 
-> **Phase 2 of 4.** Chief runs text turns through Anthropic and local tools. Audio and wake word support begin in Phase 3.
+> **Phase 3 of 4.** Chief supports text and voice turns through the same Anthropic and local tool pipeline.
 
 ## Run (macOS, Apple Silicon)
 
@@ -25,9 +25,9 @@ Install it (`cargo install tauri-cli --version '^2'`, then `cargo tauri build`) 
 | No focus stealing | The panel can't become the key window, and `accept_first_mouse` lets buttons work on the first click. The app runs with the `Accessory` activation policy, so it has no Dock icon and doesn't appear in ⌘-Tab. |
 | Auto-height | A `ResizeObserver` in `ui/app.js` calls `hud_resize`. Rust then re-pins the window to the top-right corner of the monitor's work area. |
 | Cards | `list`, `detail`, `agenda` and `confirm` are typed Rust enums (`src/hud.rs`) sent as JSON on `chief:event`. They render with `textContent` only, never as HTML. |
-| Confirm flow | HUD buttons and standalone English or Russian CLI replies resolve the same pending confirmation. Phase 3 will send final voice transcripts through that path. |
+| Confirm flow | HUD buttons and standalone English or Russian CLI replies resolve the same pending confirmation. Voice replies also resolve the pending confirmation locally. |
 | Tray | A template icon whose title shows today's spend in cents. The menu has Show/Hide HUD, Mute Mic, Show Sample Cards and Quit. |
-| Shortcuts | `⌘⇧⎋` is the kill switch: it cancels everything and rejects pending confirmations. `⌘⌥⇧D` shows sample cards. Push-to-talk (`⌥Space`) is configured but not wired until Phase 3. |
+| Shortcuts | `⌘⇧⎋` is the kill switch: it cancels everything and rejects pending confirmations. `⌘⌥⇧D` shows sample cards. Push-to-talk (`⌥Space`) is configured for Phase 4. |
 | Cross-platform | `src/os/{mod,macos,windows,linux}.rs` sit behind `WindowOverlay` (plus `ScreenCapture` and `InputControl` for Phase 2). |
 
 ## Send a text turn
@@ -59,6 +59,22 @@ Start Chrome with a dedicated debugging profile. Use that profile for any sites 
 
 The Chrome tools list and open tabs, read visible page text, and click a confirmed control. Screen questions use Screen Recording access. Desktop actions also use Accessibility access. When you move the pointer more than 20 points from where Chief expects it, Chief ends desktop control for that turn.
 
+## Voice on macOS
+
+Run `scripts/fetch-models.sh` from the repository root. It installs and verifies the English Zipformer wake model, Silero VAD, Whisper large-v3-turbo Q5_0, English Lessac, and Russian Irina in `~/.chief/models/`.
+
+Start Chief and grant it Microphone access in macOS Privacy & Security. Say **Hey Chief** and speak in Russian, English, or both. Whisper detects the language on-device. Chief sends the resulting transcript to Claude and reads each reply sentence with the Russian voice if it contains Cyrillic, or the English voice otherwise.
+
+Use the wake word again to interrupt a reply. Say an approval or rejection while the confirmation card is open. English accepts **yes**, **confirm**, **go ahead**, **no**, **cancel**, and **stop**. Russian accepts **да**, **давай**, **подтверждаю**, **нет**, **отмена**, and **стой**. The first matching reply resolves the pending card locally.
+
+Chief prefers the configured wired microphone and otherwise uses a built-in macOS microphone. AirPods can remain the playback device. Mute closes the input stream. Set `enabled = false` under `[audio]` for text-only use.
+
+To run the local model smoke test after downloading the files, run the following from `src-tauri`.
+
+```sh
+cargo test downloaded_models_recognize_wake_and_transcribe_two_languages -- --ignored --nocapture
+```
+
 ## Config: `~/.chief/config.toml` (optional, all keys have defaults)
 
 ```toml
@@ -74,7 +90,12 @@ kill_switch  = "CommandOrControl+Shift+Escape"
 debug_cards  = "CommandOrControl+Alt+Shift+D"   # "" disables
 
 [audio]
-preferred_input = "MacBook Pro Microphone"       # keeps AirPods in A2DP
+enabled = true
+preferred_input = "MacBook Pro Microphone"
+russian_voice = "vits-piper-ru_RU-irina-medium"
+english_voice = "vits-piper-en_US-lessac-medium"
+# Optional. Whisper also has a built-in bilingual developer vocabulary prompt.
+# initial_prompt = "Русский и English. Terminal, Git, Cargo, Rust, Tauri, API."
 
 [budget]
 daily_cap_usd = 5.0
@@ -90,6 +111,8 @@ src-tauri/src/
   config.rs         ~/.chief/config.toml
   state.rs          Idle → Listening → Thinking → Acting → Speaking, cancel token, mic, spend
   hud.rs            event/card protocol, confirmations, window placement, samples
+  audio/            CPAL capture, wake detection, Whisper, and Piper playback
+  models.rs         local model paths and defaults
   socket.rs         per-user Unix socket and chief send
   brain/            Anthropic stream, turn router, and spending ledger
   tools/            system, custom, Chrome, and desktop tools

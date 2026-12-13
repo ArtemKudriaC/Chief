@@ -213,7 +213,7 @@ mod unix {
         let reply = match serde_json::from_slice::<Request>(&line) {
             Ok(request) => match app
                 .state::<crate::brain::Brain>()
-                .submit(app, request.prompt, |_| {})
+                .submit(app, request.prompt)
                 .await
             {
                 Ok(response) => Reply::Ok { response },

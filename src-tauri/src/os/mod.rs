@@ -51,3 +51,9 @@ pub fn current() -> windows::Windows {
 pub fn current() -> linux::Linux {
     linux::Linux
 }
+
+#[cfg(target_os = "macos")]
+pub use macos::{cue, microphone_transport};
+
+#[cfg(not(target_os = "macos"))]
+pub fn cue(_accept: bool) {}

@@ -56,7 +56,8 @@ impl Phase {
 
 pub struct AppState {
     phase: Mutex<Phase>,
-    pub turn: tokio::sync::Mutex<()>,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    stop_generation: AtomicU64,
     stopped: Notify,
     /// Shared kill-switch: Stop button, wake word, TTS thread and GUI loop all observe it.
     pub cancel: Arc<AtomicBool>,
@@ -70,10 +71,11 @@ impl AppState {
     pub fn new(config: Config) -> Self {
         Self {
             phase: Mutex::new(Phase::Idle),
-            turn: tokio::sync::Mutex::new(()),
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            stop_generation: AtomicU64::new(0),
             stopped: Notify::new(),
             cancel: Arc::new(AtomicBool::new(false)),
-            mic_enabled: AtomicBool::new(true),
+            mic_enabled: AtomicBool::new(config.audio.enabled),
             spend_today_centi_cents: AtomicU64::new(0),
             config,
         }
@@ -107,11 +109,31 @@ impl AppState {
     }
 
     /// Fires the kill-switch and forces Idle.
-    pub fn cancel_all(&self) {
+    pub fn cancel_all(&self) -> u64 {
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         self.cancel.store(true, Ordering::SeqCst);
         *phase = Phase::Idle;
+        let generation = self.stop_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.stopped.notify_waiters();
+        generation
+    }
+
+    pub fn stop_generation(&self) -> u64 {
+        self.stop_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn begin_capture(&self, generation: u64) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase != Phase::Idle || !self.mic_enabled() || self.stop_generation() != generation {
+            return false;
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        *phase = Phase::Listening;
+        true
+    }
+
+    pub fn set_mic_enabled(&self, enabled: bool) {
+        self.mic_enabled.store(enabled, Ordering::SeqCst);
     }
 
     pub async fn wait_for_stop(&self) {

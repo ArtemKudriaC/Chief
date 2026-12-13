@@ -1,9 +1,11 @@
 // Chief's non-activating Tauri HUD and local CLI.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod brain;
 mod config;
 mod hud;
+mod models;
 mod os;
 mod socket;
 mod state;
@@ -90,19 +92,26 @@ fn hud_ready(app: AppHandle) {
 
 // ---------------------------------------------------------------- actions (shared by ui / tray / shortcuts)
 
-pub fn kill_switch(app: &AppHandle) {
-    app.state::<AppState>().cancel_all();
+pub fn kill_switch(app: &AppHandle) -> u64 {
+    let generation = app.state::<AppState>().cancel_all();
     for id in app.state::<Confirmations>().reject_all() {
         hud::emit(app, ChiefEvent::DismissCard { id });
     }
     hud::emit_state(app, Phase::Idle);
     tray::refresh(app);
+    generation
 }
 
 pub fn toggle_mic(app: &AppHandle) {
-    let enabled = app.state::<AppState>().toggle_mic();
-    hud::emit(app, ChiefEvent::Mic { enabled });
-    tray::refresh(app);
+    if let Some(audio) = app.try_state::<audio::Audio>() {
+        let enabled = app.state::<AppState>().toggle_mic();
+        if !enabled && app.state::<AppState>().phase() == Phase::Listening {
+            kill_switch(app);
+        }
+        hud::emit(app, ChiefEvent::Mic { enabled });
+        audio.mic_changed();
+        tray::refresh(app);
+    }
 }
 
 pub fn hud_visible(app: &AppHandle) -> bool {
@@ -284,6 +293,10 @@ fn main() {
             app.manage(brain);
             create_hud(app.handle(), &cfg)?;
             tray::build(app.handle())?;
+            if cfg.audio.enabled {
+                let audio = audio::Audio::start(app.handle().clone(), cfg.audio.clone())?;
+                app.manage(audio);
+            }
             #[cfg(unix)]
             socket.start(app.handle().clone());
 

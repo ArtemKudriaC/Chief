@@ -38,9 +38,13 @@ pub struct ShortcutConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioConfig {
+    pub enabled: bool,
     /// Input device name to prefer over the system default, so Bluetooth
     /// headphones are not forced into HFP/SCO mode.
     pub preferred_input: String,
+    pub initial_prompt: String,
+    pub russian_voice: String,
+    pub english_voice: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,7 +72,13 @@ impl Default for ShortcutConfig {
 
 impl Default for AudioConfig {
     fn default() -> Self {
-        Self { preferred_input: "MacBook Pro Microphone".into() }
+        Self {
+            enabled: true,
+            preferred_input: "MacBook Pro Microphone".into(),
+            initial_prompt: "Русский и English. Открой Terminal, IntelliJ IDEA, VS Code или Google Chrome. Проверь git status, pull request, Cargo, Rust, Tauri, API, JSON и clipboard.".into(),
+            russian_voice: crate::models::RUSSIAN_VOICE.into(),
+            english_voice: crate::models::ENGLISH_VOICE.into(),
+        }
     }
 }
 

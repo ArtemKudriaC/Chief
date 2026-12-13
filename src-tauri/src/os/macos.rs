@@ -73,3 +73,69 @@ impl WindowOverlay for MacOs {
             .unwrap_or_else(|_| window.is_visible().unwrap_or(false))
     }
 }
+
+/// Returns suitability and whether this device is built in. CPAL's CoreAudio
+/// description does not expose a physical transport, so resolve its public UID.
+pub fn microphone_transport(device: &cpal::Device) -> (bool, bool) {
+    use cpal::traits::DeviceTrait;
+    use objc2_core_audio::{
+        AudioObjectGetPropertyData, AudioObjectPropertyAddress, kAudioDevicePropertyTransportType,
+        kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeFireWire,
+        kAudioDeviceTransportTypePCI, kAudioDeviceTransportTypeThunderbolt,
+        kAudioDeviceTransportTypeUSB, kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    };
+    use objc2_core_foundation::CFString;
+    use std::{ffi::c_void, ptr::NonNull};
+
+    let Ok(id) = device.id() else { return (false, false) };
+    let uid = CFString::from_str(id.id());
+    let uid_ref: *const CFString = &*uid;
+    let mut audio_id = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let mut address = AudioObjectPropertyAddress {
+        mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+
+    // The translate property takes a CFStringRef qualifier and writes an AudioDeviceID.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject as u32,
+            NonNull::from(&address),
+            size_of::<*const CFString>() as u32,
+            (&uid_ref as *const *const CFString).cast::<c_void>(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut audio_id).cast(),
+        )
+    };
+    if status != 0 || audio_id == 0 { return (false, false); }
+
+    let mut transport = 0u32;
+    address.mSelector = kAudioDevicePropertyTransportType;
+    // The transport property writes a UInt32 for the resolved device.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            audio_id, NonNull::from(&address), 0, std::ptr::null(),
+            NonNull::from(&mut size), NonNull::from(&mut transport).cast(),
+        )
+    };
+    if status != 0 { return (false, false); }
+    let built_in = transport == kAudioDeviceTransportTypeBuiltIn;
+    let wired = [
+        kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypePCI,
+        kAudioDeviceTransportTypeThunderbolt, kAudioDeviceTransportTypeFireWire,
+    ].contains(&transport);
+    (built_in || wired, built_in)
+}
+
+pub fn cue(accept: bool) {
+    let name = if accept { "Pop" } else { "Tink" };
+    // Small native system cues. Tokio reaps the child without blocking capture.
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::process::Command::new("/usr/bin/afplay")
+            .args(["-v", "0.25", &format!("/System/Library/Sounds/{name}.aiff")])
+            .status().await;
+    });
+}

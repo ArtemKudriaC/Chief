@@ -4,13 +4,14 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 
 use super::{
     anthropic::{self, Anthropic, StreamError, MAX_OUTPUT},
     budget::{Budget, Model, Usage},
 };
 use crate::{
+    audio::tts::SpeechTurn,
     config::Config,
     hud::{
         self, Action, ActionStyle, Card, CardBody, ChiefEvent, Confirmations, CONFIRM_NO,
@@ -56,20 +57,52 @@ impl Brain {
             .unwrap_or_default()
     }
 
-    /// The common entry point for finalized text. Phase 3 STT calls this with
-    /// its own sentence sink; the CLI uses the same path with an empty sink.
-    pub async fn submit(
+    pub async fn submit(&self, app: &AppHandle, input: String) -> Result<String> {
+        self.route(app, input, None, None).await
+    }
+
+    pub async fn submit_voice(
         &self,
         app: &AppHandle,
         input: String,
-        on_sentence: impl FnMut(&str) + Send,
+        guard: OwnedMutexGuard<()>,
+        speech: SpeechTurn,
+    ) -> Result<String> {
+        if matches!(
+            normalized_command(&input).as_str(),
+            "cancel" | "stop" | "отмена" | "стой"
+        ) {
+            crate::kill_switch(app);
+            return Ok("Stopped".into());
+        }
+        self.route(app, input, Some(guard), Some(speech)).await
+    }
+
+    pub fn resolve_voice(app: &AppHandle, id: &str, text: &str) -> bool {
+        let Some(approved) = confirmation_word(text) else {
+            return false;
+        };
+        if !app.state::<Confirmations>().resolve(id, approved) {
+            return false;
+        }
+        hud::emit(app, ChiefEvent::DismissCard { id: id.into() });
+        crate::os::cue(true);
+        true
+    }
+
+    async fn route(
+        &self,
+        app: &AppHandle,
+        input: String,
+        guard: Option<OwnedMutexGuard<()>>,
+        speech: Option<SpeechTurn>,
     ) -> Result<String> {
         let prompt = input.trim();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Prompt must contain between 1 and {MAX_PROMPT_BYTES} bytes of text");
         }
         let confirmations = app.state::<Confirmations>();
-        if let Some(approved) = confirmation_word(prompt) {
+        if let Some(approved) = confirmation_word(prompt).filter(|_| guard.is_none()) {
             if let Some(id) = confirmations.resolve_latest(approved) {
                 hud::emit(app, ChiefEvent::DismissCard { id });
                 return Ok(if approved { "Approved" } else { "Declined" }.into());
@@ -77,16 +110,30 @@ impl Brain {
         }
 
         let state = app.state::<AppState>();
-        let _turn = state
-            .turn
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("Chief is already handling a turn"))?;
+        let voice = guard.is_some();
+        let _turn = match guard {
+            Some(guard) => guard,
+            None => state
+                .turn
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| anyhow::anyhow!("Chief is already handling a turn"))?,
+        };
         for id in confirmations.reject_all() {
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
-        state
-            .transition(Phase::Thinking)
-            .map_err(|_| anyhow::anyhow!("Chief is already handling a turn"))?;
+        let entered = if voice {
+            state.transition_in_turn(Phase::Thinking)
+        } else {
+            state.transition(Phase::Thinking)
+        };
+        entered.map_err(|_| {
+            anyhow::anyhow!(if voice {
+                "Turn stopped"
+            } else {
+                "Chief is already handling a turn"
+            })
+        })?;
         crate::show_hud(app);
         hud::emit_state(app, Phase::Thinking);
         hud::emit(
@@ -108,10 +155,17 @@ impl Brain {
         let result = tokio::select! {
             biased;
             () = state.wait_for_stop() => Err(anyhow::anyhow!("Turn stopped")),
-            result = tokio::time::timeout(Duration::from_secs(350), self.run(app, prompt, on_sentence)) => {
+            result = tokio::time::timeout(Duration::from_secs(350), async {
+                let response = self.run(app, prompt, speech.as_ref()).await?;
+                if let Some(speech) = &speech {
+                    speech.finish().await;
+                }
+                Ok(response)
+            }) => {
                 result.unwrap_or_else(|_| Err(anyhow::anyhow!("This Chief turn timed out")))
             }
         };
+        drop(speech);
         for id in confirmations.reject_all() {
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
@@ -136,8 +190,13 @@ impl Brain {
         &self,
         app: &AppHandle,
         prompt: &str,
-        mut on_sentence: impl FnMut(&str) + Send,
+        speech: Option<&SpeechTurn>,
     ) -> Result<String> {
+        let mut on_sentence = |sentence: &str| {
+            if let Some(speech) = speech {
+                speech.sentence(sentence);
+            }
+        };
         let key = self.api.key()?;
         let mut history = self.history.lock().await.clone();
         let mut messages = Vec::new();
@@ -247,6 +306,7 @@ impl Brain {
                         });
                     }
                     if let Some(approval) = prepared.approval {
+                        if let Some(speech) = speech { speech.finish().await; }
                         confirm(app, approval).await.map_err(anyhow::Error::from)?;
                     }
                     let state = app.state::<AppState>();
@@ -363,16 +423,21 @@ async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), Confirmation
     }
 }
 
-fn confirmation_word(text: &str) -> Option<bool> {
-    match text
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .trim_end()
+fn normalized_command(text: &str) -> String {
+    text.trim()
+        .trim_matches(['.', '!', '?', '…', '"', '“', '”', '«', '»'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
         .to_lowercase()
-        .as_str()
-    {
-        "yes" | "да" => Some(true),
-        "no" | "нет" => Some(false),
+}
+
+fn confirmation_word(text: &str) -> Option<bool> {
+    match normalized_command(text).as_str() {
+        "yes" | "confirm" | "go ahead" | "да" | "давай" | "подтверждаю" => {
+            Some(true)
+        }
+        "no" | "cancel" | "stop" | "нет" | "отмена" | "стой" => Some(false),
         _ => None,
     }
 }
@@ -479,7 +544,12 @@ mod tests {
     #[test]
     fn recognizes_only_standalone_confirmation() {
         assert_eq!(confirmation_word(" ДА! "), Some(true));
-        assert_eq!(confirmation_word("нет."), Some(false));
+        for yes in ["yes", "confirm", "Go ahead", "да", "давай", "подтверждаю"] {
+            assert_eq!(confirmation_word(yes), Some(true));
+        }
+        for no in ["no", "cancel", "Stop", "нет.", "отмена", "стой"] {
+            assert_eq!(confirmation_word(no), Some(false));
+        }
         assert_eq!(confirmation_word("Yes, and then do more"), None);
     }
 

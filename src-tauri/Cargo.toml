@@ -34,6 +34,20 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "syn
 tokio-tungstenite = "0.29"
 xcap = "0.10.1"
 url = "2"
+cpal = "0.18.2"
+crossbeam-channel = "0.5.17"
+pulldown-cmark = { version = "0.13", default-features = false }
+sherpa-onnx = "=1.13.3"
+# The v1 wrapper uses the v1.13.3 C ABI and bundled Piper phonemizer.
+sherpa-onnx-sys = "=1.13.3"
+
+[target.'cfg(target_os = "macos")'.dependencies.whisper-rs]
+version = "0.16.0"
+features = ["metal", "tracing_backend"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies.whisper-rs]
+version = "0.16.0"
+features = ["tracing_backend"]
 
 [target.'cfg(unix)'.dependencies]
 fs2 = "0.4"
@@ -41,6 +55,8 @@ rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = "2.1"
+objc2-core-audio = "0.3.2"
+objc2-core-foundation = "0.3.2"
 window-vibrancy = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]

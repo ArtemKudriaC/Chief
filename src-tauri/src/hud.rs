@@ -28,8 +28,8 @@ pub enum ChiefEvent {
     DismissCard { id: String },
     ClearCards,
     /// Mic RMS level 0..1 for the waveform (emitted by the audio thread in Phase 3).
-    #[allow(dead_code)]
     Level { rms: f32 },
+    VoiceCapture { active: bool },
     Mic { enabled: bool },
     Spend { today_cents: f64 },
 }
@@ -177,7 +177,11 @@ impl Confirmations {
         }
     }
 
-    /// Resolves the most recent pending confirmation (voice path).
+    pub fn latest_id(&self) -> Option<String> {
+        self.lock().last().map(|(id, _)| id.clone())
+    }
+
+    /// Resolves the most recent pending confirmation (CLI path).
     pub fn resolve_latest(&self, approved: bool) -> Option<String> {
         let (id, tx) = self.lock().pop()?;
         let _ = tx.send(approved);
