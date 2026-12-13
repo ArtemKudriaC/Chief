@@ -103,8 +103,37 @@ fn hud_clear_region(app: AppHandle) {
 
 #[tauri::command]
 fn hud_open_url(url: String) -> Result<(), String> {
+    const ALLOWED_PREFS: &[&str] = &[
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Reminders",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+    ];
+    if ALLOWED_PREFS.contains(&url.as_str()) {
+        return open::that_detached(&url).map_err(|e| e.to_string());
+    }
     let parsed = tools::shell::web_url(&url).map_err(|e| e.to_string())?;
     open::that_detached(parsed.as_str()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn hud_card_prompt(app: AppHandle, prompt: String) -> Result<(), String> {
+    let trimmed = prompt.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = handle
+            .state::<brain::Brain>()
+            .submit_typed(&handle, trimmed, None)
+            .await
+        {
+            tracing::debug!(%error, "Card follow-up turn finished with an error");
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -425,6 +454,7 @@ fn main() {
             hud_close_input,
             hud_clear_region,
             hud_open_url,
+            hud_card_prompt,
             hud_start_voice_input,
             hud_submit_text,
             debug_push_samples,

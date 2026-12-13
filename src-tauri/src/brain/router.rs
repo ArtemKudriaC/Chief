@@ -25,13 +25,19 @@ use crate::{
 
 const MAX_ROUNDS: usize = 18;
 const CONTEXT_CEILING: u64 = 72_000;
-const MAX_TURNS: usize = 12;
+const MAX_TURNS: usize = 8;
+const STALE_TOOL_RESULT_BYTES: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct TurnRecord {
+    messages: Vec<Value>,
+}
 
 pub struct Brain {
     api: Anthropic,
     budget: Mutex<Budget>,
     tools: Registry,
-    history: Mutex<VecDeque<(String, String)>>,
+    history: Mutex<VecDeque<TurnRecord>>,
 }
 
 impl Brain {
@@ -253,19 +259,13 @@ impl Brain {
         let key = self.api.key().await?;
         let config = app.state::<crate::config::LiveConfig>().get();
         let mut history = self.history.lock().await.clone();
-        let mut messages = Vec::new();
-        for (user, assistant) in &history {
-            messages.push(json!({"role": "user", "content": user}));
-            messages.push(json!({"role": "assistant", "content": assistant}));
-        }
-        let mut historical_messages = messages.len();
+        let mut messages = flatten_history(&history);
+        let mut turn_start = messages.len();
         messages.push(build_user_message(prompt, image_base64));
 
         let mut model = config.brain.primary;
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
-        let mut output = String::new();
-        let mut sentences = Sentences::default();
         let mut tools = ToolSession::default();
 
         for _ in 0..MAX_ROUNDS {
@@ -285,12 +285,12 @@ impl Brain {
                 if tokens <= CONTEXT_CEILING {
                     break (request, tokens);
                 }
-                if historical_messages < 2 {
+                let Some(oldest) = history.pop_front() else {
                     bail!("This turn reached Chief’s context limit. Start a shorter request.");
-                }
-                messages.drain(..2);
-                historical_messages -= 2;
-                history.pop_front();
+                };
+                let drop_count = oldest.messages.len().min(turn_start);
+                messages.drain(..drop_count);
+                turn_start -= drop_count;
             };
             let estimate = input_tokens + input_tokens / 10 + 128 + max_searches * 12_000;
             let reserved = {
@@ -300,22 +300,28 @@ impl Brain {
             };
             self.sync_spend(app).await;
 
+            // Stream each round fresh into the HUD without concatenating prior tool-round
+            // preambles, and hold TTS until we confirm this round is the final answer.
+            let mut round_text = String::new();
             let mut first_text = true;
             let result = self
                 .api
                 .stream(&key, &request, |delta| {
+                    let reset = first_text;
                     if first_text {
                         first_text = false;
                         set_phase(app, Phase::Speaking);
-                        if !output.is_empty() {
-                            append_output(app, &mut output, "\n\n");
-                        }
                     }
-                    append_output(app, &mut output, delta);
-                    sentences.push(delta, &mut on_sentence);
+                    round_text.push_str(delta);
+                    hud::emit(
+                        app,
+                        ChiefEvent::Assistant {
+                            delta: delta.into(),
+                            reset,
+                        },
+                    );
                 })
                 .await;
-            sentences.flush(&mut on_sentence);
             let reply = match result {
                 Ok(reply) => {
                     self.budget
@@ -354,10 +360,23 @@ impl Brain {
                     continue;
                 }
                 "end_turn" | "stop_sequence" => {
-                    if output.trim().is_empty() {
+                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    let mut final_output = round_text.trim().to_owned();
+                    if final_output.is_empty() {
                         bail!("Claude did not return any reply text");
                     }
-                    history.push_back((prompt.into(), output.clone()));
+                    // Speak ONLY the final turn response (never intermediate tool-round narration).
+                    let mut sentences = Sentences::default();
+                    sentences.push(&final_output, &mut on_sentence);
+                    sentences.flush(&mut on_sentence);
+
+                    // Persist the full turn (including tool_use/tool_result blocks) into history,
+                    // compacting older turns to <=1KB and stripping old base64 images.
+                    let mut turn_messages = messages[turn_start..].to_vec();
+                    turn_messages.push(json!({"role": "assistant", "content": final_output}));
+                    push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+                    *self.history.lock().await = history;
+
                     if !citations.is_empty() {
                         hud::emit(
                             app,
@@ -365,15 +384,25 @@ impl Brain {
                                 urls: citations.clone(),
                             },
                         );
-                        output.push_str(&format!("\n\nSources\n{}", citations.join("\n")));
+                        final_output.push_str(&format!("\n\nSources\n{}", citations.join("\n")));
                     }
-                    while history.len() > MAX_TURNS {
-                        history.pop_front();
-                    }
-                    *self.history.lock().await = history;
-                    return Ok(output);
+                    return Ok(final_output);
                 }
-                "tool_use" => {}
+                "tool_use" => {
+                    // Move any pre-tool narration to the ephemeral HUD header status and clear
+                    // the HUD body so intermediate preambles never accumulate above the final reply.
+                    let status = ephemeral_status_snippet(&round_text);
+                    if !status.is_empty() {
+                        hud::emit(app, ChiefEvent::Progress { text: status });
+                    }
+                    hud::emit(
+                        app,
+                        ChiefEvent::Assistant {
+                            delta: String::new(),
+                            reset: true,
+                        },
+                    );
+                }
                 "max_tokens" => bail!("Claude reached the per-request output limit"),
                 "refusal" => bail!("Claude declined the request"),
                 _ => bail!("Claude stopped with an unsupported reason"),
@@ -411,7 +440,7 @@ impl Brain {
                 match result {
                     Ok(result) => {
                         if let Some(card) = result.card {
-                            hud::emit(app, ChiefEvent::Card { card });
+                            hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
                         }
                         results.push(json!({"type": "tool_result", "tool_use_id": id, "content": result.content}));
                     }
@@ -477,15 +506,111 @@ pub fn build_user_message(prompt: &str, image_base64: Option<&str>) -> Value {
     }
 }
 
-fn append_output(app: &AppHandle, output: &mut String, delta: &str) {
-    output.push_str(delta);
-    hud::emit(
-        app,
-        ChiefEvent::Assistant {
-            delta: delta.into(),
-            reset: false,
-        },
-    );
+fn flatten_history(history: &VecDeque<TurnRecord>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for turn in history {
+        out.extend(turn.messages.iter().cloned());
+    }
+    out
+}
+
+/// Appends a completed turn to rolling history, stripping base64 images from all saved turns
+/// and compacting stale `tool_result` payloads (>1KB) in turns older than the most recent turn.
+fn push_turn_history(history: &mut VecDeque<TurnRecord>, mut latest: TurnRecord) {
+    // Strip base64 images from the just-completed turn, but keep its tool_result text intact
+    // so immediate follow-ups (like "да") still have exact AX element_ids and tool outputs.
+    sanitize_turn_for_history(&mut latest, false);
+    // Compact all previously stored turns (they are now older than the most recent turn).
+    for older in history.iter_mut() {
+        sanitize_turn_for_history(older, true);
+    }
+    history.push_back(latest);
+    while history.len() > MAX_TURNS {
+        history.pop_front();
+    }
+}
+
+fn sanitize_turn_for_history(turn: &mut TurnRecord, compact_tool_results: bool) {
+    for msg in &mut turn.messages {
+        let role = msg["role"].as_str().unwrap_or_default().to_owned();
+        if let Some(blocks) = msg["content"].as_array_mut() {
+            if role == "assistant" {
+                // Keep only text and tool_use blocks (drop thinking/signature blocks that may
+                // not replay across model switches).
+                blocks.retain(|b| matches!(b["type"].as_str(), Some("text" | "tool_use")));
+            }
+            for block in blocks.iter_mut() {
+                match block["type"].as_str() {
+                    Some("image") => {
+                        *block = json!({"type": "text", "text": "[previous image omitted]"});
+                    }
+                    Some("tool_result") => {
+                        if let Some(parts) = block["content"].as_array_mut() {
+                            for part in parts.iter_mut() {
+                                if part["type"] == "image" {
+                                    *part = json!({"type": "text", "text": "[previous image omitted]"});
+                                } else if compact_tool_results && part["type"] == "text" {
+                                    if let Some(t) = part["text"].as_str() {
+                                        if t.len() > STALE_TOOL_RESULT_BYTES {
+                                            part["text"] = json!(compact_text(t, STALE_TOOL_RESULT_BYTES));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if compact_tool_results {
+                            if let Some(t) = block["content"].as_str() {
+                                if t.len() > STALE_TOOL_RESULT_BYTES {
+                                    block["content"] = json!(compact_text(t, STALE_TOOL_RESULT_BYTES));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn compact_text(text: &str, max_bytes: usize) -> String {
+    let suffix = format!("\n... [compacted from {} bytes]", text.len());
+    let budget = max_bytes.saturating_sub(suffix.len());
+    let mut end = text.len().min(budget);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &text[..end], suffix)
+}
+
+fn ephemeral_status_snippet(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 68 {
+        line
+    } else {
+        let mut out: String = line.chars().take(67).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Simulates multi-round HUD text assembly: intermediate `tool_use` rounds become ephemeral
+/// status only and are never concatenated into the final `end_turn` HUD output.
+#[cfg(test)]
+fn assemble_final_hud_text(rounds: &[(&str, &str)]) -> (Vec<String>, String) {
+    let mut ephemeral = Vec::new();
+    let mut final_body = String::new();
+    for (stop_reason, text) in rounds {
+        if *stop_reason == "tool_use" {
+            let snippet = ephemeral_status_snippet(text);
+            if !snippet.is_empty() {
+                ephemeral.push(snippet);
+            }
+            final_body.clear();
+        } else if matches!(*stop_reason, "end_turn" | "stop_sequence") {
+            final_body = text.trim().to_owned();
+        }
+    }
+    (ephemeral, final_body)
 }
 
 fn set_phase(app: &AppHandle, phase: Phase) {
@@ -527,9 +652,11 @@ async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), Confirmation
     hud::emit(
         app,
         ChiefEvent::Card {
-            card: Card {
+            card: Box::new(Card {
                 id: id.clone(),
                 collapsed: false,
+                source: None,
+                refresh_prompt: None,
                 body: CardBody::Confirm {
                     title: "Confirm action".into(),
                     summary: approval.summary,
@@ -538,7 +665,7 @@ async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), Confirmation
                     primary: Action::new(CONFIRM_YES, "Approve action", ActionStyle::Primary),
                     secondary: Action::new(CONFIRM_NO, "Cancel", ActionStyle::Secondary),
                 },
-            },
+            }),
         },
     );
     let answer = tokio::time::timeout(Duration::from_secs(75), receiver).await;
@@ -775,5 +902,81 @@ mod tests {
         assert_eq!(vision["content"][0]["source"]["data"], "BASE64JPEG");
         assert_eq!(vision["content"][1]["type"], "text");
         assert_eq!(vision["content"][1]["text"], "what error is this?");
+    }
+
+    #[test]
+    fn session_history_preserves_tool_blocks_and_compacts_stale_turns() {
+        let mut history = VecDeque::new();
+        let big_ax = format!("#12 [Row] \"Alice\"\n{}", "x".repeat(2500));
+        let turn1 = TurnRecord {
+            messages: vec![
+                build_user_message("check telegram", Some("BASE64_SCREENSHOT")),
+                json!({
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "internal"},
+                        {"type": "tool_use", "id": "t1", "name": "inspect_app_ui", "input": {"app_name": "Telegram"}}
+                    ]
+                }),
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {"type": "text", "text": big_ax},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "IMG1"}}
+                        ]
+                    }]
+                }),
+                json!({"role": "assistant", "content": "Алиса написала про встречу."}),
+            ],
+        };
+        push_turn_history(&mut history, turn1);
+
+        // Most recent turn retains full tool_use + tool_result text (exact element_ids),
+        // drops thinking blocks, and omits old base64 images.
+        assert_eq!(history.len(), 1);
+        let latest = &history[0];
+        assert_eq!(latest.messages[0]["content"][0]["text"], "[previous image omitted]");
+        assert_eq!(latest.messages[1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(latest.messages[1]["content"][0]["type"], "tool_use");
+        let t1_text = latest.messages[2]["content"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(t1_text.contains("#12 [Row] \"Alice\""));
+        assert!(t1_text.len() > 2500, "most recent turn keeps full tool_result");
+        assert_eq!(
+            latest.messages[2]["content"][0]["content"][1]["text"],
+            "[previous image omitted]"
+        );
+
+        // Once a second turn completes, turn 1 becomes stale and its >1KB tool_result compacts.
+        let turn2 = TurnRecord {
+            messages: vec![
+                json!({"role": "user", "content": "да"}),
+                json!({"role": "assistant", "content": "Готово, открыл чат."}),
+            ],
+        };
+        push_turn_history(&mut history, turn2);
+        assert_eq!(history.len(), 2);
+        let stale_text = history[0].messages[2]["content"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(stale_text.len() <= STALE_TOOL_RESULT_BYTES);
+        assert!(stale_text.contains("compacted from"));
+    }
+
+    #[test]
+    fn hud_final_output_excludes_intermediate_tool_round_narration() {
+        let (ephemeral, final_body) = assemble_final_hud_text(&[
+            ("tool_use", "Отлично, попробую проверить Telegram."),
+            ("tool_use", "Пробую открыть чат с Алисой..."),
+            ("end_turn", "Алиса написала, что встреча в 19:00."),
+        ]);
+        assert_eq!(ephemeral.len(), 2);
+        assert_eq!(final_body, "Алиса написала, что встреча в 19:00.");
+        assert!(!final_body.contains("попробую"));
+        assert!(!final_body.contains("Пробую"));
     }
 }

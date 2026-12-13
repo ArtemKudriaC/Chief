@@ -6,6 +6,21 @@ use std::sync::Mutex;
 pub const MAX_AX_OUTPUT_BYTES: usize = 16 * 1024;
 pub const DEFAULT_MAX_NODES: usize = 160;
 pub const MAX_NODES_CAP: usize = 200;
+pub const ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+#[derive(Debug)]
+pub struct AccessibilityDenied {
+    pub message: String,
+}
+
+impl std::fmt::Display for AccessibilityDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AccessibilityDenied {}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct WindowInfo {
@@ -192,7 +207,12 @@ pub mod macos_impl {
     use std::collections::VecDeque;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::OnceLock;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    };
+
+    static AX_PROMPTED: AtomicBool = AtomicBool::new(false);
 
     type CFTypeRef = *const c_void;
     type CFStringRef = *const c_void;
@@ -209,6 +229,8 @@ pub mod macos_impl {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
         fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
         fn CFRelease(cf: CFTypeRef);
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
@@ -216,6 +238,14 @@ pub mod macos_impl {
         fn CFArrayGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
         fn CFDictionaryGetTypeID() -> usize;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFStringCreateWithBytes(
             alloc: *const c_void,
             bytes: *const u8,
@@ -248,7 +278,9 @@ pub mod macos_impl {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
+        static kAXTrustedCheckOptionPrompt: CFStringRef;
         fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
         fn AXUIElementGetTypeID() -> usize;
         fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
         fn AXUIElementCopyAttributeValue(
@@ -558,14 +590,62 @@ pub mod macos_impl {
         found.with_context(|| format!("Application “{app_name}” is not running"))
     }
 
-    pub fn inspect_app_ui(app_name: &str, max_nodes: usize) -> Result<AxSnapshot> {
-        unsafe {
-            if !AXIsProcessTrusted() {
-                bail!(
-                    "Allow Chief in macOS Privacy & Security → Accessibility to inspect app UI"
-                );
+    fn host_app_hint() -> String {
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        if exe.contains("Chief.app/Contents/MacOS/") {
+            return "Chief.app".into();
+        }
+        if let Ok(term) = std::env::var("TERM_PROGRAM") {
+            let trimmed = term.trim();
+            if !trimmed.is_empty() {
+                return format!("your terminal/IDE ({trimmed}) or Chief.app");
             }
         }
+        if std::env::var_os("TERM").is_some() {
+            return "your terminal/IDE host app or Chief.app".into();
+        }
+        "Chief.app".into()
+    }
+
+    fn ensure_accessibility_trusted() -> Result<()> {
+        unsafe {
+            if AXIsProcessTrusted() {
+                return Ok(());
+            }
+            // Prompt natively via macOS at most once per app session so the OS
+            // dialog appears and registers this process in Accessibility settings.
+            if !AX_PROMPTED.swap(true, Ordering::AcqRel) {
+                let keys = [kAXTrustedCheckOptionPrompt as CFTypeRef];
+                let values = [kCFBooleanTrue];
+                let dict = CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                );
+                if let Some(options) = CfRef::wrap_owned(dict) {
+                    if AXIsProcessTrustedWithOptions(options.as_ptr()) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let host = host_app_hint();
+        Err(AccessibilityDenied {
+            message: format!(
+                "Accessibility permission is required to read app UI. Enable {host} in macOS System Settings → Privacy & Security → Accessibility."
+            ),
+        }
+        .into())
+    }
+
+    pub fn inspect_app_ui(app_name: &str, max_nodes: usize) -> Result<AxSnapshot> {
+        ensure_accessibility_trusted()?;
         let (pid, resolved_name) = find_app_pid(app_name)?;
         let limit = max_nodes.clamp(20, MAX_NODES_CAP);
 

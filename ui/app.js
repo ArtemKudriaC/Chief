@@ -12,6 +12,7 @@ const stateEl = $("#state");
 const turn = $("#turn");
 const userEl = $("#user");
 const assistantEl = $("#assistant");
+const summaryToggle = $("#btn-summary-toggle");
 const sourcesEl = $("#sources");
 const cardsEl = $("#cards");
 const stopButton = $("#btn-stop");
@@ -81,10 +82,12 @@ new ResizeObserver(syncScrollEdges).observe(turn);
 content.addEventListener("scroll", syncScrollEdges, { passive: true });
 
 let phase = "idle";
+let phaseLabel = "Idle";
 let compact = false;
 let micEnabled = true;
 let voiceCapture = false;
 let assistantRaw = "";
+let summaryExpanded = false;
 let sourceUrls = [];
 let levelAt = -Infinity;
 let raf = 0;
@@ -140,13 +143,17 @@ function setPhase(next, label) {
       userEl.textContent = "";
       userEl.classList.remove("partial");
       assistantRaw = "";
+      summaryExpanded = false;
       sourceUrls = [];
       assistantEl.replaceChildren();
+      assistantEl.classList.remove("is-clamped");
+      summaryToggle.hidden = true;
       renderSources([]);
       content.scrollTop = 0;
     }
   }
   phase = next;
+  phaseLabel = label;
   hud.dataset.phase = next;
   stateEl.textContent = label;
   syncWave();
@@ -182,9 +189,31 @@ function renderSources(urls) {
   sourcesEl.hidden = false;
 }
 
+function syncSummaryClamp() {
+  if (!assistantRaw.trim()) {
+    assistantEl.classList.remove("is-clamped");
+    summaryToggle.hidden = true;
+    return;
+  }
+  const hasCards = cardsEl.childElementCount > 0;
+  // Temporarily remove clamp to measure true line overflow cleanly.
+  assistantEl.classList.remove("is-clamped");
+  const maxCollapsedPx = 64; // ~3 lines at 13px * 1.44
+  const overflows = assistantEl.scrollHeight > maxCollapsedPx + 4;
+  if (overflows && (hasCards || !summaryExpanded)) {
+    assistantEl.classList.toggle("is-clamped", !summaryExpanded);
+    summaryToggle.hidden = false;
+    summaryToggle.textContent = summaryExpanded ? "Show less ∧" : "Show more ∨";
+  } else {
+    assistantEl.classList.remove("is-clamped");
+    summaryToggle.hidden = true;
+  }
+}
+
 function renderAssistant() {
   if (!assistantRaw.trim()) {
     assistantEl.replaceChildren();
+    summaryToggle.hidden = true;
     renderSources(sourceUrls);
     return;
   }
@@ -197,7 +226,17 @@ function renderAssistant() {
     });
   });
   renderSources([...sourceUrls, ...urls]);
+  requestAnimationFrame(() => {
+    syncSummaryClamp();
+    queueResize();
+  });
 }
+
+summaryToggle.addEventListener("click", () => {
+  summaryExpanded = !summaryExpanded;
+  syncSummaryClamp();
+  queueResize();
+});
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -299,6 +338,14 @@ const renderers = {
       button(card.id, card.secondary, true), button(card.id, card.primary, true));
     body.append(foot);
   },
+  ...(window.ChiefCards ? window.ChiefCards.renderers : {}),
+};
+
+const cardCtx = {
+  openUrl: (url) => invoke("hud_open_url", { url }).catch(console.error),
+  sendPrompt: (prompt) => invoke("hud_card_prompt", { prompt }).catch(console.error),
+  chevron: () => $(".chevron", tpl.content).cloneNode(true),
+  onResize: () => queueResize(),
 };
 
 function setCollapsed(card, collapsed) {
@@ -332,9 +379,27 @@ function renderCard(data, previous) {
   badge.textContent = data.kind === "confirm" ? "Needs you" : data.badge ?? "";
   badge.hidden = !badge.textContent;
 
+  const sourceChip = $(".source-chip", card);
+  if (data.source && data.source.label) {
+    sourceChip.hidden = false;
+    sourceChip.textContent = data.source.url ? `${data.source.label} ↗` : data.source.label;
+    if (data.source.url) {
+      sourceChip.title = data.source.url;
+      sourceChip.addEventListener("click", () => cardCtx.openUrl(data.source.url));
+    } else {
+      sourceChip.disabled = true;
+    }
+  }
+
+  const refreshBtn = $(".refresh", card);
+  if (data.refresh_prompt) {
+    refreshBtn.hidden = false;
+    refreshBtn.addEventListener("click", () => cardCtx.sendPrompt(data.refresh_prompt));
+  }
+
   const body = $(".card-body", card);
   body.id = `card-body-${data.id}`;
-  renderers[data.kind](data, body);
+  renderers[data.kind](data, body, cardCtx);
   setCollapsed(card, previous ? $(".card-body", previous).hidden : data.collapsed);
   if (previous) {
     const section = $(".section", card);
@@ -369,6 +434,7 @@ function upsertCard(data) {
 
   compact = false;
   syncPrimary();
+  syncSummaryClamp();
   syncContent();
 
   if (!previous && data.kind === "confirm") {
@@ -385,6 +451,7 @@ function removeCard(id, notify) {
   // Hidden or reduced-motion views may finish before an animation event is delivered.
   const finish = () => {
     card.remove();
+    syncSummaryClamp();
     syncContent();
   };
   if (content.hidden || reducedMotion.matches) {
@@ -413,12 +480,18 @@ const handlers = {
   assistant(event) {
     if (event.reset) {
       assistantRaw = event.delta;
+      summaryExpanded = false;
       sourceUrls = [];
     } else {
       assistantRaw += event.delta;
     }
+    if (event.delta) stateEl.textContent = phaseLabel;
     renderAssistant();
     syncContent();
+  },
+  progress(event) {
+    const text = typeof event.text === "string" ? event.text.trim() : "";
+    stateEl.textContent = text || phaseLabel;
   },
   sources(event) {
     sourceUrls = Array.isArray(event.urls) ? event.urls : [];

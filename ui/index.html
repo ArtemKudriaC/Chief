@@ -26,6 +26,9 @@
     <symbol id="glyph-keyboard" viewBox="0 0 16 16">
       <path d="M2.5 3.5A1.5 1.5 0 0 0 1 5v6a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 15 11V5a1.5 1.5 0 0 0-1.5-1.5h-11Zm0 1.2h11a.3.3 0 0 1 .3.3v6a.3.3 0 0 1-.3.3h-11a.3.3 0 0 1-.3-.3V5a.3.3 0 0 1 .3-.3ZM3.4 6.2h1.2v1.2H3.4V6.2Zm2.1 0h1.2v1.2H5.5V6.2Zm2.1 0h1.2v1.2H7.6V6.2Zm2.1 0h1.2v1.2H9.7V6.2Zm2.1 0h1.2v1.2h-1.2V6.2ZM3.4 8.2h1.2v1.2H3.4V8.2Zm2.1 0h5v1.2h-5V8.2Zm5.9 0h1.6v1.2h-1.6V8.2Z" />
     </symbol>
+    <symbol id="glyph-refresh" viewBox="0 0 16 16">
+      <path d="M13.2 7.9a5.2 5.2 0 1 1-1.35-3.5l.85-.85a.6.6 0 0 1 1.02.43V6.8a.6.6 0 0 1-.6.6h-2.82a.6.6 0 0 1-.43-1.02l.95-.95A3.8 3.8 0 1 0 11.8 8a.7.7 0 0 1 1.4-.1Z" />
+    </symbol>
   </svg>
 
   <main id="hud" class="hud" data-phase="idle">
@@ -73,6 +76,7 @@
         <section class="turn" id="turn" aria-label="Current turn" hidden>
           <p class="user" id="user" dir="auto"></p>
           <div class="assistant" id="assistant" dir="auto"></div>
+          <button type="button" class="summary-toggle" id="btn-summary-toggle" hidden>Show more ∨</button>
           <div class="sources" id="sources" hidden></div>
         </section>
 
@@ -91,6 +95,10 @@
             <svg class="chevron" aria-hidden="true" fill="currentColor"><use href="#glyph-chevron" /></svg>
           </button>
         </h2>
+        <button type="button" class="source-chip" hidden></button>
+        <button type="button" class="icon refresh" aria-label="Refresh card" title="Refresh" hidden>
+          <svg aria-hidden="true" fill="currentColor"><use href="#glyph-refresh" /></svg>
+        </button>
         <button type="button" class="icon dismiss" aria-label="Dismiss card" title="Dismiss card">
           <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
         </button>
@@ -100,6 +108,7 @@
   </template>
 
   <script src="markdown.js"></script>
+  <script src="cards.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

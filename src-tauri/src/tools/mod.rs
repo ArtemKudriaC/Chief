@@ -1,11 +1,13 @@
 mod app_ui;
 mod calendar;
+mod cards;
 mod cdp;
 pub mod code;
 pub mod custom;
 mod gui;
 mod images;
 pub mod shell;
+mod weather;
 
 use anyhow::{bail, Context, Result};
 use cdp::Chrome;
@@ -87,6 +89,8 @@ pub enum Operation {
     },
     CaptureWindow(String),
     BorrowFocusRead(app_ui::BorrowFocusRequest),
+    GetWeather(String),
+    ShowCard(Box<Card>),
     Escalate,
 }
 
@@ -188,6 +192,11 @@ impl Registry {
                     output.card = Some(Card {
                         id: new_card_id("tabs"),
                         collapsed: false,
+                        source: Some(crate::hud::CardSource {
+                            label: "Chrome".into(),
+                            url: None,
+                        }),
+                        refresh_prompt: Some("List my open Chrome tabs".into()),
                         body: CardBody::List {
                             title: "Chrome tabs".into(),
                             badge: None,
@@ -255,6 +264,13 @@ impl Registry {
             Operation::CaptureWindow(app_name) => return app_ui::capture_window(app_name).await,
             Operation::BorrowFocusRead(req) => {
                 return app_ui::borrow_focus_read(req, cancel).await;
+            }
+            Operation::GetWeather(location) => return weather::get_weather(location).await,
+            Operation::ShowCard(card) => {
+                return Ok(Output {
+                    content: vec![json!({"type": "text", "text": "Displayed interactive card in HUD."})],
+                    card: Some(*card),
+                });
             }
             Operation::Escalate => bail!("Escalation is handled by the model router"),
         };
@@ -332,11 +348,13 @@ enum Builtin {
     AxAction,
     CaptureWindow,
     BorrowFocusRead,
+    GetWeather,
+    ShowCard,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 30] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -364,6 +382,8 @@ impl Builtin {
         Self::AxAction,
         Self::CaptureWindow,
         Self::BorrowFocusRead,
+        Self::GetWeather,
+        Self::ShowCard,
         Self::Escalate,
     ];
 
@@ -396,6 +416,8 @@ impl Builtin {
             "ax_action",
             "capture_window",
             "borrow_focus_read",
+            "get_weather",
+            "show_card",
             "escalate",
             "web_search",
         ]
@@ -430,6 +452,8 @@ impl Builtin {
             Self::AxAction => "ax_action",
             Self::CaptureWindow => "capture_window",
             Self::BorrowFocusRead => "borrow_focus_read",
+            Self::GetWeather => "get_weather",
+            Self::ShowCard => "show_card",
             Self::Escalate => "escalate",
         }
     }
@@ -579,6 +603,7 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::ShowCard => return cards::tool_definition(),
             _ => {}
         }
         const URL: [(&str, &str, &str); 1] = [("url", "string", "Absolute HTTP or HTTPS URL")];
@@ -677,6 +702,10 @@ impl Tool for Builtin {
                 "Capture only a target app's window silently in the background (even if behind other windows) and return it as an image",
                 &[("app_name", "string", "Running app name from list_windows")],
             ),
+            Self::GetWeather => (
+                "Fetch live current, 24-hour hourly, and 7-day daily weather for a city via Open-Meteo and display an interactive weather card in the HUD",
+                &[("location", "string", "City or place name, e.g. Wrocław, Warsaw, San Francisco")],
+            ),
             Self::ProposeMemory
             | Self::SavePlaybook
             | Self::RunScript
@@ -684,7 +713,8 @@ impl Tool for Builtin {
             | Self::GetReminders
             | Self::InspectAppUi
             | Self::AxAction
-            | Self::BorrowFocusRead => unreachable!(),
+            | Self::BorrowFocusRead
+            | Self::ShowCard => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
                 &[],
@@ -993,6 +1023,10 @@ impl Tool for Builtin {
                     approval,
                 }
             }
+            Self::GetWeather => read(Operation::GetWeather(text("location", 120)?)),
+            Self::ShowCard => read(Operation::ShowCard(Box::new(cards::parse_and_validate(
+                input,
+            )?))),
             Self::Escalate => read(Operation::Escalate),
         })
     }

@@ -42,13 +42,48 @@ pub async fn list_windows() -> Result<Output> {
 
 pub async fn inspect_app_ui(app_name: String, max_nodes: Option<usize>) -> Result<Output> {
     let limit = max_nodes.unwrap_or(DEFAULT_MAX_NODES);
-    let snapshot =
+    let result =
         tokio::task::spawn_blocking(move || crate::os::current().inspect_app_ui(&app_name, limit))
-            .await??;
-    Ok(Output::text(ax::format_snapshot(
-        &snapshot,
-        MAX_AX_OUTPUT_BYTES,
-    )))
+            .await?;
+    match result {
+        Ok(snapshot) => Ok(Output::text(ax::format_snapshot(
+            &snapshot,
+            MAX_AX_OUTPUT_BYTES,
+        ))),
+        Err(error) => {
+            if let Some(denied) = error.downcast_ref::<ax::AccessibilityDenied>() {
+                let card = crate::hud::Card {
+                    id: crate::hud::new_card_id("accessibility"),
+                    collapsed: false,
+                    source: Some(crate::hud::CardSource {
+                        label: "System Settings".into(),
+                        url: Some(ax::ACCESSIBILITY_SETTINGS_URL.into()),
+                    }),
+                    refresh_prompt: None,
+                    body: crate::hud::CardBody::Custom(Box::new(crate::hud::CustomCard {
+                        title: "Accessibility access needed".into(),
+                        subtitle: Some(denied.message.clone()),
+                        badge: Some("Permission".into()),
+                        metrics: Vec::new(),
+                        chart: None,
+                        table: None,
+                        sections: Vec::new(),
+                        actions: vec![crate::hud::CardLinkAction {
+                            label: "Open Accessibility Settings".into(),
+                            style: crate::hud::ActionStyle::Primary,
+                            url: Some(ax::ACCESSIBILITY_SETTINGS_URL.into()),
+                            prompt: None,
+                        }],
+                    })),
+                };
+                return Ok(Output {
+                    content: vec![json!({"type": "text", "text": denied.message})],
+                    card: Some(card),
+                });
+            }
+            Err(error)
+        }
+    }
 }
 
 pub async fn ax_action(

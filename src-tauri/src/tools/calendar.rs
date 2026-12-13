@@ -162,6 +162,11 @@ pub fn build_agenda_card(events: &[CalendarEvent], today: NaiveDate) -> Option<C
     Some(Card {
         id: new_card_id("agenda"),
         collapsed: false,
+        source: Some(crate::hud::CardSource {
+            label: "Calendar".into(),
+            url: None,
+        }),
+        refresh_prompt: None,
         body: CardBody::Agenda {
             title,
             badge,
@@ -235,6 +240,11 @@ pub fn build_reminders_card(reminders: &[Reminder], today: NaiveDate) -> Option<
     Some(Card {
         id: new_card_id("reminders"),
         collapsed: false,
+        source: Some(crate::hud::CardSource {
+            label: "Reminders".into(),
+            url: None,
+        }),
+        refresh_prompt: None,
         body: CardBody::List {
             title: "Reminders".into(),
             badge: Some(reminders.len().to_string()),

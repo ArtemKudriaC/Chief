@@ -1,7 +1,7 @@
 //! HUD protocol: every UI update is a typed `ChiefEvent` emitted on `chief:event`.
 //! Cards are structured data rendered by `ui/app.js` — never LLM-generated HTML.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -28,9 +28,11 @@ pub enum ChiefEvent {
     Transcript { text: String, is_final: bool },
     /// Streaming assistant text; `reset` starts a new turn.
     Assistant { delta: String, reset: bool },
+    /// Ephemeral pre-tool status text displayed in the HUD header while tools run (empty clears).
+    Progress { text: String },
     /// Clickable citation URLs rendered in a compact footer row below the reply.
     Sources { urls: Vec<String> },
-    Card { card: Card },
+    Card { card: Box<Card> },
     DismissCard { id: String },
     ClearCards,
     /// Legacy mic RMS level 0..1 (live levels emit on `chief:audio-level`).
@@ -41,11 +43,22 @@ pub enum ChiefEvent {
     Spend { today_cents: f64 },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CardSource {
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Card {
     pub id: String,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<CardSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_prompt: Option<String>,
     #[serde(flatten)]
     pub body: CardBody,
 }
@@ -82,6 +95,168 @@ pub enum CardBody {
         primary: Action,
         secondary: Action,
     },
+    Weather(Box<WeatherCard>),
+    MessageList(Box<MessageListCard>),
+    MessageDetail(Box<MessageDetailCard>),
+    Article(Box<ArticleCard>),
+    Custom(Box<CustomCard>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CardLinkAction {
+    pub label: String,
+    #[serde(default)]
+    pub style: ActionStyle,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WeatherCard {
+    pub title: String,
+    pub location: String,
+    pub condition: String,
+    /// Backdrop category: clear_day, clear_night, cloudy, rain, snow, storm, fog
+    pub sky: String,
+    pub is_day: bool,
+    pub temp_c: f64,
+    pub feels_like_c: f64,
+    pub high_c: f64,
+    pub low_c: f64,
+    pub wind_kmh: f64,
+    pub humidity_pct: Option<u8>,
+    pub hourly: Vec<WeatherHour>,
+    pub daily: Vec<WeatherDay>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WeatherHour {
+    pub label: String,
+    pub temp_c: f64,
+    pub precip_pct: u8,
+    pub sky: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WeatherDay {
+    pub label: String,
+    pub low_c: f64,
+    pub high_c: f64,
+    pub precip_pct: u8,
+    pub sky: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageListCard {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    pub items: Vec<MessageItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageItem {
+    pub sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageDetailCard {
+    pub title: String,
+    pub sender: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_meta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    pub subject: String,
+    pub body: String,
+    #[serde(default)]
+    pub actions: Vec<CardLinkAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArticleCard {
+    pub title: String,
+    pub headline: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub takeaways: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomCard {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub metrics: Vec<MetricTile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart: Option<MiniChart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<CardTable>,
+    #[serde(default)]
+    pub sections: Vec<CustomSection>,
+    #[serde(default)]
+    pub actions: Vec<CardLinkAction>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MetricTile {
+    pub label: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiniChart {
+    /// `"bars"` or `"sparkline"`
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub values: Vec<f64>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CardTable {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomSection {
+    pub label: String,
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default)]
+    pub bullets: Vec<String>,
+    #[serde(default)]
+    pub kv: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -127,10 +302,11 @@ pub struct Action {
     pub style: ActionStyle,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionStyle {
     Primary,
+    #[default]
     Secondary,
     Danger,
 }
@@ -360,9 +536,11 @@ pub fn sample_events() -> Vec<ChiefEvent> {
             reset: true,
         },
         ChiefEvent::Card {
-            card: Card {
+            card: Box::new(Card {
                 id: new_card_id("agenda"),
                 collapsed: false,
+                source: Some(CardSource { label: "Calendar".into(), url: None }),
+                refresh_prompt: None,
                 body: CardBody::Agenda {
                     title: "Today".into(),
                     badge: Some("3".into()),
@@ -395,12 +573,14 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                         },
                     ],
                 },
-            },
+            }),
         },
         ChiefEvent::Card {
-            card: Card {
+            card: Box::new(Card {
                 id: new_card_id("list"),
                 collapsed: false,
+                source: None,
+                refresh_prompt: None,
                 body: CardBody::List {
                     title: "Review requests".into(),
                     badge: Some("2".into()),
@@ -421,12 +601,14 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                         Action::new("later", "Later", Secondary),
                     ],
                 },
-            },
+            }),
         },
         ChiefEvent::Card {
-            card: Card {
+            card: Box::new(Card {
                 id: new_card_id("detail"),
                 collapsed: true,
+                source: None,
+                refresh_prompt: None,
                 body: CardBody::Detail {
                     title: "Build failed on main".into(),
                     subtitle: Some("CI · 4 min ago".into()),
@@ -443,12 +625,14 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                         Action::new("copy", "Copy error", Secondary),
                     ],
                 },
-            },
+            }),
         },
         ChiefEvent::Card {
-            card: Card {
+            card: Box::new(Card {
                 id: new_card_id("confirm"),
                 collapsed: false,
+                source: None,
+                refresh_prompt: None,
                 body: CardBody::Confirm {
                     title: "Clean up merged branches".into(),
                     summary: "These local branches in Chief are already merged into main.".into(),
@@ -457,7 +641,7 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                     primary: Action::new(CONFIRM_YES, "Delete 4 branches", Danger),
                     secondary: Action::new(CONFIRM_NO, "Cancel", Secondary),
                 },
-            },
+            }),
         },
     ]
 }
@@ -479,6 +663,8 @@ mod tests {
         let card = Card {
             id: "c1".into(),
             collapsed: false,
+            source: None,
+            refresh_prompt: None,
             body: CardBody::Confirm {
                 title: "t".into(),
                 summary: "s".into(),
@@ -488,7 +674,7 @@ mod tests {
                 secondary: Action::new(CONFIRM_NO, "No", ActionStyle::Secondary),
             },
         };
-        let v = serde_json::to_value(ChiefEvent::Card { card }).unwrap();
+        let v = serde_json::to_value(ChiefEvent::Card { card: Box::new(card) }).unwrap();
         assert_eq!(v["type"], "card");
         assert_eq!(v["card"]["id"], "c1");
         assert_eq!(v["card"]["kind"], "confirm");
