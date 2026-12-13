@@ -1,10 +1,11 @@
+mod app_ui;
 mod calendar;
 mod cdp;
 pub mod code;
 pub mod custom;
 mod gui;
 mod images;
-mod shell;
+pub mod shell;
 
 use anyhow::{bail, Context, Result};
 use cdp::Chrome;
@@ -73,6 +74,19 @@ pub enum Operation {
     Reminders {
         include_completed: bool,
     },
+    ListWindows,
+    InspectAppUi {
+        app_name: String,
+        max_nodes: Option<usize>,
+    },
+    AxAction {
+        app_name: String,
+        element_id: usize,
+        action: crate::os::ax::AxActionKind,
+        value: Option<String>,
+    },
+    CaptureWindow(String),
+    BorrowFocusRead(app_ui::BorrowFocusRequest),
     Escalate,
 }
 
@@ -227,6 +241,21 @@ impl Registry {
             Operation::Reminders { include_completed } => {
                 return calendar::get_reminders(include_completed).await;
             }
+            Operation::ListWindows => return app_ui::list_windows().await,
+            Operation::InspectAppUi {
+                app_name,
+                max_nodes,
+            } => return app_ui::inspect_app_ui(app_name, max_nodes).await,
+            Operation::AxAction {
+                app_name,
+                element_id,
+                action,
+                value,
+            } => return app_ui::ax_action(app_name, element_id, action, value).await,
+            Operation::CaptureWindow(app_name) => return app_ui::capture_window(app_name).await,
+            Operation::BorrowFocusRead(req) => {
+                return app_ui::borrow_focus_read(req, cancel).await;
+            }
             Operation::Escalate => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
@@ -298,11 +327,16 @@ enum Builtin {
     SaveTool,
     GetCalendarEvents,
     GetReminders,
+    ListWindows,
+    InspectAppUi,
+    AxAction,
+    CaptureWindow,
+    BorrowFocusRead,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 28] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -325,6 +359,11 @@ impl Builtin {
         Self::SaveTool,
         Self::GetCalendarEvents,
         Self::GetReminders,
+        Self::ListWindows,
+        Self::InspectAppUi,
+        Self::AxAction,
+        Self::CaptureWindow,
+        Self::BorrowFocusRead,
         Self::Escalate,
     ];
 
@@ -352,6 +391,11 @@ impl Builtin {
             "save_tool",
             "get_calendar_events",
             "get_reminders",
+            "list_windows",
+            "inspect_app_ui",
+            "ax_action",
+            "capture_window",
+            "borrow_focus_read",
             "escalate",
             "web_search",
         ]
@@ -381,6 +425,11 @@ impl Builtin {
             Self::SaveTool => "save_tool",
             Self::GetCalendarEvents => "get_calendar_events",
             Self::GetReminders => "get_reminders",
+            Self::ListWindows => "list_windows",
+            Self::InspectAppUi => "inspect_app_ui",
+            Self::AxAction => "ax_action",
+            Self::CaptureWindow => "capture_window",
+            Self::BorrowFocusRead => "borrow_focus_read",
             Self::Escalate => "escalate",
         }
     }
@@ -480,6 +529,56 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::InspectAppUi => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Inspect a running macOS app's Accessibility UI tree silently in the background without stealing focus (enables AXManualAccessibility for Electron/Chromium apps)",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "app_name": {"type": "string", "description": "Running app name, e.g. Slack, Notes, Mail, Telegram, Code"},
+                            "max_nodes": {"type": "integer", "description": "Max relevant UI nodes to return (20..200, default 160)"}
+                        },
+                        "required": ["app_name"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::AxAction => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Interact with a numbered UI element from inspect_app_ui in the background without stealing focus. Destructive actions (Send/Delete/Submit/Pay) automatically request confirmation.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "app_name": {"type": "string", "description": "Target app name from inspect_app_ui"},
+                            "element_id": {"type": "integer", "description": "Element number (#id) from the latest inspect_app_ui call"},
+                            "action": {"type": "string", "enum": ["press", "set_value", "focus"], "description": "AX action to perform"},
+                            "value": {"type": "string", "description": "Text value to write when action is set_value"}
+                        },
+                        "required": ["app_name", "element_id", "action"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::BorrowFocusRead => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Fallback when an app blocks background AX (e.g. Qt/Telegram): briefly activates the app, optionally runs a read-only search shortcut/query, captures its window + AX tree, and immediately restores focus to the user's previous app.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "app_name": {"type": "string", "description": "Running app name to inspect briefly"},
+                            "shortcut": {"type": "string", "description": "Optional safe search/nav shortcut such as Cmd+K or Cmd+F"},
+                            "query": {"type": "string", "description": "Optional search query text to type"},
+                            "press_enter": {"type": "boolean", "description": "Press Return after typing query (default true)"},
+                            "user_requested_app": {"type": "boolean", "description": "Set true only if the user explicitly asked to inspect this app; false requests confirmation first"}
+                        },
+                        "required": ["app_name", "user_requested_app"],
+                        "additionalProperties": false
+                    }
+                });
+            }
             _ => {}
         }
         const URL: [(&str, &str, &str); 1] = [("url", "string", "Absolute HTTP or HTTPS URL")];
@@ -570,11 +669,22 @@ impl Tool for Builtin {
                     ),
                 ],
             ),
+            Self::ListWindows => (
+                "List running visible macOS application windows (app_name, pid, window_id, title, is_frontmost) without changing focus",
+                &[],
+            ),
+            Self::CaptureWindow => (
+                "Capture only a target app's window silently in the background (even if behind other windows) and return it as an image",
+                &[("app_name", "string", "Running app name from list_windows")],
+            ),
             Self::ProposeMemory
             | Self::SavePlaybook
             | Self::RunScript
             | Self::SaveTool
-            | Self::GetReminders => unreachable!(),
+            | Self::GetReminders
+            | Self::InspectAppUi
+            | Self::AxAction
+            | Self::BorrowFocusRead => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
                 &[],
@@ -770,6 +880,118 @@ impl Tool for Builtin {
                         .context("include_completed must be a boolean")?,
                 };
                 read(Operation::Reminders { include_completed })
+            }
+            Self::ListWindows => read(Operation::ListWindows),
+            Self::InspectAppUi => {
+                let app_name = text("app_name", 120)?;
+                let max_nodes = match input.get("max_nodes") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|n| (1..=500).contains(n))
+                            .context("max_nodes must be a positive integer")?
+                            as usize,
+                    ),
+                };
+                read(Operation::InspectAppUi {
+                    app_name,
+                    max_nodes,
+                })
+            }
+            Self::AxAction => {
+                use crate::os::ax::{is_destructive_ax_element, AppAutomation, AxActionKind};
+                let app_name = text("app_name", 120)?;
+                let element_id = input["element_id"]
+                    .as_u64()
+                    .filter(|n| *n >= 1 && *n <= 500)
+                    .context("Missing or invalid element_id")?
+                    as usize;
+                let action: AxActionKind =
+                    serde_json::from_value(input["action"].clone()).context("Invalid AX action")?;
+                let value = match input.get("value") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("AX value must be text")?;
+                        if s.len() > 2048 || s.contains('\0') {
+                            bail!("AX value exceeds 2048 bytes or contains NUL");
+                        }
+                        Some(s.to_owned())
+                    }
+                };
+                if matches!(action, AxActionKind::SetValue) && value.is_none() {
+                    bail!("Provide a text value when action is set_value");
+                }
+                let approval = crate::os::current()
+                    .cached_node(&app_name, element_id)
+                    .filter(|node| is_destructive_ax_element(node, action))
+                    .map(|node| Approval {
+                        summary: format!(
+                            "Trigger “{}” in {}",
+                            if node.label.is_empty() {
+                                format!("#{}", node.id)
+                            } else {
+                                node.label
+                            },
+                            app_name
+                        ),
+                        detail: value.clone(),
+                        section: None,
+                    });
+                Prepared {
+                    operation: Operation::AxAction {
+                        app_name,
+                        element_id,
+                        action,
+                        value,
+                    },
+                    approval,
+                }
+            }
+            Self::CaptureWindow => read(Operation::CaptureWindow(text("app_name", 120)?)),
+            Self::BorrowFocusRead => {
+                let app_name = text("app_name", 120)?;
+                let shortcut = match input.get("shortcut") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("shortcut must be a string")?;
+                        if s.trim().is_empty() {
+                            None
+                        } else {
+                            Some(app_ui::validate_read_shortcut(s)?)
+                        }
+                    }
+                };
+                let query = match input.get("query") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("query must be a string")?;
+                        if s.len() > 240 || s.contains(['\n', '\r', '\0']) {
+                            bail!("Search query must be a short single line");
+                        }
+                        (!s.trim().is_empty()).then(|| s.to_owned())
+                    }
+                };
+                let press_enter = input
+                    .get("press_enter")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let user_requested = input["user_requested_app"]
+                    .as_bool()
+                    .context("Missing user_requested_app boolean")?;
+                let approval = (!user_requested).then(|| Approval {
+                    summary: format!("Briefly switch to {app_name} to read it, then return focus"),
+                    detail: query.clone(),
+                    section: None,
+                });
+                Prepared {
+                    operation: Operation::BorrowFocusRead(app_ui::BorrowFocusRequest {
+                        app_name,
+                        shortcut,
+                        query,
+                        press_enter,
+                    }),
+                    approval,
+                }
             }
             Self::Escalate => read(Operation::Escalate),
         })

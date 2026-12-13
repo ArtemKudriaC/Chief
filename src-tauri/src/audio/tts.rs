@@ -42,10 +42,33 @@ fn language(text: &str) -> Language {
     }
 }
 
-fn speech_text(markdown: &str) -> String {
+fn strip_sources_footer(markdown: &str) -> &str {
+    for marker in [
+        "\n\nSources\n",
+        "\nSources\n",
+        "\n\n**Sources**\n",
+        "\n**Sources**\n",
+        "\n\nИсточники\n",
+        "\nИсточники\n",
+        "\n\nИсточники:\n",
+        "\nИсточники:\n",
+    ] {
+        if let Some((head, _)) = markdown.split_once(marker) {
+            return head;
+        }
+    }
+    let trimmed = markdown.trim_start();
+    if trimmed.starts_with("Sources\nhttp") || trimmed.starts_with("Источники\nhttp") {
+        return "";
+    }
+    markdown
+}
+
+pub(crate) fn speech_text(markdown: &str) -> String {
+    let body = strip_sources_footer(markdown);
     let mut text = String::new();
     let mut code = false;
-    for event in Parser::new(markdown) {
+    for event in Parser::new(body) {
         match event {
             Event::Start(Tag::CodeBlock(_)) => code = true,
             Event::End(TagEnd::CodeBlock) => {
@@ -59,10 +82,24 @@ fn speech_text(markdown: &str) -> String {
             _ => {}
         }
     }
-    text.replace(['\0', '`', '*', '_', '~', '#'], "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    // Also strip any stray unclosed markdown markers, bullets, and raw URLs.
+    let cleaned_text = text.replace(['\0', '`', '*', '~', '#', '•'], " ");
+    let mut words = Vec::new();
+    for raw in cleaned_text.split_whitespace() {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("www.")
+        {
+            continue;
+        }
+        let cleaned = raw.trim_matches('_');
+        if matches!(cleaned, "-" | "–" | "—" | "•") || cleaned.is_empty() {
+            continue;
+        }
+        words.push(cleaned);
+    }
+    words.join(" ")
 }
 
 trait TtsEngine {
@@ -612,5 +649,18 @@ mod tests {
         assert_eq!(language(&russian), Language::Russian);
         assert_eq!(english, "Open the settings.");
         assert_eq!(language(&english), Language::English);
+    }
+
+    #[test]
+    fn speech_text_strips_lists_markdown_urls_and_sources_footer() {
+        let reply = "**Погода в Варшаве:**\n- Температура: *+18°C*\n- Ветер: `3 м/с` (см. https://yandex.ru/pogoda/warsaw)\n\nSources\nhttps://yandex.ru/pogoda/warsaw\nhttps://weather.com/warsaw";
+        let spoken = speech_text(reply);
+        assert!(!spoken.contains('*'));
+        assert!(!spoken.contains('`'));
+        assert!(!spoken.contains("https://"));
+        assert!(!spoken.contains("yandex.ru"));
+        assert!(!spoken.contains("Sources"));
+        assert!(spoken.contains("Погода в Варшаве:"));
+        assert!(spoken.contains("Температура: +18°C"));
     }
 }

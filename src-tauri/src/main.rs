@@ -102,6 +102,12 @@ fn hud_clear_region(app: AppHandle) {
 }
 
 #[tauri::command]
+fn hud_open_url(url: String) -> Result<(), String> {
+    let parsed = tools::shell::web_url(&url).map_err(|e| e.to_string())?;
+    open::that_detached(parsed.as_str()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn hud_start_voice_input(app: AppHandle) {
     close_text_input(&app, false);
     if !app.state::<AppState>().mic_enabled() {
@@ -418,6 +424,7 @@ fn main() {
             hud_toggle_input,
             hud_close_input,
             hud_clear_region,
+            hud_open_url,
             hud_start_voice_input,
             hud_submit_text,
             debug_push_samples,

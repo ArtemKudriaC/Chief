@@ -28,6 +28,8 @@ pub enum ChiefEvent {
     Transcript { text: String, is_final: bool },
     /// Streaming assistant text; `reset` starts a new turn.
     Assistant { delta: String, reset: bool },
+    /// Clickable citation URLs rendered in a compact footer row below the reply.
+    Sources { urls: Vec<String> },
     Card { card: Card },
     DismissCard { id: String },
     ClearCards,

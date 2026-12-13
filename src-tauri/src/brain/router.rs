@@ -359,11 +359,13 @@ impl Brain {
                     }
                     history.push_back((prompt.into(), output.clone()));
                     if !citations.is_empty() {
-                        append_output(
+                        hud::emit(
                             app,
-                            &mut output,
-                            &format!("\n\nSources\n{}", citations.join("\n")),
+                            ChiefEvent::Sources {
+                                urls: citations.clone(),
+                            },
                         );
+                        output.push_str(&format!("\n\nSources\n{}", citations.join("\n")));
                     }
                     while history.len() > MAX_TURNS {
                         history.pop_front();

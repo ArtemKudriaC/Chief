@@ -12,6 +12,7 @@ const stateEl = $("#state");
 const turn = $("#turn");
 const userEl = $("#user");
 const assistantEl = $("#assistant");
+const sourcesEl = $("#sources");
 const cardsEl = $("#cards");
 const stopButton = $("#btn-stop");
 const micButton = $("#btn-mic");
@@ -83,6 +84,8 @@ let phase = "idle";
 let compact = false;
 let micEnabled = true;
 let voiceCapture = false;
+let assistantRaw = "";
+let sourceUrls = [];
 let levelAt = -Infinity;
 let raf = 0;
 const levelHistory = bars.map(() => 0);
@@ -136,7 +139,10 @@ function setPhase(next, label) {
     if (next === "listening") {
       userEl.textContent = "";
       userEl.classList.remove("partial");
-      assistantEl.textContent = "";
+      assistantRaw = "";
+      sourceUrls = [];
+      assistantEl.replaceChildren();
+      renderSources([]);
       content.scrollTop = 0;
     }
   }
@@ -148,10 +154,49 @@ function setPhase(next, label) {
 }
 
 function syncContent() {
-  turn.hidden = !userEl.textContent && !assistantEl.textContent;
+  turn.hidden = !userEl.textContent && !assistantRaw.trim() && !sourceUrls.length;
   content.hidden = compact || (turn.hidden && !cardsEl.childElementCount);
   stopButton.disabled = phase === "idle" && !$(".card[data-kind='confirm']:not(.leaving)", cardsEl);
   syncScrollEdges();
+}
+
+function renderSources(urls) {
+  const unique = [];
+  for (const url of urls) {
+    if (typeof url === "string" && /^https?:\/\//i.test(url) && !unique.includes(url)) {
+      unique.push(url);
+    }
+  }
+  sourcesEl.replaceChildren();
+  if (!unique.length) {
+    sourcesEl.hidden = true;
+    return;
+  }
+  for (const url of unique.slice(0, 6)) {
+    const pill = el("button", "source-pill", window.ChiefMarkdown.domainLabel(url));
+    pill.type = "button";
+    pill.title = url;
+    pill.addEventListener("click", () => invoke("hud_open_url", { url }).catch(console.error));
+    sourcesEl.append(pill);
+  }
+  sourcesEl.hidden = false;
+}
+
+function renderAssistant() {
+  if (!assistantRaw.trim()) {
+    assistantEl.replaceChildren();
+    renderSources(sourceUrls);
+    return;
+  }
+  const { html, urls } = window.ChiefMarkdown.renderMarkdown(assistantRaw);
+  assistantEl.innerHTML = html;
+  assistantEl.querySelectorAll(".md-link[data-href]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const url = btn.getAttribute("data-href");
+      if (url) invoke("hud_open_url", { url }).catch(console.error);
+    });
+  });
+  renderSources([...sourceUrls, ...urls]);
 }
 
 function el(tag, className, value) {
@@ -366,8 +411,18 @@ const handlers = {
     syncContent();
   },
   assistant(event) {
-    if (event.reset) assistantEl.textContent = event.delta;
-    else assistantEl.textContent += event.delta;
+    if (event.reset) {
+      assistantRaw = event.delta;
+      sourceUrls = [];
+    } else {
+      assistantRaw += event.delta;
+    }
+    renderAssistant();
+    syncContent();
+  },
+  sources(event) {
+    sourceUrls = Array.isArray(event.urls) ? event.urls : [];
+    renderAssistant();
     syncContent();
   },
   card: (event) => upsertCard(event.card),

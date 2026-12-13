@@ -65,10 +65,54 @@ pub use macos::{cue, microphone_transport};
 #[cfg(not(target_os = "macos"))]
 pub fn cue(_accept: bool) {}
 
+pub mod ax;
 pub mod context;
 
 #[cfg(target_os = "macos")]
 mod event_kit;
+
+#[cfg(target_os = "macos")]
+impl ax::AppAutomation for macos::MacOs {
+    fn list_windows(&self) -> anyhow::Result<Vec<ax::WindowInfo>> {
+        ax::macos_impl::list_windows()
+    }
+
+    fn inspect_app_ui(&self, app_name: &str, max_nodes: usize) -> anyhow::Result<ax::AxSnapshot> {
+        ax::macos_impl::inspect_app_ui(app_name, max_nodes)
+    }
+
+    fn cached_node(&self, app_name: &str, element_id: usize) -> Option<ax::AxNode> {
+        ax::macos_impl::cached_node(app_name, element_id)
+    }
+
+    fn ax_action(
+        &self,
+        app_name: &str,
+        element_id: usize,
+        action: ax::AxActionKind,
+        value: Option<&str>,
+    ) -> anyhow::Result<ax::AxActionResult> {
+        ax::macos_impl::ax_action(app_name, element_id, action, value)
+    }
+
+    fn frontmost_app(&self) -> Option<(i32, String)> {
+        ax::macos_impl::frontmost_app()
+    }
+
+    fn find_app_pid(&self, app_name: &str) -> anyhow::Result<(i32, String)> {
+        ax::macos_impl::find_app_pid(app_name)
+    }
+
+    fn activate_pid(&self, pid: i32) -> anyhow::Result<()> {
+        ax::macos_impl::activate_pid(pid)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ax::AppAutomation for windows::Windows {}
+
+#[cfg(target_os = "linux")]
+impl ax::AppAutomation for linux::Linux {}
 
 #[cfg(target_os = "macos")]
 impl context::NativeContext for macos::MacOs {

@@ -72,7 +72,8 @@
       <div class="content" id="content" hidden>
         <section class="turn" id="turn" aria-label="Current turn" hidden>
           <p class="user" id="user" dir="auto"></p>
-          <p class="assistant" id="assistant" dir="auto"></p>
+          <div class="assistant" id="assistant" dir="auto"></div>
+          <div class="sources" id="sources" hidden></div>
         </section>
 
         <section class="cards" id="cards" aria-label="Cards"></section>
@@ -98,6 +99,7 @@
     </article>
   </template>
 
+  <script src="markdown.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
