@@ -32,6 +32,8 @@ pub struct HudConfig {
 #[serde(default)]
 pub struct ShortcutConfig {
     pub push_to_talk: String,
+    pub text_input: String,
+    pub screen_region: String,
     pub kill_switch: String,
     /// Pushes sample cards into the HUD (visual QA). Empty string disables it.
     pub debug_cards: String,
@@ -92,6 +94,8 @@ impl Default for ShortcutConfig {
     fn default() -> Self {
         Self {
             push_to_talk: "Alt+Space".into(),
+            text_input: "Alt+Shift+Space".into(),
+            screen_region: "Alt+Shift+S".into(),
             kill_switch: "CommandOrControl+Shift+Escape".into(),
             debug_cards: "CommandOrControl+Alt+Shift+D".into(),
         }

@@ -58,6 +58,8 @@ While a `confirm` card is open in the HUD, click **Approve action**, say **"Yes"
 
 Global shortcuts:
 * **⌥Space** — Push-to-talk (hold to speak, release to send; configurable in **Settings → General**)
+* **⌥⇧Space** — Silent text input inside the HUD (resigns key focus on `Enter`/`Esc`; suppresses TTS)
+* **⌥⇧S** — Interactive screen-region ask (crop any area via macOS `screencapture` and ask by text or voice)
 * **⌘⇧⎋** — Kill switch (cancels active turn, speech, and pending confirmations)
 * **⌘⌥⇧D** — Show sample HUD cards
 
@@ -83,9 +85,11 @@ margin_right = 10
 show_on_start = true
 
 [shortcuts]
-push_to_talk = "Alt+Space"
-kill_switch  = "CommandOrControl+Shift+Escape"
-debug_cards  = "CommandOrControl+Alt+Shift+D"   # "" disables
+push_to_talk  = "Alt+Space"
+text_input    = "Alt+Shift+Space"
+screen_region = "Alt+Shift+S"
+kill_switch   = "CommandOrControl+Shift+Escape"
+debug_cards   = "CommandOrControl+Alt+Shift+D"   # "" disables
 
 [audio]
 enabled = true

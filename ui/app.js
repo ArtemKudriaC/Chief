@@ -15,6 +15,12 @@ const assistantEl = $("#assistant");
 const cardsEl = $("#cards");
 const stopButton = $("#btn-stop");
 const micButton = $("#btn-mic");
+const inputButton = $("#btn-input");
+const composer = $("#composer");
+const textInput = $("#text-input");
+const regionPreview = $("#region-preview");
+const regionThumb = $("#region-thumb");
+const regionMeta = $("#region-meta");
 const tpl = $("#tpl-card");
 const bars = [...document.querySelectorAll(".wave i")];
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
@@ -384,6 +390,38 @@ const handlers = {
   },
 };
 
+function setComposerOpen(open) {
+  composer.hidden = !open;
+  inputButton.setAttribute("aria-pressed", String(open));
+  if (open) {
+    requestAnimationFrame(() => {
+      textInput.focus();
+      textInput.select();
+    });
+  } else {
+    textInput.blur();
+    textInput.value = "";
+  }
+  queueResize();
+}
+
+function setRegionPreview(payload) {
+  if (payload && payload.thumbnail) {
+    regionThumb.src = payload.thumbnail;
+    regionMeta.textContent = payload.width && payload.height
+      ? `Screen region · ${payload.width}×${payload.height}`
+      : "Screen region attached";
+    regionPreview.hidden = false;
+    textInput.placeholder = "Ask about this selection…";
+  } else {
+    regionThumb.removeAttribute("src");
+    regionMeta.textContent = "";
+    regionPreview.hidden = true;
+    textInput.placeholder = "Ask Chief silently…";
+  }
+  queueResize();
+}
+
 // Request the initial state only after the listeners are ready.
 Promise.all([
   listen("chief:event", ({ payload }) => {
@@ -401,11 +439,39 @@ Promise.all([
     compact = false;
     syncContent();
   }),
+  listen("chief:text-input", ({ payload }) => {
+    if (payload && typeof payload.open === "boolean") setComposerOpen(payload.open);
+  }),
+  listen("chief:region", ({ payload }) => {
+    setRegionPreview(payload);
+  }),
 ]).then(() => invoke("hud_ready")).catch(console.error);
 
 stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
 micButton.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
+inputButton.addEventListener("click", () => invoke("hud_toggle_input").catch(console.error));
 $("#btn-close").addEventListener("click", () => invoke("hud_hide").catch(console.error));
+$("#btn-region-clear").addEventListener("click", () => invoke("hud_clear_region").catch(console.error));
+$("#btn-composer-mic").addEventListener("click", () => invoke("hud_start_voice_input").catch(console.error));
+
+composer.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const prompt = textInput.value.trim();
+  textInput.value = "";
+  if (!prompt) {
+    invoke("hud_close_input").catch(console.error);
+    return;
+  }
+  invoke("hud_submit_text", { prompt }).catch(console.error);
+});
+
+textInput.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    textInput.value = "";
+    invoke("hud_close_input").catch(console.error);
+  }
+});
 
 // Also available from the tray and the global debug shortcut.
 $(".name").addEventListener("click", (event) => {

@@ -13,6 +13,8 @@ use crate::state::Phase;
 pub const EVENT: &str = "chief:event";
 pub const TRANSCRIPT_PARTIAL_EVENT: &str = "chief:transcript-partial";
 pub const AUDIO_LEVEL_EVENT: &str = "chief:audio-level";
+pub const TEXT_INPUT_EVENT: &str = "chief:text-input";
+pub const REGION_EVENT: &str = "chief:region";
 pub const HUD_LABEL: &str = "hud";
 pub const COMPACT_HEIGHT: f64 = 54.0;
 
@@ -173,6 +175,48 @@ pub fn emit_partial_transcript<R: Runtime>(app: &AppHandle<R>, text: String) {
         &PartialTranscriptPayload { text },
     ) {
         tracing::warn!("emit partial transcript failed: {e}");
+    }
+}
+
+#[derive(Serialize)]
+struct TextInputPayload {
+    open: bool,
+}
+
+#[derive(Serialize)]
+struct RegionPayload {
+    id: Option<String>,
+    thumbnail: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+pub fn emit_text_input<R: Runtime>(app: &AppHandle<R>, open: bool) {
+    if let Err(e) = app.emit_to(HUD_LABEL, TEXT_INPUT_EVENT, &TextInputPayload { open }) {
+        tracing::warn!("emit text input failed: {e}");
+    }
+}
+
+pub fn emit_region<R: Runtime>(
+    app: &AppHandle<R>,
+    preview: Option<(String, String, u32, u32)>,
+) {
+    let payload = match preview {
+        Some((id, thumbnail, width, height)) => RegionPayload {
+            id: Some(id),
+            thumbnail: Some(thumbnail),
+            width: Some(width),
+            height: Some(height),
+        },
+        None => RegionPayload {
+            id: None,
+            thumbnail: None,
+            width: None,
+            height: None,
+        },
+    };
+    if let Err(e) = app.emit_to(HUD_LABEL, REGION_EVENT, &payload) {
+        tracing::warn!("emit region failed: {e}");
     }
 }
 

@@ -53,6 +53,34 @@ pub fn register_ptt(app: &AppHandle, shortcut: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn register_text_input(app: &AppHandle, shortcut: &str) -> Result<()> {
+    if shortcut.trim().is_empty() {
+        return Ok(());
+    }
+    let shortcut: Shortcut = shortcut.parse().context("Invalid text-input shortcut")?;
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _, event| {
+            if event.state() == ShortcutState::Pressed {
+                crate::toggle_text_input(app);
+            }
+        })?;
+    Ok(())
+}
+
+pub fn register_screen_region(app: &AppHandle, shortcut: &str) -> Result<()> {
+    if shortcut.trim().is_empty() {
+        return Ok(());
+    }
+    let shortcut: Shortcut = shortcut.parse().context("Invalid screen-region shortcut")?;
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _, event| {
+            if event.state() == ShortcutState::Pressed {
+                crate::trigger_screen_region(app);
+            }
+        })?;
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct SettingsView {
     config: Config,
@@ -120,66 +148,147 @@ pub async fn settings_key(window: WebviewWindow, key: Option<String>) -> Result<
 pub fn settings_general(
     window: WebviewWindow,
     shortcut: String,
+    text_input: String,
+    screen_region: String,
     launch_at_login: bool,
 ) -> Result<(), String> {
-    update_general(&window, shortcut.trim(), launch_at_login).map_err(ui_error)
+    update_general(
+        &window,
+        shortcut.trim(),
+        text_input.trim(),
+        screen_region.trim(),
+        launch_at_login,
+    )
+    .map_err(ui_error)
 }
 
-fn update_general(window: &WebviewWindow, shortcut: &str, launch: bool) -> Result<()> {
+fn update_general(
+    window: &WebviewWindow,
+    ptt_raw: &str,
+    text_raw: &str,
+    region_raw: &str,
+    launch: bool,
+) -> Result<()> {
     require_settings(window)?;
     let app = window.app_handle();
     let state = app.state::<LiveConfig>();
     let before = state.get();
-    let previous = before.shortcuts.push_to_talk;
     let autostart = app.autolaunch();
     let was_enabled = autostart.is_enabled()?;
-    let parsed = |input: &str| -> Result<Option<Shortcut>> {
+    let parse = |input: &str, label: &str| -> Result<Option<Shortcut>> {
         if input.is_empty() {
             return Ok(None);
         }
         Ok(Some(
-            input.parse().context("Invalid push-to-talk shortcut")?,
+            input
+                .parse()
+                .with_context(|| format!("Invalid {label} shortcut"))?,
         ))
     };
-    let old = parsed(&previous)?;
-    let new = parsed(shortcut)?;
-    let changed = old != new;
-    if changed {
-        register_ptt(app, shortcut)?;
+
+    let old_ptt = parse(&before.shortcuts.push_to_talk, "push-to-talk")?;
+    let new_ptt = parse(ptt_raw, "push-to-talk")?;
+    let old_text = parse(&before.shortcuts.text_input, "text-input")?;
+    let new_text = parse(text_raw, "text-input")?;
+    let old_region = parse(&before.shortcuts.screen_region, "screen-region")?;
+    let new_region = parse(region_raw, "screen-region")?;
+
+    // Reject duplicate shortcuts among the configurable bindings.
+    let active_new: Vec<_> = [new_ptt, new_text, new_region].into_iter().flatten().collect();
+    for i in 0..active_new.len() {
+        if active_new[i + 1..].contains(&active_new[i]) {
+            bail!("Each global shortcut must be unique");
+        }
     }
-    let apply_login = |enabled| {
-        if enabled {
-            autostart.enable()
-        } else {
-            autostart.disable()
+
+    let mut newly_registered = Vec::new();
+    let ptt_changed = old_ptt != new_ptt;
+    let text_changed = old_text != new_text;
+    let region_changed = old_region != new_region;
+
+    let rollback = |registered: &[Shortcut], autostart_changed: bool| {
+        for sc in registered {
+            let _ = app.global_shortcut().unregister(*sc);
+        }
+        if autostart_changed {
+            let _ = if was_enabled {
+                autostart.enable()
+            } else {
+                autostart.disable()
+            };
         }
     };
+
+    if ptt_changed {
+        if let Err(err) = register_ptt(app, ptt_raw) {
+            rollback(&newly_registered, false);
+            return Err(err);
+        }
+        if let Some(sc) = new_ptt {
+            newly_registered.push(sc);
+        }
+    }
+    if text_changed {
+        if let Err(err) = register_text_input(app, text_raw) {
+            rollback(&newly_registered, false);
+            return Err(err);
+        }
+        if let Some(sc) = new_text {
+            newly_registered.push(sc);
+        }
+    }
+    if region_changed {
+        if let Err(err) = register_screen_region(app, region_raw) {
+            rollback(&newly_registered, false);
+            return Err(err);
+        }
+        if let Some(sc) = new_region {
+            newly_registered.push(sc);
+        }
+    }
+
     let update = (|| -> Result<()> {
         if was_enabled != launch {
-            apply_login(launch)?;
+            if launch {
+                autostart.enable()?;
+            } else {
+                autostart.disable()?;
+            }
         }
         state.edit(|config| {
-            config.shortcuts.push_to_talk = shortcut.into();
+            config.shortcuts.push_to_talk = ptt_raw.into();
+            config.shortcuts.text_input = text_raw.into();
+            config.shortcuts.screen_region = region_raw.into();
             config.general.launch_at_login = launch;
         })
     })();
     if let Err(error) = update {
-        if changed {
-            if let Some(new) = new {
-                let _ = app.global_shortcut().unregister(new);
-            }
-        }
-        if was_enabled != launch {
-            let _ = apply_login(was_enabled);
-        }
+        rollback(&newly_registered, was_enabled != launch);
         return Err(error);
     }
-    if changed {
-        if let Some(old) = old {
-            app.global_shortcut().unregister(old)?;
+
+    if ptt_changed {
+        if let Some(old) = old_ptt {
+            if !active_new.contains(&old) {
+                let _ = app.global_shortcut().unregister(old);
+            }
         }
         if let Some(audio) = app.try_state::<RuntimeAudio>() {
             audio.push_to_talk(false);
+        }
+    }
+    if text_changed {
+        if let Some(old) = old_text {
+            if !active_new.contains(&old) {
+                let _ = app.global_shortcut().unregister(old);
+            }
+        }
+    }
+    if region_changed {
+        if let Some(old) = old_region {
+            if !active_new.contains(&old) {
+                let _ = app.global_shortcut().unregister(old);
+            }
         }
     }
     Ok(())

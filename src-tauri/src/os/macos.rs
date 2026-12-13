@@ -13,9 +13,9 @@ use super::{WindowOverlay, HUD_RADIUS};
 tauri_panel! {
     panel!(ChiefPanel {
         config: {
-            // Never key: clicks reach the webview (accept_first_mouse) but the
-            // user's IDE / browser keeps keyboard focus.
-            can_become_key_window: false,
+            // Non-activating floating panel: becomes key only when inline text
+            // input is explicitly focused, and resigns key immediately on submit/Esc.
+            can_become_key_window: true,
             can_become_main_window: false,
             is_floating_panel: true,
             hides_on_deactivate: false
@@ -44,6 +44,7 @@ impl WindowOverlay for MacOs {
             .add_style_mask(NSWindowStyleMask::NonactivatingPanel)
             .map_err(|e| anyhow::anyhow!("style mask: {e}"))?;
         panel.set_has_shadow(true);
+        panel.set_becomes_key_only_if_needed(true);
         panel.set_hides_on_deactivate(false);
         panel.set_works_when_modal(true);
         Ok(())
@@ -53,6 +54,18 @@ impl WindowOverlay for MacOs {
         // Only a configured NSPanel may be shown.
         if let Ok(panel) = window.app_handle().get_webview_panel(window.label()) {
             panel.order_front_regardless();
+        }
+    }
+
+    fn focus_input<R: Runtime>(&self, window: &WebviewWindow<R>) {
+        if let Ok(panel) = window.app_handle().get_webview_panel(window.label()) {
+            panel.show_and_make_key();
+        }
+    }
+
+    fn release_input<R: Runtime>(&self, window: &WebviewWindow<R>) {
+        if let Ok(panel) = window.app_handle().get_webview_panel(window.label()) {
+            panel.resign_key_window();
         }
     }
 

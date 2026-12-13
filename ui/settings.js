@@ -114,6 +114,8 @@ async function refresh(catalogOnly = false) {
   $("#monthly").value = config.budget.monthly_cap_usd;
   $("#web-search").checked = config.brain.web_search;
   $("#ptt").value = config.shortcuts.push_to_talk;
+  $("#text-shortcut").value = config.shortcuts.text_input;
+  $("#region-shortcut").value = config.shortcuts.screen_region;
   $("#stop-shortcut").textContent = config.shortcuts.kill_switch;
   $("#login").checked = view.launch_at_login;
   $("#key-status").textContent = view.key_status;
@@ -179,6 +181,8 @@ onSave("#brain-form", () => invoke("settings_save_brain", {
 }));
 onSave("#general-form", () => invoke("settings_general", {
   shortcut: $("#ptt").value,
+  textInput: $("#text-shortcut").value,
+  screenRegion: $("#region-shortcut").value,
   launchAtLogin: $("#login").checked,
 }));
 onSave("#key-form", async () => {

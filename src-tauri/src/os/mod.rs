@@ -21,6 +21,13 @@ pub trait WindowOverlay {
     /// Shows the overlay without taking keyboard focus from the frontmost app.
     fn show<R: Runtime>(&self, window: &WebviewWindow<R>);
     fn hide<R: Runtime>(&self, window: &WebviewWindow<R>);
+    /// Allows the overlay to receive keyboard focus while inline text input is open.
+    fn focus_input<R: Runtime>(&self, window: &WebviewWindow<R>) {
+        self.show(window);
+        let _ = window.set_focus();
+    }
+    /// Resigns keyboard focus so input returns immediately to the previous app.
+    fn release_input<R: Runtime>(&self, _window: &WebviewWindow<R>) {}
     fn is_visible<R: Runtime>(&self, window: &WebviewWindow<R>) -> bool {
         window.is_visible().unwrap_or(false)
     }

@@ -8,6 +8,7 @@ mod hud;
 mod memory;
 mod models;
 mod os;
+mod region;
 mod settings;
 mod secrets;
 mod socket;
@@ -15,7 +16,11 @@ mod state;
 mod tools;
 mod tray;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+#[derive(Default)]
+struct TextInputState(AtomicBool);
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutState};
@@ -73,10 +78,63 @@ fn mic_toggle(app: AppHandle) {
 
 #[tauri::command]
 fn hud_hide(app: AppHandle) {
+    close_text_input(&app, true);
     if let Some(w) = hud::hud(&app) {
         os::current().hide(&w);
     }
     tray::refresh(&app);
+}
+
+#[tauri::command]
+fn hud_toggle_input(app: AppHandle) {
+    toggle_text_input(&app);
+}
+
+#[tauri::command]
+fn hud_close_input(app: AppHandle) {
+    close_text_input(&app, true);
+}
+
+#[tauri::command]
+fn hud_clear_region(app: AppHandle) {
+    app.state::<region::RegionStore>().clear();
+    hud::emit_region(&app, None);
+}
+
+#[tauri::command]
+fn hud_start_voice_input(app: AppHandle) {
+    close_text_input(&app, false);
+    if !app.state::<AppState>().mic_enabled() {
+        toggle_mic(&app);
+    }
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.follow_up();
+    }
+}
+
+#[tauri::command]
+fn hud_submit_text(app: AppHandle, prompt: String) -> Result<(), String> {
+    let trimmed = prompt.trim().to_owned();
+    if trimmed.is_empty() {
+        close_text_input(&app, false);
+        return Ok(());
+    }
+    close_text_input(&app, false);
+    let region = app.state::<region::RegionStore>().take();
+    if region.is_some() {
+        hud::emit_region(&app, None);
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = handle
+            .state::<brain::Brain>()
+            .submit_typed(&handle, trimmed, region)
+            .await
+        {
+            tracing::debug!(%error, "Silent HUD turn finished with an error");
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -100,9 +158,85 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
     for id in app.state::<Confirmations>().reject_all() {
         hud::emit(app, ChiefEvent::DismissCard { id });
     }
+    if let Some(store) = app.try_state::<region::RegionStore>() {
+        store.clear();
+        hud::emit_region(app, None);
+    }
     hud::emit_state(app, Phase::Idle);
     tray::refresh(app);
     generation
+}
+
+pub fn open_text_input(app: &AppHandle) {
+    app.state::<TextInputState>().0.store(true, Ordering::Release);
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = hud::hud(&h) {
+            os::current().focus_input(&w);
+        }
+        tray::refresh(&h);
+        hud::emit_text_input(&h, true);
+    });
+}
+
+pub fn close_text_input(app: &AppHandle, clear_region: bool) {
+    app.state::<TextInputState>().0.store(false, Ordering::Release);
+    if clear_region {
+        if let Some(store) = app.try_state::<region::RegionStore>() {
+            store.clear();
+            hud::emit_region(app, None);
+        }
+    }
+    hud::emit_text_input(app, false);
+    let h = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = hud::hud(&h) {
+            os::current().release_input(&w);
+        }
+    });
+}
+
+pub fn toggle_text_input(app: &AppHandle) {
+    if app.state::<TextInputState>().0.load(Ordering::Acquire) {
+        close_text_input(app, false);
+    } else {
+        open_text_input(app);
+    }
+}
+
+pub fn trigger_screen_region(app: &AppHandle) {
+    let Some(lock) = app.state::<region::RegionStore>().try_begin_capture() else {
+        return;
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _lock = lock;
+        match region::capture_interactive().await {
+            Ok(Some(capture)) => {
+                let id = capture.id.clone();
+                let path = capture.path.clone();
+                match tokio::task::spawn_blocking(move || region::encode_thumbnail(&path)).await {
+                    Ok(Ok((thumb, width, height))) => {
+                        handle.state::<region::RegionStore>().replace(capture);
+                        hud::emit_region(&handle, Some((id, thumb, width, height)));
+                        open_text_input(&handle);
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "Could not preview captured screen region");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Screen region preview worker failed");
+                    }
+                }
+            }
+            Ok(None) => {
+                // User pressed Esc or produced an empty selection — abort silently.
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Interactive screen region capture failed");
+            }
+        }
+    });
 }
 
 pub fn toggle_mic(app: &AppHandle) {
@@ -272,6 +406,8 @@ fn main() {
         .manage(models::ModelManager::default())
         .manage(Confirmations::default())
         .manage(CardActions::default())
+        .manage(region::RegionStore::default())
+        .manage(TextInputState::default())
         .invoke_handler(tauri::generate_handler![
             hud_resize,
             card_action,
@@ -279,6 +415,11 @@ fn main() {
             stop,
             mic_toggle,
             hud_hide,
+            hud_toggle_input,
+            hud_close_input,
+            hud_clear_region,
+            hud_start_voice_input,
+            hud_submit_text,
             debug_push_samples,
             hud_ready,
             settings::settings_view,
@@ -308,6 +449,16 @@ fn main() {
             app.state::<audio::RuntimeAudio>().reload(app.handle(), cfg.audio.clone())?;
             if let Err(error) = settings::register_ptt(app.handle(), &cfg.shortcuts.push_to_talk) {
                 tracing::warn!(%error, "Push-to-talk shortcut is unavailable");
+            }
+            if let Err(error) =
+                settings::register_text_input(app.handle(), &cfg.shortcuts.text_input)
+            {
+                tracing::warn!(%error, "Text-input shortcut is unavailable");
+            }
+            if let Err(error) =
+                settings::register_screen_region(app.handle(), &cfg.shortcuts.screen_region)
+            {
+                tracing::warn!(%error, "Screen-region shortcut is unavailable");
             }
             if cfg.general.launch_at_login {
                 use tauri_plugin_autostart::ManagerExt;

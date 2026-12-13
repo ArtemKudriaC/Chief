@@ -17,6 +17,7 @@ use crate::{
         self, Action, ActionStyle, Card, CardBody, ChiefEvent, Confirmations, CONFIRM_NO,
         CONFIRM_YES,
     },
+    region::{RegionCapture, RegionStore},
     socket::MAX_PROMPT_BYTES,
     state::{AppState, Phase},
     tools::{Approval, Operation, Registry, ToolSession},
@@ -61,8 +62,20 @@ impl Brain {
         self.tools.reload();
     }
 
+    /// Silent CLI turn (`chief send`): suppresses TTS playback.
     pub async fn submit(&self, app: &AppHandle, input: String) -> Result<String> {
-        self.route(app, input, None, None).await
+        self.route(app, input, None, None, None).await
+    }
+
+    /// Silent HUD typed turn (optionally with an attached screen region): suppresses TTS playback.
+    pub async fn submit_typed(
+        &self,
+        app: &AppHandle,
+        input: String,
+        region: Option<RegionCapture>,
+    ) -> Result<String> {
+        let (image_b64, _region_guard) = encode_attachment(region).await?;
+        self.route(app, input, None, None, image_b64).await
     }
 
     pub async fn submit_voice(
@@ -79,7 +92,13 @@ impl Brain {
             crate::kill_switch(app);
             return Ok("Stopped".into());
         }
-        self.route(app, input, Some(guard), Some(speech)).await
+        let region = app.try_state::<RegionStore>().and_then(|store| store.take());
+        if region.is_some() {
+            hud::emit_region(app, None);
+        }
+        let (image_b64, _region_guard) = encode_attachment(region).await?;
+        self.route(app, input, Some(guard), Some(speech), image_b64)
+            .await
     }
 
     pub fn resolve_voice(app: &AppHandle, id: &str, text: &str) -> bool {
@@ -100,6 +119,7 @@ impl Brain {
         input: String,
         guard: Option<OwnedMutexGuard<()>>,
         speech: Option<SpeechTurn>,
+        image_base64: Option<String>,
     ) -> Result<String> {
         let prompt = input.trim();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
@@ -115,6 +135,8 @@ impl Brain {
 
         let state = app.state::<AppState>();
         let voice = guard.is_some();
+        let (enable_tts, enable_followup) = turn_audio_policy(voice);
+        let speech = if enable_tts { speech } else { None };
         let _turn = match guard {
             Some(guard) => guard,
             None => state
@@ -160,7 +182,9 @@ impl Brain {
             biased;
             () = state.wait_for_stop() => Err(anyhow::anyhow!("Turn stopped")),
             result = tokio::time::timeout(Duration::from_secs(350), async {
-                let response = self.run(app, prompt, speech.as_ref()).await?;
+                let response = self
+                    .run(app, prompt, speech.as_ref(), image_base64.as_deref())
+                    .await?;
                 if let Some(speech) = &speech {
                     speech.finish().await;
                 }
@@ -187,7 +211,7 @@ impl Brain {
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
         self.sync_spend(app).await;
-        let should_followup = voice
+        let should_followup = enable_followup
             && state.mic_enabled()
             && !state.cancel.load(Ordering::SeqCst)
             && result
@@ -219,6 +243,7 @@ impl Brain {
         app: &AppHandle,
         prompt: &str,
         speech: Option<&SpeechTurn>,
+        image_base64: Option<&str>,
     ) -> Result<String> {
         let mut on_sentence = |sentence: &str| {
             if let Some(speech) = speech {
@@ -234,7 +259,7 @@ impl Brain {
             messages.push(json!({"role": "assistant", "content": assistant}));
         }
         let mut historical_messages = messages.len();
-        messages.push(json!({"role": "user", "content": prompt}));
+        messages.push(build_user_message(prompt, image_base64));
 
         let mut model = config.brain.primary;
         let mut escalated = model == config.brain.escalation;
@@ -413,6 +438,40 @@ impl Brain {
         app.state::<AppState>().set_spend_today_cents(today_cents);
         hud::emit(app, ChiefEvent::Spend { today_cents });
         crate::tray::refresh(app);
+    }
+}
+
+async fn encode_attachment(
+    region: Option<RegionCapture>,
+) -> Result<(Option<String>, Option<RegionCapture>)> {
+    let Some(capture) = region else {
+        return Ok((None, None));
+    };
+    let path = capture.path.clone();
+    let encoded = tokio::task::spawn_blocking(move || crate::region::encode_for_vision(&path))
+        .await??;
+    Ok((Some(encoded), Some(capture)))
+}
+
+/// Returns `(enable_tts, enable_followup)` for a turn.
+/// Typed HUD turns and `chief send` are silent; voice turns speak and auto-listen on follow-up.
+pub fn turn_audio_policy(is_voice: bool) -> (bool, bool) {
+    (is_voice, is_voice)
+}
+
+pub fn build_user_message(prompt: &str, image_base64: Option<&str>) -> Value {
+    match image_base64 {
+        Some(data) => json!({
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": data}
+                },
+                {"type": "text", "text": prompt}
+            ]
+        }),
+        None => json!({"role": "user", "content": prompt}),
     }
 }
 
@@ -694,5 +753,25 @@ mod tests {
         assert_eq!(messages[1]["content"][0]["content"][0]["type"], "text");
         assert_eq!(messages[2]["content"][0]["content"][0]["type"], "image");
         assert_eq!(messages[3]["content"][0]["content"][0]["type"], "image");
+    }
+
+    #[test]
+    fn silent_mode_suppresses_tts_and_followup_while_voice_enables_them() {
+        assert_eq!(turn_audio_policy(false), (false, false));
+        assert_eq!(turn_audio_policy(true), (true, true));
+    }
+
+    #[test]
+    fn user_message_attaches_vision_block_when_image_present() {
+        let plain = build_user_message("hello", None);
+        assert_eq!(plain, json!({"role": "user", "content": "hello"}));
+
+        let vision = build_user_message("what error is this?", Some("BASE64JPEG"));
+        assert_eq!(vision["role"], "user");
+        assert_eq!(vision["content"][0]["type"], "image");
+        assert_eq!(vision["content"][0]["source"]["media_type"], "image/jpeg");
+        assert_eq!(vision["content"][0]["source"]["data"], "BASE64JPEG");
+        assert_eq!(vision["content"][1]["type"], "text");
+        assert_eq!(vision["content"][1]["text"], "what error is this?");
     }
 }
