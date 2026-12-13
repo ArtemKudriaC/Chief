@@ -53,11 +53,37 @@ pub enum Action {
 pub struct Gui {
     cursor: Option<(i32, i32)>,
     frame: Option<Viewport>,
+    app_grounded: bool,
     steps: u8,
     pub interrupted: bool,
 }
 
 impl Gui {
+    pub fn mark_app_grounded(&mut self) {
+        self.app_grounded = true;
+    }
+
+    fn check_grounding(&self, action: &Action) -> Result<()> {
+        if self.steps >= MAX_STEPS {
+            bail!("The desktop action limit for this turn was reached");
+        }
+        match action {
+            Action::Click { .. } => {
+                if self.frame.is_none() {
+                    bail!("Capture the current screen before requesting a pointer click");
+                }
+            }
+            Action::Keys { .. } | Action::Text(_) | Action::Scroll { .. } => {
+                if self.frame.is_none() && !self.app_grounded {
+                    bail!(
+                        "Inspect the app UI or capture the screen before requesting desktop input"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn capture(&mut self) -> Result<String> {
         if self.cursor.is_some() {
             self.check_cursor(&NativeInput::new()?)?;
@@ -73,31 +99,25 @@ impl Gui {
         Ok(data)
     }
 
-    pub fn preflight(&mut self) -> Result<()> {
-        if self.steps >= MAX_STEPS {
-            bail!("The desktop action limit for this turn was reached");
-        }
-        if self.frame.is_none() {
-            bail!("Capture the current screen before requesting a desktop action");
-        }
+    pub fn preflight(&mut self, action: &Action) -> Result<()> {
+        self.check_grounding(action)?;
         self.check_cursor(&NativeInput::new()?)
     }
 
     pub fn act(&mut self, action: Action, cancel: &AtomicBool) -> Result<String> {
-        if self.steps >= MAX_STEPS {
-            bail!("The desktop action limit for this turn was reached");
-        }
-        let frame = self
-            .frame
-            .context("Capture a fresh screenshot before another desktop action")?;
+        self.check_grounding(&action)?;
+        let frame = self.frame;
         let mut input = NativeInput::new()?;
         self.check_cursor(&input)?;
         check_cancel(cancel)?;
         self.steps += 1;
         self.frame = None;
+        self.app_grounded = false;
 
         match action {
             Action::Click { x, y, double } => {
+                let frame = frame
+                    .context("Capture a fresh screenshot before another pointer click")?;
                 let (x, y) = frame.project(x, y, input.0.main_display()?)?;
                 input.0.move_mouse(x, y, Coordinate::Abs)?;
                 self.cursor = Some((x, y));
@@ -246,5 +266,25 @@ mod tests {
     fn human_priority_uses_radial_display_distance() {
         assert!(!moved((10, 10), (22, 26)));
         assert!(moved((10, 10), (25, 25)));
+    }
+
+    #[test]
+    fn relaxed_grounding_allows_desktop_key_after_app_inspect_without_see_screen() {
+        let mut gui = Gui::default();
+        let ret = key_combo("Return").unwrap();
+        let click = Action::Click {
+            x: 100,
+            y: 100,
+            double: false,
+        };
+        // Neither allowed when ungrounded
+        assert!(gui.check_grounding(&ret).is_err());
+        assert!(gui.check_grounding(&click).is_err());
+
+        // After inspect_app_ui / capture_window, desktop keys succeed without full see_screen,
+        // while coordinate clicks still require a viewport frame.
+        gui.mark_app_grounded();
+        assert!(gui.check_grounding(&ret).is_ok());
+        assert!(gui.check_grounding(&click).is_err());
     }
 }

@@ -152,8 +152,8 @@ impl Registry {
                 .context("Unknown Chief tool")?
                 .prepare(input)?
         };
-        if matches!(prepared.operation, Operation::Desktop(_)) {
-            session.gui.preflight()?;
+        if let Operation::Desktop(ref action) = prepared.operation {
+            session.gui.preflight(action)?;
         }
         Ok(prepared)
     }
@@ -254,16 +254,26 @@ impl Registry {
             Operation::InspectAppUi {
                 app_name,
                 max_nodes,
-            } => return app_ui::inspect_app_ui(app_name, max_nodes).await,
+            } => {
+                let out = app_ui::inspect_app_ui(app_name, max_nodes).await?;
+                session.gui.mark_app_grounded();
+                return Ok(out);
+            }
             Operation::AxAction {
                 app_name,
                 element_id,
                 action,
                 value,
             } => return app_ui::ax_action(app_name, element_id, action, value).await,
-            Operation::CaptureWindow(app_name) => return app_ui::capture_window(app_name).await,
+            Operation::CaptureWindow(app_name) => {
+                let out = app_ui::capture_window(app_name).await?;
+                session.gui.mark_app_grounded();
+                return Ok(out);
+            }
             Operation::BorrowFocusRead(req) => {
-                return app_ui::borrow_focus_read(req, cancel).await;
+                let out = app_ui::borrow_focus_read(req, cancel).await?;
+                session.gui.mark_app_grounded();
+                return Ok(out);
             }
             Operation::GetWeather(location) => return weather::get_weather(location).await,
             Operation::ShowCard(card) => {
@@ -571,13 +581,13 @@ impl Tool for Builtin {
             Self::AxAction => {
                 return json!({
                     "name": self.name(),
-                    "description": "Interact with a numbered UI element from inspect_app_ui in the background without stealing focus. Destructive actions (Send/Delete/Submit/Pay) automatically request confirmation.",
+                    "description": "Interact with a numbered UI element from inspect_app_ui in the background without stealing focus (AXPress, AXSetValue, AXFocused, or AXConfirm). Destructive actions (Send/Delete/Submit/Pay/Confirm) automatically request confirmation.",
                     "input_schema": {
                         "type": "object",
                         "properties": {
                             "app_name": {"type": "string", "description": "Target app name from inspect_app_ui"},
                             "element_id": {"type": "integer", "description": "Element number (#id) from the latest inspect_app_ui call"},
-                            "action": {"type": "string", "enum": ["press", "set_value", "focus"], "description": "AX action to perform"},
+                            "action": {"type": "string", "enum": ["press", "set_value", "focus", "confirm"], "description": "AX action to perform"},
                             "value": {"type": "string", "description": "Text value to write when action is set_value"}
                         },
                         "required": ["app_name", "element_id", "action"],

@@ -56,6 +56,7 @@ pub enum AxActionKind {
     Press,
     SetValue,
     Focus,
+    Confirm,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -152,6 +153,13 @@ pub fn is_destructive_ax_element(node: &AxNode, action: AxActionKind) -> bool {
         node.label.to_lowercase(),
         node.value.as_deref().unwrap_or("").to_lowercase()
     );
+    if matches!(action, AxActionKind::Confirm) {
+        let is_search = node.role == "AXSearchField"
+            || combined.contains("search")
+            || combined.contains("find")
+            || combined.contains("поиск");
+        return !is_search;
+    }
     const DANGEROUS: &[&str] = &[
         "send",
         "delete",
@@ -807,6 +815,10 @@ pub mod macos_impl {
                     let act = cf_str("AXPress");
                     AXUIElementPerformAction(el.as_ptr(), act.as_ptr())
                 }
+                AxActionKind::Confirm => {
+                    let act = cf_str("AXConfirm");
+                    AXUIElementPerformAction(el.as_ptr(), act.as_ptr())
+                }
                 AxActionKind::Focus => {
                     let attr = cf_str("AXFocused");
                     AXUIElementSetAttributeValue(el.as_ptr(), attr.as_ptr(), kCFBooleanTrue)
@@ -819,16 +831,22 @@ pub mod macos_impl {
                 }
             };
             if err == K_AX_ERROR_SUCCESS {
+                let mut detail = format!(
+                    "Background {:?} accepted by {} on #{} [{}] {:?}",
+                    action,
+                    resolved_name,
+                    node.id,
+                    short_role(&node.role),
+                    node.label
+                );
+                if matches!(action, AxActionKind::SetValue) {
+                    detail.push_str(
+                        ". Note: dynamic buttons (such as a Send button) may now be visible — call inspect_app_ui to find and press them in the background.",
+                    );
+                }
                 Ok(AxActionResult {
                     accepted: true,
-                    detail: format!(
-                        "Background {:?} accepted by {} on #{} [{}] {:?}",
-                        action,
-                        resolved_name,
-                        node.id,
-                        short_role(&node.role),
-                        node.label
-                    ),
+                    detail,
                 })
             } else {
                 Ok(AxActionResult {
@@ -950,5 +968,16 @@ mod tests {
             actions: vec!["AXPress".into()],
         };
         assert!(!is_destructive_ax_element(&chat, AxActionKind::Press));
+
+        // AXConfirm is non-destructive on search fields, but gated on message inputs
+        assert!(!is_destructive_ax_element(&search, AxActionKind::Confirm));
+        let msg_input = AxNode {
+            id: 5,
+            role: "AXTextArea".into(),
+            label: "Write a message".into(),
+            value: None,
+            actions: vec!["AXConfirm".into()],
+        };
+        assert!(is_destructive_ax_element(&msg_input, AxActionKind::Confirm));
     }
 }
