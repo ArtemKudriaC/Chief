@@ -5,6 +5,7 @@ mod audio;
 mod brain;
 mod config;
 mod hud;
+mod memory;
 mod models;
 mod os;
 mod settings;
@@ -284,7 +285,13 @@ fn main() {
             settings::settings_save_brain,
             settings::settings_key,
             settings::settings_general,
-            settings::settings_model
+            settings::settings_model,
+            settings::settings_memory_view,
+            settings::settings_save_memory,
+            settings::settings_save_playbook,
+            settings::settings_delete_playbook,
+            settings::settings_delete_tool,
+            settings::settings_open_chief_dir
         ])
         .setup(move |app| {
             // Menu-bar agent: no Dock icon, no app switcher entry.

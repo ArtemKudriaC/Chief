@@ -20,6 +20,9 @@ function selectTab(tab) {
     candidate.tabIndex = active ? 0 : -1;
     document.getElementById(candidate.getAttribute("aria-controls")).hidden = !active;
   }
+  if (tab.id === "tab-memory") {
+    refreshMemory().catch((error) => announce(String(error), true));
+  }
 }
 
 for (const tab of tabs) {
@@ -194,4 +197,120 @@ $("#key-remove").addEventListener("click", async () => {
   }
 });
 
+function updateMemoryLineCount() {
+  const value = $("#memory-text").value;
+  const count = value ? value.split("\n").length : 0;
+  $("#memory-lines").textContent = `${count} / 100 lines`;
+}
+
+function showPlaybooks(playbooks) {
+  const list = $("#playbooks-list");
+  list.replaceChildren();
+  if (!playbooks.length) {
+    list.append(node("li", "No saved playbooks yet.", "empty-note"));
+    return;
+  }
+  for (const playbook of playbooks) {
+    const item = node("li", null, "entry");
+    const head = node("div", null, "row");
+    head.append(node("span", playbook.name, "entry-title"), node("span", playbook.trigger || "No trigger", "muted"));
+    const details = node("details", null, "entry-details");
+    details.append(node("summary", "View & edit markdown"));
+    const editor = document.createElement("textarea");
+    editor.className = "code-input";
+    editor.rows = 8;
+    editor.spellcheck = false;
+    editor.value = playbook.content;
+    const actions = node("div", null, "actions");
+    const delBtn = node("button", "Delete", "quiet");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Delete playbook “${playbook.name}”?`)) return;
+      try {
+        await invoke("settings_delete_playbook", { name: playbook.name });
+        announce(`Deleted playbook “${playbook.name}”`);
+        await refreshMemory();
+      } catch (error) {
+        announce(String(error), true);
+      }
+    });
+    const saveBtn = node("button", "Save playbook", "primary");
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      try {
+        await invoke("settings_save_playbook", { name: playbook.name, content: editor.value });
+        announce(`Saved playbook “${playbook.name}”`);
+        await refreshMemory();
+      } catch (error) {
+        announce(String(error), true);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+    actions.append(delBtn, saveBtn);
+    details.append(editor, actions);
+    item.append(head, details);
+    list.append(item);
+  }
+}
+
+function showTools(tools) {
+  const list = $("#tools-list");
+  list.replaceChildren();
+  if (!tools.length) {
+    list.append(node("li", "No saved custom tools yet.", "empty-note"));
+    return;
+  }
+  for (const tool of tools) {
+    const item = node("li", null, "entry");
+    const head = node("div", null, "row");
+    const meta = [
+      tool.interpreter ? `${tool.kind} (${tool.interpreter})` : tool.kind,
+      tool.needs_confirm ? "confirms" : "auto-run",
+    ].join(" · ");
+    head.append(node("span", tool.name, "entry-title"), node("span", meta, "muted"));
+    const desc = node("p", tool.description, "muted");
+    const details = node("details", null, "entry-details");
+    details.append(node("summary", tool.kind === "script" ? "View script" : "View command"));
+    details.append(node("pre", tool.preview, "code-preview"));
+    const actions = node("div", null, "actions");
+    const delBtn = node("button", "Delete tool", "quiet");
+    delBtn.type = "button";
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Delete custom tool “${tool.name}”?`)) return;
+      try {
+        await invoke("settings_delete_tool", { name: tool.name });
+        announce(`Deleted custom tool “${tool.name}”`);
+        await refreshMemory();
+      } catch (error) {
+        announce(String(error), true);
+      }
+    });
+    actions.append(delBtn);
+    item.append(head, desc, details, actions);
+    list.append(item);
+  }
+}
+
+async function refreshMemory() {
+  const view = await invoke("settings_memory_view");
+  $("#chief-dir-label").textContent = view.chief_dir;
+  $("#memory-text").value = view.memory;
+  updateMemoryLineCount();
+  showPlaybooks(view.playbooks);
+  showTools(view.tools);
+}
+
+$("#memory-text").addEventListener("input", updateMemoryLineCount);
+onSave("#memory-form", () => invoke("settings_save_memory", { text: $("#memory-text").value }));
+$("#open-chief-dir").addEventListener("click", async () => {
+  try {
+    await invoke("settings_open_chief_dir");
+  } catch (error) {
+    announce(String(error), true);
+  }
+});
+
 refresh().catch((error) => announce(String(error), true));
+refreshMemory().catch((error) => announce(String(error), true));

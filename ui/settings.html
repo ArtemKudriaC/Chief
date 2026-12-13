@@ -13,6 +13,7 @@
     <h1>Settings</h1>
     <nav role="tablist" aria-label="Settings">
       <button role="tab" id="tab-models" aria-controls="panel-models" aria-selected="true">Models</button>
+      <button role="tab" id="tab-memory" aria-controls="panel-memory" aria-selected="false" tabindex="-1">Memory</button>
       <button role="tab" id="tab-general" aria-controls="panel-general" aria-selected="false" tabindex="-1">General</button>
     </nav>
   </header>
@@ -39,6 +40,27 @@
       </form>
       <h2>Local speech models</h2>
       <ul class="surface" id="catalog"></ul>
+    </section>
+    <section role="tabpanel" id="panel-memory" aria-labelledby="tab-memory" hidden>
+      <div class="row section-head">
+        <div>
+          <h2>Personal memory</h2>
+          <p class="muted" id="chief-dir-label">~/.chief/memory.md</p>
+        </div>
+        <button type="button" id="open-chief-dir">Open ~/.chief</button>
+      </div>
+      <form class="surface" id="memory-form">
+        <label for="memory-text">memory.md <span id="memory-lines" class="muted"></span></label>
+        <textarea id="memory-text" class="code-input" rows="11" spellcheck="false"></textarea>
+        <div class="row">
+          <span class="muted">Injected into Chief’s cached system prompt (~100 line soft cap).</span>
+          <button class="primary">Save memory</button>
+        </div>
+      </form>
+      <h2>Playbooks</h2>
+      <ul class="surface" id="playbooks-list"></ul>
+      <h2>Custom tools &amp; scripts</h2>
+      <ul class="surface" id="tools-list"></ul>
     </section>
     <section role="tabpanel" id="panel-general" aria-labelledby="tab-general" hidden>
       <h2>Shortcuts</h2>

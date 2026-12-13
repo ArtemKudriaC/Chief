@@ -220,6 +220,15 @@ const renderers = {
   confirm(card, body) {
     body.append(el("p", "body-text", card.summary));
     if (card.detail) body.append(el("pre", "inset", card.detail));
+    if (card.section) {
+      const section = el("details", "section");
+      const summary = el("summary", null);
+      const chevron = $(".chevron", tpl.content).cloneNode(true);
+      summary.append(chevron, el("span", null, card.section.label));
+      const tag = card.section.format === "log" ? "pre" : "p";
+      section.append(summary, el(tag, "inset", card.section.body));
+      body.append(section);
+    }
     const foot = el("div", "actions");
     foot.append(el("span", "voice-hint", "Say “Yes” or “Да”"),
       button(card.id, card.secondary, true), button(card.id, card.primary, true));

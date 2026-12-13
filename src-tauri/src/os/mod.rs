@@ -57,3 +57,29 @@ pub use macos::{cue, microphone_transport};
 
 #[cfg(not(target_os = "macos"))]
 pub fn cue(_accept: bool) {}
+
+pub mod context;
+
+#[cfg(target_os = "macos")]
+mod event_kit;
+
+#[cfg(target_os = "macos")]
+impl context::NativeContext for macos::MacOs {
+    fn events(
+        &self,
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<context::CalendarEvent>> {
+        event_kit::events(from, to)
+    }
+
+    fn reminders(&self, include_completed: bool) -> anyhow::Result<Vec<context::Reminder>> {
+        event_kit::reminders(include_completed)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl context::NativeContext for windows::Windows {}
+
+#[cfg(target_os = "linux")]
+impl context::NativeContext for linux::Linux {}

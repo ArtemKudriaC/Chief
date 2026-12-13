@@ -1,85 +1,83 @@
 # Chief
 
-A fast, minimal, native desktop voice & computer-use assistant ("Siri for developers").
-Rust + Tauri v2, with a frontend in plain HTML, CSS and JS (no Node, no bundler).
+A fast, minimalist, local-first native desktop voice & computer-use assistant ("Siri for developers").
+Built with Rust + Tauri v2 and a zero-bundler frontend in plain HTML, CSS, and JavaScript.
 
-> **Phase 4 of 5.** Chief supports voice and text turns, local tools, native web search, and an on-demand Settings window.
+All personal state lives as transparent plain files in `~/.chief/` — zero vector databases, zero hidden cloud sync.
 
-## Run (macOS, Apple Silicon)
+## Architecture Overview
+
+| Layer | Implementation |
+|---|---|
+| **Glass HUD** | Non-activating macOS `NSPanel` (`tauri-nspanel` 2.1 + `window-vibrancy` 0.8) with `Accessory` activation policy (no Dock icon, no ⌘-Tab entry, never steals focus, works over fullscreen Spaces). |
+| **Typed Cards** | `list`, `detail`, `agenda`, and `confirm` cards (`src/hud.rs`) rendered via `textContent` only — never LLM-generated HTML. `confirm` cards include an expandable monospace code/markdown preview. |
+| **Bilingual Voice** | Local CPAL audio capture, Zipformer wake word (**"Hey Chief"**), Silero VAD, Whisper `large-v3-turbo` Q5_0 (Metal), and Piper TTS (English Lessac + Russian Irina) with voice barge-in and local confirmation (`yes`/`да`, `no`/`нет`). |
+| **Brain & Budget** | Streaming Anthropic Messages API (`src/brain/`) with prompt caching (`cache_control: {"type": "ephemeral"}`), Haiku default + automatic Sonnet escalation, native web search, and a local spend ledger (`~/.chief/spending.json`). |
+| **Memory & Playbooks** | Plain-text `~/.chief/memory.md` (~100-line soft cap) + 1-line playbook index injected into the cached system prompt and reloaded automatically on edit. Full playbooks (`~/.chief/playbooks/*.md`) load on demand via `load_playbook`. |
+| **Code Mode** | `run_script` (`python3`, `sh`, `osascript`) runs confirmed scripts in a temporary file with a 20s process-tree timeout and 32KB output cap. `save_tool` persists reusable scripts + TOML descriptors and hot-reloads the tool registry without restarting. |
+| **Native Context** | Read-only macOS Calendar (`get_calendar_events`) and Reminders (`get_reminders`) via native EventKit (`objc2-event-kit`) behind `src/os/context.rs` (stubbed cleanly on Windows/Linux), rendered into `agenda` and `list` HUD cards. |
+| **Settings** | Lazy `Settings` window (`Models`, `Memory`, `General` tabs) opened from the menu-bar tray; closes and frees its webview independently of the HUD. |
+
+## Build & Run (macOS, Apple Silicon)
+
+Requirements: **Rust 1.92+** and **Xcode Command Line Tools** (`xcode-select --install`). No Node.js or JS bundler is required.
 
 ```sh
 cd src-tauri
-cargo run                    # HUD appears top-right, below the menu bar
-CHIEF_DEMO=1 cargo run       # also plays a sample turn with all 4 card types
-cargo test                   # unit tests (config, state machine, protocol, confirmations)
+cargo run                       # launch HUD top-right below the menu bar
+CHIEF_DEMO=1 cargo run          # launch HUD and play a scripted 4-card demo turn
+cargo test                      # run unit tests
+cargo clippy --all-targets      # lint all targets
+cargo build --release           # build optimized binary at target/release/chief
 ```
 
-Requirements are Rust 1.92 or newer and the Xcode command line tools. You do not need the Tauri CLI for `cargo run`.
-Install it (`cargo install tauri-cli --version '^2'`, then `cargo tauri build`) only when you want a bundled `.app`.
-
-## What Phase 1 delivers
-
-| Area | Implementation |
-|---|---|
-| Glass HUD | `NSPanel` via `tauri-nspanel` 2.1. It is non-activating, never becomes the key window, floats, joins all Spaces and works as a fullscreen auxiliary. `NSVisualEffectMaterial::HudWindow` vibrancy comes from `window-vibrancy` 0.8. |
-| No focus stealing | The panel can't become the key window, and `accept_first_mouse` lets buttons work on the first click. The app runs with the `Accessory` activation policy, so it has no Dock icon and doesn't appear in ⌘-Tab. |
-| Auto-height | A `ResizeObserver` in `ui/app.js` calls `hud_resize`. Rust then re-pins the window to the top-right corner of the monitor's work area. |
-| Cards | `list`, `detail`, `agenda` and `confirm` are typed Rust enums (`src/hud.rs`) sent as JSON on `chief:event`. They render with `textContent` only, never as HTML. |
-| Confirm flow | HUD buttons and standalone English or Russian CLI replies resolve the same pending confirmation. Voice replies also resolve the pending confirmation locally. |
-| Tray | A template icon whose title shows today's spend in cents. The menu has Show/Hide HUD, Mute Mic, Show Sample Cards and Quit. |
-| Shortcuts | `⌘⇧⎋` is the kill switch: it cancels everything and rejects pending confirmations. `⌘⌥⇧D` shows sample cards. Push-to-talk (`⌥Space`) is holds the microphone open while pressed. |
-| Cross-platform | `src/os/{mod,macos,windows,linux}.rs` sit behind `WindowOverlay` (plus `ScreenCapture` and `InputControl` for Phase 2). |
-
-## Send a text turn
-
-Save an Anthropic API key in **Settings → Models**. The app also accepts `ANTHROPIC_API_KEY` from its environment or `~/.chief/.env`. Start `cargo run` from `src-tauri`, then use a second terminal in that directory.
+To package a standalone `Chief.app` bundle:
 
 ```sh
-target/debug/chief send "Что сейчас в моих вкладках Chrome?"
+cargo install tauri-cli --version '^2'
+cd src-tauri
+cargo tauri build               # outputs target/release/bundle/macos/Chief.app
 ```
 
-The CLI uses the current user's Unix socket at `~/.chief/chief.sock`. Chief streams the reply into the HUD and prints the completed text in the CLI. Approve an action in the HUD or send `chief send "Yes"` / `chief send "Да"` from another terminal while the confirmation is pending. The Stop button and kill shortcut cancel the active turn and pending confirmation.
+## CLI & Sending Text Turns
 
-Chief starts with Haiku 5.5 and uses Sonnet 5.5 at low effort when the turn calls for escalation. The spending ledger in `~/.chief/spending.json` includes token and prompt-cache usage. Chief reserves the estimated request cost before streaming and retains that estimate if a stream ends before Anthropic reports complete usage.
+Save your Anthropic API key in **Settings → Models** (stored in macOS Keychain), or provide `ANTHROPIC_API_KEY` via the environment or `~/.chief/.env`.
 
-### Local tools
-
-Chief can open apps and links, use the clipboard, and run explicitly configured commands. Copy [the uptime example](examples/uptime.toml) to `~/.chief/tools/` and restart Chief to register it. Use an absolute executable and an array of arguments. A declared `{parameter}` fills one argument. Set `needs_confirm = false` for tools you have verified are read-only.
-
-### Chrome and the desktop
-
-Start Chrome with a dedicated debugging profile. Use that profile for any sites Chief should work with.
+With Chief running, send turns from any terminal over `~/.chief/chief.sock`:
 
 ```sh
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-  --remote-debugging-address=127.0.0.1 \
-  --remote-debugging-port=9222 \
-  --user-data-dir="$HOME/.chief/chrome-profile"
+./target/release/chief send "What's on my calendar tomorrow?"
+./target/release/chief send "Что сейчас в моих вкладках Chrome?"
 ```
 
-The Chrome tools list and open tabs, read visible page text, and click a confirmed control. Screen questions use Screen Recording access. Desktop actions also use Accessibility access. When you move the pointer more than 20 points from where Chief expects it, Chief ends desktop control for that turn.
-
-## Voice on macOS
-
-Download the speech models in **Settings → Models** or run `scripts/fetch-models.sh` from the repository root. The script installs and verifies the English Zipformer wake model, Silero VAD, Whisper large-v3-turbo Q5_0, English Lessac, and Russian Irina in `~/.chief/models/`.
-
-Start Chief and grant it Microphone access in macOS Privacy & Security. Say **Hey Chief** and speak in Russian, English, or both. Whisper detects the language on-device. Chief sends the resulting transcript to Claude and reads each reply sentence with the Russian voice if it contains Cyrillic, or the English voice otherwise.
-
-Use the wake word again to interrupt a reply. Say an approval or rejection while the confirmation card is open. English accepts **yes**, **confirm**, **go ahead**, **no**, **cancel**, and **stop**. Russian accepts **да**, **давай**, **подтверждаю**, **нет**, **отмена**, and **стой**. The first matching reply resolves the pending card locally.
-
-Chief prefers the configured wired microphone and otherwise uses a built-in macOS microphone. AirPods can remain the playback device. Mute closes the input stream. Set `enabled = false` under `[audio]` for text-only use.
-
-To run the local model smoke test after downloading the files, run the following from `src-tauri`.
+While a `confirm` card is open in the HUD, click **Approve action**, say **"Yes"** / **"Да"**, or run:
 
 ```sh
-cargo test downloaded_models_recognize_wake_and_transcribe_two_languages -- --ignored --nocapture
+./target/release/chief send "Yes"
 ```
 
-## Config: `~/.chief/config.toml` (optional, all keys have defaults)
+Global shortcuts:
+* **⌥Space** — Push-to-talk (hold to speak, release to send; configurable in **Settings → General**)
+* **⌘⇧⎋** — Kill switch (cancels active turn, speech, and pending confirmations)
+* **⌘⌥⇧D** — Show sample HUD cards
+
+## Local Voice Models
+
+Open **Settings → Models** to download, verify SHA-256 checksums, test voices, or delete models — or fetch them from the CLI:
+
+```sh
+./scripts/fetch-models.sh
+```
+
+This installs Zipformer wake-word, Silero VAD, Whisper `large-v3-turbo` Q5_0, Piper English (Lessac), and Piper Russian (Irina) into `~/.chief/models/`. Set `enabled = false` under `[audio]` in `config.toml` for text-only use.
+
+## Configuration: `~/.chief/config.toml`
+
+Optional — every key has a built-in default:
 
 ```toml
 [hud]
-width = 400          # 380..420 pt
+width = 400            # 380..420 pt
 margin_top = 10
 margin_right = 10
 show_on_start = true
@@ -94,38 +92,153 @@ enabled = true
 preferred_input = "MacBook Pro Microphone"
 russian_voice = "vits-piper-ru_RU-irina-medium"
 english_voice = "vits-piper-en_US-lessac-medium"
-# Optional. Whisper also has a built-in bilingual developer vocabulary prompt.
+# Optional Whisper vocabulary hint:
 # initial_prompt = "Русский и English. Terminal, Git, Cargo, Rust, Tauri, API."
+
+[brain]
+primary = "claude-haiku-5-5"
+escalation = "claude-sonnet-5-5"
+web_search = true
 
 [budget]
 daily_cap_usd = 5.0
 monthly_cap_usd = 100.0
+
+[general]
+launch_at_login = false
 ```
 
-## Layout
+## Personal Memory & Playbooks
 
+### `~/.chief/memory.md`
+
+Concise user-approved facts (soft-capped at ~100 lines / ~2K tokens) injected into Chief's cached system prompt and reloaded automatically whenever edited. Chief never writes memory silently — ambiguous references trigger one clarifying question, then an approval-gated `propose_memory` card.
+
+```markdown
+# Chief memory
+
+## People & Channels
+- Boss: Maria (@maria in Slack #ops)
+- Partner: Alex
+
+## Projects & Paths
+- Chief repo: ~/IdeaProjects/Chief
+- Notes: ~/Documents/Notes
+
+## Preferences
+- Language: Reply in the language I ask in (Russian or English)
+- Weather units: Celsius
 ```
-ui/                 index.html · style.css · app.js (served directly, frontendDist = "../ui")
-src-tauri/src/
-  main.rs           setup, commands, shortcuts, actions
-  config.rs         ~/.chief/config.toml
-  state.rs          Idle → Listening → Thinking → Acting → Speaking, cancel token, mic, spend
-  hud.rs            event/card protocol, confirmations, window placement, samples
-  audio/            CPAL capture, wake detection, Whisper, and Piper playback
-  models.rs         local model paths and defaults
-  socket.rs         per-user Unix socket and chief send
-  brain/            Anthropic stream, turn router, and spending ledger
-  tools/            system, custom, Chrome, and desktop tools
-  tray.rs           menu-bar tray
-  os/               WindowOverlay (+ future ScreenCapture/InputControl) per platform
+
+### `~/.chief/playbooks/*.md`
+
+Reusable multi-step workflows. Only the 1-line `Trigger:` index is included in the cached system prompt; Chief loads full steps on demand with `load_playbook(name)` and proposes new or updated playbooks via `save_playbook` (confirmation required).
+
+Example `~/.chief/playbooks/morning-brief.md`:
+
+```markdown
+# morning-brief
+
+Trigger: when I ask for my morning brief or daily prep
+
+1. Call get_calendar_events for today and tomorrow.
+2. Call get_reminders with include_completed = false.
+3. If an event has an outdoor venue or travel location, check the forecast with web_search.
+4. Summarize the day concisely in 3-4 spoken sentences.
 ```
 
-## Settings
+You can view, edit, and delete `memory.md`, playbooks, and saved custom tools anytime in **Settings → Memory** (with an **Open `~/.chief`** button).
 
-Open **Settings...** from the tray. **Models** controls the primary and escalation models, macOS Keychain credentials, spending caps, native web search, and local speech models. **Download** verifies the published checksum and activates the local model. Use **Test voice** to hear a sample. Use **Delete model** to remove its files.
+## Custom Tools & Code Mode (`~/.chief/tools/*.toml`)
 
-**General** configures the hold-to-talk shortcut and Launch at Login. Hold **Option+Space** to record and release to send. **⌘⇧⎋** stops the current turn. On macOS, the Settings window closes and releases its webview independently of the HUD.
+Chief supports two types of local tools in `~/.chief/tools/`:
 
-Native web search handles current lookups through Anthropic. Chief also accepts a batch of up to twelve local image paths for visual comparisons. Images are encoded in memory at up to 512 × 512 pixels.
+### 1. Command-line tools (manually authored)
 
-macOS permissions depend on the features you use. Enable **Microphone** for audio, **Screen Recording** for desktop images, and **Accessibility** for desktop input.
+Copy [`examples/uptime.toml`](examples/uptime.toml) into `~/.chief/tools/`:
+
+```toml
+name = "system_uptime"
+description = "Show how long this Mac has been running"
+program = "/usr/bin/uptime"
+args = []
+needs_confirm = false
+```
+
+Declare `{param}` placeholders in `args` with matching `[parameters.<param>]` tables.
+
+### 2. Self-extended script tools (`run_script` + `save_tool`)
+
+For ad-hoc parsing, file analysis, or scraping (such as paginating a public `t.me/s/` channel), Chief writes a short script via `run_script` (`python3`, `sh`, or `osascript`), shows you an expandable code preview in the HUD `confirm` card, runs it in a temp file with a 20s process-tree timeout and 32KB output cap, and cleans up the temp file afterward.
+
+When a script is useful repeatedly, Chief can promote it via `save_tool` (confirmation required), saving:
+* Script source: `~/.chief/tools/scripts/<name>.py` (or `.sh` / `.applescript` / `.js`)
+* Descriptor: `~/.chief/tools/<name>.toml`
+
+```toml
+name = "check_repo_status"
+description = "Summarize git status and recent commits for a local repo"
+interpreter = "sh"
+script = "check_repo_status.sh"
+needs_confirm = false
+
+[parameters_schema]
+type = "object"
+required = ["repo_path"]
+additionalProperties = false
+
+[parameters_schema.properties.repo_path]
+type = "string"
+description = "Absolute path to git repository"
+```
+
+Saved scripts receive their validated arguments as JSON in `CHIEF_ARGS_JSON` and are **hot-reloaded immediately** into Chief's tool registry without restarting.
+
+## Chrome CDP Launch Command
+
+Start Chrome with a dedicated remote-debugging profile for browser tools (`browser_list_tabs`, `browser_open_tab`, `browser_inspect`, `browser_click`):
+
+```sh
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/.chief/chrome-profile"
+```
+
+## macOS Privacy & Security Permissions
+
+Grant these in **System Settings → Privacy & Security** for Chief (or the terminal running `cargo run`):
+
+| Permission | Required for |
+|---|---|
+| **Microphone** | Wake-word detection, push-to-talk, and local Whisper voice transcription. |
+| **Screen Recording** | `see_screen` desktop vision capture. |
+| **Accessibility** | Desktop automation (`desktop_click`, `desktop_type_text`, `desktop_key_combo`, `desktop_scroll`) and global shortcuts. |
+| **Calendars** | Read-only `get_calendar_events` via native EventKit (`NSCalendarsFullAccessUsageDescription`). |
+| **Reminders** | Read-only `get_reminders` via native EventKit (`NSRemindersFullAccessUsageDescription`). |
+
+## Repository Layout
+
+```text
+ui/                         HUD (index.html, style.css, app.js) & Settings (settings.html/css/js)
+examples/                   Sample custom tool descriptor (uptime.toml)
+scripts/                    Local speech model downloader (fetch-models.sh)
+src-tauri/
+  icons/                    App icons (icon.icns, PNG sizes, monochrome tray.png)
+  Info.plist                macOS usage descriptions (Microphone, Calendars, Reminders)
+  src/
+    main.rs                 Tauri setup, IPC commands, shortcuts, HUD lifecycle
+    config.rs               ~/.chief/config.toml loader and live config state
+    memory.rs               ~/.chief/memory.md & ~/.chief/playbooks/ storage & prompt context
+    hud.rs                  Typed ChiefEvent/Card protocol, confirmations, window placement
+    settings.rs             Lazy Settings window IPC (Models, Memory, General)
+    socket.rs               Per-user ~/.chief/chief.sock server & `chief send` CLI
+    state.rs                Phase state machine, cancel token, spend tracker
+    tray.rs                 Menu-bar icon, spend ticker, quick menu
+    models.rs               Local speech model catalog, SHA-256 verifier, downloader
+    secrets.rs              macOS Keychain & .env Anthropic API key storage
+    audio/                  CPAL capture, Zipformer KWS, Silero VAD, Whisper STT, Piper TTS
+    brain/                  Anthropic streaming client, prompt caching, router, budget ledger
+    tools/                  System, custom, Chrome CDP, GUI, images, calendar, and Code Mode tools
+    os/                     Platform traits (WindowOverlay, ScreenCapture, InputControl, NativeContext/EventKit)
+```

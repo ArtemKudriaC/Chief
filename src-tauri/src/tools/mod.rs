@@ -1,24 +1,29 @@
+mod calendar;
 mod cdp;
-mod custom;
+pub mod code;
+pub mod custom;
 mod gui;
 mod images;
 mod shell;
 
 use anyhow::{bail, Context, Result};
 use cdp::Chrome;
+use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
-    path::Path,
-    sync::{atomic::AtomicBool, Mutex},
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Mutex, RwLock},
 };
 
-use crate::hud::{new_card_id, Card, CardBody, ListRow};
+use crate::hud::{new_card_id, Card, CardBody, ListRow, Section, SectionFormat};
+use crate::memory::{self, MemoryEdit, PlaybookEdit, WriteProposal};
 
 pub struct Approval {
     pub summary: String,
     pub detail: Option<String>,
+    pub section: Option<Section>,
 }
 
 pub struct Prepared {
@@ -26,13 +31,14 @@ pub struct Prepared {
     pub approval: Option<Approval>,
 }
 
-trait Tool: Send + Sync {
+pub trait Tool: Send + Sync {
     fn definition(&self) -> Value;
     fn prepare(&self, arguments: &Value) -> Result<Prepared>;
 }
 
 pub struct Registry {
-    tools: BTreeMap<String, Box<dyn Tool>>,
+    custom_dir: PathBuf,
+    tools: RwLock<BTreeMap<String, Box<dyn Tool>>>,
     chrome: Chrome,
     clipboard: Mutex<Option<arboard::Clipboard>>,
 }
@@ -55,6 +61,18 @@ pub enum Operation {
     InspectImages(Vec<std::path::PathBuf>),
     SeeScreen,
     Desktop(gui::Action),
+    ProposeMemory(WriteProposal),
+    LoadPlaybook(String),
+    SavePlaybook(WriteProposal),
+    RunScript(code::PreparedScript),
+    SaveTool(code::SaveTool),
+    CalendarEvents {
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    },
+    Reminders {
+        include_completed: bool,
+    },
     Escalate,
 }
 
@@ -79,29 +97,24 @@ impl Output {
 
 impl Registry {
     pub fn new(custom_dir: &Path) -> Result<Self> {
-        let mut tools = BTreeMap::<String, Box<dyn Tool>>::new();
-        for kind in Builtin::ALL {
-            tools.insert(kind.name().into(), Box::new(kind));
-        }
-        for tool in custom::load(custom_dir) {
-            match tools.entry(tool.name.clone()) {
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(Box::new(tool));
-                }
-                std::collections::btree_map::Entry::Occupied(entry) => {
-                    tracing::warn!(name = entry.key(), "Duplicate custom tool name");
-                }
-            }
-        }
+        let tools = build_tool_map(custom_dir);
         Ok(Self {
-            tools,
+            custom_dir: custom_dir.to_path_buf(),
+            tools: RwLock::new(tools),
             chrome: Chrome::new()?,
             clipboard: Mutex::new(None),
         })
     }
 
+    pub fn reload(&self) {
+        let rebuilt = build_tool_map(&self.custom_dir);
+        let mut guard = self.tools.write().unwrap_or_else(|e| e.into_inner());
+        *guard = rebuilt;
+    }
+
     pub fn definitions(&self, can_escalate: bool) -> Vec<Value> {
-        self.tools
+        let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
+        guard
             .iter()
             .filter(|(name, _)| can_escalate || *name != Builtin::Escalate.name())
             .map(|(_, tool)| tool.definition())
@@ -114,11 +127,13 @@ impl Registry {
         input: &Value,
         session: &mut ToolSession,
     ) -> Result<Prepared> {
-        let prepared = self
-            .tools
-            .get(name)
-            .context("Unknown Chief tool")?
-            .prepare(input)?;
+        let prepared = {
+            let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(name)
+                .context("Unknown Chief tool")?
+                .prepare(input)?
+        };
         if matches!(prepared.operation, Operation::Desktop(_)) {
             session.gui.preflight()?;
         }
@@ -189,6 +204,29 @@ impl Registry {
                 });
             }
             Operation::Desktop(action) => session.gui.act(action, cancel)?,
+            Operation::ProposeMemory(proposal) => {
+                tokio::task::spawn_blocking(move || proposal.commit()).await??
+            }
+            Operation::LoadPlaybook(name) => {
+                tokio::task::spawn_blocking(move || memory::playbook(&name)).await??
+            }
+            Operation::SavePlaybook(proposal) => {
+                tokio::task::spawn_blocking(move || proposal.commit()).await??
+            }
+            Operation::RunScript(script) => script.run().await?,
+            Operation::SaveTool(save) => {
+                let dir = self.custom_dir.clone();
+                let name = tokio::task::spawn_blocking(move || {
+                    save.install(&dir, Builtin::reserved_names())
+                })
+                .await??;
+                self.reload();
+                format!("Saved and loaded custom tool “{name}”. It is ready to use immediately.")
+            }
+            Operation::CalendarEvents { from, to } => return calendar::get_events(from, to).await,
+            Operation::Reminders { include_completed } => {
+                return calendar::get_reminders(include_completed).await;
+            }
             Operation::Escalate => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
@@ -217,6 +255,25 @@ impl ToolSession {
     }
 }
 
+fn build_tool_map(custom_dir: &Path) -> BTreeMap<String, Box<dyn Tool>> {
+    let mut tools = BTreeMap::<String, Box<dyn Tool>>::new();
+    for kind in Builtin::ALL {
+        tools.insert(kind.name().into(), Box::new(kind));
+    }
+    for tool in custom::load(custom_dir) {
+        let name = tool.name().to_owned();
+        match tools.entry(name) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(tool.into_boxed());
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                tracing::warn!(name = entry.key(), "Duplicate custom tool name");
+            }
+        }
+    }
+    tools
+}
+
 #[derive(Clone, Copy)]
 enum Builtin {
     OpenUrl,
@@ -234,11 +291,18 @@ enum Builtin {
     DesktopText,
     DesktopKeys,
     DesktopScroll,
+    ProposeMemory,
+    LoadPlaybook,
+    SavePlaybook,
+    RunScript,
+    SaveTool,
+    GetCalendarEvents,
+    GetReminders,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 23] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -254,8 +318,44 @@ impl Builtin {
         Self::DesktopText,
         Self::DesktopKeys,
         Self::DesktopScroll,
+        Self::ProposeMemory,
+        Self::LoadPlaybook,
+        Self::SavePlaybook,
+        Self::RunScript,
+        Self::SaveTool,
+        Self::GetCalendarEvents,
+        Self::GetReminders,
         Self::Escalate,
     ];
+
+    fn reserved_names() -> &'static [&'static str] {
+        &[
+            "open_url",
+            "open_app",
+            "read_clipboard",
+            "write_clipboard",
+            "browser_list_tabs",
+            "browser_open_tab",
+            "browser_inspect",
+            "browser_click",
+            "see_screen",
+            "inspect_images",
+            "desktop_click",
+            "desktop_double_click",
+            "desktop_type_text",
+            "desktop_key_combo",
+            "desktop_scroll",
+            "propose_memory",
+            "load_playbook",
+            "save_playbook",
+            "run_script",
+            "save_tool",
+            "get_calendar_events",
+            "get_reminders",
+            "escalate",
+            "web_search",
+        ]
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -274,6 +374,13 @@ impl Builtin {
             Self::DesktopText => "desktop_type_text",
             Self::DesktopKeys => "desktop_key_combo",
             Self::DesktopScroll => "desktop_scroll",
+            Self::ProposeMemory => "propose_memory",
+            Self::LoadPlaybook => "load_playbook",
+            Self::SavePlaybook => "save_playbook",
+            Self::RunScript => "run_script",
+            Self::SaveTool => "save_tool",
+            Self::GetCalendarEvents => "get_calendar_events",
+            Self::GetReminders => "get_reminders",
             Self::Escalate => "escalate",
         }
     }
@@ -281,14 +388,99 @@ impl Builtin {
 
 impl Tool for Builtin {
     fn definition(&self) -> Value {
-        if matches!(self, Self::InspectImages) {
-            return json!({
-                "name": self.name(),
-                "description": "Inspect up to 12 user-requested local photos or images in memory",
-                "input_schema":{"type":"object","properties":{
-                    "paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12}
-                },"required":["paths"],"additionalProperties":false}
-            });
+        match self {
+            Self::InspectImages => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Inspect up to 12 user-requested local photos or images in memory",
+                    "input_schema":{"type":"object","properties":{
+                        "paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12}
+                    },"required":["paths"],"additionalProperties":false}
+                });
+            }
+            Self::ProposeMemory => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Propose adding, updating, or removing a concise entry in ~/.chief/memory.md (requires user confirmation)",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "operation": {"type": "string", "enum": ["add", "update", "remove"], "description": "Change to apply"},
+                            "section": {"type": "string", "enum": ["people_channels", "projects_paths", "preferences"], "description": "Target memory section"},
+                            "key": {"type": "string", "description": "Short label without colons, e.g. Boss or Main repo"},
+                            "value": {"type": "string", "description": "Concise fact value (required for add and update)"}
+                        },
+                        "required": ["operation", "section", "key"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::SavePlaybook => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Propose saving or updating a reusable multi-step playbook in ~/.chief/playbooks/<name>.md (requires user confirmation)",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Lowercase slug with hyphens/underscores, e.g. sort-desktop"},
+                            "trigger": {"type": "string", "description": "One-line trigger description shown in the system prompt index"},
+                            "steps": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 25, "description": "Concise ordered tool steps"}
+                        },
+                        "required": ["name", "trigger", "steps"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::RunScript => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Run a short local script in python3, sh, or osascript after user confirmation (20s timeout, 32KB output cap). Prefer this over multi-turn curl or parsing loops.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "interpreter": {"type": "string", "enum": ["python3", "sh", "osascript"], "description": "Script interpreter"},
+                            "code": {"type": "string", "description": "Complete script source to execute"},
+                            "summary": {"type": "string", "description": "One-line human-readable summary shown in the confirmation card"}
+                        },
+                        "required": ["interpreter", "code", "summary"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::SaveTool => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Save a reusable script tool to ~/.chief/tools/ and hot-reload it immediately (requires user confirmation). Scripts receive arguments as JSON in CHIEF_ARGS_JSON.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Lowercase tool slug, e.g. check_telegram_channel"},
+                            "description": {"type": "string", "description": "Short tool description for Claude"},
+                            "parameters_schema": {"type": "object", "description": "JSON Schema object with type='object', properties, required, additionalProperties=false"},
+                            "interpreter": {"type": "string", "enum": ["python3", "sh", "osascript"], "description": "Script interpreter"},
+                            "code": {"type": "string", "description": "Reusable script source reading parameters from CHIEF_ARGS_JSON"},
+                            "needs_confirm": {"type": "boolean", "description": "Whether future runs ask for confirmation (set false only for safe read-only tools)"}
+                        },
+                        "required": ["name", "description", "parameters_schema", "interpreter", "code", "needs_confirm"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::GetReminders => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Read macOS Reminders (read-only) and show them in a HUD list card",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "include_completed": {"type": "boolean", "description": "Include completed reminders (default false)"}
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            _ => {}
         }
         const URL: [(&str, &str, &str); 1] = [("url", "string", "Absolute HTTP or HTTPS URL")];
         const TAB: (&str, &str, &str) = ("tab_id", "string", "Tab ID from browser_list_tabs");
@@ -359,6 +551,30 @@ impl Tool for Builtin {
                 "Scroll the desktop after confirmation",
                 &[("lines", "integer", "Positive down, negative up")],
             ),
+            Self::LoadPlaybook => (
+                "Load the full markdown steps of a saved playbook from ~/.chief/playbooks/",
+                &[("name", "string", "Exact playbook name from the saved playbooks index")],
+            ),
+            Self::GetCalendarEvents => (
+                "Read macOS Calendar events in a date range (read-only), including locations and notes",
+                &[
+                    (
+                        "from",
+                        "string",
+                        "Start bound: ISO-8601 date (YYYY-MM-DD), RFC3339 timestamp, or today/tomorrow",
+                    ),
+                    (
+                        "to",
+                        "string",
+                        "End bound: ISO-8601 date (YYYY-MM-DD), RFC3339 timestamp, or today/tomorrow",
+                    ),
+                ],
+            ),
+            Self::ProposeMemory
+            | Self::SavePlaybook
+            | Self::RunScript
+            | Self::SaveTool
+            | Self::GetReminders => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
                 &[],
@@ -380,6 +596,7 @@ impl Tool for Builtin {
             approval: Some(Approval {
                 summary,
                 detail: None,
+                section: None,
             }),
         };
         let read = |operation| Prepared {
@@ -481,6 +698,79 @@ impl Tool for Builtin {
                     format!("Scroll {direction} {} lines", lines.abs()),
                 )
             }
+            Self::ProposeMemory => {
+                let edit: MemoryEdit =
+                    serde_json::from_value(input.clone()).context("Invalid memory update request")?;
+                let proposal = memory::propose_memory(edit)?;
+                let summary = proposal.summary.clone();
+                let preview = proposal.preview.clone();
+                Prepared {
+                    operation: Operation::ProposeMemory(proposal),
+                    approval: Some(Approval {
+                        summary,
+                        detail: Some(preview),
+                        section: None,
+                    }),
+                }
+            }
+            Self::LoadPlaybook => {
+                let name = text("name", 64)?;
+                memory::slug(&name)?;
+                read(Operation::LoadPlaybook(name))
+            }
+            Self::SavePlaybook => {
+                let edit: PlaybookEdit =
+                    serde_json::from_value(input.clone()).context("Invalid playbook request")?;
+                let proposal = memory::propose_playbook(edit)?;
+                let summary = proposal.summary.clone();
+                let preview = proposal.preview.clone();
+                Prepared {
+                    operation: Operation::SavePlaybook(proposal),
+                    approval: Some(Approval {
+                        summary,
+                        detail: None,
+                        section: Some(Section {
+                            label: "View playbook".into(),
+                            body: preview,
+                            format: SectionFormat::Text,
+                        }),
+                    }),
+                }
+            }
+            Self::RunScript => {
+                let request: code::RunScript =
+                    serde_json::from_value(input.clone()).context("Invalid run_script request")?;
+                let (script, approval) = code::PreparedScript::from_request(request)?;
+                Prepared {
+                    operation: Operation::RunScript(script),
+                    approval: Some(approval),
+                }
+            }
+            Self::SaveTool => {
+                let save: code::SaveTool =
+                    serde_json::from_value(input.clone()).context("Invalid save_tool request")?;
+                save.validate(Builtin::reserved_names())?;
+                let approval = save.approval();
+                Prepared {
+                    operation: Operation::SaveTool(save),
+                    approval: Some(approval),
+                }
+            }
+            Self::GetCalendarEvents => {
+                let from_raw = text("from", 64)?;
+                let to_raw = text("to", 64)?;
+                let (from, to) = calendar::parse_range(&from_raw, &to_raw)?;
+                read(Operation::CalendarEvents { from, to })
+            }
+            Self::GetReminders => {
+                let include_completed = match input.get("include_completed") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v
+                        .as_bool()
+                        .context("include_completed must be a boolean")?,
+                };
+                read(Operation::Reminders { include_completed })
+            }
             Self::Escalate => read(Operation::Escalate),
         })
     }
@@ -502,4 +792,139 @@ fn schema(name: &str, description: &str, fields: &[(&str, &str, &str)]) -> Value
         "description": description,
         "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_gating_matches_phase5_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // Confirm-gated tools
+        let run_prep = registry
+            .prepare(
+                "run_script",
+                &json!({"interpreter": "sh", "code": "echo hi", "summary": "Print hi"}),
+                &mut session,
+            )
+            .unwrap();
+        let approval = run_prep.approval.expect("run_script must require confirm");
+        assert!(approval.summary.contains("Print hi"));
+        assert!(approval.section.is_some());
+
+        let save_prep = registry
+            .prepare(
+                "save_tool",
+                &json!({
+                    "name": "ping_check",
+                    "description": "Echo a greeting",
+                    "parameters_schema": {
+                        "type": "object",
+                        "properties": {"who": {"type": "string", "description": "Name"}},
+                        "required": ["who"],
+                        "additionalProperties": false
+                    },
+                    "interpreter": "sh",
+                    "code": "echo ok",
+                    "needs_confirm": false
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert!(save_prep.approval.is_some());
+
+        let pb_save = registry
+            .prepare(
+                "save_playbook",
+                &json!({
+                    "name": "morning-brief",
+                    "trigger": "when asked for morning prep",
+                    "steps": ["Check calendar events", "Check reminders"]
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert!(pb_save.approval.is_some());
+
+        // Read-only tools must not require confirmation
+        let pb_load = registry
+            .prepare("load_playbook", &json!({"name": "morning-brief"}), &mut session)
+            .unwrap();
+        assert!(pb_load.approval.is_none());
+
+        let cal = registry
+            .prepare(
+                "get_calendar_events",
+                &json!({"from": "2026-12-14", "to": "2026-12-15"}),
+                &mut session,
+            )
+            .unwrap();
+        assert!(cal.approval.is_none());
+
+        let rem = registry
+            .prepare("get_reminders", &json!({}), &mut session)
+            .unwrap();
+        assert!(rem.approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn save_tool_hot_reloads_and_executes_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+        let cancel = AtomicBool::new(false);
+
+        assert!(!registry
+            .definitions(true)
+            .iter()
+            .any(|def| def["name"] == "double_num"));
+
+        let prepared = registry
+            .prepare(
+                "save_tool",
+                &json!({
+                    "name": "double_num",
+                    "description": "Double an integer",
+                    "parameters_schema": {
+                        "type": "object",
+                        "properties": {"n": {"type": "integer", "description": "Number"}},
+                        "required": ["n"],
+                        "additionalProperties": false
+                    },
+                    "interpreter": "python3",
+                    "code": "import json, os\nargs = json.loads(os.environ['CHIEF_ARGS_JSON'])\nprint(args['n'] * 2)\n",
+                    "needs_confirm": false
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert!(prepared.approval.is_some());
+        let saved = registry
+            .run(prepared.operation, &mut session, &cancel)
+            .await
+            .unwrap();
+        assert!(saved.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("double_num"));
+
+        // Immediately visible in definitions and executable without restarting
+        assert!(registry
+            .definitions(true)
+            .iter()
+            .any(|def| def["name"] == "double_num"));
+        let exec_prep = registry
+            .prepare("double_num", &json!({"n": 21}), &mut session)
+            .unwrap();
+        assert!(exec_prep.approval.is_none());
+        let out = registry
+            .run(exec_prep.operation, &mut session, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.content[0]["text"].as_str().unwrap().trim(), "42");
+    }
 }

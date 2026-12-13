@@ -6,8 +6,11 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::{
     audio::{self, RuntimeAudio},
+    brain::Brain,
     config::{BrainConfig, BudgetConfig, Config, LiveConfig},
+    memory::{self, PlaybookEntry},
     models::{ModelManager, ModelView},
+    tools::custom::{self, SavedToolSummary},
 };
 
 pub const LABEL: &str = "settings";
@@ -222,6 +225,84 @@ async fn model_action(window: &WebviewWindow, id: &str, action: &str) -> Result<
         .reload(app, config.get().audio)?;
     drop(retired);
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct MemoryView {
+    chief_dir: String,
+    memory: String,
+    playbooks: Vec<PlaybookEntry>,
+    tools: Vec<SavedToolSummary>,
+}
+
+#[tauri::command]
+pub async fn settings_memory_view(window: WebviewWindow) -> Result<MemoryView, String> {
+    require_settings(&window).map_err(ui_error)?;
+    tokio::task::spawn_blocking(|| -> Result<MemoryView> {
+        let dir = Config::chief_dir();
+        Ok(MemoryView {
+            chief_dir: dir.display().to_string(),
+            memory: memory::memory_text()?,
+            playbooks: memory::playbooks_full()?,
+            tools: custom::list_summaries(&dir.join("tools")),
+        })
+    })
+    .await
+    .map_err(ui_error)?
+    .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_save_memory(window: WebviewWindow, text: String) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    tokio::task::spawn_blocking(move || memory::save_memory(&text))
+        .await
+        .map_err(ui_error)?
+        .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_save_playbook(
+    window: WebviewWindow,
+    name: String,
+    content: String,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    tokio::task::spawn_blocking(move || memory::save_playbook(&name, &content))
+        .await
+        .map_err(ui_error)?
+        .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_delete_playbook(window: WebviewWindow, name: String) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    tokio::task::spawn_blocking(move || memory::delete_playbook(&name))
+        .await
+        .map_err(ui_error)?
+        .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_delete_tool(window: WebviewWindow, name: String) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let tools_dir = Config::chief_dir().join("tools");
+    tokio::task::spawn_blocking(move || custom::delete(&tools_dir, &name))
+        .await
+        .map_err(ui_error)?
+        .map_err(ui_error)?;
+    if let Some(brain) = window.try_state::<Brain>() {
+        brain.reload_tools();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn settings_open_chief_dir(window: WebviewWindow) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let dir = Config::chief_dir();
+    std::fs::create_dir_all(&dir).map_err(ui_error)?;
+    open::that_detached(&dir).map_err(ui_error)
 }
 
 pub fn ui_error(error: impl std::fmt::Display) -> String {

@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -7,8 +7,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::code::{ManagedTool, ManagedToolDescriptor};
 use super::shell::CommandLine;
 use super::{schema, Approval, Operation, Prepared, Tool};
+
+#[derive(Clone, Serialize)]
+pub struct SavedToolSummary {
+    pub name: String,
+    pub description: String,
+    pub kind: &'static str,
+    pub interpreter: Option<&'static str>,
+    pub needs_confirm: bool,
+    pub preview: String,
+}
+
+pub enum LoadedTool {
+    Command(CustomTool),
+    Script(ManagedTool),
+}
+
+impl LoadedTool {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Command(tool) => &tool.name,
+            Self::Script(tool) => &tool.descriptor.name,
+        }
+    }
+
+    pub fn into_boxed(self) -> Box<dyn Tool> {
+        match self {
+            Self::Command(tool) => Box::new(tool),
+            Self::Script(tool) => Box::new(tool),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,7 +66,7 @@ fn confirmation_default() -> bool {
     true
 }
 
-pub fn load(directory: &Path) -> Vec<CustomTool> {
+pub fn load(directory: &Path) -> Vec<LoadedTool> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
@@ -53,14 +85,19 @@ pub fn load(directory: &Path) -> Vec<CustomTool> {
         .into_iter()
         .take(64)
         .filter_map(|path| {
-            let load = || -> Result<CustomTool> {
+            let load = || -> Result<LoadedTool> {
                 let metadata = fs::symlink_metadata(&path)?;
-                if !metadata.is_file() || metadata.len() > 8192 {
-                    bail!("Expected a regular TOML file of at most 8 KiB");
+                if !metadata.is_file() || metadata.len() > 16_384 {
+                    bail!("Expected a regular TOML file of at most 16 KiB");
                 }
-                let tool: CustomTool = toml::from_str(&fs::read_to_string(&path)?)?;
+                let raw = fs::read_to_string(&path)?;
+                let table: toml::Value = toml::from_str(&raw)?;
+                if table.get("interpreter").is_some() {
+                    return Ok(LoadedTool::Script(ManagedTool::load_file(&path, directory)?));
+                }
+                let tool: CustomTool = toml::from_str(&raw)?;
                 tool.validate()?;
-                Ok(tool)
+                Ok(LoadedTool::Command(tool))
             };
             match load() {
                 Ok(tool) => Some(tool),
@@ -71,6 +108,60 @@ pub fn load(directory: &Path) -> Vec<CustomTool> {
             }
         })
         .collect()
+}
+
+pub fn list_summaries(directory: &Path) -> Vec<SavedToolSummary> {
+    load(directory)
+        .into_iter()
+        .map(|tool| match tool {
+            LoadedTool::Command(cmd) => {
+                let line = CommandLine {
+                    program: cmd.program,
+                    args: cmd.args,
+                };
+                SavedToolSummary {
+                    name: cmd.name,
+                    description: cmd.description,
+                    kind: "command",
+                    interpreter: None,
+                    needs_confirm: cmd.needs_confirm,
+                    preview: line.preview(),
+                }
+            }
+            LoadedTool::Script(managed) => {
+                let preview = managed
+                    .descriptor
+                    .source(&managed.tools_dir)
+                    .unwrap_or_else(|_| "(script file missing)".into());
+                SavedToolSummary {
+                    name: managed.descriptor.name,
+                    description: managed.descriptor.description,
+                    kind: "script",
+                    interpreter: Some(managed.descriptor.interpreter.label()),
+                    needs_confirm: managed.descriptor.needs_confirm,
+                    preview,
+                }
+            }
+        })
+        .collect()
+}
+
+pub fn delete(directory: &Path, name: &str) -> Result<()> {
+    if !identifier(name) {
+        bail!("Invalid tool name");
+    }
+    let toml_path = directory.join(format!("{name}.toml"));
+    let script_to_remove = fs::read_to_string(&toml_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<ManagedToolDescriptor>(&raw).ok())
+        .map(|desc| desc.script);
+    fs::remove_file(&toml_path)?;
+    if let Some(script) = script_to_remove {
+        if !script.is_empty() && !script.contains(['/', '\\', '\0']) {
+            let _ = fs::remove_file(directory.join("scripts").join(script));
+        }
+    }
+    Ok(())
 }
 
 fn identifier(value: &str) -> bool {
@@ -150,6 +241,7 @@ impl Tool for CustomTool {
         let approval = self.needs_confirm.then(|| Approval {
             summary: format!("Run {}", self.name),
             detail: Some(line.preview()),
+            section: None,
         });
         Ok(Prepared {
             operation: Operation::Command(line),

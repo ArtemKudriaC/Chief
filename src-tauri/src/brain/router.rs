@@ -57,6 +57,10 @@ impl Brain {
             .unwrap_or_default()
     }
 
+    pub fn reload_tools(&self) {
+        self.tools.reload();
+    }
+
     pub async fn submit(&self, app: &AppHandle, input: String) -> Result<String> {
         self.route(app, input, None, None).await
     }
@@ -221,8 +225,13 @@ impl Brain {
             if max_searches != 0 {
                 definitions.insert(0, json!({"type":"web_search_20250305","name":"web_search","max_uses":max_searches}));
             }
+            let memory_context = crate::memory::system_context().unwrap_or_else(|error| {
+                tracing::warn!(%error, "Cannot read local memory context");
+                String::new()
+            });
             let (request, input_tokens) = loop {
-                let request = anthropic::request_body(model, &messages, definitions.clone());
+                let request =
+                    anthropic::request_body(model, &messages, definitions.clone(), &memory_context);
                 let tokens = self.api.count(&key, &request).await?;
                 if tokens <= CONTEXT_CEILING {
                     break (request, tokens);
@@ -440,6 +449,7 @@ async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), Confirmation
                     title: "Confirm action".into(),
                     summary: approval.summary,
                     detail: approval.detail,
+                    section: approval.section.map(Box::new),
                     primary: Action::new(CONFIRM_YES, "Approve action", ActionStyle::Primary),
                     secondary: Action::new(CONFIRM_NO, "Cancel", ActionStyle::Secondary),
                 },

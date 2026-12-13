@@ -69,6 +69,9 @@ pub enum CardBody {
         summary: String,
         /// Optional command / payload preview shown monospace.
         detail: Option<String>,
+        /// Optional expandable preview (e.g., script source or playbook markdown).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        section: Option<Box<Section>>,
         primary: Action,
         secondary: Action,
     },
@@ -370,6 +373,7 @@ pub fn sample_events() -> Vec<ChiefEvent> {
                     title: "Clean up merged branches".into(),
                     summary: "These local branches in Chief are already merged into main.".into(),
                     detail: Some("git branch -d feat/hud-layout fix/tray-label docs/setup test/card-actions".into()),
+                    section: None,
                     primary: Action::new(CONFIRM_YES, "Delete 4 branches", Danger),
                     secondary: Action::new(CONFIRM_NO, "Cancel", Secondary),
                 },
@@ -399,6 +403,7 @@ mod tests {
                 title: "t".into(),
                 summary: "s".into(),
                 detail: None,
+                section: None,
                 primary: Action::new(CONFIRM_YES, "Yes", ActionStyle::Danger),
                 secondary: Action::new(CONFIRM_NO, "No", ActionStyle::Secondary),
             },

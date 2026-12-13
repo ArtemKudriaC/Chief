@@ -4,5 +4,13 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Chief uses the microphone to hear its wake word and transcribe your voice requests on this device.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Chief reads calendar events when you ask about your schedule.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Chief reads calendar events when you ask about your schedule.</string>
+  <key>NSRemindersUsageDescription</key>
+  <string>Chief reads reminders when you ask about your tasks.</string>
+  <key>NSRemindersFullAccessUsageDescription</key>
+  <string>Chief reads reminders when you ask about your tasks.</string>
 </dict>
 </plist>

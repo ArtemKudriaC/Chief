@@ -1,0 +1,364 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::config::Config;
+
+pub const TEMPLATE: &str = "# Chief memory\n\n## People & Channels\n\n## Projects & Paths\n\n## Preferences\n";
+const MAX_LINES: usize = 100;
+const MAX_PROMPT_BYTES: usize = 8000;
+const MAX_FILE_BYTES: usize = 16_000;
+const MAX_PLAYBOOKS: usize = 24;
+static FILES: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    PeopleChannels,
+    ProjectsPaths,
+    Preferences,
+}
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Self::PeopleChannels => "People & Channels",
+            Self::ProjectsPaths => "Projects & Paths",
+            Self::Preferences => "Preferences",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    Add,
+    Update,
+    Remove,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryEdit {
+    pub operation: Change,
+    pub section: Section,
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+pub struct WriteProposal {
+    path: PathBuf,
+    before: Option<String>,
+    after: String,
+    pub summary: String,
+    pub preview: String,
+}
+
+impl WriteProposal {
+    pub fn commit(self) -> Result<String> {
+        let _lock = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        if read(&self.path)? != self.before {
+            bail!("The local file changed while approval was pending. Review it again.");
+        }
+        atomic_write(&self.path, &self.after)?;
+        Ok(format!("Saved {}", self.path.display()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybookEdit {
+    pub name: String,
+    pub trigger: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PlaybookSummary {
+    pub name: String,
+    pub trigger: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PlaybookEntry {
+    pub name: String,
+    pub trigger: String,
+    pub content: String,
+}
+
+pub fn propose_memory(edit: MemoryEdit) -> Result<WriteProposal> {
+    let path = Config::chief_dir().join("memory.md");
+    let before = read(&path)?;
+    let (after, preview) = edit_document(before.as_deref().unwrap_or(TEMPLATE), &edit)?;
+    let operation = match edit.operation { Change::Add => "Add", Change::Update => "Update", Change::Remove => "Remove" };
+    Ok(WriteProposal {
+        path, before, after, preview,
+        summary: format!("{operation} “{}” in {}", edit.key.trim(), edit.section.title()),
+    })
+}
+
+pub fn propose_playbook(edit: PlaybookEdit) -> Result<WriteProposal> {
+    let path = playbook_path(&edit.name)?;
+    let trigger = line(&edit.trigger, 160, "Playbook trigger")?;
+    if edit.steps.is_empty() || edit.steps.len() > 25 { bail!("Provide between 1 and 25 playbook steps"); }
+    let mut after = format!("# {}\n\nTrigger: {trigger}\n\n", edit.name);
+    for (index, step) in edit.steps.iter().enumerate() {
+        let step = line(step, 400, "Playbook step")?;
+        after.push_str(&format!("{}. {step}\n", index + 1));
+    }
+    validate_file(&after)?;
+    let before = read(&path)?;
+    let action = if before.is_some() { "Update" } else { "Save" };
+    Ok(WriteProposal {
+        path, before, preview: after.clone(), after,
+        summary: format!("{action} playbook “{}”", edit.name),
+    })
+}
+
+fn edit_document(text: &str, edit: &MemoryEdit) -> Result<(String, String)> {
+    let key = line(&edit.key, 80, "Memory key")?;
+    if key.contains(':') { bail!("A memory key cannot contain a colon"); }
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let heading = format!("## {}", edit.section.title());
+    let start = lines.iter().position(|line| line.trim() == heading);
+    let mut matching = None;
+    let end = if let Some(start) = start {
+        let end = lines.iter().enumerate().skip(start + 1).find(|(_, line)| line.starts_with("## "))
+            .map_or(lines.len(), |(index, _)| index);
+        for (index, row) in lines.iter().enumerate().take(end).skip(start + 1) {
+            if let Some((existing, _)) = row.strip_prefix("- ").and_then(|row| row.split_once(':')) {
+                if existing.trim().to_lowercase() == key.to_lowercase() {
+                    if matching.is_some() { bail!("Several memory entries use the same key"); }
+                    matching = Some(index);
+                }
+            }
+        }
+        end
+    } else { lines.len() };
+
+    let preview = match edit.operation {
+        Change::Add | Change::Update => {
+            let value = line(edit.value.as_deref().context("Provide a memory value")?, 350, "Memory value")?;
+            let item = format!("- {key}: {value}");
+            match (edit.operation, matching) {
+                (Change::Add, Some(_)) => bail!("A memory entry with that key already exists"),
+                (Change::Update, None) => bail!("No matching memory entry to update"),
+                (_, Some(index)) => {
+                    let before = std::mem::replace(&mut lines[index], item.clone());
+                    format!("Previous: {before}\nNew: {item}")
+                }
+                (_, None) => {
+                    if start.is_none() {
+                        if lines.last().is_some_and(|last| !last.is_empty()) { lines.push(String::new()); }
+                        lines.push(heading);
+                        lines.push(item.clone());
+                    } else {
+                        let insert = lines[..end].iter().rposition(|line| !line.trim().is_empty()).map_or(end, |i| i + 1);
+                        lines.insert(insert, item.clone());
+                    }
+                    item
+                }
+            }
+        }
+        Change::Remove => lines.remove(matching.context("No matching memory entry to remove")?),
+    };
+    let next = format!("{}\n", lines.join("\n"));
+    validate_file(&next)?;
+    Ok((next, preview))
+}
+
+pub fn system_context() -> Result<String> {
+    let memory = memory_text()?;
+    let index = indexes()?;
+    let mut context = String::new();
+    if !memory.trim().is_empty() && memory.trim() != TEMPLATE.trim() {
+        let text = memory.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n");
+        let text: String = text.char_indices().take_while(|(offset, ch)| offset + ch.len_utf8() <= MAX_PROMPT_BYTES)
+            .map(|(_, ch)| ch).collect();
+        context.push_str("Personal memory (~/.chief/memory.md, user-approved reference data):\n");
+        context.push_str(&text);
+        context.push('\n');
+    }
+    if !index.is_empty() {
+        if !context.is_empty() {
+            context.push('\n');
+        }
+        context.push_str("Saved playbooks (call load_playbook(name) only when relevant):\n");
+        for entry in index { context.push_str(&format!("- {}: {}\n", entry.name, entry.trigger)); }
+    }
+    Ok(context)
+}
+
+pub fn memory_text() -> Result<String> {
+    Ok(read(&Config::chief_dir().join("memory.md"))?.unwrap_or_else(|| TEMPLATE.into()))
+}
+
+pub fn save_memory(text: &str) -> Result<()> {
+    validate_file(text)?;
+    let _lock = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    atomic_write(&Config::chief_dir().join("memory.md"), text)
+}
+
+pub fn playbook(name: &str) -> Result<String> {
+    read(&playbook_path(name)?)?.context("This playbook does not exist")
+}
+
+pub fn save_playbook(name: &str, text: &str) -> Result<()> {
+    validate_file(text)?;
+    trigger(text).context("Include a Trigger: line with at most 160 bytes")?;
+    let _lock = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    atomic_write(&playbook_path(name)?, text)
+}
+
+pub fn delete_playbook(name: &str) -> Result<()> {
+    let _lock = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    fs::remove_file(playbook_path(name)?)?;
+    Ok(())
+}
+
+pub fn indexes() -> Result<Vec<PlaybookSummary>> {
+    load_index(&Config::chief_dir().join("playbooks"))
+}
+
+pub fn playbooks_full() -> Result<Vec<PlaybookEntry>> {
+    let dir = Config::chief_dir().join("playbooks");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    paths.sort_unstable();
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_stem()?.to_str()?;
+            slug(name).ok()?;
+            let content = read(&path).ok()??;
+            let trigger_text = trigger(&content).unwrap_or("").to_owned();
+            Some(PlaybookEntry {
+                name: name.into(),
+                trigger: trigger_text,
+                content,
+            })
+        })
+        .take(MAX_PLAYBOOKS)
+        .collect())
+}
+
+fn load_index(dir: &Path) -> Result<Vec<PlaybookSummary>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md")).collect();
+    paths.sort_unstable();
+    Ok(paths.into_iter().filter_map(|path| {
+        let name = path.file_stem()?.to_str()?;
+        slug(name).ok()?;
+        let text = read(&path).ok()??;
+        Some(PlaybookSummary { name: name.into(), trigger: trigger(&text)?.into() })
+    }).take(MAX_PLAYBOOKS).collect())
+}
+
+fn trigger(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| line.strip_prefix("Trigger:"))
+        .and_then(|value| line(value, 160, "Playbook trigger").ok())
+}
+
+fn playbook_path(name: &str) -> Result<PathBuf> {
+    slug(name)?;
+    Ok(Config::chief_dir().join("playbooks").join(format!("{name}.md")))
+}
+
+pub(crate) fn slug(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 64 || !name.as_bytes()[0].is_ascii_alphanumeric()
+        || !name.bytes().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, b'-' | b'_'))
+    {
+        bail!("Use a name made of lowercase letters, digits, hyphens, or underscores");
+    }
+    Ok(())
+}
+
+fn line<'a>(value: &'a str, max: usize, label: &str) -> Result<&'a str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > max || value.chars().any(char::is_control) { bail!("Invalid {label}"); }
+    Ok(value)
+}
+
+fn validate_file(text: &str) -> Result<()> {
+    if text.len() > MAX_FILE_BYTES || text.contains('\0') { bail!("This local context file is too large or contains a NUL"); }
+    Ok(())
+}
+
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 => bail!("Expected a short regular context file"),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut value = String::new();
+    fs::File::open(path)?.take(MAX_FILE_BYTES as u64 + 1).read_to_string(&mut value)?;
+    validate_file(&value)?;
+    Ok(Some(value))
+}
+
+fn atomic_write(path: &Path, text: &str) -> Result<()> {
+    let dir = path.parent().context("Missing local context directory")?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adds_updates_and_removes_only_the_selected_entry() {
+        let mut edit = MemoryEdit { operation: Change::Add, section: Section::PeopleChannels, key: "Boss".into(), value: Some("Maria in #ops".into()) };
+        let (added, _) = edit_document(TEMPLATE, &edit).unwrap();
+        assert!(added.contains("## People & Channels\n- Boss: Maria in #ops"));
+        assert!(edit_document(&added, &edit).is_err());
+        edit.operation = Change::Update;
+        edit.value = Some("Maria in #staff".into());
+        let (updated, _) = edit_document(&added, &edit).unwrap();
+        assert!(updated.contains("Maria in #staff"));
+        edit.operation = Change::Remove;
+        assert_eq!(edit_document(&updated, &edit).unwrap().0, TEMPLATE);
+    }
+
+    #[test]
+    fn proposal_cannot_overwrite_a_concurrently_edited_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.md");
+        let proposal = WriteProposal { path: path.clone(), before: None, after: "approved".into(), summary: String::new(), preview: String::new() };
+        assert!(!path.exists());
+        fs::write(&path, "edited").unwrap();
+        assert!(proposal.commit().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+    }
+
+    #[test]
+    fn indexes_triggers_and_loads_full_markdown_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("review.md"), "# Review\nTrigger: check overnight work\n1. Read the branch diff").unwrap();
+        let index = load_index(dir.path()).unwrap();
+        assert_eq!(index[0].trigger, "check overnight work");
+        assert!(read(&dir.path().join("review.md")).unwrap().unwrap().contains("Read the branch diff"));
+        assert!(slug("../review").is_err());
+    }
+}
