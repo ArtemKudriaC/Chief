@@ -3,7 +3,7 @@ name = "chief"
 version = "0.1.0"
 description = "Chief — minimal native voice & computer-use assistant"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.92"
 license = "MIT"
 
 [build-dependencies]
@@ -19,6 +19,25 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "7"
 toml = "1"
+arboard = { version = "3.7", default-features = false }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+dotenvy = "0.15"
+enigo = { version = "0.6.1", default-features = false, features = ["x11rb"] }
+eventsource-stream = "0.2.3"
+futures-util = { version = "0.3", features = ["sink"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+open = "5"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "sync", "time"] }
+tokio-tungstenite = "0.29"
+xcap = "0.10.1"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+fs2 = "0.4"
+rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = "2.1"

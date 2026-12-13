@@ -1,0 +1,497 @@
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+use tokio::sync::{oneshot, Mutex};
+
+use super::{
+    anthropic::{self, Anthropic, StreamError, MAX_OUTPUT},
+    budget::{Budget, Model, Usage},
+};
+use crate::{
+    config::Config,
+    hud::{
+        self, Action, ActionStyle, Card, CardBody, ChiefEvent, Confirmations, CONFIRM_NO,
+        CONFIRM_YES,
+    },
+    socket::MAX_PROMPT_BYTES,
+    state::{AppState, Phase},
+    tools::{Approval, Operation, Registry, ToolSession},
+};
+
+const MAX_ROUNDS: usize = 18;
+const CONTEXT_CEILING: u64 = 72_000;
+const MAX_TURNS: usize = 12;
+
+pub struct Brain {
+    api: Anthropic,
+    budget: Mutex<Budget>,
+    tools: Registry,
+    history: Mutex<VecDeque<(String, String)>>,
+}
+
+impl Brain {
+    pub fn new(cfg: &Config) -> Result<Self> {
+        let home = Config::chief_dir();
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&home)?;
+        Ok(Self {
+            api: Anthropic::new()?,
+            budget: Mutex::new(Budget::load(
+                home.join("spending.json"),
+                cfg.budget.clone(),
+            )?),
+            tools: Registry::new(&home.join("tools"))?,
+            history: Mutex::default(),
+        })
+    }
+
+    pub fn initial_spend(&self) -> f64 {
+        // Called before the router is installed in app state.
+        self.budget
+            .try_lock()
+            .map(|budget| budget.today_cents())
+            .unwrap_or_default()
+    }
+
+    /// The common entry point for finalized text. Phase 3 STT calls this with
+    /// its own sentence sink; the CLI uses the same path with an empty sink.
+    pub async fn submit(
+        &self,
+        app: &AppHandle,
+        input: String,
+        on_sentence: impl FnMut(&str) + Send,
+    ) -> Result<String> {
+        let prompt = input.trim();
+        if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
+            bail!("Prompt must contain between 1 and {MAX_PROMPT_BYTES} bytes of text");
+        }
+        let confirmations = app.state::<Confirmations>();
+        if let Some(approved) = confirmation_word(prompt) {
+            if let Some(id) = confirmations.resolve_latest(approved) {
+                hud::emit(app, ChiefEvent::DismissCard { id });
+                return Ok(if approved { "Approved" } else { "Declined" }.into());
+            }
+        }
+
+        let state = app.state::<AppState>();
+        let _turn = state
+            .turn
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Chief is already handling a turn"))?;
+        for id in confirmations.reject_all() {
+            hud::emit(app, ChiefEvent::DismissCard { id });
+        }
+        state
+            .transition(Phase::Thinking)
+            .map_err(|_| anyhow::anyhow!("Chief is already handling a turn"))?;
+        crate::show_hud(app);
+        hud::emit_state(app, Phase::Thinking);
+        hud::emit(
+            app,
+            ChiefEvent::Transcript {
+                text: prompt.into(),
+                is_final: true,
+            },
+        );
+        hud::emit(
+            app,
+            ChiefEvent::Assistant {
+                delta: String::new(),
+                reset: true,
+            },
+        );
+        self.sync_spend(app).await;
+
+        let result = tokio::select! {
+            biased;
+            () = state.wait_for_stop() => Err(anyhow::anyhow!("Turn stopped")),
+            result = tokio::time::timeout(Duration::from_secs(350), self.run(app, prompt, on_sentence)) => {
+                result.unwrap_or_else(|_| Err(anyhow::anyhow!("This Chief turn timed out")))
+            }
+        };
+        for id in confirmations.reject_all() {
+            hud::emit(app, ChiefEvent::DismissCard { id });
+        }
+        if let Err(error) = &result {
+            if !state.cancel.load(Ordering::SeqCst) {
+                hud::emit(
+                    app,
+                    ChiefEvent::Assistant {
+                        delta: format!("\n{error:#}"),
+                        reset: false,
+                    },
+                );
+            }
+        }
+        let _ = state.transition(Phase::Idle);
+        hud::emit_state(app, Phase::Idle);
+        self.sync_spend(app).await;
+        result
+    }
+
+    async fn run(
+        &self,
+        app: &AppHandle,
+        prompt: &str,
+        mut on_sentence: impl FnMut(&str) + Send,
+    ) -> Result<String> {
+        let key = self.api.key()?;
+        let mut history = self.history.lock().await.clone();
+        let mut messages = Vec::new();
+        for (user, assistant) in &history {
+            messages.push(json!({"role": "user", "content": user}));
+            messages.push(json!({"role": "assistant", "content": assistant}));
+        }
+        let mut historical_messages = messages.len();
+        messages.push(json!({"role": "user", "content": prompt}));
+
+        let mut model = Model::Haiku;
+        let mut output = String::new();
+        let mut sentences = Sentences::default();
+        let mut tools = ToolSession::default();
+
+        for _ in 0..MAX_ROUNDS {
+            let definitions = self.tools.definitions(model == Model::Haiku);
+            let (request, input_tokens) = loop {
+                let request = anthropic::request_body(model, &messages, definitions.clone());
+                let tokens = self.api.count(&key, &request).await?;
+                if tokens <= CONTEXT_CEILING {
+                    break (request, tokens);
+                }
+                if historical_messages < 2 {
+                    bail!("This turn reached Chief’s context limit. Start a shorter request.");
+                }
+                messages.drain(..2);
+                historical_messages -= 2;
+                history.pop_front();
+            };
+            let estimate = input_tokens + input_tokens / 10 + 128;
+            let reserved = self
+                .budget
+                .lock()
+                .await
+                .reserve(model, estimate, MAX_OUTPUT)?;
+            self.sync_spend(app).await;
+
+            let mut first_text = true;
+            let result = self
+                .api
+                .stream(&key, &request, |delta| {
+                    if first_text {
+                        first_text = false;
+                        set_phase(app, Phase::Speaking);
+                        if !output.is_empty() {
+                            append_output(app, &mut output, "\n\n");
+                        }
+                    }
+                    append_output(app, &mut output, delta);
+                    sentences.push(delta, &mut on_sentence);
+                })
+                .await;
+            sentences.flush(&mut on_sentence);
+            let reply = match result {
+                Ok(reply) => {
+                    self.budget
+                        .lock()
+                        .await
+                        .settle(reserved, model, reply.usage)?;
+                    reply
+                }
+                Err(StreamError::Rejected(code)) => {
+                    self.budget
+                        .lock()
+                        .await
+                        .settle(reserved, model, Usage::default())?;
+                    bail!("Anthropic rejected the request with HTTP {code}");
+                }
+                Err(StreamError::Interrupted(error)) => return Err(error),
+            };
+            self.sync_spend(app).await;
+            match reply.stop_reason.as_str() {
+                "end_turn" | "stop_sequence" => {
+                    if output.trim().is_empty() {
+                        bail!("Claude did not return any reply text");
+                    }
+                    history.push_back((prompt.into(), output.clone()));
+                    while history.len() > MAX_TURNS {
+                        history.pop_front();
+                    }
+                    *self.history.lock().await = history;
+                    return Ok(output);
+                }
+                "tool_use" => {}
+                "max_tokens" => bail!("Claude reached the per-request output limit"),
+                "refusal" => bail!("Claude declined the request"),
+                _ => bail!("Claude stopped with an unsupported reason"),
+            }
+            let calls = tool_calls(&reply.content)?;
+            messages.push(json!({"role": "assistant", "content": reply.content}));
+
+            let mut results = Vec::with_capacity(calls.len());
+            let mut escalate = false;
+            for (id, name, args) in calls {
+                set_phase(app, Phase::Acting);
+                let result = async {
+                    let prepared = self.tools.prepare(&name, &args, &mut tools)?;
+                    if matches!(prepared.operation, Operation::Escalate) {
+                        if model != Model::Haiku || escalate {
+                            bail!("An escalation is already in effect");
+                        }
+                        escalate = true;
+                        return Ok(crate::tools::Output {
+                            content: vec![json!({"type": "text", "text": "Chief is switching this turn to Sonnet."})],
+                            card: None,
+                        });
+                    }
+                    if let Some(approval) = prepared.approval {
+                        confirm(app, approval).await.map_err(anyhow::Error::from)?;
+                    }
+                    let state = app.state::<AppState>();
+                    if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }
+                    self.tools.run(prepared.operation, &mut tools, &state.cancel).await
+                }.await;
+                if tools.interrupted() {
+                    bail!("You moved the pointer. Chief stopped desktop control.");
+                }
+                match result {
+                    Ok(result) => {
+                        if let Some(card) = result.card {
+                            hud::emit(app, ChiefEvent::Card { card });
+                        }
+                        results.push(json!({"type": "tool_result", "tool_use_id": id, "content": result.content}));
+                    }
+                    Err(error) if error.is::<ConfirmationEnded>() => return Err(error),
+                    Err(error) => {
+                        results.push(json!({
+                            "type": "tool_result", "tool_use_id": id, "is_error": true,
+                            "content": format!("{error:#}")
+                        }));
+                    }
+                }
+            }
+            messages.push(json!({"role": "user", "content": results}));
+            trim_images(&mut messages);
+            if escalate {
+                model = Model::Sonnet;
+            }
+            set_phase(app, Phase::Thinking);
+        }
+        bail!("Chief reached the tool round limit for this turn")
+    }
+
+    async fn sync_spend(&self, app: &AppHandle) {
+        let today_cents = self.budget.lock().await.today_cents();
+        app.state::<AppState>().set_spend_today_cents(today_cents);
+        hud::emit(app, ChiefEvent::Spend { today_cents });
+        crate::tray::refresh(app);
+    }
+}
+
+fn append_output(app: &AppHandle, output: &mut String, delta: &str) {
+    output.push_str(delta);
+    hud::emit(
+        app,
+        ChiefEvent::Assistant {
+            delta: delta.into(),
+            reset: false,
+        },
+    );
+}
+
+fn set_phase(app: &AppHandle, phase: Phase) {
+    if app.state::<AppState>().transition_in_turn(phase).is_ok() {
+        hud::emit_state(app, phase);
+        crate::tray::refresh(app);
+    }
+}
+
+#[derive(Debug)]
+enum ConfirmationEnded {
+    Declined,
+    TimedOut,
+    Stopped,
+}
+
+impl std::fmt::Display for ConfirmationEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Declined => "The user declined the action",
+            Self::TimedOut => "Confirmation timed out",
+            Self::Stopped => "Turn stopped",
+        })
+    }
+}
+
+impl std::error::Error for ConfirmationEnded {}
+
+async fn confirm(app: &AppHandle, approval: Approval) -> Result<(), ConfirmationEnded> {
+    let id = hud::new_card_id("confirm");
+    let (sender, receiver) = oneshot::channel();
+    let pending = app.state::<Confirmations>();
+    pending.register(id.clone(), sender);
+    // A kill switch can run on the main thread while this worker prepares a card.
+    if app.state::<AppState>().cancel.load(Ordering::SeqCst) {
+        pending.resolve(&id, false);
+        return Err(ConfirmationEnded::Stopped);
+    }
+    hud::emit(
+        app,
+        ChiefEvent::Card {
+            card: Card {
+                id: id.clone(),
+                collapsed: false,
+                body: CardBody::Confirm {
+                    title: "Confirm action".into(),
+                    summary: approval.summary,
+                    detail: approval.detail,
+                    primary: Action::new(CONFIRM_YES, "Approve action", ActionStyle::Primary),
+                    secondary: Action::new(CONFIRM_NO, "Cancel", ActionStyle::Secondary),
+                },
+            },
+        },
+    );
+    let answer = tokio::time::timeout(Duration::from_secs(75), receiver).await;
+    pending.resolve(&id, false);
+    hud::emit(app, ChiefEvent::DismissCard { id });
+    match answer {
+        Ok(Ok(true)) => Ok(()),
+        Ok(_) => Err(ConfirmationEnded::Declined),
+        Err(_) => Err(ConfirmationEnded::TimedOut),
+    }
+}
+
+fn confirmation_word(text: &str) -> Option<bool> {
+    match text
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim_end()
+        .to_lowercase()
+        .as_str()
+    {
+        "yes" | "да" => Some(true),
+        "no" | "нет" => Some(false),
+        _ => None,
+    }
+}
+
+fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
+    let calls = content
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|tool| {
+            let id = tool["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("Missing Anthropic tool ID")?;
+            let name = tool["name"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .context("Missing Anthropic tool name")?;
+            Ok((id.into(), name.into(), tool["input"].clone()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ids = calls
+        .iter()
+        .map(|(id, _, _)| id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if calls.is_empty() || calls.len() != ids.len() || calls.len() > 8 {
+        bail!("Anthropic returned an invalid group of tool calls");
+    }
+    Ok(calls)
+}
+
+fn trim_images(messages: &mut [Value]) {
+    let mut retained = 0;
+    for message in messages.iter_mut().rev() {
+        if let Some(blocks) = message["content"].as_array_mut() {
+            for block in blocks
+                .iter_mut()
+                .rev()
+                .filter(|block| block["type"] == "tool_result")
+            {
+                if let Some(parts) = block["content"].as_array_mut() {
+                    for part in parts
+                        .iter_mut()
+                        .rev()
+                        .filter(|part| part["type"] == "image")
+                    {
+                        retained += 1;
+                        if retained > 2 {
+                            *part = json!({"type": "text", "text": "Older screenshot omitted"});
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Sentences(String);
+
+impl Sentences {
+    fn push(&mut self, text: &str, sink: &mut impl FnMut(&str)) {
+        self.0.push_str(text);
+        let mut start = 0;
+        let mut chars = self.0.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            let boundary = matches!(ch, '.' | '!' | '?' | '…')
+                && chars.peek().is_some_and(|(_, next)| next.is_whitespace());
+            if boundary || ch == '\n' {
+                let end = index + ch.len_utf8();
+                let sentence = self.0[start..end].trim();
+                if !sentence.is_empty() {
+                    sink(sentence);
+                }
+                start = end;
+            }
+        }
+        self.0.drain(..start);
+    }
+
+    fn flush(&mut self, sink: &mut impl FnMut(&str)) {
+        if !self.0.trim().is_empty() {
+            sink(self.0.trim());
+        }
+        self.0.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_bilingual_chunks_without_splitting_decimals() {
+        let mut sentences = Sentences::default();
+        let mut heard = Vec::new();
+        let mut sink = |text: &str| heard.push(text.to_owned());
+        sentences.push("Версия 2.", &mut sink);
+        sentences.push("1 готова. Next", &mut sink);
+        sentences.push(" step? Да!", &mut sink);
+        sentences.flush(&mut sink);
+        assert_eq!(heard, ["Версия 2.1 готова.", "Next step?", "Да!"]);
+    }
+
+    #[test]
+    fn recognizes_only_standalone_confirmation() {
+        assert_eq!(confirmation_word(" ДА! "), Some(true));
+        assert_eq!(confirmation_word("нет."), Some(false));
+        assert_eq!(confirmation_word("Yes, and then do more"), None);
+    }
+
+    #[test]
+    fn keeps_two_images_without_removing_tool_results() {
+        let mut messages: Vec<_> = (0..4).map(|id| json!({"role":"user","content":[{
+            "type":"tool_result","tool_use_id":id.to_string(),"content":[{"type":"image","source":{"data":"jpeg"}}]
+        }]})).collect();
+        trim_images(&mut messages);
+        assert_eq!(messages[0]["content"][0]["tool_use_id"], "0");
+        assert_eq!(messages[1]["content"][0]["content"][0]["type"], "text");
+        assert_eq!(messages[2]["content"][0]["content"][0]["type"], "image");
+        assert_eq!(messages[3]["content"][0]["content"][0]["type"], "image");
+    }
+}

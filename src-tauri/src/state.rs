@@ -6,6 +6,7 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 use crate::config::Config;
 
@@ -47,6 +48,7 @@ impl Phase {
                 | (Acting, Speaking)
                 | (Acting, Listening)
                 | (Speaking, Thinking)
+                | (Speaking, Acting)
                 | (Speaking, Listening)
         ) || self == next
     }
@@ -54,6 +56,8 @@ impl Phase {
 
 pub struct AppState {
     phase: Mutex<Phase>,
+    pub turn: tokio::sync::Mutex<()>,
+    stopped: Notify,
     /// Shared kill-switch: Stop button, wake word, TTS thread and GUI loop all observe it.
     pub cancel: Arc<AtomicBool>,
     pub mic_enabled: AtomicBool,
@@ -66,6 +70,8 @@ impl AppState {
     pub fn new(config: Config) -> Self {
         Self {
             phase: Mutex::new(Phase::Idle),
+            turn: tokio::sync::Mutex::new(()),
+            stopped: Notify::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             mic_enabled: AtomicBool::new(true),
             spend_today_centi_cents: AtomicU64::new(0),
@@ -81,20 +87,40 @@ impl AppState {
     pub fn transition(&self, next: Phase) -> Result<Phase, Phase> {
         let mut cur = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         if cur.can_go(next) {
-            *cur = next;
-            if next != Phase::Idle {
+            if *cur == Phase::Idle && next != Phase::Idle {
                 self.cancel.store(false, Ordering::SeqCst);
             }
+            *cur = next;
             Ok(next)
         } else {
             Err(*cur)
         }
     }
 
+    pub fn transition_in_turn(&self, next: Phase) -> Result<Phase, Phase> {
+        let mut current = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancel.load(Ordering::SeqCst) || !current.can_go(next) {
+            return Err(*current);
+        }
+        *current = next;
+        Ok(next)
+    }
+
     /// Fires the kill-switch and forces Idle.
     pub fn cancel_all(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         self.cancel.store(true, Ordering::SeqCst);
-        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = Phase::Idle;
+        *phase = Phase::Idle;
+        self.stopped.notify_waiters();
+    }
+
+    pub async fn wait_for_stop(&self) {
+        let stopped = self.stopped.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        if !self.cancel.load(Ordering::SeqCst) {
+            stopped.await;
+        }
     }
 
     pub fn toggle_mic(&self) -> bool {
@@ -109,10 +135,8 @@ impl AppState {
         self.spend_today_centi_cents.load(Ordering::Relaxed) as f64 / 100.0
     }
 
-    #[allow(dead_code)] // wired by brain/budget.rs in Phase 2
-    pub fn add_spend_cents(&self, cents: f64) {
-        let add = (cents * 100.0).round().max(0.0) as u64;
-        self.spend_today_centi_cents.fetch_add(add, Ordering::Relaxed);
+    pub fn set_spend_today_cents(&self, cents: f64) {
+        self.spend_today_centi_cents.store((cents * 100.0).round() as u64, Ordering::Relaxed);
     }
 }
 
@@ -157,8 +181,8 @@ mod tests {
         let s = AppState::new(Config::default());
         assert!(!s.toggle_mic());
         assert!(s.toggle_mic());
-        s.add_spend_cents(1.25);
-        s.add_spend_cents(0.5);
+        s.set_spend_today_cents(1.25);
+        s.set_spend_today_cents(1.75);
         assert!((s.spend_today_cents() - 1.75).abs() < 1e-9);
     }
 }

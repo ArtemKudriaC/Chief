@@ -4,8 +4,8 @@
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
 use std::sync::Mutex;
+use tokio::sync::oneshot::Sender;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime, WebviewWindow};
 
 use crate::state::Phase;
@@ -178,7 +178,6 @@ impl Confirmations {
     }
 
     /// Resolves the most recent pending confirmation (voice path).
-    #[allow(dead_code)] // used by the voice router in Phase 2/3
     pub fn resolve_latest(&self, approved: bool) -> Option<String> {
         let (id, tx) = self.lock().pop()?;
         let _ = tx.send(approved);
@@ -422,19 +421,19 @@ mod tests {
     #[test]
     fn confirmations_resolve_by_id_latest_and_all() {
         let c = Confirmations::default();
-        let (t1, r1) = std::sync::mpsc::channel();
-        let (t2, r2) = std::sync::mpsc::channel();
-        let (t3, r3) = std::sync::mpsc::channel();
+        let (t1, r1) = tokio::sync::oneshot::channel();
+        let (t2, r2) = tokio::sync::oneshot::channel();
+        let (t3, r3) = tokio::sync::oneshot::channel();
         c.register("a".into(), t1);
         c.register("b".into(), t2);
         c.register("c".into(), t3);
         assert!(c.resolve("a", true));
         assert!(!c.resolve("a", true), "already resolved");
-        assert!(r1.recv().unwrap());
+        assert!(r1.blocking_recv().unwrap());
         assert_eq!(c.resolve_latest(true).as_deref(), Some("c"));
-        assert!(r3.recv().unwrap());
+        assert!(r3.blocking_recv().unwrap());
         assert_eq!(c.reject_all(), vec!["b".to_string()]);
-        assert!(!r2.recv().unwrap());
+        assert!(!r2.blocking_recv().unwrap());
     }
 
     #[test]

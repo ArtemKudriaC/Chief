@@ -1,13 +1,15 @@
-// Chief — Phase 1: Tauri shell, glass HUD, tray, card protocol, debug samples.
+// Chief's non-activating Tauri HUD and local CLI.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brain;
 mod config;
 mod hud;
 mod os;
+mod socket;
 mod state;
+mod tools;
 mod tray;
 
-use std::sync::mpsc;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -138,25 +140,28 @@ pub fn push_samples(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let st = app.state::<AppState>();
+        let Ok(_turn) = st.turn.try_lock() else { return };
         kill_switch(&app);
+        if st.transition(Phase::Listening).is_err() { return; }
         for (phase, ms) in [
             (Phase::Listening, 900),
             (Phase::Thinking, 700),
             (Phase::Acting, 700),
             (Phase::Speaking, 0),
         ] {
-            let _ = st.transition(phase);
+            if st.transition_in_turn(phase).is_err() { return; }
             hud::emit_state(&app, phase);
             tray::refresh(&app);
             std::thread::sleep(Duration::from_millis(ms));
         }
         for ev in hud::sample_events() {
+            if st.cancel.load(std::sync::atomic::Ordering::SeqCst) { return; }
             if let ChiefEvent::Card { card } = &ev {
                 if matches!(card.body, hud::CardBody::Confirm { .. }) {
-                    let (tx, rx) = mpsc::channel();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
                     app.state::<Confirmations>().register(card.id.clone(), tx);
                     let id = card.id.clone();
-                    std::thread::spawn(move || match rx.recv() {
+                    std::thread::spawn(move || match rx.blocking_recv() {
                         Ok(ok) => tracing::info!("sample confirm {id}: approved={ok}"),
                         Err(_) => tracing::info!("sample confirm {id}: dropped"),
                     });
@@ -192,9 +197,7 @@ fn create_hud(app: &AppHandle, cfg: &Config) -> anyhow::Result<()> {
         .build()?;
 
     let ov = os::current();
-    if let Err(e) = ov.make_overlay(&w) {
-        tracing::error!("overlay setup failed, falling back to plain window: {e:#}");
-    }
+    ov.make_overlay(&w)?;
     hud::place(&w, cfg.hud.width, hud::COMPACT_HEIGHT, cfg.hud.margin_top, cfg.hud.margin_right);
     if cfg.hud.show_on_start {
         ov.show(&w);
@@ -233,6 +236,13 @@ fn shortcut_plugin(cfg: &Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 fn main() {
+    if let Some(result) = socket::cli() {
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "chief=info,warn".into()),
@@ -267,8 +277,15 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            #[cfg(unix)]
+            let socket = socket::bind()?;
+            let brain = brain::Brain::new(&cfg)?;
+            app.state::<AppState>().set_spend_today_cents(brain.initial_spend());
+            app.manage(brain);
             create_hud(app.handle(), &cfg)?;
             tray::build(app.handle())?;
+            #[cfg(unix)]
+            socket.start(app.handle().clone());
 
             // Visual QA: `CHIEF_DEMO=1 cargo run` plays the sample turn on launch.
             if std::env::var_os("CHIEF_DEMO").is_some() {

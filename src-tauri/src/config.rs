@@ -80,6 +80,9 @@ impl Default for BudgetConfig {
 
 impl Config {
     pub fn chief_dir() -> PathBuf {
+        if let Some(path) = std::env::var_os("CHIEF_HOME").filter(|path| !path.is_empty()) {
+            return PathBuf::from(path);
+        }
         dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".chief")
     }
 

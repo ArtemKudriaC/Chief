@@ -50,12 +50,9 @@ impl WindowOverlay for MacOs {
     }
 
     fn show<R: Runtime>(&self, window: &WebviewWindow<R>) {
-        match window.app_handle().get_webview_panel(window.label()) {
-            // orderFrontRegardless: visible without activating Chief.
-            Ok(p) => p.order_front_regardless(),
-            Err(_) => {
-                let _ = window.show();
-            }
+        // Only a configured NSPanel may be shown.
+        if let Ok(panel) = window.app_handle().get_webview_panel(window.label()) {
+            panel.order_front_regardless();
         }
     }
 

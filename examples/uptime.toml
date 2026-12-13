@@ -1,0 +1,5 @@
+name = "system_uptime"
+description = "Read the local machine uptime and load averages"
+program = "/usr/bin/uptime"
+args = []
+needs_confirm = false

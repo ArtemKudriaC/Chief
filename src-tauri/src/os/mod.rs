@@ -3,6 +3,8 @@
 
 use tauri::{Runtime, WebviewWindow};
 
+pub mod desktop;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -25,14 +27,12 @@ pub trait WindowOverlay {
 }
 
 /// Screen capture for `see_screen` / CUA (Phase 2, backed by `xcap`).
-#[allow(dead_code)]
 pub trait ScreenCapture {
     /// Returns an RGBA frame of the main display.
     fn capture_main(&self) -> anyhow::Result<(u32, u32, Vec<u8>)>;
 }
 
 /// Synthetic input for the CUA loop (Phase 2, backed by `enigo`).
-#[allow(dead_code)]
 pub trait InputControl {
     fn cursor_position(&self) -> anyhow::Result<(i32, i32)>;
 }
