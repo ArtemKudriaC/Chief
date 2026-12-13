@@ -11,6 +11,8 @@ pub struct Config {
     pub shortcuts: ShortcutConfig,
     pub audio: AudioConfig,
     pub budget: BudgetConfig,
+    pub brain: BrainConfig,
+    pub general: GeneralConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,6 +47,7 @@ pub struct AudioConfig {
     pub initial_prompt: String,
     pub russian_voice: String,
     pub english_voice: String,
+    pub inactive_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -52,6 +55,30 @@ pub struct AudioConfig {
 pub struct BudgetConfig {
     pub daily_cap_usd: f64,
     pub monthly_cap_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BrainConfig {
+    pub primary: crate::brain::Model,
+    pub escalation: crate::brain::Model,
+    pub web_search: bool,
+}
+
+impl Default for BrainConfig {
+    fn default() -> Self {
+        Self {
+            primary: crate::brain::Model::Haiku,
+            escalation: crate::brain::Model::Sonnet,
+            web_search: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub launch_at_login: bool,
 }
 
 impl Default for HudConfig {
@@ -78,6 +105,7 @@ impl Default for AudioConfig {
             initial_prompt: "Русский и English. Открой Terminal, IntelliJ IDEA, VS Code или Google Chrome. Проверь git status, pull request, Cargo, Rust, Tauri, API, JSON и clipboard.".into(),
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
+            inactive_models: Vec::new(),
         }
     }
 }
@@ -117,6 +145,34 @@ impl Config {
         let mut cfg: Config = toml::from_str(text)?;
         cfg.hud.width = cfg.hud.width.clamp(380.0, 420.0);
         Ok(cfg)
+    }
+}
+
+/// Serializes Settings writes and publishes only successfully saved changes.
+pub struct LiveConfig(std::sync::Mutex<Config>);
+
+impl LiveConfig {
+    pub fn new(cfg: Config) -> Self {
+        Self(std::sync::Mutex::new(cfg))
+    }
+
+    pub fn get(&self) -> Config {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).clone()
+    }
+
+    pub fn edit(&self, edit: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut config = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut next = config.clone();
+        edit(&mut next);
+        let dir = Config::chief_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(toml::to_string_pretty(&next)?.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(Config::path())?;
+        *config = next;
+        Ok(())
     }
 }
 

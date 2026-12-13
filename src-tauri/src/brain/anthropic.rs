@@ -42,23 +42,11 @@ impl Anthropic {
         Ok(Self { client, endpoint })
     }
 
-    pub fn key(&self) -> Result<String> {
+    pub async fn key(&self) -> Result<String> {
         if self.endpoint.scheme() == "http" {
             return Ok("chief-local-fixture".into());
         }
-        let env_key = std::env::var("ANTHROPIC_API_KEY").ok();
-        let file_key = || {
-            dotenvy::from_path_iter(crate::config::Config::chief_dir().join(".env"))
-                .ok()?
-                .filter_map(Result::ok)
-                .find_map(|(name, value)| (name == "ANTHROPIC_API_KEY").then_some(value))
-        };
-        env_key
-            .filter(|value| !value.trim().is_empty())
-            .or_else(file_key)
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| value.trim().to_owned())
-            .context("Set ANTHROPIC_API_KEY in the Chief app environment or in ~/.chief/.env")
+        tokio::task::spawn_blocking(crate::secrets::anthropic_key).await?
     }
 
     fn request(&self, path: &str, key: &str, body: &Value) -> Result<reqwest::RequestBuilder> {
@@ -156,7 +144,7 @@ pub fn request_body(model: Model, messages: &[Value], mut tools: Vec<Value>) -> 
         "tools": tools,
         "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}
     });
-    if model == Model::Sonnet {
+    if model != Model::Haiku {
         body["output_config"] = json!({"effort": "low"});
     }
     body
@@ -225,6 +213,14 @@ impl Assembly {
                             .context("Missing tool input delta")?;
                         block.partial_json.push_str(part);
                     }
+                    Some("citations_delta") => {
+                        if block.value["citations"].is_null() {
+                            block.value["citations"] = json!([]);
+                        }
+                        if let Some(citations) = block.value["citations"].as_array_mut() {
+                            citations.push(delta["citation"].clone());
+                        }
+                    }
                     Some("thinking_delta") => {
                         let part = delta["thinking"]
                             .as_str()
@@ -263,6 +259,9 @@ impl Assembly {
     }
 
     fn update_usage(&mut self, usage: &Value) {
+        if let Some(searches) = usage["server_tool_use"]["web_search_requests"].as_u64() {
+            self.usage.web_searches = searches;
+        }
         if let Some(input) = usage["input_tokens"].as_u64() {
             self.usage.input = input;
             self.input_seen = true;
@@ -289,9 +288,9 @@ impl Assembly {
             if !block.done {
                 bail!("Anthropic returned an unfinished content block");
             }
-            if block.value["type"] == "tool_use"
-                && !block.partial_json.is_empty()
-                && stop_reason == "tool_use"
+            if !block.partial_json.is_empty()
+                && (block.value["type"] == "server_tool_use"
+                    || (block.value["type"] == "tool_use" && stop_reason == "tool_use"))
             {
                 block.value["input"] = serde_json::from_str(&block.partial_json)
                     .context("Anthropic returned invalid tool arguments")?;

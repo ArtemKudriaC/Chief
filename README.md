@@ -3,7 +3,7 @@
 A fast, minimal, native desktop voice & computer-use assistant ("Siri for developers").
 Rust + Tauri v2, with a frontend in plain HTML, CSS and JS (no Node, no bundler).
 
-> **Phase 3 of 4.** Chief supports text and voice turns through the same Anthropic and local tool pipeline.
+> **Phase 4 of 5.** Chief supports voice and text turns, local tools, native web search, and an on-demand Settings window.
 
 ## Run (macOS, Apple Silicon)
 
@@ -27,12 +27,12 @@ Install it (`cargo install tauri-cli --version '^2'`, then `cargo tauri build`) 
 | Cards | `list`, `detail`, `agenda` and `confirm` are typed Rust enums (`src/hud.rs`) sent as JSON on `chief:event`. They render with `textContent` only, never as HTML. |
 | Confirm flow | HUD buttons and standalone English or Russian CLI replies resolve the same pending confirmation. Voice replies also resolve the pending confirmation locally. |
 | Tray | A template icon whose title shows today's spend in cents. The menu has Show/Hide HUD, Mute Mic, Show Sample Cards and Quit. |
-| Shortcuts | `⌘⇧⎋` is the kill switch: it cancels everything and rejects pending confirmations. `⌘⌥⇧D` shows sample cards. Push-to-talk (`⌥Space`) is configured for Phase 4. |
+| Shortcuts | `⌘⇧⎋` is the kill switch: it cancels everything and rejects pending confirmations. `⌘⌥⇧D` shows sample cards. Push-to-talk (`⌥Space`) is holds the microphone open while pressed. |
 | Cross-platform | `src/os/{mod,macos,windows,linux}.rs` sit behind `WindowOverlay` (plus `ScreenCapture` and `InputControl` for Phase 2). |
 
 ## Send a text turn
 
-Set `ANTHROPIC_API_KEY` in the environment that starts Chief or in `~/.chief/.env`. Start `cargo run` from `src-tauri`, then use a second terminal in that directory.
+Save an Anthropic API key in **Settings → Models**. The app also accepts `ANTHROPIC_API_KEY` from its environment or `~/.chief/.env`. Start `cargo run` from `src-tauri`, then use a second terminal in that directory.
 
 ```sh
 target/debug/chief send "Что сейчас в моих вкладках Chrome?"
@@ -61,7 +61,7 @@ The Chrome tools list and open tabs, read visible page text, and click a confirm
 
 ## Voice on macOS
 
-Run `scripts/fetch-models.sh` from the repository root. It installs and verifies the English Zipformer wake model, Silero VAD, Whisper large-v3-turbo Q5_0, English Lessac, and Russian Irina in `~/.chief/models/`.
+Download the speech models in **Settings → Models** or run `scripts/fetch-models.sh` from the repository root. The script installs and verifies the English Zipformer wake model, Silero VAD, Whisper large-v3-turbo Q5_0, English Lessac, and Russian Irina in `~/.chief/models/`.
 
 Start Chief and grant it Microphone access in macOS Privacy & Security. Say **Hey Chief** and speak in Russian, English, or both. Whisper detects the language on-device. Chief sends the resulting transcript to Claude and reads each reply sentence with the Russian voice if it contains Cyrillic, or the English voice otherwise.
 
@@ -120,12 +120,12 @@ src-tauri/src/
   os/               WindowOverlay (+ future ScreenCapture/InputControl) per platform
 ```
 
-## Phase 4 roadmap
+## Settings
 
-### Models Manager and Settings
+Open **Settings...** from the tray. **Models** controls the primary and escalation models, macOS Keychain credentials, spending caps, native web search, and local speech models. **Download** verifies the published checksum and activates the local model. Use **Test voice** to hear a sample. Use **Delete model** to remove its files.
 
-- Open **Settings…** from the tray in a separate, focusable Tauri window. Create it on demand and destroy it on close. The voice HUD keeps its non-activating NSPanel behavior.
-- Use plain `ui/settings.html`, `ui/settings.js`, and CSS. In **Settings → Models**, show the active primary and escalation models. Offer Haiku 5.5, Sonnet 5.5, and Opus 5.5, Keychain API key status and input, and daily and monthly budget caps.
-- Replace the manual download flow with a native model manager in `src-tauri/src/models.rs`. Its curated catalog covers STT, wake word and VAD, and TTS. Each entry has an ID, role, display name, source URL, file size, SHA-256, and estimated RAM. Show **Active**, **Downloaded**, or **Not installed**.
-- **Download** streams with `reqwest` into `~/.chief/models/<id>.part`, reports bytes and percent via `chief:model-progress`, and supports cancellation. Before activation, verify SHA-256, extract archives when needed, atomically install the verified files, update `config.toml`, and hot-reload the corresponding Whisper or sherpa-onnx engine without restarting Chief.
-- **Use** switches to an installed model and reloads the audio engine. **Delete** removes local model files and frees disk space.
+**General** configures the hold-to-talk shortcut and Launch at Login. Hold **Option+Space** to record and release to send. **⌘⇧⎋** stops the current turn. On macOS, the Settings window closes and releases its webview independently of the HUD.
+
+Native web search handles current lookups through Anthropic. Chief also accepts a batch of up to twelve local image paths for visual comparisons. Images are encoded in memory at up to 512 × 512 pixels.
+
+macOS permissions depend on the features you use. Enable **Microphone** for audio, **Screen Recording** for desktop images, and **Accessibility** for desktop input.

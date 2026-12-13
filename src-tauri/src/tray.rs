@@ -19,9 +19,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let hud = MenuItem::with_id(app, "hud", "Hide HUD", true, None::<&str>)?;
     let mic = MenuItem::with_id(app, "mic", "Mute Mic", true, None::<&str>)?;
     let samples = MenuItem::with_id(app, "samples", "Show Sample Cards", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings...", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Chief", true, Some("CmdOrCtrl+Q"))?;
     let sep = || PredefinedMenuItem::separator(app);
-    let menu = Menu::with_items(app, &[&status, &sep()?, &hud, &mic, &samples, &sep()?, &quit])?;
+    let menu = Menu::with_items(app, &[&status, &sep()?, &hud, &mic, &samples, &sep()?, &settings, &quit])?;
 
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
     TrayIconBuilder::with_id(TRAY_ID)
@@ -34,6 +35,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             "hud" => crate::toggle_hud(app),
             "mic" => crate::toggle_mic(app),
             "samples" => crate::push_samples(app),
+            "settings" => {
+                if let Err(error) = crate::settings::open(app) {
+                    tracing::warn!(%error, "Cannot open Chief Settings");
+                }
+            }
             "quit" => app.exit(0),
             _ => {}
         })

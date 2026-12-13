@@ -1,0 +1,6 @@
+{
+  "identifier": "settings",
+  "description": "Settings window and targeted model progress events.",
+  "windows": ["settings"],
+  "permissions": ["core:default"]
+}

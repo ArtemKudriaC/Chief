@@ -6,8 +6,8 @@ pub mod tts;
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -17,22 +17,82 @@ use crate::{
     brain::Brain,
     config::AudioConfig,
     hud::{self, ChiefEvent, Confirmations},
-    models::{Models, WHISPER},
+    models::{Models, KWS, VAD, WHISPER},
     state::{AppState, Phase},
 };
 
 use kws_vad::{Endpoint, Utterance, Wake};
 use tts::Playback;
 
-pub struct Audio {
-    mic: Sender<()>,
+enum Control {
+    Mic,
+    Push(bool),
+}
+
+struct Audio {
+    mic: Sender<Control>,
+}
+
+pub struct RuntimeAudio {
+    current: Mutex<Option<Audio>>,
+    wanted: AtomicBool,
+}
+
+impl RuntimeAudio {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            current: Mutex::new(None),
+            wanted: AtomicBool::new(enabled),
+        }
+    }
+
+    pub fn reload(&self, app: &AppHandle, config: AudioConfig) -> Result<()> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if current.is_some() && app.state::<AppState>().phase() != Phase::Idle {
+            crate::kill_switch(app);
+        }
+        *current = None;
+        let available = [KWS, VAD, WHISPER]
+            .into_iter()
+            .all(|id| !config.inactive_models.iter().any(|entry| entry == id));
+        publish_mic(
+            app,
+            config.enabled && available && self.wanted.load(Ordering::Acquire),
+        );
+        if config.enabled && available {
+            *current = Some(Audio::start(app.clone(), config)?);
+        }
+        Ok(())
+    }
+
+    pub fn toggle(&self, app: &AppHandle) {
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(audio) = &*current else { return };
+        let enabled = app.state::<AppState>().toggle_mic();
+        self.wanted.store(enabled, Ordering::Release);
+        publish_mic(app, enabled);
+        if !enabled && app.state::<AppState>().phase() == Phase::Listening {
+            crate::kill_switch(app);
+        }
+        let _ = audio.mic.send(Control::Mic);
+    }
+
+    pub fn push_to_talk(&self, pressed: bool) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::Push(pressed));
+        }
+    }
+}
+
+pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &'static str) -> Result<()> {
+    tts::preview(app, config, text).await
 }
 
 impl Audio {
     pub fn start(app: AppHandle, config: AudioConfig) -> Result<Self> {
         let models = Models::from_config();
         let playback = Playback::spawn(models.clone(), config.clone())?;
-        let (mic, settings) = crossbeam_channel::bounded(1);
+        let (mic, settings) = crossbeam_channel::unbounded();
         let (utterances, speech) = crossbeam_channel::bounded(1);
         let worker_app = app.clone();
         let worker_models = models.clone();
@@ -44,10 +104,6 @@ impl Audio {
             .name("chief-capture".into())
             .spawn(move || capture_loop(app, models, config, settings, utterances))?;
         Ok(Self { mic })
-    }
-
-    pub fn mic_changed(&self) {
-        let _ = self.mic.try_send(());
     }
 }
 
@@ -65,7 +121,7 @@ fn capture_loop(
     app: AppHandle,
     models: Models,
     config: AudioConfig,
-    settings: Receiver<()>,
+    settings: Receiver<Control>,
     utterances: Sender<Recording>,
 ) {
     let state = app.state::<AppState>();
@@ -75,6 +131,7 @@ fn capture_loop(
     let mut detectors = None;
     let mut stream = None;
     let mut target = None;
+    let mut held = None::<Vec<f32>>;
     let mut pending_since: Option<(String, Instant)> = None;
     let mut last_sequence: Option<u64> = None;
     let mut level_at = Instant::now();
@@ -103,8 +160,39 @@ fn capture_loop(
         }
         crossbeam_channel::select_biased! {
             recv(settings) -> change => {
-                if change.is_err() { return; }
+                match change {
+                    Err(_) => {
+                        finish_capture(&app, target.take());
+                        return;
+                    }
+                    Ok(Control::Push(true)) if stream.is_some() && held.is_none() && state.mic_enabled() => {
+                        finish_capture(&app, target.take());
+                        while frames_rx.try_recv().is_ok() {}
+                        last_sequence = None;
+                        target = begin_capture(&app);
+                        if target.is_some() {
+                            held = Some(Vec::new());
+                        }
+                        if let Some((wake, endpoint)) = &mut detectors {
+                            wake.reset();
+                            endpoint.reset();
+                        }
+                    }
+                    Ok(Control::Push(false)) => {
+                        if let Some(samples) = held.take() {
+                            if samples.len() >= capture::RATE as usize / 6 && capture::rms(&samples) > 0.001
+                                && !state.cancel.load(Ordering::Acquire) && state.mic_enabled()
+                            {
+                                submit_recording(&app, &utterances, target.take(), samples);
+                            } else {
+                                finish_capture(&app, target.take());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if !state.mic_enabled() {
+                    held = None;
                     stream = None;
                     while frames_rx.try_recv().is_ok() {}
                     while errors_rx.try_recv().is_ok() {}
@@ -120,6 +208,7 @@ fn capture_loop(
                 if let Ok(error) = error {
                     tracing::warn!(%error, "Chief microphone disconnected");
                     stream = None;
+                    held = None;
                     last_sequence = None;
                     while frames_rx.try_recv().is_ok() {}
                     finish_capture(&app, target.take());
@@ -137,14 +226,26 @@ fn capture_loop(
                 tracing::trace!(target: "chief::audio::capture", rms = capture::rms(&frame.samples), "Microphone frame");
                 if last_sequence.is_some_and(|last| last.wrapping_add(1) != frame.sequence) {
                     finish_capture(&app, target.take());
+                    held = None;
                     wake.reset();
                     endpoint.reset();
                 }
                 last_sequence = Some(frame.sequence);
                 if target.is_some() && state.cancel.load(Ordering::Acquire) {
                     finish_capture(&app, target.take());
+                    held = None;
                     wake.reset();
                     endpoint.reset();
+                    continue;
+                }
+
+                if let Some(samples) = &mut held {
+                    samples.extend_from_slice(&frame.samples);
+                    hud::emit(&app, ChiefEvent::Level { rms: capture::rms(&frame.samples) });
+                    if samples.len() >= capture::RATE as usize * 24 {
+                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples));
+                        held = None;
+                    }
                     continue;
                 }
 
@@ -192,18 +293,27 @@ fn capture_loop(
                         wake.reset();
                     }
                     Utterance::Speech(samples) => {
-                        if let Some(target) = target.take() {
-                            hud::emit(&app, ChiefEvent::VoiceCapture { active: false });
-                            if let Err(TrySendError::Full(recording) | TrySendError::Disconnected(recording)) =
-                                utterances.try_send(Recording { target, samples })
-                            {
-                                finish_capture(&app, Some(recording.target));
-                            }
-                        }
+                        submit_recording(&app, &utterances, target.take(), samples);
                         wake.reset();
                     }
                 }
             }
+        }
+    }
+}
+
+fn submit_recording(
+    app: &AppHandle,
+    utterances: &Sender<Recording>,
+    target: Option<Target>,
+    samples: Vec<f32>,
+) {
+    if let Some(target) = target {
+        hud::emit(app, ChiefEvent::VoiceCapture { active: false });
+        if let Err(TrySendError::Full(recording) | TrySendError::Disconnected(recording)) =
+            utterances.try_send(Recording { target, samples })
+        {
+            finish_capture(app, Some(recording.target));
         }
     }
 }

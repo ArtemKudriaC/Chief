@@ -395,6 +395,9 @@ fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
                         Language::Russian => (&mut russian, &config.russian_voice),
                         Language::English => (&mut english, &config.english_voice),
                     };
+                    if config.inactive_models.iter().any(|entry| entry == id) {
+                        bail!("This voice is inactive");
+                    }
                     if voice.is_none() {
                         *voice = Some(Piper::open(&models, id)?);
                     }
@@ -442,6 +445,37 @@ fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
                 }
             }
             Job::Speak(_, _) => {}
+        }
+    }
+}
+
+pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &'static str) -> Result<()> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let ticket = Ticket {
+        app,
+        stopped: stopped.clone(),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    let task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let voice_id = match language(text) {
+            Language::Russian => &config.russian_voice,
+            Language::English => &config.english_voice,
+        };
+        let voice = Piper::open(&Models::from_config(), voice_id)?;
+        let output = Output::open(ticket)?;
+        output.queue(&voice, text)?;
+        output.wait_below(0);
+        if output.failed.load(Ordering::Acquire) {
+            bail!("Playback device did not finish the voice sample");
+        }
+        std::thread::sleep(Duration::from_millis(35));
+        Ok(())
+    });
+    match tokio::time::timeout(Duration::from_secs(30), task).await {
+        Ok(result) => result?,
+        Err(_) => {
+            stopped.store(true, Ordering::Release);
+            bail!("Voice test timed out");
         }
     }
 }

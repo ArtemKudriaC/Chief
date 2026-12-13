@@ -8,7 +8,7 @@ use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 
 use super::{
     anthropic::{self, Anthropic, StreamError, MAX_OUTPUT},
-    budget::{Budget, Model, Usage},
+    budget::{Budget, Usage},
 };
 use crate::{
     audio::tts::SpeechTurn,
@@ -197,7 +197,8 @@ impl Brain {
                 speech.sentence(sentence);
             }
         };
-        let key = self.api.key()?;
+        let key = self.api.key().await?;
+        let config = app.state::<crate::config::LiveConfig>().get();
         let mut history = self.history.lock().await.clone();
         let mut messages = Vec::new();
         for (user, assistant) in &history {
@@ -207,13 +208,19 @@ impl Brain {
         let mut historical_messages = messages.len();
         messages.push(json!({"role": "user", "content": prompt}));
 
-        let mut model = Model::Haiku;
+        let mut model = config.brain.primary;
+        let mut escalated = model == config.brain.escalation;
+        let mut citations = Vec::new();
         let mut output = String::new();
         let mut sentences = Sentences::default();
         let mut tools = ToolSession::default();
 
         for _ in 0..MAX_ROUNDS {
-            let definitions = self.tools.definitions(model == Model::Haiku);
+            let mut definitions = self.tools.definitions(!escalated);
+            let max_searches = u64::from(config.brain.web_search);
+            if max_searches != 0 {
+                definitions.insert(0, json!({"type":"web_search_20250305","name":"web_search","max_uses":max_searches}));
+            }
             let (request, input_tokens) = loop {
                 let request = anthropic::request_body(model, &messages, definitions.clone());
                 let tokens = self.api.count(&key, &request).await?;
@@ -227,12 +234,12 @@ impl Brain {
                 historical_messages -= 2;
                 history.pop_front();
             };
-            let estimate = input_tokens + input_tokens / 10 + 128;
-            let reserved = self
-                .budget
-                .lock()
-                .await
-                .reserve(model, estimate, MAX_OUTPUT)?;
+            let estimate = input_tokens + input_tokens / 10 + 128 + max_searches * 12_000;
+            let reserved = {
+                let mut budget = self.budget.lock().await;
+                budget.set_limits(app.state::<crate::config::LiveConfig>().get().budget);
+                budget.reserve(model, estimate, MAX_OUTPUT, max_searches)?
+            };
             self.sync_spend(app).await;
 
             let mut first_text = true;
@@ -269,12 +276,37 @@ impl Brain {
                 Err(StreamError::Interrupted(error)) => return Err(error),
             };
             self.sync_spend(app).await;
+            for block in &reply.content {
+                if let Some(sources) = block["citations"].as_array() {
+                    for source in sources {
+                        if let Some(url) = source["url"]
+                            .as_str()
+                            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+                        {
+                            if citations.len() < 5 && !citations.iter().any(|known| known == url) {
+                                citations.push(url.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
             match reply.stop_reason.as_str() {
+                "pause_turn" => {
+                    messages.push(json!({"role": "assistant", "content": reply.content}));
+                    continue;
+                }
                 "end_turn" | "stop_sequence" => {
                     if output.trim().is_empty() {
                         bail!("Claude did not return any reply text");
                     }
                     history.push_back((prompt.into(), output.clone()));
+                    if !citations.is_empty() {
+                        append_output(
+                            app,
+                            &mut output,
+                            &format!("\n\nSources\n{}", citations.join("\n")),
+                        );
+                    }
                     while history.len() > MAX_TURNS {
                         history.pop_front();
                     }
@@ -296,12 +328,12 @@ impl Brain {
                 let result = async {
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     if matches!(prepared.operation, Operation::Escalate) {
-                        if model != Model::Haiku || escalate {
+                        if escalated || escalate {
                             bail!("An escalation is already in effect");
                         }
                         escalate = true;
                         return Ok(crate::tools::Output {
-                            content: vec![json!({"type": "text", "text": "Chief is switching this turn to Sonnet."})],
+                            content: vec![json!({"type": "text", "text": format!("Chief is switching this turn to {}.", config.brain.escalation.id())})],
                             card: None,
                         });
                     }
@@ -335,7 +367,8 @@ impl Brain {
             messages.push(json!({"role": "user", "content": results}));
             trim_images(&mut messages);
             if escalate {
-                model = Model::Sonnet;
+                model = config.brain.escalation;
+                escalated = true;
             }
             set_phase(app, Phase::Thinking);
         }
@@ -470,6 +503,7 @@ fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
 
 fn trim_images(messages: &mut [Value]) {
     let mut retained = 0;
+    let mut kept_batch = false;
     for message in messages.iter_mut().rev() {
         if let Some(blocks) = message["content"].as_array_mut() {
             for block in blocks
@@ -478,6 +512,13 @@ fn trim_images(messages: &mut [Value]) {
                 .filter(|block| block["type"] == "tool_result")
             {
                 if let Some(parts) = block["content"].as_array_mut() {
+                    if parts.iter().filter(|part| part["type"] == "image").count() > 1 {
+                        if !kept_batch {
+                            kept_batch = true;
+                            continue;
+                        }
+                        retained = 2;
+                    }
                     for part in parts
                         .iter_mut()
                         .rev()

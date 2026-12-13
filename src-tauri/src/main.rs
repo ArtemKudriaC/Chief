@@ -7,6 +7,8 @@ mod config;
 mod hud;
 mod models;
 mod os;
+mod settings;
+mod secrets;
 mod socket;
 mod state;
 mod tools;
@@ -103,14 +105,8 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
 }
 
 pub fn toggle_mic(app: &AppHandle) {
-    if let Some(audio) = app.try_state::<audio::Audio>() {
-        let enabled = app.state::<AppState>().toggle_mic();
-        if !enabled && app.state::<AppState>().phase() == Phase::Listening {
-            kill_switch(app);
-        }
-        hud::emit(app, ChiefEvent::Mic { enabled });
-        audio.mic_changed();
-        tray::refresh(app);
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.toggle(app);
     }
 }
 
@@ -261,7 +257,8 @@ fn main() {
     let cfg = Config::load();
     let shortcuts = shortcut_plugin(&cfg);
 
-    let mut builder = tauri::Builder::default().plugin(shortcuts);
+    let mut builder = tauri::Builder::default().plugin(shortcuts)
+        .plugin(tauri_plugin_autostart::Builder::new().build());
     #[cfg(target_os = "macos")]
     {
         builder = builder.plugin(tauri_nspanel::init());
@@ -269,6 +266,9 @@ fn main() {
 
     builder
         .manage(AppState::new(cfg.clone()))
+        .manage(config::LiveConfig::new(cfg.clone()))
+        .manage(audio::RuntimeAudio::new(cfg.audio.enabled))
+        .manage(models::ModelManager::default())
         .manage(Confirmations::default())
         .manage(CardActions::default())
         .invoke_handler(tauri::generate_handler![
@@ -279,7 +279,12 @@ fn main() {
             mic_toggle,
             hud_hide,
             debug_push_samples,
-            hud_ready
+            hud_ready,
+            settings::settings_view,
+            settings::settings_save_brain,
+            settings::settings_key,
+            settings::settings_general,
+            settings::settings_model
         ])
         .setup(move |app| {
             // Menu-bar agent: no Dock icon, no app switcher entry.
@@ -293,9 +298,15 @@ fn main() {
             app.manage(brain);
             create_hud(app.handle(), &cfg)?;
             tray::build(app.handle())?;
-            if cfg.audio.enabled {
-                let audio = audio::Audio::start(app.handle().clone(), cfg.audio.clone())?;
-                app.manage(audio);
+            app.state::<audio::RuntimeAudio>().reload(app.handle(), cfg.audio.clone())?;
+            if let Err(error) = settings::register_ptt(app.handle(), &cfg.shortcuts.push_to_talk) {
+                tracing::warn!(%error, "Push-to-talk shortcut is unavailable");
+            }
+            if cfg.general.launch_at_login {
+                use tauri_plugin_autostart::ManagerExt;
+                if let Err(error) = app.autolaunch().enable() {
+                    tracing::warn!(%error, "Launch at login is unavailable");
+                }
             }
             #[cfg(unix)]
             socket.start(app.handle().clone());

@@ -1,6 +1,7 @@
 mod cdp;
 mod custom;
 mod gui;
+mod images;
 mod shell;
 
 use anyhow::{bail, Context, Result};
@@ -51,6 +52,7 @@ pub enum Operation {
         selector: String,
         label: String,
     },
+    InspectImages(Vec<std::path::PathBuf>),
     SeeScreen,
     Desktop(gui::Action),
     Escalate,
@@ -175,6 +177,7 @@ impl Registry {
                 selector,
                 label,
             } => self.chrome.click(&tab, &page, &selector, &label).await?,
+            Operation::InspectImages(paths) => return images::inspect(paths).await,
             Operation::SeeScreen => {
                 let data = session.gui.capture().await?;
                 return Ok(Output {
@@ -225,6 +228,7 @@ enum Builtin {
     BrowserInspect,
     BrowserClick,
     SeeScreen,
+    InspectImages,
     DesktopClick,
     DesktopDoubleClick,
     DesktopText,
@@ -234,7 +238,7 @@ enum Builtin {
 }
 
 impl Builtin {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -244,6 +248,7 @@ impl Builtin {
         Self::BrowserInspect,
         Self::BrowserClick,
         Self::SeeScreen,
+        Self::InspectImages,
         Self::DesktopClick,
         Self::DesktopDoubleClick,
         Self::DesktopText,
@@ -263,6 +268,7 @@ impl Builtin {
             Self::BrowserInspect => "browser_inspect",
             Self::BrowserClick => "browser_click",
             Self::SeeScreen => "see_screen",
+            Self::InspectImages => "inspect_images",
             Self::DesktopClick => "desktop_click",
             Self::DesktopDoubleClick => "desktop_double_click",
             Self::DesktopText => "desktop_type_text",
@@ -275,6 +281,15 @@ impl Builtin {
 
 impl Tool for Builtin {
     fn definition(&self) -> Value {
+        if matches!(self, Self::InspectImages) {
+            return json!({
+                "name": self.name(),
+                "description": "Inspect up to 12 user-requested local photos or images in memory",
+                "input_schema":{"type":"object","properties":{
+                    "paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":12}
+                },"required":["paths"],"additionalProperties":false}
+            });
+        }
         const URL: [(&str, &str, &str); 1] = [("url", "string", "Absolute HTTP or HTTPS URL")];
         const TAB: (&str, &str, &str) = ("tab_id", "string", "Tab ID from browser_list_tabs");
         const XY: [(&str, &str, &str); 2] = [
@@ -319,6 +334,7 @@ impl Tool for Builtin {
                     ),
                 ],
             ),
+            Self::InspectImages => unreachable!(),
             Self::SeeScreen => (
                 "Capture the primary display for the user's screen request",
                 &[],
@@ -429,6 +445,7 @@ impl Tool for Builtin {
                 )
             }
             Self::SeeScreen => read(Operation::SeeScreen),
+            Self::InspectImages => read(Operation::InspectImages(images::paths(&input["paths"])?)),
             Self::DesktopClick | Self::DesktopDoubleClick => {
                 let x = input["x"]
                     .as_u64()

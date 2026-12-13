@@ -6,10 +6,14 @@ use crate::config::BudgetConfig;
 
 const NANOS_PER_DOLLAR: u64 = 1_000_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Model {
+    #[serde(rename = "claude-haiku-5-5")]
     Haiku,
+    #[serde(rename = "claude-sonnet-5-5")]
     Sonnet,
+    #[serde(rename = "claude-opus-5-5")]
+    Opus,
 }
 
 impl Model {
@@ -17,6 +21,7 @@ impl Model {
         match self {
             Self::Haiku => "claude-haiku-5-5",
             Self::Sonnet => "claude-sonnet-5-5",
+            Self::Opus => "claude-opus-5-5",
         }
     }
 
@@ -26,6 +31,7 @@ impl Model {
             Self::Haiku if usage.total_input() > 100_000 => (500, 625, 50, 2500),
             Self::Haiku => (100, 125, 10, 500),
             Self::Sonnet => (2000, 2500, 200, 10_000),
+            Self::Opus => (4000, 5000, 400, 20_000),
         };
         usage
             .input
@@ -33,6 +39,7 @@ impl Model {
             .saturating_add(usage.cache_write.saturating_mul(write))
             .saturating_add(usage.cache_read.saturating_mul(read))
             .saturating_add(usage.output.saturating_mul(output))
+            .saturating_add(usage.web_searches.saturating_mul(10_000_000))
     }
 }
 
@@ -42,6 +49,7 @@ pub struct Usage {
     pub cache_write: u64,
     pub cache_read: u64,
     pub output: u64,
+    pub web_searches: u64,
 }
 
 impl Usage {
@@ -80,16 +88,22 @@ impl Budget {
         self.days.get(&today).copied().unwrap_or(0) as f64 / (NANOS_PER_DOLLAR as f64 / 100.0)
     }
 
+    pub fn set_limits(&mut self, limits: BudgetConfig) {
+        self.limits = limits;
+    }
+
     pub fn reserve(
         &mut self,
         model: Model,
         input_tokens: u64,
         max_output: u64,
+        web_searches: u64,
     ) -> Result<Reservation> {
         let day = Local::now().date_naive();
         let amount = model.price(Usage {
             cache_write: input_tokens,
             output: max_output,
+            web_searches,
             ..Usage::default()
         });
         let month = day.with_day(1).context("Invalid local date")?;
@@ -169,9 +183,9 @@ mod tests {
             monthly_cap_usd: 0.0007,
         };
         let mut budget = Budget::load(path.clone(), caps.clone()).unwrap();
-        let reservation = budget.reserve(Model::Haiku, 1000, 1000).unwrap();
+        let reservation = budget.reserve(Model::Haiku, 1000, 1000, 0).unwrap();
         let mut reopened = Budget::load(path.clone(), caps.clone()).unwrap();
-        assert!(reopened.reserve(Model::Haiku, 1000, 1000).is_err());
+        assert!(reopened.reserve(Model::Haiku, 1000, 1000, 0).is_err());
         budget
             .settle(
                 reservation,
@@ -184,6 +198,6 @@ mod tests {
             )
             .unwrap();
         let mut reopened = Budget::load(path, caps).unwrap();
-        assert!(reopened.reserve(Model::Haiku, 1000, 1000).is_ok());
+        assert!(reopened.reserve(Model::Haiku, 1000, 1000, 0).is_ok());
     }
 }

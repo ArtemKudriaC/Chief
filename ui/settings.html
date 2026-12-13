@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Chief Settings</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <h1>Settings</h1>
+    <nav role="tablist" aria-label="Settings">
+      <button role="tab" id="tab-models" aria-controls="panel-models" aria-selected="true">Models</button>
+      <button role="tab" id="tab-general" aria-controls="panel-general" aria-selected="false" tabindex="-1">General</button>
+    </nav>
+  </header>
+  <main>
+    <p id="status" role="status" hidden></p>
+    <section role="tabpanel" id="panel-models" aria-labelledby="tab-models">
+      <h2>Anthropic</h2>
+      <form class="surface" id="brain-form">
+        <div class="columns">
+          <label>Primary model<select id="primary" required></select></label>
+          <label>Escalation model<select id="escalation" required></select></label>
+          <label>Daily cap (USD)<input id="daily" type="number" step="0.01" min="0" required></label>
+          <label>Monthly cap (USD)<input id="monthly" type="number" step="0.01" min="0" required></label>
+        </div>
+        <div class="row"><label class="check"><input id="web-search" type="checkbox"> Web search</label><button class="primary">Save model settings</button></div>
+      </form>
+      <form class="surface" id="key-form">
+        <label for="key">API key <span id="key-status" class="muted"></span></label>
+        <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Anthropic API key" required>
+        <div class="actions">
+          <button type="button" class="quiet" id="key-remove">Remove from Keychain</button>
+          <button class="primary">Save to Keychain</button>
+        </div>
+      </form>
+      <h2>Local speech models</h2>
+      <ul class="surface" id="catalog"></ul>
+    </section>
+    <section role="tabpanel" id="panel-general" aria-labelledby="tab-general" hidden>
+      <h2>Shortcuts</h2>
+      <form class="surface" id="general-form">
+        <label>Push-to-talk shortcut<input id="ptt" autocomplete="off" spellcheck="false" placeholder="Alt+Space"></label>
+        <p class="muted">Hold to listen and release to send. Leave blank to disable.</p>
+        <div class="row"><span>Stop current turn</span><kbd id="stop-shortcut">⌘⇧⎋</kbd></div>
+        <label class="check"><input id="login" type="checkbox"> Launch at login</label>
+        <div class="actions"><button class="primary">Save general settings</button></div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
