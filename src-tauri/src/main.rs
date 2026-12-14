@@ -125,6 +125,10 @@ fn hud_confirm_voice(app: AppHandle, card_id: String) {
 #[tauri::command]
 fn hud_hide(app: AppHandle) {
     close_text_input(&app, true);
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.cancel_followup();
+        audio.end_voice_session();
+    }
     if let Some(w) = hud::hud(&app) {
         os::current().hide(&w);
     }
@@ -263,6 +267,10 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
     if let Some(store) = app.try_state::<region::RegionStore>() {
         store.clear();
         hud::emit_region(app, None);
+    }
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.cancel_followup();
+        audio.end_voice_session();
     }
     hud::emit(app, ChiefEvent::FollowUp { active: false });
     hud::emit_state(app, Phase::Idle);

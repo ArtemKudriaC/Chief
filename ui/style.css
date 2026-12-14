@@ -167,6 +167,7 @@ html:not(.macos) .hud { box-shadow: var(--hud-shadow); }
 
 .hud[data-phase="listening"]:not(.muted)::before,
 .hud[data-voice-capture]:not(.muted)::before,
+.hud[data-followup]:not(.muted)::before,
 .hud[data-phase="speaking"]::before { opacity: 1; }
 
 .hud-content {
@@ -228,6 +229,24 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
 .hud.muted .mic .off { display: block; }
 .mic[aria-pressed="true"], .keyboard[aria-pressed="true"] { color: var(--ink-1); }
 .keyboard[aria-pressed="true"] { background-color: var(--surface-2); }
+.hud[data-followup]:not(.muted) .state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  color: var(--accent-ember);
+  background: var(--accent-ember-glow);
+  font-weight: 550;
+}
+.hud[data-followup]:not(.muted) .state::before {
+  content: "";
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background: var(--accent-ember);
+  animation: followup-breathe 1.2s ease-in-out infinite;
+}
 .hud[data-followup]:not(.muted) .mic {
   color: var(--accent-ember);
   background-color: var(--accent-ember-glow);
@@ -325,6 +344,7 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
 .wave i:nth-child(3) { --base: 0.14; }
 .hud[data-phase="listening"]:not(.muted) .wave i,
 .hud[data-voice-capture]:not(.muted) .wave i,
+.hud[data-followup]:not(.muted) .wave i,
 .hud[data-phase="speaking"] .wave i { background: var(--accent-ember); }
 
 .content {

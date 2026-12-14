@@ -1,0 +1,310 @@
+//! Phase-level millisecond timing instrumentation for voice turns.
+//! Records every stage from `stt_done` through `playback_drained` and `followup_end`,
+//! emitting structured `tracing::info!` logs and appending to `~/.chief/voice-timing.log`.
+
+#[cfg(not(test))]
+use std::fs::{self, OpenOptions};
+#[cfg(not(test))]
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[cfg(not(test))]
+use crate::config::Config;
+
+static NEXT_TURN_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(not(test))]
+const MAX_LOG_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug)]
+pub struct VoiceTurnMetrics {
+    pub turn_id: u64,
+    started_at: Instant,
+    llm_first_token_ms: AtomicI64,
+    first_sentence_enqueued_ms: AtomicI64,
+    tts_ws_connect_ms: AtomicI64,
+    tts_first_audio_chunk_ms: AtomicI64,
+    audio_unit_ready_ms: AtomicI64,
+    playback_started_ms: AtomicI64,
+    playback_drained_ms: AtomicI64,
+    followup_armed_ms: AtomicI64,
+    followup_end_ms: AtomicI64,
+    provider: Mutex<&'static str>,
+    vpio_reused: AtomicBool,
+    followup_rms_peak_bits: AtomicU32,
+    followup_frames: AtomicU64,
+    playback_logged: AtomicBool,
+    followup_logged: AtomicBool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceTurnSnapshot {
+    pub turn_id: u64,
+    pub stt_done_ms: i64,
+    pub llm_first_token_ms: i64,
+    pub first_sentence_enqueued_ms: i64,
+    pub tts_ws_connect_ms: i64,
+    pub tts_first_audio_chunk_ms: i64,
+    pub audio_unit_ready_ms: i64,
+    pub playback_started_ms: i64,
+    pub playback_drained_ms: i64,
+    pub followup_armed_ms: i64,
+    pub followup_end_ms: i64,
+    pub provider: &'static str,
+    pub vpio_reused: bool,
+    pub followup_rms_peak: f32,
+    pub followup_frames: u64,
+}
+
+impl VoiceTurnMetrics {
+    pub fn start() -> Self {
+        Self {
+            turn_id: NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed),
+            started_at: Instant::now(),
+            llm_first_token_ms: AtomicI64::new(-1),
+            first_sentence_enqueued_ms: AtomicI64::new(-1),
+            tts_ws_connect_ms: AtomicI64::new(-1),
+            tts_first_audio_chunk_ms: AtomicI64::new(-1),
+            audio_unit_ready_ms: AtomicI64::new(-1),
+            playback_started_ms: AtomicI64::new(-1),
+            playback_drained_ms: AtomicI64::new(-1),
+            followup_armed_ms: AtomicI64::new(-1),
+            followup_end_ms: AtomicI64::new(-1),
+            provider: Mutex::new("none"),
+            vpio_reused: AtomicBool::new(false),
+            followup_rms_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            followup_frames: AtomicU64::new(0),
+            playback_logged: AtomicBool::new(false),
+            followup_logged: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(&self) -> i64 {
+        self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64
+    }
+
+    #[inline]
+    fn set_once(slot: &AtomicI64, val: i64) {
+        let _ = slot.compare_exchange(-1, val, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn mark_llm_first_token(&self) {
+        Self::set_once(&self.llm_first_token_ms, self.elapsed_ms());
+    }
+
+    pub fn mark_first_sentence_enqueued(&self) {
+        Self::set_once(&self.first_sentence_enqueued_ms, self.elapsed_ms());
+    }
+
+    pub fn mark_tts_ws_connect(&self) {
+        Self::set_once(&self.tts_ws_connect_ms, self.elapsed_ms());
+    }
+
+    pub fn mark_tts_first_audio_chunk(&self) {
+        Self::set_once(&self.tts_first_audio_chunk_ms, self.elapsed_ms());
+    }
+
+    pub fn mark_audio_unit_ready(&self, reused: bool) {
+        if self
+            .audio_unit_ready_ms
+            .compare_exchange(-1, self.elapsed_ms(), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.vpio_reused.store(reused, Ordering::Release);
+        }
+    }
+
+    pub fn mark_playback_started(&self) {
+        Self::set_once(&self.playback_started_ms, self.elapsed_ms());
+    }
+
+    pub fn mark_playback_drained(&self) {
+        self.playback_drained_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+    }
+
+    pub fn mark_followup_armed(&self) {
+        Self::set_once(&self.followup_armed_ms, self.elapsed_ms());
+    }
+
+    pub fn set_provider(&self, provider: &'static str) {
+        *self.provider.lock().unwrap_or_else(|e| e.into_inner()) = provider;
+    }
+
+    pub fn observe_followup_rms(&self, rms: f32) {
+        self.followup_frames.fetch_add(1, Ordering::Relaxed);
+        if !rms.is_finite() || rms <= 0.0 {
+            return;
+        }
+        let mut cur = self.followup_rms_peak_bits.load(Ordering::Relaxed);
+        while rms > f32::from_bits(cur) {
+            match self.followup_rms_peak_bits.compare_exchange_weak(
+                cur,
+                rms.to_bits(),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> VoiceTurnSnapshot {
+        VoiceTurnSnapshot {
+            turn_id: self.turn_id,
+            stt_done_ms: 0,
+            llm_first_token_ms: self.llm_first_token_ms.load(Ordering::Acquire),
+            first_sentence_enqueued_ms: self.first_sentence_enqueued_ms.load(Ordering::Acquire),
+            tts_ws_connect_ms: self.tts_ws_connect_ms.load(Ordering::Acquire),
+            tts_first_audio_chunk_ms: self.tts_first_audio_chunk_ms.load(Ordering::Acquire),
+            audio_unit_ready_ms: self.audio_unit_ready_ms.load(Ordering::Acquire),
+            playback_started_ms: self.playback_started_ms.load(Ordering::Acquire),
+            playback_drained_ms: self.playback_drained_ms.load(Ordering::Acquire),
+            followup_armed_ms: self.followup_armed_ms.load(Ordering::Acquire),
+            followup_end_ms: self.followup_end_ms.load(Ordering::Acquire),
+            provider: *self.provider.lock().unwrap_or_else(|e| e.into_inner()),
+            vpio_reused: self.vpio_reused.load(Ordering::Acquire),
+            followup_rms_peak: f32::from_bits(self.followup_rms_peak_bits.load(Ordering::Acquire)),
+            followup_frames: self.followup_frames.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn log_playback_summary(&self) {
+        if self.playback_logged.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let s = self.snapshot();
+        let enqueue_to_playback_ms =
+            if s.first_sentence_enqueued_ms >= 0 && s.playback_started_ms >= 0 {
+                s.playback_started_ms - s.first_sentence_enqueued_ms
+            } else {
+                -1
+            };
+        tracing::info!(
+            turn_id = s.turn_id,
+            provider = s.provider,
+            vpio_reused = s.vpio_reused,
+            stt_done_ms = s.stt_done_ms,
+            llm_first_token_ms = s.llm_first_token_ms,
+            first_sentence_enqueued_ms = s.first_sentence_enqueued_ms,
+            tts_ws_connect_ms = s.tts_ws_connect_ms,
+            tts_first_audio_chunk_ms = s.tts_first_audio_chunk_ms,
+            audio_unit_ready_ms = s.audio_unit_ready_ms,
+            playback_started_ms = s.playback_started_ms,
+            enqueue_to_playback_ms,
+            playback_drained_ms = s.playback_drained_ms,
+            "voice_turn_playback_timing"
+        );
+        let line = format!(
+            "turn={} phase=playback provider={} vpio_reused={} stt_done_ms={} llm_first_token_ms={} first_sentence_enqueued_ms={} tts_ws_connect_ms={} tts_first_audio_chunk_ms={} audio_unit_ready_ms={} playback_started_ms={} enqueue_to_playback_ms={} playback_drained_ms={}",
+            s.turn_id,
+            s.provider,
+            s.vpio_reused,
+            s.stt_done_ms,
+            s.llm_first_token_ms,
+            s.first_sentence_enqueued_ms,
+            s.tts_ws_connect_ms,
+            s.tts_first_audio_chunk_ms,
+            s.audio_unit_ready_ms,
+            s.playback_started_ms,
+            enqueue_to_playback_ms,
+            s.playback_drained_ms,
+        );
+        append_log_line(&line);
+    }
+
+    pub fn log_followup_end(&self, reason: &'static str) {
+        if self.followup_logged.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.followup_end_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+        let s = self.snapshot();
+        tracing::info!(
+            turn_id = s.turn_id,
+            provider = s.provider,
+            playback_drained_ms = s.playback_drained_ms,
+            followup_armed_ms = s.followup_armed_ms,
+            followup_end_ms = s.followup_end_ms,
+            followup_end_reason = reason,
+            followup_rms_peak = format!("{:.4}", s.followup_rms_peak),
+            followup_frames = s.followup_frames,
+            "voice_turn_followup_timing"
+        );
+        let line = format!(
+            "turn={} phase=followup provider={} playback_drained_ms={} followup_armed_ms={} followup_end_ms={} followup_end_reason={} followup_rms_peak={:.4} followup_frames={}",
+            s.turn_id,
+            s.provider,
+            s.playback_drained_ms,
+            s.followup_armed_ms,
+            s.followup_end_ms,
+            reason,
+            s.followup_rms_peak,
+            s.followup_frames,
+        );
+        append_log_line(&line);
+    }
+}
+
+fn append_log_line(line: &str) {
+    #[cfg(test)]
+    {
+        let _ = line;
+    }
+    #[cfg(not(test))]
+    {
+        let dir = Config::chief_dir();
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("voice-timing.log");
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > MAX_LOG_BYTES {
+                let _ = fs::write(&path, "");
+            }
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+            let _ = writeln!(file, "[{ts}] {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn records_monotonic_phase_timestamps_and_followup_rms_peak() {
+        let m = VoiceTurnMetrics::start();
+        m.set_provider("edge");
+        m.mark_llm_first_token();
+        m.mark_first_sentence_enqueued();
+        m.mark_tts_ws_connect();
+        m.mark_tts_first_audio_chunk();
+        m.mark_audio_unit_ready(true);
+        m.mark_playback_started();
+        thread::sleep(Duration::from_millis(5));
+        m.mark_playback_drained();
+        thread::sleep(Duration::from_millis(5));
+        m.mark_followup_armed();
+        m.observe_followup_rms(0.012);
+        m.observe_followup_rms(0.085);
+        m.observe_followup_rms(0.031);
+
+        let snap = m.snapshot();
+        assert_eq!(snap.stt_done_ms, 0);
+        assert_eq!(snap.provider, "edge");
+        assert!(snap.vpio_reused);
+        assert!(snap.playback_drained_ms >= snap.playback_started_ms);
+        assert!(
+            snap.followup_armed_ms >= snap.playback_drained_ms,
+            "follow-up must be armed strictly after playback drains"
+        );
+        assert_eq!(snap.followup_frames, 3);
+        assert!((snap.followup_rms_peak - 0.085).abs() < 1e-5);
+    }
+}

@@ -3,4 +3,4 @@
 //! with strict teardown on `Idle` / timeout so idle CPU stays ~0% and Bluetooth headsets leave HFP.
 
 pub use super::barge_in::{BargeInAction, BargeInGate};
-pub use super::vpio::{VpioCallbacks, VpioUnit};
+pub use super::vpio::{DuplexBus, VpioUnit, VPIO_OUTPUT_RATE};

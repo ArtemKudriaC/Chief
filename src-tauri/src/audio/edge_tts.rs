@@ -17,9 +17,12 @@ use tokio_tungstenite::tungstenite::{
 };
 
 pub const EDGE_SAMPLE_RATE: u32 = 24_000;
-pub const DEFAULT_TTFB_TIMEOUT: Duration = Duration::from_millis(2500);
+pub const DEFAULT_TTFB_TIMEOUT: Duration = Duration::from_millis(3000);
 
 const BASE_URL: &str = "speech.platform.bing.com/consumer/speech/synthesize/readaloud";
+const EDGE_HOST: &str = "speech.platform.bing.com";
+const EDGE_PORT: u16 = 443;
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 const CHROMIUM_MAJOR_VERSION: &str = "143";
 const SEC_MS_GEC_VERSION: &str = "2-143.0.3650.75";
@@ -553,33 +556,112 @@ fn adjust_clock_skew_from_http(date_header: &str) -> bool {
     true
 }
 
-/// Streams decoded 24 kHz mono f32 PCM samples from Edge Neural TTS.
-/// Returns `Ok(true)` if audio streamed (or was cancelled cleanly after start),
-/// or `Err` on handshake/network/timeout failure before completion.
-pub async fn stream_pcm(
-    text: &str,
-    voice: &str,
-    rate: f32,
-    cancel: Arc<AtomicBool>,
-    ttfb_timeout: Duration,
-    mut on_pcm: impl FnMut(&[f32]) -> bool,
-) -> Result<usize> {
-    if cancel.load(Ordering::Acquire) {
-        return Ok(0);
-    }
-    let started = Instant::now();
+async fn connect_ws_fast(
+    req: tokio_tungstenite::tungstenite::http::Request<()>,
+    budget: Duration,
+) -> std::result::Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    WsError,
+> {
+    let deadline = Instant::now() + budget;
+    let lookup_budget = budget.min(TCP_CONNECT_TIMEOUT);
+    let mut addrs: Vec<std::net::SocketAddr> =
+        match tokio::time::timeout(lookup_budget, tokio::net::lookup_host((EDGE_HOST, EDGE_PORT)))
+            .await
+        {
+            Ok(Ok(iter)) => iter.collect(),
+            _ => {
+                return tokio::time::timeout(budget, tokio_tungstenite::connect_async(req))
+                    .await
+                    .map_err(|_| {
+                        WsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Edge TTS DNS/connect timed out",
+                        ))
+                    })?;
+            }
+        };
+    // Prefer IPv4 addresses first to avoid IPv6 blackhole stalls.
+    addrs.sort_by_key(|addr| if addr.is_ipv4() { 0u8 } else { 1u8 });
 
-    // Connect with one automatic clock-skew retry on HTTP 403.
+    let mut tcp = None;
+    let mut last_io_err = None;
+    for addr in addrs.into_iter().take(4) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let step = left.min(TCP_CONNECT_TIMEOUT);
+        match tokio::time::timeout(step, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                tcp = Some(stream);
+                break;
+            }
+            Ok(Err(err)) => last_io_err = Some(err),
+            Err(_) => {
+                last_io_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("TCP connect to {addr} timed out"),
+                ));
+            }
+        }
+    }
+    let Some(tcp) = tcp else {
+        return Err(WsError::Io(last_io_err.unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "Edge TTS TCP connect failed")
+        })));
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Edge TTS TLS handshake budget exhausted",
+        )));
+    }
+    tokio::time::timeout(
+        left,
+        tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None),
+    )
+    .await
+    .map_err(|_| {
+        WsError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Edge TTS TLS/WebSocket handshake timed out",
+        ))
+    })?
+}
+
+pub type EdgeWsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+/// A pre-connected, `speech.config`-initialized Edge TTS WebSocket ready for instant SSML dispatch.
+pub struct PrewarmedWs {
+    ws: EdgeWsStream,
+    created_at: Instant,
+}
+
+impl PrewarmedWs {
+    pub fn is_fresh(&self) -> bool {
+        self.created_at.elapsed() < Duration::from_secs(20)
+    }
+}
+
+async fn open_configured_ws(budget: Duration) -> Result<EdgeWsStream> {
+    let started = Instant::now();
     let mut attempt = 0;
     let mut ws = loop {
-        let remaining = ttfb_timeout
+        let remaining = budget
             .checked_sub(started.elapsed())
             .ok_or_else(|| anyhow::anyhow!("Edge TTS timed out connecting"))?;
         let req = build_ws_request()?;
-        let connect = tokio::time::timeout(remaining, tokio_tungstenite::connect_async(req))
-            .await
-            .context("Edge TTS connection timed out")?;
-        match connect {
+        match connect_ws_fast(req, remaining).await {
             Ok((stream, _)) => break stream,
             Err(WsError::Http(resp))
                 if resp.status() == StatusCode::FORBIDDEN && attempt == 0 =>
@@ -596,14 +678,21 @@ pub async fn stream_pcm(
                 }
                 bail!("Edge TTS rejected handshake with HTTP 403");
             }
+            Err(WsError::Io(ref io_err))
+                if attempt == 0
+                    && matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                attempt += 1;
+                continue;
+            }
             Err(err) => return Err(err).context("Edge TTS WebSocket handshake failed"),
         }
     };
-
-    if cancel.load(Ordering::Acquire) {
-        let _ = ws.close(None).await;
-        return Ok(0);
-    }
 
     let ts = js_utc_timestamp();
     let config_msg = format!(
@@ -615,7 +704,79 @@ pub async fn stream_pcm(
          \"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}\r\n"
     );
     ws.send(Message::Text(config_msg.into())).await?;
+    Ok(ws)
+}
 
+/// Pre-opens an Edge TTS WebSocket + sends `speech.config` during LLM `Thinking`
+/// so the first sentence dispatches SSML with ~0ms connection overhead.
+pub async fn prewarm_ws(budget: Duration) -> Result<PrewarmedWs> {
+    let ws = open_configured_ws(budget).await?;
+    Ok(PrewarmedWs {
+        ws,
+        created_at: Instant::now(),
+    })
+}
+
+/// Streams decoded 24 kHz mono f32 PCM samples from Edge Neural TTS.
+/// Returns `Ok(audio_bytes)` if audio streamed (or was cancelled cleanly after start),
+/// or `Err` on handshake/network/timeout failure before completion.
+pub async fn stream_pcm(
+    text: &str,
+    voice: &str,
+    rate: f32,
+    cancel: Arc<AtomicBool>,
+    ttfb_timeout: Duration,
+    on_pcm: impl FnMut(&[f32]) -> bool,
+) -> Result<usize> {
+    stream_pcm_with_hooks(
+        text,
+        voice,
+        rate,
+        cancel,
+        ttfb_timeout,
+        None,
+        || {},
+        || {},
+        on_pcm,
+    )
+    .await
+}
+
+/// Same as [`stream_pcm`] with optional pre-warmed WebSocket and phase timing hooks.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_pcm_with_hooks(
+    text: &str,
+    voice: &str,
+    rate: f32,
+    cancel: Arc<AtomicBool>,
+    ttfb_timeout: Duration,
+    prewarmed: Option<PrewarmedWs>,
+    mut on_ws_connected: impl FnMut(),
+    mut on_first_audio: impl FnMut(),
+    mut on_pcm: impl FnMut(&[f32]) -> bool,
+) -> Result<usize> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(0);
+    }
+    let started = Instant::now();
+
+    let mut ws = match prewarmed {
+        Some(warm) if warm.is_fresh() => warm.ws,
+        _ => {
+            let remaining = ttfb_timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| anyhow::anyhow!("Edge TTS timed out connecting"))?;
+            open_configured_ws(remaining).await?
+        }
+    };
+    on_ws_connected();
+
+    if cancel.load(Ordering::Acquire) {
+        drop(ws);
+        return Ok(0);
+    }
+
+    let ts = js_utc_timestamp();
     let req_id = random_hex_16(false);
     let ssml_msg = format!(
         "X-RequestId:{req_id}\r\n\
@@ -624,7 +785,14 @@ pub async fn stream_pcm(
          Path:ssml\r\n\r\n{}",
         build_ssml(voice, rate, text)
     );
-    ws.send(Message::Text(ssml_msg.into())).await?;
+    if ws.send(Message::Text(ssml_msg.clone().into())).await.is_err() {
+        // Pre-warmed socket went stale; reconnect cleanly once.
+        let remaining = ttfb_timeout
+            .checked_sub(started.elapsed())
+            .ok_or_else(|| anyhow::anyhow!("Edge TTS timed out reconnecting"))?;
+        ws = open_configured_ws(remaining).await?;
+        ws.send(Message::Text(ssml_msg.into())).await?;
+    }
 
     let mut mp3 = StreamingMp3::new()?;
     let mut audio_bytes = 0usize;
@@ -632,7 +800,7 @@ pub async fn stream_pcm(
 
     loop {
         if cancel.load(Ordering::Acquire) {
-            let _ = ws.close(None).await;
+            drop(ws);
             return Ok(audio_bytes);
         }
         let step_timeout = if !got_first_audio {
@@ -642,20 +810,23 @@ pub async fn stream_pcm(
         } else {
             Duration::from_secs(12)
         };
-        let poll_slice = step_timeout.min(Duration::from_millis(80));
-        let deadline = Instant::now() + step_timeout;
-        let next_msg = loop {
-            if cancel.load(Ordering::Acquire) {
-                let _ = ws.close(None).await;
-                return Ok(audio_bytes);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                bail!("Edge TTS timed out waiting for audio");
-            }
-            match tokio::time::timeout(left.min(poll_slice), ws.next()).await {
-                Ok(msg) => break msg,
-                Err(_) => continue,
+        let next_msg = {
+            let cancel_ref = &cancel;
+            let wait_cancel = async {
+                while !cancel_ref.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = wait_cancel => {
+                    drop(ws);
+                    return Ok(audio_bytes);
+                }
+                () = tokio::time::sleep(step_timeout) => {
+                    bail!("Edge TTS timed out waiting for audio");
+                }
+                msg = ws.next() => msg,
             }
         };
 
@@ -680,11 +851,14 @@ pub async fn stream_pcm(
                 }
                 let payload = &data[2 + header_len..];
                 if !payload.is_empty() {
-                    got_first_audio = true;
+                    if !got_first_audio {
+                        got_first_audio = true;
+                        on_first_audio();
+                    }
                     audio_bytes += payload.len();
                     let keep_going = mp3.push(payload, &mut on_pcm)?;
                     if !keep_going {
-                        let _ = ws.close(None).await;
+                        drop(ws);
                         return Ok(audio_bytes);
                     }
                 }
@@ -699,7 +873,7 @@ pub async fn stream_pcm(
         }
     }
 
-    let _ = tokio::time::timeout(Duration::from_millis(200), ws.close(None)).await;
+    drop(ws);
     if audio_bytes == 0 && !cancel.load(Ordering::Acquire) {
         bail!("Edge TTS finished without returning audio");
     }
@@ -784,14 +958,27 @@ mod tests {
     #[tokio::test]
     #[ignore = "live network check: cargo test live_edge_tts_handshake -- --ignored --nocapture"]
     async fn live_edge_tts_handshake_synthesizes_mixed_ru_en_audio() {
+        let t0 = Instant::now();
+        let warm = prewarm_ws(Duration::from_secs(3))
+            .await
+            .expect("prewarm Edge WebSocket");
+        let prewarm_ms = t0.elapsed().as_millis();
+        let t_send = Instant::now();
+        let first_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+        let first_c = first_ms.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut total_samples = 0usize;
-        let bytes = stream_pcm(
+        let bytes = stream_pcm_with_hooks(
             "Во Вроцлаве сейчас ноль градусов. Сообщение в Telegram отправлено.",
             "en-US-AndrewMultilingualNeural",
             1.1,
             cancel,
-            Duration::from_secs(5),
+            Duration::from_secs(6),
+            Some(warm),
+            || {},
+            move || {
+                first_c.store(t_send.elapsed().as_millis() as i64, Ordering::Relaxed);
+            },
             |pcm| {
                 total_samples += pcm.len();
                 true
@@ -799,7 +986,14 @@ mod tests {
         )
         .await
         .expect("live Edge TTS handshake should succeed");
-        eprintln!("Edge TTS live smoke: {bytes} MP3 bytes -> {total_samples} PCM samples @ 24kHz");
+        eprintln!(
+            "Edge TTS prewarmed smoke: prewarm={}ms send_to_first_audio={}ms total_after_send={}ms bytes={} samples={}",
+            prewarm_ms,
+            first_ms.load(Ordering::Relaxed),
+            t_send.elapsed().as_millis(),
+            bytes,
+            total_samples
+        );
         assert!(bytes > 1024, "expected non-empty MP3 audio");
         assert!(total_samples > 24_000, "expected >1s of decoded PCM");
     }

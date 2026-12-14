@@ -282,4 +282,24 @@ mod tests {
 
         assert_eq!(out, vec!["Вот команда для запуска.", "Готово!"]);
     }
+
+    #[test]
+    fn short_greeting_flushes_immediately_without_extra_buffering() {
+        // Streaming "Привет! Чем могу помочь?" flushes "Привет!" as soon as whitespace follows "!",
+        // and flushes "Чем могу помочь?" immediately on stream end with zero extra wait.
+        let mut splitter = IncrementalSentenceSplitter::new();
+        let mut out = Vec::new();
+        splitter.push("Привет!", |s| out.push(s));
+        splitter.push(" Чем могу помочь?", |s| out.push(s));
+        assert_eq!(out, vec!["Привет!"], "first sentence must emit before stream end");
+        splitter.flush(|s| out.push(s));
+        assert_eq!(out, vec!["Привет!", "Чем могу помочь?"]);
+
+        // Single-sentence short greeting without trailing whitespace flushes immediately on end_turn.
+        splitter.reset();
+        out.clear();
+        splitter.push("Привет!", |s| out.push(s));
+        splitter.flush(|s| out.push(s));
+        assert_eq!(out, vec!["Привет!"]);
+    }
 }

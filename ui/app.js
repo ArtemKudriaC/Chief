@@ -120,7 +120,7 @@ function waveTick(time) {
 }
 
 function syncWave() {
-  const voice = phase === "speaking" || ((phase === "listening" || voiceCapture) && micEnabled);
+  const voice = phase === "speaking" || ((phase === "listening" || voiceCapture || followUpActive) && micEnabled);
   if (voice && !reducedMotion.matches) {
     if (!raf) raf = requestAnimationFrame(waveTick);
     return;
@@ -156,7 +156,7 @@ function setPhase(next, label) {
   phase = next;
   phaseLabel = label;
   hud.dataset.phase = next;
-  stateEl.textContent = label;
+  stateEl.textContent = (followUpActive && next === "idle") ? "Listening…" : label;
   syncWave();
   syncContent();
 }

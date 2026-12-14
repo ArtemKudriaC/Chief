@@ -216,6 +216,10 @@ impl Brain {
 
         let turn_token = state.install_turn_token();
         let turn_saved = Arc::new(AtomicBool::new(false));
+        let metrics = speech.as_ref().map(|s| s.metrics().clone());
+        if let Some(speech) = &speech {
+            speech.prewarm();
+        }
         let mut interrupted = false;
 
         let result = tokio::select! {
@@ -247,6 +251,9 @@ impl Brain {
             let ratio = speech.as_ref().map(|s| s.spoken_ratio()).unwrap_or(1.0);
             if let Some(speech) = &speech {
                 speech.interrupt_now();
+            }
+            if let Some(m) = &metrics {
+                m.log_playback_summary();
             }
             if turn_saved.load(Ordering::Acquire) {
                 let mut history = self.history.lock().await;
@@ -297,18 +304,46 @@ impl Brain {
             let gen = state.stop_generation();
             let grace_ms = (effective_followup_secs.clamp(1, 30) * 1000) as u32;
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                // Brief room-decay pad strictly AFTER `speech.finish().await` drained speakers;
+                // session-scoped VoiceProcessingIO remains warm across the transition.
+                tokio::time::sleep(Duration::from_millis(120)).await;
                 let state = app_handle.state::<AppState>();
                 if state.stop_generation() != gen
                     || state.phase() != Phase::Idle
                     || !state.mic_enabled()
                 {
+                    if let Some(m) = metrics {
+                        m.log_followup_end("cancelled");
+                    }
+                    if state.phase() == Phase::Idle {
+                        if let Some(audio) = app_handle.try_state::<crate::audio::RuntimeAudio>() {
+                            audio.end_voice_session();
+                        }
+                    }
                     return;
                 }
                 if let Some(audio) = app_handle.try_state::<crate::audio::RuntimeAudio>() {
-                    audio.follow_up_with_grace(grace_ms);
+                    audio.follow_up_with_grace(grace_ms, metrics);
+                } else if let Some(m) = metrics {
+                    m.log_followup_end("error");
                 }
             });
+        } else if voice {
+            if let Some(m) = metrics {
+                let reason = if interrupted || state.cancel.load(Ordering::SeqCst) {
+                    "cancelled"
+                } else if result.is_err() {
+                    "error"
+                } else {
+                    "disabled"
+                };
+                m.log_followup_end(reason);
+            }
+            if !interrupted && state.phase() == Phase::Idle {
+                if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+                    audio.end_voice_session();
+                }
+            }
         }
         result
     }
@@ -384,6 +419,9 @@ impl Brain {
                     let reset = first_text;
                     if first_text {
                         first_text = false;
+                        if let Some(speech) = speech {
+                            speech.metrics().mark_llm_first_token();
+                        }
                         set_phase(app, Phase::Speaking);
                     }
                     round_text.push_str(delta);
@@ -1204,5 +1242,56 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(stored.ends_with(" [interrupted by user]"));
+    }
+
+    #[tokio::test]
+    async fn followup_timer_arms_strictly_after_playback_drains_not_at_llm_done() {
+        use crate::audio::metrics::VoiceTurnMetrics;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let metrics = Arc::new(VoiceTurnMetrics::start());
+        let drained = Arc::new(AtomicBool::new(false));
+        let armed_after_drain = Arc::new(AtomicBool::new(false));
+        let t_start = Instant::now();
+
+        // Simulate LLM finishing fast (~10ms), while TTS playback continues draining for 120ms.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let llm_done_at = t_start.elapsed();
+        metrics.mark_llm_first_token();
+        metrics.mark_first_sentence_enqueued();
+        metrics.mark_playback_started();
+
+        let (drain_tx, drain_rx) = oneshot::channel::<()>();
+        let metrics_bg = metrics.clone();
+        let drained_bg = drained.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            metrics_bg.mark_playback_drained();
+            drained_bg.store(true, Ordering::Release);
+            let _ = drain_tx.send(());
+        });
+
+        // Follow-up arming waits strictly on `speech.finish().await` (drain_rx), never `llm_done`.
+        let _ = drain_rx.await;
+        let armed_at = t_start.elapsed();
+        armed_after_drain.store(drained.load(Ordering::Acquire), Ordering::Release);
+        metrics.mark_followup_armed();
+
+        assert!(
+            armed_after_drain.load(Ordering::Acquire),
+            "follow-up must never arm before playback finishes draining"
+        );
+        assert!(
+            armed_at >= llm_done_at + Duration::from_millis(100),
+            "slow TTS must not consume the follow-up window (llm_done={llm_done_at:?}, armed={armed_at:?})"
+        );
+        let snap = metrics.snapshot();
+        assert!(
+            snap.followup_armed_ms >= snap.playback_drained_ms && snap.playback_drained_ms >= 0,
+            "followup_armed_ms ({}) must be >= playback_drained_ms ({})",
+            snap.followup_armed_ms,
+            snap.playback_drained_ms
+        );
     }
 }

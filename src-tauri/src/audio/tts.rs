@@ -1,7 +1,6 @@
 use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use sherpa_onnx::{
     GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig,
@@ -16,11 +15,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
-use super::capture::{Resampler, RmsMeter, FRAME};
-use super::duplex::{VpioCallbacks, VpioUnit};
+use super::capture::{Resampler, RmsMeter};
+use super::duplex::{DuplexBus, VPIO_OUTPUT_RATE};
 use super::edge_tts::{self, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE};
+use super::metrics::VoiceTurnMetrics;
 use crate::{
     config::{AudioConfig, TtsProvider as TtsProviderKind},
     hud,
@@ -129,6 +129,13 @@ impl EdgeTtsProvider {
             ttfb_timeout: DEFAULT_TTFB_TIMEOUT,
         }
     }
+
+    pub(crate) fn voice_for(&self, lang: Language) -> &str {
+        match lang {
+            Language::Russian => &self.voice_ru,
+            Language::English => &self.voice_en,
+        }
+    }
 }
 
 impl TtsProvider for EdgeTtsProvider {
@@ -139,10 +146,7 @@ impl TtsProvider for EdgeTtsProvider {
         rate: f32,
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<PcmAudio>> + Send + 'a>> {
-        let voice = match lang {
-            Language::Russian => self.voice_ru.clone(),
-            Language::English => self.voice_en.clone(),
-        };
+        let voice = self.voice_for(lang).to_owned();
         let timeout = self.ttfb_timeout;
         let text = text.to_owned();
         Box::pin(async move {
@@ -256,6 +260,7 @@ pub(crate) enum EdgeOutcome {
 }
 
 /// Pure testable decision flow for Edge TTS -> optional Piper offline fallback -> silent degrade.
+#[allow(dead_code)]
 pub(crate) fn execute_edge_with_fallback<Ctx, E, P>(
     ctx: &mut Ctx,
     cancelled: &AtomicBool,
@@ -333,7 +338,6 @@ pub(crate) fn speech_text(markdown: &str) -> String {
             _ => {}
         }
     }
-    // Also strip any stray unclosed markdown markers, bullets, and raw URLs.
     let cleaned_text = text.replace(['\0', '`', '*', '~', '#', '•'], " ");
     let mut words = Vec::new();
     for raw in cleaned_text.split_whitespace() {
@@ -386,6 +390,32 @@ impl Piper {
             format!("Could not load Piper voice {id}")
         })?))
     }
+
+    fn render_pcm(&self, text: &str, cancel: &AtomicBool) -> Result<PcmAudio> {
+        let rate = self.sample_rate();
+        if rate == 0 {
+            bail!("Piper voice returned an invalid sample rate");
+        }
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let out_cb = out.clone();
+        let cancel_flag = Arc::new(AtomicBool::new(cancel.load(Ordering::Acquire)));
+        let cancel_cb = cancel_flag.clone();
+        self.synthesize(text, move |block, _| {
+            if cancel_cb.load(Ordering::Acquire) {
+                return false;
+            }
+            out_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(block);
+            true
+        })?;
+        let samples = std::mem::take(&mut *out.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(PcmAudio {
+            samples,
+            sample_rate: rate,
+        })
+    }
 }
 
 impl TtsEngine for Piper {
@@ -423,11 +453,13 @@ impl TtsEngine for Piper {
 #[derive(Clone)]
 struct Ticket {
     stopped: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     token: CancellationToken,
     queued_samples: Arc<AtomicU64>,
     played_samples: Arc<AtomicU64>,
     spoken_sentences: Arc<Mutex<Vec<(String, u64)>>>,
+    metrics: Arc<VoiceTurnMetrics>,
     app: AppHandle,
 }
 
@@ -454,6 +486,7 @@ impl Ticket {
 }
 
 enum Job {
+    Prewarm(Ticket),
     Speak(Ticket, String),
     Finish(Ticket, oneshot::Sender<()>),
     Abort(Ticket),
@@ -461,54 +494,88 @@ enum Job {
 
 #[derive(Clone)]
 pub struct Playback {
-    sender: Sender<Job>,
+    sender: mpsc::UnboundedSender<Job>,
     target_gain: Arc<AtomicU32>,
-    aec_active: Arc<AtomicBool>,
+    duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    speaking: Arc<AtomicBool>,
 }
 
 impl Playback {
-    pub fn spawn(
-        models: Models,
-        config: AudioConfig,
-        barge_in_tx: Option<Sender<[f32; FRAME]>>,
-    ) -> Result<Self> {
-        let (sender, receiver) = crossbeam_channel::unbounded();
+    pub fn spawn(models: Models, config: AudioConfig) -> Result<Self> {
+        let (sender, receiver) = mpsc::unbounded_channel();
         let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
-        let aec_active = Arc::new(AtomicBool::new(false));
+        let duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>> = Arc::new(Mutex::new(None));
+        let speaking = Arc::new(AtomicBool::new(false));
         let gain_bg = target_gain.clone();
-        let aec_bg = aec_active.clone();
-        std::thread::Builder::new()
-            .name("chief-tts".into())
-            .spawn(move || playback(receiver, models, config, gain_bg, aec_bg, barge_in_tx))?;
+        let bus_bg = duplex_bus.clone();
+        let speaking_bg = speaking.clone();
+        tauri::async_runtime::spawn(async move {
+            playback_actor(receiver, models, config, gain_bg, bus_bg, speaking_bg).await;
+        });
         Ok(Self {
             sender,
             target_gain,
-            aec_active,
+            duplex_bus,
+            speaking,
         })
+    }
+
+    /// Attaches the warm session-scoped `DuplexBus` (`VoiceProcessingIO`) for zero-latency output.
+    pub fn attach_duplex(&self, bus: Arc<DuplexBus>) {
+        *self.duplex_bus.lock().unwrap_or_else(|e| e.into_inner()) = Some(bus);
+    }
+
+    /// Detaches the session-scoped `DuplexBus` when the voice session tears down on `Idle`.
+    pub fn detach_duplex(&self) {
+        if let Some(bus) = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            bus.flush_speaker();
+        }
+        self.speaking.store(false, Ordering::Release);
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking.load(Ordering::Acquire)
     }
 
     /// Smoothly ducks TTS playback to ~20% during tentative barge-in speech, or restores 100%.
     pub fn set_duck(&self, ducked: bool) {
         let gain = if ducked { 0.20_f32 } else { 1.0_f32 };
         self.target_gain.store(gain.to_bits(), Ordering::Relaxed);
+        if let Some(bus) = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            bus.set_duck(ducked);
+        }
     }
 
-    pub fn is_aec_active(&self) -> bool {
-        self.aec_active.load(Ordering::Acquire)
-    }
-
-    pub fn turn(&self, app: AppHandle, cancel: Arc<AtomicBool>) -> SpeechTurn {
+    pub fn turn(
+        &self,
+        app: AppHandle,
+        cancel: Arc<AtomicBool>,
+        metrics: Arc<VoiceTurnMetrics>,
+    ) -> SpeechTurn {
         self.set_duck(false);
         SpeechTurn {
             sender: self.sender.clone(),
             target_gain: self.target_gain.clone(),
+            duplex_bus: self.duplex_bus.clone(),
             ticket: Ticket {
                 stopped: Arc::new(AtomicBool::new(false)),
+                finished: Arc::new(AtomicBool::new(false)),
                 cancel,
                 token: CancellationToken::new(),
                 queued_samples: Arc::new(AtomicU64::new(0)),
                 played_samples: Arc::new(AtomicU64::new(0)),
                 spoken_sentences: Arc::new(Mutex::new(Vec::new())),
+                metrics,
                 app,
             },
         }
@@ -516,16 +583,30 @@ impl Playback {
 }
 
 pub struct SpeechTurn {
-    sender: Sender<Job>,
+    sender: mpsc::UnboundedSender<Job>,
     target_gain: Arc<AtomicU32>,
+    duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
     ticket: Ticket,
 }
 
 impl SpeechTurn {
+    pub fn metrics(&self) -> &Arc<VoiceTurnMetrics> {
+        &self.ticket.metrics
+    }
+
+    /// Pre-warms the Edge TTS WebSocket connection in parallel with Anthropic `Thinking`
+    /// so the first spoken sentence dispatches SSML with ~0ms connection overhead.
+    pub fn prewarm(&self) {
+        if !self.ticket.cancelled() {
+            let _ = self.sender.send(Job::Prewarm(self.ticket.clone()));
+        }
+    }
+
     pub fn sentence(&self, text: &str) {
         if !self.ticket.cancelled() {
             let text = speech_text(text);
             if text.chars().any(char::is_alphanumeric) {
+                self.ticket.metrics.mark_first_sentence_enqueued();
                 let _ = self.sender.send(Job::Speak(self.ticket.clone(), text));
             }
         }
@@ -540,26 +621,47 @@ impl SpeechTurn {
         {
             let _ = receiver.await;
         }
+        self.ticket.finished.store(true, Ordering::Release);
     }
 
     /// Stops any currently playing output buffer for this turn without marking the turn aborted.
     pub fn stop_playback(&self) {
+        if let Some(bus) = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            bus.flush_speaker();
+        }
         let _ = self.sender.send(Job::Abort(self.ticket.clone()));
     }
 
-    /// Immediately silences and flushes active TTS playback (<20ms) on barge-in interruption.
+    /// Immediately silences and flushes active TTS playback (<10ms) on barge-in interruption.
     pub fn interrupt_now(&self) {
         self.ticket.stopped.store(true, Ordering::Release);
         self.ticket.token.cancel();
         self.target_gain
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        if let Some(bus) = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let played = bus.played_samples();
+            if played > 0 {
+                self.ticket.played_samples.store(played, Ordering::Release);
+            }
+            bus.flush_speaker();
+        }
         let _ = self.sender.send(Job::Abort(self.ticket.clone()));
     }
 
     /// Returns the fraction of queued TTS audio that actually played out to speakers (`0.0..=1.0`).
     pub fn spoken_ratio(&self) -> f32 {
         let queued = self.ticket.queued_samples.load(Ordering::Acquire);
-        let played = self.ticket.played_samples.load(Ordering::Acquire);
+        let played = self.current_played_samples();
         if queued == 0 {
             0.0
         } else {
@@ -569,7 +671,7 @@ impl SpeechTurn {
 
     /// Returns exact word-boundary spoken text across queued sentences when interrupted mid-speech.
     pub fn spoken_text_at_interrupt(&self) -> Option<String> {
-        let played = self.ticket.played_samples.load(Ordering::Acquire);
+        let played = self.current_played_samples();
         let sentences = self
             .ticket
             .spoken_sentences
@@ -577,87 +679,47 @@ impl SpeechTurn {
             .unwrap_or_else(|e| e.into_inner());
         spoken_text_from_sentences(&sentences, played)
     }
+
+    fn current_played_samples(&self) -> u64 {
+        let from_bus = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|b| b.played_samples())
+            .unwrap_or(0);
+        from_bus.max(self.ticket.played_samples.load(Ordering::Acquire))
+    }
 }
 
 impl Drop for SpeechTurn {
     fn drop(&mut self) {
-        self.ticket.stopped.store(true, Ordering::Release);
-        self.ticket.token.cancel();
-        let _ = self.sender.send(Job::Abort(self.ticket.clone()));
+        if !self.ticket.finished.load(Ordering::Acquire) {
+            self.ticket.stopped.store(true, Ordering::Release);
+            self.ticket.token.cancel();
+            let _ = self.sender.send(Job::Abort(self.ticket.clone()));
+        }
     }
 }
 
 type Samples = Arc<Mutex<VecDeque<f32>>>;
 
-#[allow(dead_code)] // Holds active RAII audio output stream until Output drops.
-enum OutputStream {
-    Vpio(VpioUnit),
-    Cpal(Stream),
-}
-
-struct Output {
-    _stream: OutputStream,
-    ticket: Ticket,
+/// Fallback `cpal` output stream used ONLY when session-scoped `VoiceProcessingIO`
+/// is unavailable (non-macOS or Settings voice preview).
+struct CpalOutput {
+    _stream: Stream,
     samples: Samples,
     level: Arc<AtomicU32>,
-    meter: Mutex<RmsMeter>,
     failed: Arc<AtomicBool>,
     rate: u32,
-    aec_active: Arc<AtomicBool>,
-    target_gain: Arc<AtomicU32>,
 }
 
-impl Drop for Output {
-    fn drop(&mut self) {
-        self.aec_active.store(false, Ordering::Release);
-        self.target_gain
-            .store(1.0_f32.to_bits(), Ordering::Relaxed);
-        hud::emit_audio_level(&self.ticket.app, 0.0);
-    }
-}
-
-impl Output {
-    fn open(
-        ticket: Ticket,
-        target_gain: Arc<AtomicU32>,
-        aec_active: Arc<AtomicBool>,
-        barge_in_tx: Option<Sender<[f32; FRAME]>>,
-    ) -> Result<Self> {
+impl CpalOutput {
+    fn open(ticket: Ticket, target_gain: Arc<AtomicU32>) -> Result<Self> {
         let samples = Samples::default();
         let level = Arc::new(AtomicU32::new(0));
         let failed = Arc::new(AtomicBool::new(false));
         target_gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
-
-        if let Some(tx) = barge_in_tx {
-            match VpioUnit::open(VpioCallbacks {
-                samples: samples.clone(),
-                stopped: ticket.stopped.clone(),
-                cancel: ticket.cancel.clone(),
-                target_gain: target_gain.clone(),
-                level: level.clone(),
-                played_samples: ticket.played_samples.clone(),
-                barge_in_tx: Some(tx),
-            }) {
-                Ok(vpio) => {
-                    let rate = vpio.sample_rate();
-                    aec_active.store(true, Ordering::Release);
-                    return Ok(Self {
-                        _stream: OutputStream::Vpio(vpio),
-                        ticket,
-                        samples,
-                        level,
-                        meter: Mutex::new(RmsMeter::default()),
-                        failed,
-                        rate,
-                        aec_active,
-                        target_gain,
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "VoiceProcessingIO unavailable; falling back to standard output");
-                }
-            }
-        }
 
         let device = cpal::default_host()
             .default_output_device()
@@ -668,10 +730,10 @@ impl Output {
             bail!("The playback device returned an invalid format");
         }
         let params = OutputCallback {
-            ticket: ticket.clone(),
+            ticket,
             samples: samples.clone(),
             level: level.clone(),
-            target_gain: target_gain.clone(),
+            target_gain,
             failed: failed.clone(),
         };
         let stream = match supported.sample_format() {
@@ -684,180 +746,11 @@ impl Output {
         };
         stream.play()?;
         Ok(Self {
-            _stream: OutputStream::Cpal(stream),
-            ticket,
+            _stream: stream,
             samples,
             level,
-            meter: Mutex::new(RmsMeter::default()),
             failed,
             rate: config.sample_rate,
-            aec_active,
-            target_gain,
-        })
-    }
-
-    fn report_level(&self) {
-        let rms = f32::from_bits(self.level.load(Ordering::Relaxed));
-        let normalized = self
-            .meter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .update_rms(rms);
-        hud::emit_audio_level(&self.ticket.app, normalized);
-    }
-
-    fn wait_below(&self, frames: usize) {
-        let mut previous = usize::MAX;
-        let mut progress = Instant::now();
-        while !self.ticket.cancelled() && !self.failed.load(Ordering::Acquire) {
-            let queued = self.samples.lock().unwrap_or_else(|e| e.into_inner()).len();
-            if queued < previous {
-                progress = Instant::now();
-                previous = queued;
-            } else if progress.elapsed() > Duration::from_secs(2) {
-                self.failed.store(true, Ordering::Release);
-                break;
-            }
-            if queued <= frames {
-                break;
-            }
-            self.report_level();
-            std::thread::sleep(Duration::from_millis(32));
-        }
-    }
-
-    fn queue(&self, voice: &Piper, text: &str) -> Result<()> {
-        self.wait_below(self.rate as usize * 2);
-        if self.ticket.cancelled() || self.failed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let ticket = self.ticket.clone();
-        let samples = self.samples.clone();
-        let rate = voice.sample_rate();
-        if rate == 0 {
-            bail!("The voice returned an invalid sample rate");
-        }
-        let mut resampler = Resampler::new(rate, self.rate);
-        let added = Arc::new(AtomicU64::new(0));
-        let added_cb = added.clone();
-        voice.synthesize(text, move |block, _| {
-            if ticket.cancelled() {
-                return false;
-            }
-            let mut converted = Vec::new();
-            for sample in block {
-                resampler.push(*sample, |sample| converted.push(sample));
-            }
-            if ticket.cancelled() {
-                return false;
-            }
-            let count = converted.len() as u64;
-            added_cb.fetch_add(count, Ordering::Relaxed);
-            ticket.queued_samples.fetch_add(count, Ordering::Relaxed);
-            samples
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(converted);
-            true
-        })?;
-        self.ticket
-            .record_sentence(text, added.load(Ordering::Relaxed));
-        Ok(())
-    }
-
-    fn queue_pcm(&self, pcm: &PcmAudio, text: &str) -> Result<()> {
-        self.wait_below(self.rate as usize * 3);
-        if self.ticket.cancelled() || self.failed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if pcm.sample_rate == 0 || pcm.samples.is_empty() {
-            return Ok(());
-        }
-        let mut resampler = Resampler::new(pcm.sample_rate, self.rate);
-        let mut converted = Vec::with_capacity(pcm.samples.len() * 2);
-        for &s in &pcm.samples {
-            resampler.push(s, |out| converted.push(out));
-        }
-        if self.ticket.cancelled() {
-            return Ok(());
-        }
-        let count = converted.len() as u64;
-        self.ticket
-            .queued_samples
-            .fetch_add(count, Ordering::Relaxed);
-        self.ticket.record_sentence(text, count);
-        self.samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(converted);
-        self.report_level();
-        Ok(())
-    }
-
-    fn queue_edge(
-        &self,
-        rt: &tokio::runtime::Runtime,
-        voice: &str,
-        rate: f32,
-        text: &str,
-    ) -> Result<()> {
-        self.wait_below(self.rate as usize * 2);
-        if self.ticket.cancelled() || self.failed.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let ticket = self.ticket.clone();
-        let samples = self.samples.clone();
-        let failed = self.failed.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_watch = cancel.clone();
-        let ticket_watch = ticket.clone();
-        let mut resampler = Resampler::new(EDGE_SAMPLE_RATE, self.rate);
-
-        rt.block_on(async {
-            // Mirror SpeechTurn stop/cancel into Edge's cancellation flag immediately.
-            let watcher = tokio::spawn(async move {
-                while !cancel_watch.load(Ordering::Acquire) {
-                    if ticket_watch.cancelled() {
-                        cancel_watch.store(true, Ordering::Release);
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            });
-            let res = edge_tts::stream_pcm(
-                text,
-                voice,
-                rate,
-                cancel.clone(),
-                DEFAULT_TTFB_TIMEOUT,
-                |block| {
-                    if ticket.cancelled() || failed.load(Ordering::Acquire) {
-                        cancel.store(true, Ordering::Release);
-                        return false;
-                    }
-                    let mut converted = Vec::with_capacity(block.len() * 2);
-                    for &sample in block {
-                        resampler.push(sample, |s| converted.push(s));
-                    }
-                    if ticket.cancelled() {
-                        cancel.store(true, Ordering::Release);
-                        return false;
-                    }
-                    ticket
-                        .queued_samples
-                        .fetch_add(converted.len() as u64, Ordering::Relaxed);
-                    samples
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(converted);
-                    self.report_level();
-                    true
-                },
-            )
-            .await;
-            cancel.store(true, Ordering::Release);
-            watcher.abort();
-            res.map(|_| ())
         })
     }
 }
@@ -882,6 +775,7 @@ where
     let channels = usize::from(config.channels);
     let failed = callback.failed.clone();
     let mut cur_gain = 1.0f32;
+    let first_played = Arc::new(AtomicBool::new(false));
     Ok(device.build_output_stream(
         config,
         move |output: &mut [T], _| {
@@ -913,6 +807,12 @@ where
                     .ticket
                     .played_samples
                     .fetch_add(played, Ordering::Relaxed);
+                if first_played
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    callback.ticket.metrics.mark_playback_started();
+                }
             }
             let rms = (energy / (output.len() / channels).max(1) as f32).sqrt();
             callback.level.store(rms.to_bits(), Ordering::Relaxed);
@@ -925,239 +825,447 @@ where
     )?)
 }
 
-struct PendingSynth {
-    ticket: Ticket,
-    text: String,
-    fallback_piper: String,
-    handle: tokio::task::JoinHandle<Result<PcmAudio>>,
+/// Active playback sink for the current turn: prefers the warm session-scoped `DuplexBus`
+/// (0ms open overhead), falling back to a per-turn `CpalOutput` if unavailable.
+enum ActiveSink {
+    Duplex(Arc<DuplexBus>),
+    Cpal(CpalOutput),
 }
 
-fn playback(
-    receiver: Receiver<Job>,
+/// Cloneable handle allowing an async streaming task to push PCM directly into `ActiveSink`.
+#[derive(Clone)]
+enum SinkWriter {
+    Duplex(Arc<DuplexBus>),
+    Cpal {
+        samples: Samples,
+        failed: Arc<AtomicBool>,
+        rate: u32,
+    },
+}
+
+impl SinkWriter {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Duplex(_) => VPIO_OUTPUT_RATE,
+            Self::Cpal { rate, .. } => *rate,
+        }
+    }
+
+    fn is_failed(&self) -> bool {
+        match self {
+            Self::Duplex(_) => false,
+            Self::Cpal { failed, .. } => failed.load(Ordering::Acquire),
+        }
+    }
+
+    fn push_resampled(&self, resampled: &[f32]) {
+        match self {
+            Self::Duplex(bus) => bus.extend_samples(resampled),
+            Self::Cpal { samples, .. } => {
+                samples
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(resampled.iter().copied());
+            }
+        }
+    }
+}
+
+struct TurnOutput {
+    sink: ActiveSink,
+    ticket: Ticket,
+    meter: RmsMeter,
+}
+
+impl TurnOutput {
+    fn open_or_attach(
+        ticket: Ticket,
+        target_gain: Arc<AtomicU32>,
+        duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    ) -> Result<Self> {
+        let maybe_bus = duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(bus) = maybe_bus {
+            bus.begin_turn(Some(ticket.metrics.clone()));
+            ticket.metrics.mark_audio_unit_ready(true);
+            return Ok(Self {
+                sink: ActiveSink::Duplex(bus),
+                ticket,
+                meter: RmsMeter::default(),
+            });
+        }
+        let cpal_out = CpalOutput::open(ticket.clone(), target_gain)?;
+        ticket.metrics.mark_audio_unit_ready(false);
+        Ok(Self {
+            sink: ActiveSink::Cpal(cpal_out),
+            ticket,
+            meter: RmsMeter::default(),
+        })
+    }
+
+    fn writer(&self) -> SinkWriter {
+        match &self.sink {
+            ActiveSink::Duplex(bus) => SinkWriter::Duplex(bus.clone()),
+            ActiveSink::Cpal(out) => SinkWriter::Cpal {
+                samples: out.samples.clone(),
+                failed: out.failed.clone(),
+                rate: out.rate,
+            },
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match &self.sink {
+            ActiveSink::Duplex(_) => VPIO_OUTPUT_RATE,
+            ActiveSink::Cpal(out) => out.rate,
+        }
+    }
+
+    fn queued_len(&self) -> usize {
+        match &self.sink {
+            ActiveSink::Duplex(bus) => bus.queued_len(),
+            ActiveSink::Cpal(out) => out
+                .samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        match &self.sink {
+            ActiveSink::Duplex(_) => false,
+            ActiveSink::Cpal(out) => out.failed.load(Ordering::Acquire),
+        }
+    }
+
+    fn report_level(&mut self) {
+        let rms = match &self.sink {
+            ActiveSink::Duplex(bus) => bus.speaker_rms(),
+            ActiveSink::Cpal(out) => f32::from_bits(out.level.load(Ordering::Relaxed)),
+        };
+        let normalized = self.meter.update_rms(rms);
+        hud::emit_audio_level(&self.ticket.app, normalized);
+    }
+
+    fn queue_pcm(&mut self, pcm: &PcmAudio, text: &str) {
+        if self.ticket.cancelled() || self.failed() || pcm.sample_rate == 0 || pcm.samples.is_empty()
+        {
+            return;
+        }
+        let mut resampler = Resampler::new(pcm.sample_rate, self.sample_rate());
+        let mut converted = Vec::with_capacity(pcm.samples.len() * 2);
+        for &s in &pcm.samples {
+            resampler.push(s, |out| converted.push(out));
+        }
+        if self.ticket.cancelled() {
+            return;
+        }
+        let count = converted.len() as u64;
+        self.ticket
+            .queued_samples
+            .fetch_add(count, Ordering::Relaxed);
+        self.ticket.record_sentence(text, count);
+        self.writer().push_resampled(&converted);
+        self.report_level();
+    }
+
+    async fn wait_drained(&mut self) {
+        let mut previous = usize::MAX;
+        let mut progress = Instant::now();
+        while !self.ticket.cancelled() && !self.failed() {
+            let queued = self.queued_len();
+            if queued == 0 {
+                break;
+            }
+            if queued < previous {
+                progress = Instant::now();
+                previous = queued;
+            } else if progress.elapsed() > Duration::from_secs(2) {
+                tracing::warn!("TTS output buffer stalled while draining");
+                break;
+            }
+            self.report_level();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !self.ticket.cancelled() && self.ticket.queued_samples.load(Ordering::Acquire) > 0 {
+            // Allow the final CoreAudio hardware frame (~35-50ms) to physically leave the speakers.
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+    }
+
+    fn finish_to_silence(self) {
+        if let ActiveSink::Duplex(bus) = &self.sink {
+            bus.enter_silence();
+        }
+        hud::emit_audio_level(&self.ticket.app, 0.0);
+    }
+
+    fn abort_now(self) {
+        if let ActiveSink::Duplex(bus) = &self.sink {
+            bus.flush_speaker();
+        }
+        hud::emit_audio_level(&self.ticket.app, 0.0);
+    }
+}
+
+enum SynthItem {
+    /// First sentence of a turn: streams decoded PCM chunks LIVE into `SinkWriter` as MP3 frames arrive.
+    LiveStream {
+        ticket: Ticket,
+        text: String,
+        fallback_piper: String,
+        handle: tokio::task::JoinHandle<Result<u64>>,
+    },
+    /// Lookahead sentence N+1: synthesizes concurrently into RAM while sentence N plays.
+    Buffered {
+        ticket: Ticket,
+        text: String,
+        fallback_piper: String,
+        handle: tokio::task::JoinHandle<Result<PcmAudio>>,
+    },
+    /// Piper-direct sentence (when `tts_provider == "piper"`).
+    PiperDirect {
+        ticket: Ticket,
+        text: String,
+        voice_id: String,
+    },
+}
+
+impl SynthItem {
+    fn ticket(&self) -> &Ticket {
+        match self {
+            Self::LiveStream { ticket, .. }
+            | Self::Buffered { ticket, .. }
+            | Self::PiperDirect { ticket, .. } => ticket,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match self {
+            Self::LiveStream { handle, .. } => handle.is_finished(),
+            Self::Buffered { handle, .. } => handle.is_finished(),
+            Self::PiperDirect { .. } => true,
+        }
+    }
+
+    fn abort(self) {
+        match self {
+            Self::LiveStream { handle, .. } => handle.abort(),
+            Self::Buffered { handle, .. } => handle.abort(),
+            Self::PiperDirect { .. } => {}
+        }
+    }
+}
+
+async fn run_piper_fallback(
+    models: &Models,
+    config: &AudioConfig,
+    piper_cache: &Arc<Mutex<(Option<Piper>, Option<Piper>)>>,
+    voice_id: &str,
+    text: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<PcmAudio>> {
+    if config.inactive_models.iter().any(|e| e == voice_id) || models.piper(voice_id).is_err() {
+        return Ok(None);
+    }
+    let models = models.clone();
+    let cache = piper_cache.clone();
+    let voice_id = voice_id.to_owned();
+    let text = text.to_owned();
+    let lang = language(&text);
+    let pcm = tokio::task::spawn_blocking(move || -> Result<PcmAudio> {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = match lang {
+            Language::Russian => &mut guard.1,
+            Language::English => &mut guard.0,
+        };
+        if slot.is_none() {
+            *slot = Some(Piper::open(&models, &voice_id)?);
+        }
+        slot.as_ref()
+            .context("Missing Piper voice")?
+            .render_pcm(&text, &cancel)
+    })
+    .await??;
+    Ok(Some(pcm))
+}
+
+async fn playback_actor(
+    mut receiver: mpsc::UnboundedReceiver<Job>,
     models: Models,
     config: AudioConfig,
     target_gain: Arc<AtomicU32>,
-    aec_active: Arc<AtomicBool>,
-    barge_in_tx: Option<Sender<[f32; FRAME]>>,
+    duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    speaking: Arc<AtomicBool>,
 ) {
-    let mut output: Option<Output> = None;
-    let mut english: Option<Piper> = None;
-    let mut russian: Option<Piper> = None;
-    let mut report_at = Instant::now();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok();
     let edge_provider = Arc::new(EdgeTtsProvider::from_config(&config));
-    // Pipelined lookahead queue: sentence N+1 synthesizes concurrently while sentence N plays.
-    let mut pending: VecDeque<PendingSynth> = VecDeque::new();
-
-    let drain_ready = |pending: &mut VecDeque<PendingSynth>,
-                       output: &mut Option<Output>,
-                       english: &mut Option<Piper>,
-                       russian: &mut Option<Piper>,
-                       wait_all_for: Option<&Ticket>| {
-        let Some(rt_ref) = rt.as_ref() else {
-            return;
-        };
-        loop {
-            // Advance background tokio tasks briefly so concurrent syntheses make progress.
-            rt_ref.block_on(async { tokio::task::yield_now().await });
-            let Some(front) = pending.front() else {
-                break;
-            };
-            let must_wait = wait_all_for.is_some_and(|t| front.ticket.same(t));
-            if !must_wait && !front.handle.is_finished() {
-                break;
-            }
-            let item = pending.pop_front().expect("checked non-empty");
-            if item.ticket.cancelled() {
-                item.handle.abort();
-                continue;
-            }
-            let synth = rt_ref.block_on(item.handle);
-            if item.ticket.cancelled() {
-                continue;
-            }
-            let ensure_out = |out: &mut Option<Output>, ticket: &Ticket| -> Result<()> {
-                if !out.as_ref().is_some_and(|active| {
-                    active.ticket.same(ticket) && !active.failed.load(Ordering::Acquire)
-                }) {
-                    let tx = if config.voice_barge_in {
-                        barge_in_tx.clone()
-                    } else {
-                        None
-                    };
-                    *out = Some(Output::open(
-                        ticket.clone(),
-                        target_gain.clone(),
-                        aec_active.clone(),
-                        tx,
-                    )?);
-                }
-                Ok(())
-            };
-            let piper_ready = !config
-                .inactive_models
-                .iter()
-                .any(|entry| entry == &item.fallback_piper)
-                && models.piper(&item.fallback_piper).is_ok();
-            let mut synth_slot = Some(synth);
-            let mut ctx = (&mut *output, &mut *english, &mut *russian);
-            let outcome = execute_edge_with_fallback(
-                &mut ctx,
-                &item.ticket.cancel,
-                piper_ready,
-                |(out, _, _)| {
-                    let pcm = match synth_slot.take() {
-                        Some(Ok(Ok(pcm))) => pcm,
-                        Some(Ok(Err(err))) => return Err(err),
-                        Some(Err(join_err)) => return Err(join_err.into()),
-                        None => bail!("Missing synthesis result"),
-                    };
-                    ensure_out(out, &item.ticket)?;
-                    if let Some(active) = out.as_ref() {
-                        active.queue_pcm(&pcm, &item.text)?;
-                    }
-                    Ok(())
-                },
-                |(out, en, ru)| {
-                    let voice = match language(&item.text) {
-                        Language::Russian => &mut **ru,
-                        Language::English => &mut **en,
-                    };
-                    if voice.is_none() {
-                        *voice = Some(Piper::open(&models, &item.fallback_piper)?);
-                    }
-                    ensure_out(out, &item.ticket)?;
-                    if let Some(active) = out.as_ref() {
-                        active.queue(
-                            voice.as_ref().context("Missing Piper voice")?,
-                            &item.text,
-                        )?;
-                    }
-                    Ok(())
-                },
-            );
-            if let Err(error) = outcome {
-                tracing::warn!(%error, "TTS playback fallback failed");
-            }
-        }
-    };
+    let piper_cache: Arc<Mutex<(Option<Piper>, Option<Piper>)>> = Arc::new(Mutex::new((None, None)));
+    let mut active_output: Option<TurnOutput> = None;
+    let mut queue: VecDeque<SynthItem> = VecDeque::new();
+    let mut prewarm_slot: Option<(Ticket, tokio::task::JoinHandle<Result<edge_tts::PrewarmedWs>>)> =
+        None;
+    let mut level_tick = tokio::time::interval(Duration::from_millis(36));
+    level_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let active_poll = output.is_some() || !pending.is_empty();
-        let job = if active_poll {
-            match receiver.recv_timeout(Duration::from_millis(25)) {
-                Ok(job) => job,
-                Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
-                    drain_ready(&mut pending, &mut output, &mut english, &mut russian, None);
-                    if let Some(active) = &output {
-                        if active.ticket.cancelled() || active.failed.load(Ordering::Acquire) {
-                            output = None;
+        let has_work = active_output.is_some() || !queue.is_empty();
+        let job = if has_work {
+            tokio::select! {
+                biased;
+                maybe_job = receiver.recv() => match maybe_job {
+                    Some(job) => Some(job),
+                    None => break,
+                },
+                _ = level_tick.tick() => {
+                    drain_completed(
+                        &mut queue,
+                        &mut active_output,
+                        &models,
+                        &config,
+                        &target_gain,
+                        &duplex_bus,
+                        &piper_cache,
+                        &speaking,
+                        None,
+                    ).await;
+                    if let Some(out) = active_output.as_mut() {
+                        if out.ticket.cancelled() || out.failed() {
+                            if let Some(dead) = active_output.take() {
+                                dead.abort_now();
+                            }
+                            speaking.store(false, Ordering::Release);
                         } else {
-                            active.report_level();
+                            out.report_level();
                         }
                     }
-                    continue;
+                    None
                 }
             }
         } else {
-            let Ok(job) = receiver.recv() else { return };
-            job
+            match receiver.recv().await {
+                Some(job) => Some(job),
+                None => break,
+            }
         };
-        match job {
-            Job::Speak(ticket, text) if !ticket.cancelled() => {
-                let run = || -> Result<()> {
-                    let route = select_voice_route(&config, &text);
-                    if route == VoiceRoute::Off {
-                        return Ok(());
-                    }
 
-                    let ensure_output = |out: &mut Option<Output>, ticket: &Ticket| -> Result<()> {
-                        if !out.as_ref().is_some_and(|active| {
-                            active.ticket.same(ticket) && !active.failed.load(Ordering::Acquire)
-                        }) {
-                            let tx = if config.voice_barge_in {
-                                barge_in_tx.clone()
-                            } else {
-                                None
-                            };
-                            *out = Some(Output::open(
+        let Some(job) = job else { continue };
+        match job {
+            Job::Prewarm(ticket) if !ticket.cancelled() => {
+                if config.tts_provider == TtsProviderKind::Edge {
+                    if let Some((_, old)) = prewarm_slot.take() {
+                        old.abort();
+                    }
+                    let ttfb = edge_provider.ttfb_timeout;
+                    let handle = tokio::spawn(async move { edge_tts::prewarm_ws(ttfb).await });
+                    prewarm_slot = Some((ticket, handle));
+                }
+            }
+            Job::Prewarm(_) => {}
+            Job::Speak(ticket, text) if !ticket.cancelled() => {
+                let route = select_voice_route(&config, &text);
+                match route {
+                    VoiceRoute::Off => {
+                        ticket.metrics.set_provider("off");
+                    }
+                    VoiceRoute::Piper { voice } => {
+                        ticket.metrics.set_provider("piper");
+                        queue.push_back(SynthItem::PiperDirect {
+                            ticket,
+                            text,
+                            voice_id: voice,
+                        });
+                        drain_completed(
+                            &mut queue,
+                            &mut active_output,
+                            &models,
+                            &config,
+                            &target_gain,
+                            &duplex_bus,
+                            &piper_cache,
+                            &speaking,
+                            None,
+                        )
+                        .await;
+                    }
+                    VoiceRoute::Edge {
+                        voice,
+                        fallback_piper,
+                    } => {
+                        // Ensure the speaker output is ready BEFORE launching sentence 1
+                        // so Edge TTS streams PCM chunks LIVE directly into the ring buffer!
+                        let is_first_for_turn = !active_output
+                            .as_ref()
+                            .is_some_and(|out| out.ticket.same(&ticket) && !out.failed())
+                            && queue.iter().all(|item| !item.ticket().same(&ticket));
+
+                        if is_first_for_turn {
+                            if let Some(prev) = active_output.take() {
+                                prev.abort_now();
+                            }
+                            match TurnOutput::open_or_attach(
                                 ticket.clone(),
                                 target_gain.clone(),
-                                aec_active.clone(),
-                                tx,
-                            )?);
-                        }
-                        Ok(())
-                    };
-
-                    let mut speak_piper = |out: &mut Option<Output>,
-                                           en: &mut Option<Piper>,
-                                           ru: &mut Option<Piper>,
-                                           id: &str|
-                     -> Result<()> {
-                        if config.inactive_models.iter().any(|entry| entry == id) {
-                            bail!("This voice is inactive");
-                        }
-                        let voice = match language(&text) {
-                            Language::Russian => ru,
-                            Language::English => en,
-                        };
-                        if voice.is_none() {
-                            *voice = Some(Piper::open(&models, id)?);
-                        }
-                        if ticket.cancelled() {
-                            return Ok(());
-                        }
-                        ensure_output(out, &ticket)?;
-                        let active = out.as_ref().context("Missing output stream")?;
-                        active.queue(voice.as_ref().context("Missing Piper voice")?, &text)?;
-                        if report_at.elapsed() >= Duration::from_millis(40) {
-                            active.report_level();
-                            report_at = Instant::now();
-                        }
-                        Ok(())
-                    };
-
-                    match route {
-                        VoiceRoute::Off => Ok(()),
-                        VoiceRoute::Piper { voice } => {
-                            speak_piper(&mut output, &mut english, &mut russian, &voice)
-                        }
-                        VoiceRoute::Edge { fallback_piper, .. } => {
-                            let rt_ref = rt.as_ref().context("Async TTS runtime unavailable")?;
-                            // Cap concurrent lookahead to 2 sentences so memory stays bounded.
-                            while pending.len() >= 2 {
-                                drain_ready(
-                                    &mut pending,
-                                    &mut output,
-                                    &mut english,
-                                    &mut russian,
-                                    Some(&ticket),
-                                );
-                                if pending.len() >= 2 {
-                                    break;
+                                &duplex_bus,
+                            ) {
+                                Ok(out) => {
+                                    let writer = out.writer();
+                                    active_output = Some(out);
+                                    speaking.store(true, Ordering::Release);
+                                    let synth_ticket = ticket.clone();
+                                    let synth_text = text.clone();
+                                    let rate = config.tts_rate;
+                                    let ttfb = edge_provider.ttfb_timeout;
+                                    let prewarm_handle = prewarm_slot
+                                        .take()
+                                        .and_then(|(t, h)| if t.same(&ticket) { Some(h) } else { h.abort(); None });
+                                    let handle = tokio::spawn(async move {
+                                        let warm = match prewarm_handle {
+                                            Some(h) => h.await.ok().and_then(|r| r.ok()),
+                                            None => None,
+                                        };
+                                        stream_sentence_live(
+                                            &synth_text,
+                                            &voice,
+                                            rate,
+                                            ttfb,
+                                            warm,
+                                            synth_ticket,
+                                            writer,
+                                        )
+                                        .await
+                                    });
+                                    queue.push_back(SynthItem::LiveStream {
+                                        ticket,
+                                        text,
+                                        fallback_piper,
+                                        handle,
+                                    });
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "Could not open speaker output for TTS");
                                 }
                             }
+                        } else {
+                            // Sentence 2+: synthesize concurrently on Tokio while Sentence 1 plays!
                             let provider = edge_provider.clone();
                             let synth_text = text.clone();
                             let lang = language(&synth_text);
                             let rate = config.tts_rate;
                             let synth_ticket = ticket.clone();
-                            let handle = rt_ref.spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 let token = CancellationToken::new();
-                                let token_watch = token.clone();
+                                let watch_token = token.clone();
                                 let watch_ticket = synth_ticket.clone();
                                 let watcher = tokio::spawn(async move {
-                                    while !token_watch.is_cancelled() {
+                                    while !watch_token.is_cancelled() {
                                         if watch_ticket.cancelled() {
-                                            token_watch.cancel();
+                                            watch_token.cancel();
                                             break;
                                         }
-                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                        tokio::time::sleep(Duration::from_millis(15)).await;
                                     }
                                 });
                                 let res = provider
@@ -1167,58 +1275,81 @@ fn playback(
                                 watcher.abort();
                                 res
                             });
-                            pending.push_back(PendingSynth {
+                            queue.push_back(SynthItem::Buffered {
                                 ticket,
                                 text,
                                 fallback_piper,
                                 handle,
                             });
-                            drain_ready(&mut pending, &mut output, &mut english, &mut russian, None);
-                            Ok(())
+                            drain_completed(
+                                &mut queue,
+                                &mut active_output,
+                                &models,
+                                &config,
+                                &target_gain,
+                                &duplex_bus,
+                                &piper_cache,
+                                &speaking,
+                                None,
+                            )
+                            .await;
                         }
                     }
-                };
-                if let Err(error) = run() {
-                    tracing::warn!(%error, "Chief could not speak");
                 }
             }
             Job::Finish(ticket, complete) => {
-                drain_ready(
-                    &mut pending,
-                    &mut output,
-                    &mut english,
-                    &mut russian,
+                drain_completed(
+                    &mut queue,
+                    &mut active_output,
+                    &models,
+                    &config,
+                    &target_gain,
+                    &duplex_bus,
+                    &piper_cache,
+                    &speaking,
                     Some(&ticket),
-                );
-                if output
+                )
+                .await;
+                if active_output
                     .as_ref()
-                    .is_some_and(|active| active.ticket.same(&ticket))
+                    .is_some_and(|out| out.ticket.same(&ticket))
                 {
-                    if let Some(active) = output.take() {
-                        active.wait_below(0);
-                        // Let the final submitted device buffer play.
-                        if !ticket.cancelled() {
-                            std::thread::sleep(Duration::from_millis(35));
-                        }
+                    if let Some(mut out) = active_output.take() {
+                        out.wait_drained().await;
+                        out.finish_to_silence();
                     }
                 }
+                speaking.store(false, Ordering::Release);
+                ticket.metrics.mark_playback_drained();
+                ticket.metrics.log_playback_summary();
                 let _ = complete.send(());
             }
             Job::Abort(ticket) => {
+                if prewarm_slot
+                    .as_ref()
+                    .is_some_and(|(t, _)| t.same(&ticket))
+                {
+                    if let Some((_, h)) = prewarm_slot.take() {
+                        h.abort();
+                    }
+                }
                 let mut kept = VecDeque::new();
-                while let Some(item) = pending.pop_front() {
-                    if item.ticket.same(&ticket) {
-                        item.handle.abort();
+                while let Some(item) = queue.pop_front() {
+                    if item.ticket().same(&ticket) {
+                        item.abort();
                     } else {
                         kept.push_back(item);
                     }
                 }
-                pending = kept;
-                if output
+                queue = kept;
+                if active_output
                     .as_ref()
-                    .is_some_and(|active| active.ticket.same(&ticket))
+                    .is_some_and(|out| out.ticket.same(&ticket))
                 {
-                    output = None;
+                    if let Some(out) = active_output.take() {
+                        out.abort_now();
+                    }
+                    speaking.store(false, Ordering::Release);
                 }
             }
             Job::Speak(_, _) => {}
@@ -1226,60 +1357,351 @@ fn playback(
     }
 }
 
+async fn stream_sentence_live(
+    text: &str,
+    voice: &str,
+    rate: f32,
+    ttfb_timeout: Duration,
+    prewarmed: Option<edge_tts::PrewarmedWs>,
+    ticket: Ticket,
+    writer: SinkWriter,
+) -> Result<u64> {
+    let cancel = Arc::new(AtomicBool::new(ticket.cancelled()));
+    let cancel_watch = cancel.clone();
+    let watch_ticket = ticket.clone();
+    let watcher = tokio::spawn(async move {
+        while !cancel_watch.load(Ordering::Acquire) {
+            if watch_ticket.cancelled() {
+                cancel_watch.store(true, Ordering::Release);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+
+    let mut resampler = Resampler::new(EDGE_SAMPLE_RATE, writer.sample_rate());
+    let mut pushed_samples = 0u64;
+    let metrics_ws = ticket.metrics.clone();
+    let metrics_first = ticket.metrics.clone();
+
+    let res = edge_tts::stream_pcm_with_hooks(
+        text,
+        voice,
+        rate,
+        cancel.clone(),
+        ttfb_timeout,
+        prewarmed,
+        move || {
+            metrics_ws.mark_tts_ws_connect();
+        },
+        move || {
+            metrics_first.mark_tts_first_audio_chunk();
+        },
+        |pcm_24k| {
+            if ticket.cancelled() || writer.is_failed() {
+                cancel.store(true, Ordering::Release);
+                return false;
+            }
+            let mut converted = Vec::with_capacity(pcm_24k.len() * 2 + 16);
+            for &s in pcm_24k {
+                resampler.push(s, |out| converted.push(out));
+            }
+            if ticket.cancelled() {
+                cancel.store(true, Ordering::Release);
+                return false;
+            }
+            let count = converted.len() as u64;
+            pushed_samples += count;
+            ticket.queued_samples.fetch_add(count, Ordering::Relaxed);
+            writer.push_resampled(&converted);
+            true
+        },
+    )
+    .await;
+
+    cancel.store(true, Ordering::Release);
+    watcher.abort();
+    res?;
+    ticket.metrics.set_provider("edge");
+    ticket.record_sentence(text, pushed_samples);
+    Ok(pushed_samples)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_completed(
+    queue: &mut VecDeque<SynthItem>,
+    active_output: &mut Option<TurnOutput>,
+    models: &Models,
+    config: &AudioConfig,
+    target_gain: &Arc<AtomicU32>,
+    duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    piper_cache: &Arc<Mutex<(Option<Piper>, Option<Piper>)>>,
+    speaking: &Arc<AtomicBool>,
+    wait_for_ticket: Option<&Ticket>,
+) {
+    while let Some(front) = queue.front() {
+        let must_wait = wait_for_ticket.is_some_and(|t| front.ticket().same(t));
+        if !must_wait && !front.is_ready() {
+            break;
+        }
+        let item = queue.pop_front().expect("checked non-empty");
+        if item.ticket().cancelled() {
+            item.abort();
+            continue;
+        }
+        match item {
+            SynthItem::LiveStream {
+                ticket,
+                text,
+                fallback_piper,
+                handle,
+            } => {
+                let res = handle.await;
+                if ticket.cancelled() {
+                    continue;
+                }
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(edge_err)) => {
+                        tracing::warn!(
+                            error = %format!("{edge_err:#}"),
+                            "Live Edge TTS stream failed; trying Piper offline fallback"
+                        );
+                        if let Ok(Some(pcm)) = run_piper_fallback(
+                            models,
+                            config,
+                            piper_cache,
+                            &fallback_piper,
+                            &text,
+                            ticket.cancel.clone(),
+                        )
+                        .await
+                        {
+                            ticket.metrics.set_provider("piper_fallback");
+                            if let Some(out) = ensure_turn_output(
+                                active_output,
+                                &ticket,
+                                target_gain,
+                                duplex_bus,
+                                speaking,
+                            ) {
+                                out.queue_pcm(&pcm, &text);
+                            }
+                        }
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(%join_err, "Live Edge TTS task aborted");
+                    }
+                }
+            }
+            SynthItem::Buffered {
+                ticket,
+                text,
+                fallback_piper,
+                handle,
+            } => {
+                let res = handle.await;
+                if ticket.cancelled() {
+                    continue;
+                }
+                match res {
+                    Ok(Ok(pcm)) => {
+                        ticket.metrics.set_provider("edge");
+                        if let Some(out) = ensure_turn_output(
+                            active_output,
+                            &ticket,
+                            target_gain,
+                            duplex_bus,
+                            speaking,
+                        ) {
+                            out.queue_pcm(&pcm, &text);
+                        }
+                    }
+                    Ok(Err(edge_err)) => {
+                        tracing::warn!(
+                            error = %format!("{edge_err:#}"),
+                            "Pipelined Edge TTS sentence failed; trying Piper offline fallback"
+                        );
+                        if let Ok(Some(pcm)) = run_piper_fallback(
+                            models,
+                            config,
+                            piper_cache,
+                            &fallback_piper,
+                            &text,
+                            ticket.cancel.clone(),
+                        )
+                        .await
+                        {
+                            ticket.metrics.set_provider("piper_fallback");
+                            if let Some(out) = ensure_turn_output(
+                                active_output,
+                                &ticket,
+                                target_gain,
+                                duplex_bus,
+                                speaking,
+                            ) {
+                                out.queue_pcm(&pcm, &text);
+                            }
+                        }
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(%join_err, "Pipelined Edge TTS task aborted");
+                    }
+                }
+            }
+            SynthItem::PiperDirect {
+                ticket,
+                text,
+                voice_id,
+            } => {
+                match run_piper_fallback(
+                    models,
+                    config,
+                    piper_cache,
+                    &voice_id,
+                    &text,
+                    ticket.cancel.clone(),
+                )
+                .await
+                {
+                    Ok(Some(pcm)) => {
+                        if let Some(out) = ensure_turn_output(
+                            active_output,
+                            &ticket,
+                            target_gain,
+                            duplex_bus,
+                            speaking,
+                        ) {
+                            out.queue_pcm(&pcm, &text);
+                        }
+                    }
+                    Ok(None) => tracing::warn!(voice = %voice_id, "Piper voice not installed"),
+                    Err(error) => tracing::warn!(%error, "Piper synthesis failed"),
+                }
+            }
+        }
+    }
+}
+
+fn ensure_turn_output<'a>(
+    active_output: &'a mut Option<TurnOutput>,
+    ticket: &Ticket,
+    target_gain: &Arc<AtomicU32>,
+    duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    speaking: &Arc<AtomicBool>,
+) -> Option<&'a mut TurnOutput> {
+    let matches_active = active_output
+        .as_ref()
+        .is_some_and(|out| out.ticket.same(ticket) && !out.failed());
+    if !matches_active {
+        if let Some(prev) = active_output.take() {
+            prev.abort_now();
+        }
+        match TurnOutput::open_or_attach(ticket.clone(), target_gain.clone(), duplex_bus) {
+            Ok(out) => {
+                *active_output = Some(out);
+                speaking.store(true, Ordering::Release);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not open speaker output");
+                return None;
+            }
+        }
+    }
+    active_output.as_mut()
+}
+
 pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> Result<()> {
     let text = text.to_owned();
     let stopped = Arc::new(AtomicBool::new(false));
     let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
-    let aec_active = Arc::new(AtomicBool::new(false));
     let ticket = Ticket {
         app,
         stopped: stopped.clone(),
+        finished: Arc::new(AtomicBool::new(false)),
         cancel: Arc::new(AtomicBool::new(false)),
         token: CancellationToken::new(),
         queued_samples: Arc::new(AtomicU64::new(0)),
         played_samples: Arc::new(AtomicU64::new(0)),
         spoken_sentences: Arc::new(Mutex::new(Vec::new())),
+        metrics: Arc::new(VoiceTurnMetrics::start()),
     };
-    let task = tokio::task::spawn_blocking(move || -> Result<()> {
-        let route = select_voice_route(&config, &text);
+    let route = select_voice_route(&config, &text);
+    let fut = async move {
         match route {
             VoiceRoute::Off => bail!("Voice output is turned off"),
             VoiceRoute::Piper { voice } => {
-                let piper = Piper::open(&Models::from_config(), &voice)?;
-                let output = Output::open(ticket, target_gain, aec_active, None)?;
-                output.queue(&piper, &text)?;
-                output.wait_below(0);
-                if output.failed.load(Ordering::Acquire) {
+                let models = Models::from_config();
+                let piper_cache = Arc::new(Mutex::new((None, None)));
+                let pcm = run_piper_fallback(
+                    &models,
+                    &config,
+                    &piper_cache,
+                    &voice,
+                    &text,
+                    ticket.cancel.clone(),
+                )
+                .await?
+                .context("Selected Piper voice is not installed")?;
+                let mut out = TurnOutput::open_or_attach(
+                    ticket,
+                    target_gain,
+                    &Arc::new(Mutex::new(None)),
+                )?;
+                out.queue_pcm(&pcm, &text);
+                out.wait_drained().await;
+                if out.failed() {
                     bail!("Playback device did not finish the voice sample");
                 }
-                std::thread::sleep(Duration::from_millis(35));
+                out.finish_to_silence();
                 Ok(())
             }
             VoiceRoute::Edge {
                 voice,
                 fallback_piper,
             } => {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                let output = Output::open(ticket, target_gain, aec_active, None)?;
-                match output.queue_edge(&rt, &voice, config.tts_rate, &text) {
-                    Ok(()) => {
-                        output.wait_below(0);
-                        if output.failed.load(Ordering::Acquire) {
+                let mut out = TurnOutput::open_or_attach(
+                    ticket.clone(),
+                    target_gain,
+                    &Arc::new(Mutex::new(None)),
+                )?;
+                let writer = out.writer();
+                match stream_sentence_live(
+                    &text,
+                    &voice,
+                    config.tts_rate,
+                    DEFAULT_TTFB_TIMEOUT,
+                    None,
+                    ticket.clone(),
+                    writer,
+                )
+                .await
+                {
+                    Ok(_) => {
+                        out.wait_drained().await;
+                        if out.failed() {
                             bail!("Playback device did not finish the voice sample");
                         }
-                        std::thread::sleep(Duration::from_millis(35));
+                        out.finish_to_silence();
                         Ok(())
                     }
                     Err(edge_err) => {
                         let models = Models::from_config();
-                        if models.piper(&fallback_piper).is_ok() {
+                        let piper_cache = Arc::new(Mutex::new((None, None)));
+                        if let Ok(Some(pcm)) = run_piper_fallback(
+                            &models,
+                            &config,
+                            &piper_cache,
+                            &fallback_piper,
+                            &text,
+                            ticket.cancel.clone(),
+                        )
+                        .await
+                        {
                             tracing::warn!(%edge_err, "Edge TTS preview fell back to Piper");
-                            let piper = Piper::open(&models, &fallback_piper)?;
-                            output.queue(&piper, &text)?;
-                            output.wait_below(0);
-                            std::thread::sleep(Duration::from_millis(35));
+                            out.queue_pcm(&pcm, &text);
+                            out.wait_drained().await;
+                            out.finish_to_silence();
                             Ok(())
                         } else {
                             Err(edge_err)
@@ -1288,9 +1710,9 @@ pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> 
                 }
             }
         }
-    });
-    match tokio::time::timeout(Duration::from_secs(30), task).await {
-        Ok(result) => result?,
+    };
+    match tokio::time::timeout(Duration::from_secs(30), fut).await {
+        Ok(result) => result,
         Err(_) => {
             stopped.store(true, Ordering::Release);
             bail!("Voice test timed out");
@@ -1480,14 +1902,12 @@ mod tests {
             ("Второе предложение про погоду во Вроцлаве сегодня.".into(), 96_000),
             ("Третье предложение не успело прозвучать.".into(), 48_000),
         ];
-        // Interrupted halfway through sentence 2 (48_000 + 48_000 = 96_000 samples played)
         let spoken = spoken_text_from_sentences(&sentences, 96_000).unwrap();
         assert!(spoken.starts_with("Первое предложение готово."));
         assert!(spoken.contains("Второе предложение"));
         assert!(!spoken.contains("Третье"));
         assert!(spoken.ends_with(" [interrupted by user]"));
 
-        // Interrupted before any audio played
         assert_eq!(
             spoken_text_from_sentences(&sentences, 0).as_deref(),
             Some("[interrupted by user]")
@@ -1511,7 +1931,6 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut piper_calls = 0usize;
 
-        // Offline Edge error with Piper installed -> falls back to Piper cleanly.
         let outcome = execute_edge_with_fallback(
             &mut piper_calls,
             &cancel,
@@ -1526,7 +1945,6 @@ mod tests {
         assert_eq!(outcome, EdgeOutcome::FellBackToPiper);
         assert_eq!(piper_calls, 1);
 
-        // Offline Edge error WITHOUT Piper installed -> degrades silently without error.
         let outcome = execute_edge_with_fallback(
             &mut piper_calls,
             &cancel,
@@ -1541,7 +1959,6 @@ mod tests {
         assert_eq!(outcome, EdgeOutcome::SilentDegrade);
         assert_eq!(piper_calls, 1);
 
-        // Barge-in cancel prevents fallback and aborts cleanly.
         cancel.store(true, Ordering::Release);
         let outcome = execute_edge_with_fallback(
             &mut piper_calls,
@@ -1556,5 +1973,112 @@ mod tests {
         .unwrap();
         assert_eq!(outcome, EdgeOutcome::Cancelled);
         assert_eq!(piper_calls, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "live macOS audio + Edge TTS latency check: cargo test live_turbo_cascade_e2e_latency -- --ignored --nocapture"]
+    async fn live_turbo_cascade_e2e_latency() {
+        use crate::audio::duplex::{DuplexBus, VpioUnit};
+        use crate::audio::edge_tts::{
+            prewarm_ws, stream_pcm_with_hooks, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE,
+        };
+
+        let (mic_tx, mic_rx) = crossbeam_channel::bounded(128);
+        let bus = DuplexBus::new(mic_tx);
+        let vpio = VpioUnit::open(bus.clone()).expect("open warm VoiceProcessingIO");
+        // Pre-warm Edge WebSocket in parallel (as happens during Anthropic Thinking).
+        let warm = prewarm_ws(DEFAULT_TTFB_TIMEOUT)
+            .await
+            .expect("prewarm Edge WebSocket");
+
+        let metrics = Arc::new(VoiceTurnMetrics::start());
+        metrics.mark_llm_first_token();
+        metrics.mark_first_sentence_enqueued();
+        bus.begin_turn(Some(metrics.clone()));
+        metrics.mark_audio_unit_ready(true);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut resampler = Resampler::new(EDGE_SAMPLE_RATE, vpio.sample_rate());
+        let m_ws = metrics.clone();
+        let m_first = metrics.clone();
+        let bus_push = bus.clone();
+
+        stream_pcm_with_hooks(
+            "Привет! Чем могу помочь?",
+            "en-US-AndrewMultilingualNeural",
+            1.1,
+            cancel,
+            DEFAULT_TTFB_TIMEOUT,
+            Some(warm),
+            move || m_ws.mark_tts_ws_connect(),
+            move || m_first.mark_tts_first_audio_chunk(),
+            |pcm_24k| {
+                let mut out = Vec::with_capacity(pcm_24k.len() * 2 + 8);
+                for &s in pcm_24k {
+                    resampler.push(s, |v| out.push(v));
+                }
+                bus_push.extend_samples(&out);
+                true
+            },
+        )
+        .await
+        .expect("Edge TTS streaming");
+        metrics.set_provider("edge");
+
+        // Wait for speaker ring buffer to drain.
+        while bus.queued_len() > 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        metrics.mark_playback_drained();
+        bus.enter_silence();
+
+        // Drain stale mic frames and measure 400ms of FollowUpListening on the SAME warm VPIO.
+        while mic_rx.try_recv().is_ok() {}
+        metrics.mark_followup_armed();
+        let followup_start = Instant::now();
+        while followup_start.elapsed() < Duration::from_millis(400) {
+            while let Ok(frame) = mic_rx.try_recv() {
+                metrics.observe_followup_rms(crate::audio::capture::rms(&frame));
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let snap = metrics.snapshot();
+        let enqueue_to_playback = snap.playback_started_ms - snap.first_sentence_enqueued_ms;
+        let render_err = bus.mic_render_err.load(Ordering::Relaxed);
+        eprintln!(
+            "LIVE TURBO-CASCADE BREAKDOWN:\n  provider={} vpio_reused={}\n  first_sentence_enqueued_ms={}\n  tts_ws_connect_ms={}\n  tts_first_audio_chunk_ms={}\n  audio_unit_ready_ms={}\n  playback_started_ms={}\n  enqueue_to_playback_ms={}\n  playback_drained_ms={}\n  followup_armed_ms={}\n  followup_frames={} followup_rms_peak={:.5} mic_render_err={}",
+            snap.provider,
+            snap.vpio_reused,
+            snap.first_sentence_enqueued_ms,
+            snap.tts_ws_connect_ms,
+            snap.tts_first_audio_chunk_ms,
+            snap.audio_unit_ready_ms,
+            snap.playback_started_ms,
+            enqueue_to_playback,
+            snap.playback_drained_ms,
+            snap.followup_armed_ms,
+            snap.followup_frames,
+            snap.followup_rms_peak,
+            render_err
+        );
+
+        drop(vpio);
+        assert_eq!(render_err, 0, "AudioUnitRender failed with OSStatus {render_err}");
+        assert!(snap.playback_started_ms >= 0, "playback must actually start");
+        assert!(
+            enqueue_to_playback < 1200,
+            "enqueue_to_playback_ms ({enqueue_to_playback}ms) must be < 1200ms"
+        );
+        assert!(
+            snap.followup_armed_ms >= snap.playback_drained_ms,
+            "followup must arm strictly after playback drains"
+        );
+        assert!(
+            snap.followup_frames >= 5,
+            "follow-up must receive live 16kHz mic frames (got {})",
+            snap.followup_frames
+        );
     }
 }
