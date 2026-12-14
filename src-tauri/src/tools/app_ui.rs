@@ -329,7 +329,7 @@ pub async fn capture_post_click_window_check(
                 ax::PostSwitchVerification::VerifiedMatch => {
                     verified_target_chat = Some((app_name.to_owned(), target.to_owned()));
                     status.push_str(&format!(
-                        "\nPost-click check verified: active chat header now matches “{target}”. You may now start scrolling with borrow_focus_read(app_name: \"{app_name}\", target_chat: \"{target}\", scroll_direction: \"up\", scroll_steps: 3)."
+                        "\nPost-click check verified: active chat header now matches “{target}”. You may now start scrolling with borrow_focus_read(app_name: \"{app_name}\", target_chat: \"{target}\", scroll_direction: \"up\", scroll_steps: {DEFAULT_SCROLL_STEPS})."
                     ));
                 }
                 ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
@@ -350,7 +350,7 @@ pub async fn capture_post_click_window_check(
                         ));
                     } else {
                         status.push_str(&format!(
-                            "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scrolling. If it now shows “{target}”, immediately call borrow_focus_read(app_name: \"{app_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat to start scrolling. If a different chat is still open, do NOT scroll it — click the visible matching chat row or top-left Search bar in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
+                            "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scrolling. If it now shows “{target}”, immediately call borrow_focus_read(app_name: \"{app_name}\", scroll_direction: \"up\", scroll_steps: {DEFAULT_SCROLL_STEPS}) without target_chat to start scrolling. If a different chat is still open, do NOT scroll it — click the visible matching chat row or top-left Search bar in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
                         ));
                     }
                 }
@@ -461,6 +461,51 @@ impl ScrollDirection {
     }
 }
 
+/// Default number of overlapping scroll steps per `borrow_focus_read` batch.
+pub const DEFAULT_SCROLL_STEPS: usize = 2;
+/// Maximum scroll steps in a single AX-readable batch.
+pub const MAX_SCROLL_STEPS: usize = 6;
+/// Maximum scroll steps in a dense visual-checkpoint batch (e.g. Telegram Desktop Qt) so
+/// every step produces an overlapping screenshot and zero intermediate posts are skipped.
+pub const MAX_VISUAL_SCROLL_STEPS: usize = 3;
+/// CoreGraphics scroll-wheel line units per step (~half to two-thirds of a viewport in
+/// Telegram/Slack/Electron/AppKit), ensuring visual overlap between consecutive checkpoints.
+pub const SCROLL_WHEEL_DELTA_LINES: i32 = 10;
+#[cfg(target_os = "macos")]
+const SCROLL_STEP_SETTLE_MS: u64 = 220;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollBatchPlan {
+    pub steps: usize,
+    pub wheel_delta: i32,
+    pub max_visual_checkpoints: usize,
+}
+
+/// Computes safe, overlapping scroll batch parameters for `borrow_focus_read`.
+/// Dense visual feeds (`visual_fallback == true`) cap steps to `MAX_VISUAL_SCROLL_STEPS` so
+/// every step captures an overlapping frame instead of jumping over posts or days.
+pub fn effective_scroll_plan(
+    dir: ScrollDirection,
+    requested_steps: usize,
+    visual_fallback: bool,
+) -> ScrollBatchPlan {
+    let step_cap = if visual_fallback {
+        MAX_VISUAL_SCROLL_STEPS
+    } else {
+        MAX_SCROLL_STEPS
+    };
+    let steps = requested_steps.clamp(1, step_cap);
+    let wheel_delta = match dir {
+        ScrollDirection::Up => SCROLL_WHEEL_DELTA_LINES,
+        ScrollDirection::Down => -SCROLL_WHEEL_DELTA_LINES,
+    };
+    ScrollBatchPlan {
+        steps,
+        wheel_delta,
+        max_visual_checkpoints: MAX_VISUAL_SCROLL_STEPS + 1,
+    }
+}
+
 pub struct BorrowFocusRequest {
     pub app_name: String,
     pub target_chat: Option<String>,
@@ -473,6 +518,9 @@ pub struct BorrowFocusRequest {
     /// Set by `ToolSession` when this turn already switched into the same `(app_name, target_chat)`,
     /// preventing `Cmd+K` -> `Return` from resetting the chat's scroll position back to the bottom.
     pub skip_redundant_chat_switch: bool,
+    /// Set by `ToolSession` on immediate back-to-back scroll batches in the same app so we avoid
+    /// re-attaching the duplicate starting frame that was already returned at the end of the prior batch.
+    pub is_continuation_scroll: bool,
 }
 
 /// Validates that any shortcut used during `borrow_focus_read` is strictly read-only navigation.
@@ -1139,7 +1187,7 @@ pub async fn borrow_focus_read(
                     .map(|o| format!(" (AX observed only generic title “{o}”)"))
                     .unwrap_or_default();
                 notes.push(format!(
-                    "Scrolling was blocked because “{target}” is NOT confirmed as the active chat in {resolved_name}{obs_suffix}. Inspect the attached front_window screenshot: (1) if the right-pane chat header ALREADY shows “{target}”, immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat; (2) if a DIFFERENT chat is currently open, DO NOT scroll it — click the visible matching “{target}” row or the top-left search bar in the left sidebar using desktop_click(x, y) with coordinates from this screenshot (never click inside the right-hand message history area), or pass target_chat: \"@handle\" if known in memory.md; (3) if “{target}” is not visible and no @handle is known, ask the user concisely to focus “{target}” or share its @handle."
+                    "Scrolling was blocked because “{target}” is NOT confirmed as the active chat in {resolved_name}{obs_suffix}. Inspect the attached front_window screenshot: (1) if the right-pane chat header ALREADY shows “{target}”, immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: {DEFAULT_SCROLL_STEPS}) without target_chat; (2) if a DIFFERENT chat is currently open, DO NOT scroll it — click the visible matching “{target}” row or the top-left search bar in the left sidebar using desktop_click(x, y) with coordinates from this screenshot (never click inside the right-hand message history area), or pass target_chat: \"@handle\" if known in memory.md; (3) if “{target}” is not visible and no @handle is known, ask the user concisely to focus “{target}” or share its @handle."
                 ));
                 (false, None, Some((resolved_name.clone(), target)))
             }
@@ -1166,9 +1214,10 @@ pub async fn borrow_focus_read(
         let mut window_frame: Option<gui::WindowFrameMeta> = None;
         let mut did_scroll = false;
 
+        let mut captured_final_frame = false;
+
         if let Some(dir) = request.scroll_direction.filter(|_| allow_scroll) {
             did_scroll = true;
-            let requested_steps = request.scroll_steps.clamp(1, 12);
             let pane_target = tokio::task::spawn_blocking(move || {
                 crate::os::current().content_pane_target_for_pid(target_pid)
             })
@@ -1210,59 +1259,80 @@ pub async fn borrow_focus_read(
                 .unwrap_or(0);
             let mut visual_fallback = ax_sparse;
             let mut initial_fp = initial_ax_fp;
+            let mut last_visual_fp: Option<u64> = None;
             if visual_fallback {
                 if let Some((b64, w, h, cap_pid)) = capture_window_jpeg_for_app(&resolved_name).await
                 {
                     let img_fp = ax::bytes_fingerprint(b64.as_bytes());
                     initial_fp = img_fp;
+                    last_visual_fp = Some(img_fp);
                     window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
-                    visual_checkpoints.push(("Initial view (before scrolling)".into(), b64, img_fp));
+                    if !request.is_continuation_scroll {
+                        visual_checkpoints.push((
+                            "Initial view (before scrolling — extract newest visible posts/dates here first)".into(),
+                            b64,
+                            img_fp,
+                        ));
+                    }
                 }
             }
 
+            let plan = effective_scroll_plan(dir, request.scroll_steps, visual_fallback);
             let mut tracker = ax::ScrollProgressTracker::new(initial_fp, 2);
-            let effective_steps = requested_steps;
-            let checkpoint_steps = ax::select_visual_checkpoint_steps(effective_steps, 3);
+            let checkpoint_steps =
+                ax::select_visual_checkpoint_steps(plan.steps, plan.steps);
             let page_key = match dir {
                 ScrollDirection::Up => Key::PageUp,
                 ScrollDirection::Down => Key::PageDown,
             };
-            // CoreGraphics positive wheel1 = scroll UP (earlier messages), negative = scroll DOWN.
-            // Use controlled 24-line bursts so batches don't overshoot target dates by months.
-            let wheel_delta = match dir {
-                ScrollDirection::Up => 24,
-                ScrollDirection::Down => -24,
-            };
-            let mut last_visual_fp = visual_checkpoints.last().map(|(_, _, fp)| *fp);
 
-            for step_idx in 0..effective_steps {
+            for step_idx in 0..plan.steps {
                 if cancel.load(Ordering::SeqCst) {
                     bail!("Turn stopped");
                 }
                 if let Some(pane) = pane_target {
-                    // Cursor positioning + CGEvent scroll wheel routes directly to the scroll view
-                    // under the cursor on macOS — ZERO clicks inside the message history area.
-                    send_scroll_wheel_at_mac(pane.scroll_point, wheel_delta).await?;
+                    // Cursor positioning + smaller CGEvent scroll wheel bursts (~half to two-thirds
+                    // viewport) route directly to the right-hand scroll pane with ZERO clicks.
+                    send_scroll_wheel_at_mac(pane.scroll_point, plan.wheel_delta).await?;
                 } else {
                     send_single_key_mac(page_key).await?;
-                    tokio::time::sleep(Duration::from_millis(75)).await;
-                    send_single_key_mac(page_key).await?;
                 }
-                tokio::time::sleep(Duration::from_millis(320)).await;
+                tokio::time::sleep(Duration::from_millis(SCROLL_STEP_SETTLE_MS)).await;
+
+                if visual_fallback {
+                    // Skip redundant full AX tree walks on every step once visual fallback is active
+                    // to keep dense visual feed scrolling fast and low-latency.
+                    if let Some((b64, w, h, cap_pid)) =
+                        capture_window_jpeg_for_app(&resolved_name).await
+                    {
+                        let img_fp = ax::bytes_fingerprint(b64.as_bytes());
+                        let changed_visually = last_visual_fp != Some(img_fp);
+                        if step_idx + 1 == plan.steps {
+                            window_frame =
+                                build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                            captured_final_frame = true;
+                        }
+                        if changed_visually
+                            && (checkpoint_steps.contains(&step_idx)
+                                || step_idx + 1 == plan.steps)
+                            && visual_checkpoints.len() < plan.max_visual_checkpoints
+                        {
+                            visual_checkpoints.push((
+                                format!("Checkpoint after scroll step {}", step_idx + 1),
+                                b64,
+                                img_fp,
+                            ));
+                        }
+                        last_visual_fp = Some(img_fp);
+                        if !tracker.record_step(img_fp) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
 
                 let (new_title, new_snap, _) =
                     inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
-                let mut step_img: Option<(String, u64)> = if visual_fallback {
-                    capture_window_jpeg_for_app(&resolved_name)
-                        .await
-                        .map(|(b64, _, _, _)| {
-                            let fp = ax::bytes_fingerprint(b64.as_bytes());
-                            (b64, fp)
-                        })
-                } else {
-                    None
-                };
-
                 current_title = new_title;
                 let mut added_lines_this_step = 0usize;
                 if let Some(snap) = new_snap {
@@ -1277,7 +1347,7 @@ pub async fn borrow_focus_read(
 
                     // If AX unexpectedly produced zero new lines on step 0 even after scrolling,
                     // switch on visual checkpoints so visible messages aren't missed.
-                    if !visual_fallback && step_idx == 0 && added_lines_this_step == 0 {
+                    if step_idx == 0 && added_lines_this_step == 0 {
                         if let Some((b64, w, h, cap_pid)) =
                             capture_window_jpeg_for_app(&resolved_name).await
                         {
@@ -1286,50 +1356,35 @@ pub async fn borrow_focus_read(
                             last_visual_fp = Some(img_fp);
                             window_frame =
                                 build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                            if step_idx + 1 == plan.steps {
+                                captured_final_frame = true;
+                            }
                             visual_checkpoints.push((
                                 format!("Checkpoint after scroll step {}", step_idx + 1),
                                 b64,
                                 img_fp,
                             ));
-                            step_img = None;
+                            continue;
                         }
                     }
 
-                    if !visual_fallback && !tracker.record_step(ax_fp) {
-                        break;
-                    }
-                }
-
-                if let Some((b64, img_fp)) = step_img {
-                    let changed_visually = last_visual_fp != Some(img_fp);
-                    if changed_visually
-                        && (checkpoint_steps.contains(&step_idx)
-                            || step_idx + 1 == effective_steps)
-                        && visual_checkpoints.len() < 4
-                    {
-                        visual_checkpoints.push((
-                            format!("Checkpoint after scroll step {}", step_idx + 1),
-                            b64,
-                            img_fp,
-                        ));
-                    }
-                    last_visual_fp = Some(img_fp);
-                    if !tracker.record_step(img_fp) {
+                    if !tracker.record_step(ax_fp) {
                         break;
                     }
                 }
             }
             drop(_cursor_restore);
-            notes.push(tracker.summary(dir.as_str(), requested_steps));
+            notes.push(tracker.summary(dir.as_str(), plan.steps));
             if !tracker.stopped_early {
                 notes.push(
-                    "Check visible post dates now: as soon as posts OLDER than the requested target date boundary appear (e.g. August/July when asked for September), STOP scrolling immediately and call save_text_file with only items inside the requested range. Otherwise, immediately call borrow_focus_read again to keep scrolling from this exact position.".into(),
+                    "Extract visible dates, text, photo captions/links, and brief media notes from every attached frame (deduplicating overlap). As soon as posts OLDER than the requested start date appear, STOP scrolling immediately and call save_text_file with the complete filtered list; otherwise immediately call borrow_focus_read again to continue from this exact scroll position.".into(),
                 );
             }
             if !visual_checkpoints.is_empty() {
                 notes.push(format!(
-                    "AX message body text was sparse/empty; attached {} visual window checkpoint(s) across scroll steps — read visible posts, dates, and items directly from the images.",
-                    visual_checkpoints.len()
+                    "Attached {} overlapping visual checkpoint(s) ({} line-unit steps) — read visible posts, dates, captions/links, and media notes directly from the images.",
+                    visual_checkpoints.len(),
+                    plan.wheel_delta.abs()
                 ));
             }
         }
@@ -1350,18 +1405,20 @@ pub async fn borrow_focus_read(
             } else {
                 None
             }
-        } else {
-            // Ensure the very final scrolled frame is included if it differs from the last saved checkpoint.
+        } else if !captured_final_frame {
+            // Ensure the final scrolled frame is included if the last step did not already capture it.
             if let Some((b64, w, h, cap_pid)) = capture_window_jpeg_for_app(&resolved_name).await {
                 window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
                 let fp = ax::bytes_fingerprint(b64.as_bytes());
                 if visual_checkpoints.last().map(|(_, _, last_fp)| *last_fp) != Some(fp) {
-                    if visual_checkpoints.len() >= 4 {
+                    if visual_checkpoints.len() > MAX_VISUAL_SCROLL_STEPS {
                         visual_checkpoints.pop();
                     }
                     visual_checkpoints.push(("Final scrolled view".into(), b64, fp));
                 }
             }
+            None
+        } else {
             None
         };
         let ax_text = latest_snap.map(|snap| ax::format_snapshot(&snap, 8 * 1024));
@@ -1629,5 +1686,50 @@ mod tests {
             verify_focused_search_for_typing(Some(&sidebar_search), Some(win), "Telegram", true)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn dense_feed_scroll_plan_uses_small_overlapping_steps_and_preserves_right_pane_bounds() {
+        // Default scroll step count and line delta are intentionally small for ~50-65% viewport
+        // overlap so dense visual feeds never skip posts or days between checkpoints.
+        assert_eq!(DEFAULT_SCROLL_STEPS, 2);
+        assert_eq!(SCROLL_WHEEL_DELTA_LINES, 10);
+        assert_eq!(MAX_VISUAL_SCROLL_STEPS, 3);
+
+        // Visual-fallback batches (e.g. Telegram Qt) cap to MAX_VISUAL_SCROLL_STEPS (3) so EVERY
+        // step receives an overlapping checkpoint screenshot without dropping intermediate frames.
+        let visual_up = effective_scroll_plan(ScrollDirection::Up, 6, true);
+        assert_eq!(visual_up.steps, 3);
+        assert_eq!(visual_up.wheel_delta, 10);
+        assert!(visual_up.max_visual_checkpoints > visual_up.steps);
+
+        let visual_default = effective_scroll_plan(ScrollDirection::Down, DEFAULT_SCROLL_STEPS, true);
+        assert_eq!(visual_default.steps, 2);
+        assert_eq!(visual_default.wheel_delta, -10);
+
+        // AX-readable batches allow up to MAX_SCROLL_STEPS (6) with the same controlled step size.
+        let ax_plan = effective_scroll_plan(ScrollDirection::Up, 10, false);
+        assert_eq!(ax_plan.steps, MAX_SCROLL_STEPS);
+        assert_eq!(ax_plan.wheel_delta, 10);
+
+        // Right-pane scroll target remains strictly >= window.x + 0.55 * width (never left sidebar).
+        for win in [
+            ax::ScreenRect { x: 0.0, y: 40.0, width: 1000.0, height: 700.0 },
+            ax::ScreenRect { x: 120.0, y: 60.0, width: 1400.0, height: 900.0 },
+        ] {
+            let min_right_x = (win.x + win.width * 0.55).round() as i32;
+            let fallback_pane = ax::resolve_content_pane_target(win, &[]);
+            assert!(
+                fallback_pane.scroll_point.0 >= min_right_x,
+                "fallback scroll_point {:?} must be >= {min_right_x}",
+                fallback_pane.scroll_point
+            );
+            let full_root_area = ax::resolve_content_pane_target(win, &[win]);
+            assert!(
+                full_root_area.scroll_point.0 >= min_right_x,
+                "wide root AXScrollArea scroll_point {:?} must be >= {min_right_x}",
+                full_root_area.scroll_point
+            );
+        }
     }
 }

@@ -132,6 +132,7 @@ pub struct ToolSession {
     pending_unverified_chat: Option<(String, String)>,
     armed_sidebar_search_for: Option<String>,
     armed_sidebar_search_app: Option<String>,
+    last_scrolled_app: Option<String>,
     last_borrow_scrolled: bool,
 }
 
@@ -210,6 +211,11 @@ impl Registry {
                     req.skip_redundant_chat_switch = true;
                 }
             }
+            if req.scroll_direction.is_some()
+                && session.is_continuation_scroll_for(&req.app_name, req.target_chat.as_deref())
+            {
+                req.is_continuation_scroll = true;
+            }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
         // explicitly asked to collect and save items does not require a second confirmation.
@@ -234,6 +240,7 @@ impl Registry {
             }
             Operation::OpenApp { name, background } => {
                 session.clear_armed_sidebar_search();
+                session.clear_scroll_continuation();
                 shell::open_app(name, background).await?
             }
             Operation::ReadClipboard => self.clipboard(|clipboard| {
@@ -307,6 +314,7 @@ impl Registry {
                 return Ok(out);
             }
             Operation::Desktop(action) => {
+                session.clear_scroll_continuation();
                 let clicked_window = match &action {
                     gui::Action::Click { x, y, double } => session
                         .gui
@@ -420,6 +428,7 @@ impl Registry {
                 return Ok(out);
             }
             Operation::BorrowFocusRead(req) => {
+                let req_app = req.app_name.clone();
                 session.clear_armed_sidebar_search();
                 let outcome = app_ui::borrow_focus_read(req, cancel).await?;
                 if let Some(frame) = outcome.window_frame {
@@ -428,6 +437,11 @@ impl Registry {
                     session.gui.mark_app_grounded();
                 }
                 session.last_borrow_scrolled = outcome.scrolled;
+                if outcome.scrolled {
+                    session.record_scroll_continuation(&req_app);
+                } else {
+                    session.clear_scroll_continuation();
+                }
                 if let Some((app, chat)) = outcome.verified_target_chat {
                     session.record_active_chat(&app, &chat);
                 } else if let Some((app, chat)) = outcome.pending_unverified_chat {
@@ -520,6 +534,35 @@ impl ToolSession {
 
     pub fn last_borrow_scrolled(&self) -> bool {
         self.last_borrow_scrolled
+    }
+
+    pub fn record_scroll_continuation(&mut self, app_name: &str) {
+        let app_norm = crate::os::ax::normalize_chat_label(app_name);
+        if !app_norm.is_empty() {
+            self.last_scrolled_app = Some(app_norm);
+        }
+    }
+
+    pub fn clear_scroll_continuation(&mut self) {
+        self.last_scrolled_app = None;
+    }
+
+    pub fn is_continuation_scroll_for(
+        &self,
+        app_name: &str,
+        target_chat: Option<&str>,
+    ) -> bool {
+        let Some(prev_app) = self.last_scrolled_app.as_deref() else {
+            return false;
+        };
+        let app_norm = crate::os::ax::normalize_chat_label(app_name);
+        if app_norm.is_empty() || prev_app != app_norm {
+            return false;
+        }
+        match target_chat.map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(chat) => self.already_switched_to_chat(app_name, chat),
+        }
     }
 
     pub fn set_user_requested_file_save(&mut self, allowed: bool) {
@@ -1033,7 +1076,7 @@ impl Tool for Builtin {
                             "query": {"type": "string", "description": "Optional search query text to type into an AX-verified search box"},
                             "press_enter": {"type": "boolean", "description": "Select top search result after typing query (default true; only runs when AX search focus is verified)"},
                             "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll right-hand message history via CGEvent wheel bursts (zero clicks inside message pane)"},
-                            "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=12, default 3 when scroll_direction is set); stop as soon as posts older than the requested date boundary appear"},
+                            "scroll_steps": {"type": "integer", "description": "Number of small overlapping scroll steps to attempt (1..=6, default 2 when scroll_direction is set; dense visual feeds cap at 3 overlapping steps per batch so no posts are skipped); stop as soon as posts older than the requested start date appear"},
                             "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
                             "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}
                         },
@@ -1584,15 +1627,15 @@ impl Tool for Builtin {
                 let scroll_steps = match input.get("scroll_steps") {
                     None | Some(Value::Null) => {
                         if scroll_direction.is_some() {
-                            3
+                            app_ui::DEFAULT_SCROLL_STEPS
                         } else {
                             0
                         }
                     }
                     Some(v) => v
                         .as_u64()
-                        .filter(|n| (1..=12).contains(n))
-                        .context("scroll_steps must be between 1 and 12")?
+                        .filter(|n| (1..=(app_ui::MAX_SCROLL_STEPS as u64)).contains(n))
+                        .context("scroll_steps must be between 1 and 6")?
                         as usize,
                 };
                 let keep_focus = match input.get("keep_focus") {
@@ -1614,6 +1657,7 @@ impl Tool for Builtin {
                     scroll_steps,
                     keep_focus,
                     skip_redundant_chat_switch: false,
+                    is_continuation_scroll: false,
                 }))
             }
             Self::SaveTextFile => {
@@ -2226,5 +2270,75 @@ mod tests {
             .prepare("desktop_type_text", &json!({"text": "Wishes"}), &mut session)
             .unwrap();
         assert_eq!(after_use.action_class(), ActionClass::MutatingExternal);
+    }
+
+    #[test]
+    fn borrow_focus_read_defaults_to_small_overlapping_batch_and_tracks_continuation_scroll() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // First batch with omitted scroll_steps uses DEFAULT_SCROLL_STEPS (2) and captures initial view.
+        let batch1 = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "scroll_direction": "up"
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req1) = batch1.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert_eq!(req1.scroll_steps, app_ui::DEFAULT_SCROLL_STEPS);
+        assert!(!req1.is_continuation_scroll);
+
+        // Oversized scroll_steps (> MAX_SCROLL_STEPS) are rejected so dense feeds aren't skipped.
+        assert!(registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "scroll_direction": "up",
+                    "scroll_steps": 12
+                }),
+                &mut session,
+            )
+            .is_err());
+
+        // Immediate back-to-back scroll batch in the same app marks continuation (avoids duplicate initial frame).
+        session.record_scroll_continuation("Telegram");
+        let batch2 = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "scroll_direction": "up"
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req2) = batch2.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(req2.is_continuation_scroll);
+
+        // Switching to another app resets continuation so initial frame is captured there.
+        let other_app = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Slack",
+                    "scroll_direction": "up"
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req3) = other_app.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(!req3.is_continuation_scroll);
     }
 }
