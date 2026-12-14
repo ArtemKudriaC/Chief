@@ -1,4 +1,5 @@
 mod capture;
+pub mod edge_tts;
 mod kws_vad;
 mod stt;
 pub mod tts;
@@ -124,7 +125,7 @@ impl RuntimeAudio {
     }
 }
 
-pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &'static str) -> Result<()> {
+pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &str) -> Result<()> {
     tts::preview(app, config, text).await
 }
 

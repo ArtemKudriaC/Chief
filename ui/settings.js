@@ -230,12 +230,183 @@ $("#key-remove").addEventListener("click", async () => {
   }
 });
 
+// ---------------------------------------------------------------- voice output (Edge Neural / Piper / Off)
+
+const VOICE_PRESETS = {
+  edge: {
+    ru: [
+      ["en-US-AndrewMultilingualNeural", "Andrew Multilingual (RU + EN)"],
+      ["ru-RU-DmitryNeural", "Dmitry (Russian)"],
+      ["ru-RU-SvetlanaNeural", "Svetlana (Russian)"],
+      ["en-US-AvaMultilingualNeural", "Ava Multilingual (RU + EN)"],
+    ],
+    en: [
+      ["en-US-AndrewMultilingualNeural", "Andrew Multilingual"],
+      ["en-US-AriaNeural", "Aria (English)"],
+      ["en-US-AvaMultilingualNeural", "Ava Multilingual"],
+    ],
+  },
+  piper: {
+    ru: [["vits-piper-ru_RU-irina-medium", "Irina (Offline)"]],
+    en: [["vits-piper-en_US-lessac-medium", "Lessac (Offline)"]],
+  },
+};
+
+let cachedModels = [];
+let voiceState = {
+  provider: "edge",
+  voiceRu: "en-US-AndrewMultilingualNeural",
+  voiceEn: "en-US-AndrewMultilingualNeural",
+  rate: 1.1,
+};
+
+function populateVoiceSelect(selectEl, options, selected) {
+  selectEl.replaceChildren();
+  for (const [value, label] of options) {
+    selectEl.add(new Option(label, value));
+  }
+  const hasSelected = options.some(([value]) => value === selected);
+  if (hasSelected) {
+    selectEl.value = selected;
+  } else if (options.length) {
+    selectEl.value = options[0][0];
+  }
+}
+
+function closestRateOption(rate) {
+  const choices = [0.9, 1, 1.1, 1.25];
+  let best = 1.1;
+  let bestDiff = Infinity;
+  for (const c of choices) {
+    const diff = Math.abs(c - rate);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = c;
+    }
+  }
+  return String(best);
+}
+
+function syncVoiceUI() {
+  const provider = $("#tts-provider").value;
+  voiceState.provider = provider;
+  const isOff = provider === "off";
+  const isPiper = provider === "piper";
+
+  $("#row-voice-ru").hidden = isOff;
+  $("#row-voice-en").hidden = isOff;
+  $("#row-voice-speed").hidden = isOff;
+  $("#tts-rate-wrap").hidden = isPiper;
+
+  if (!isOff) {
+    const presets = VOICE_PRESETS[provider] || VOICE_PRESETS.edge;
+    populateVoiceSelect($("#tts-voice-ru"), presets.ru, isPiper ? presets.ru[0][0] : voiceState.voiceRu);
+    populateVoiceSelect($("#tts-voice-en"), presets.en, isPiper ? presets.en[0][0] : voiceState.voiceEn);
+    $("#tts-rate").value = closestRateOption(voiceState.rate);
+  }
+
+  // Show unused Piper cleanup row only when not using Piper and Piper files exist on disk.
+  const installedPiper = cachedModels.filter(
+    (m) => (m.role === "english_tts" || m.role === "russian_tts") && m.status !== "not_installed",
+  );
+  const cleanupRow = $("#row-piper-cleanup");
+  if (!isPiper && installedPiper.length > 0) {
+    const bytes = installedPiper.reduce((sum, m) => sum + (m.size_bytes || 0), 0);
+    $("#piper-cleanup-desc").textContent = `${installedPiper.length} voice${installedPiper.length > 1 ? "s" : ""} on disk (${formatSize(bytes)})`;
+    cleanupRow.hidden = false;
+  } else {
+    cleanupRow.hidden = true;
+  }
+
+  showCatalog(cachedModels);
+}
+
+async function saveVoiceNow() {
+  const provider = $("#tts-provider").value;
+  const isEdge = provider === "edge";
+  if (isEdge) {
+    voiceState.voiceRu = $("#tts-voice-ru").value;
+    voiceState.voiceEn = $("#tts-voice-en").value;
+  }
+  const rate = Number($("#tts-rate").value) || 1.1;
+  voiceState.rate = rate;
+  try {
+    await invoke("settings_save_voice", {
+      provider,
+      voiceRu: voiceState.voiceRu,
+      voiceEn: voiceState.voiceEn,
+      rate,
+    });
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+  }
+}
+
+$("#tts-provider").addEventListener("change", () => {
+  syncVoiceUI();
+  saveVoiceNow();
+});
+$("#tts-voice-ru").addEventListener("change", () => {
+  if ($("#tts-provider").value === "edge") {
+    voiceState.voiceRu = $("#tts-voice-ru").value;
+    saveVoiceNow();
+  }
+});
+$("#tts-voice-en").addEventListener("change", () => {
+  if ($("#tts-provider").value === "edge") {
+    voiceState.voiceEn = $("#tts-voice-en").value;
+    saveVoiceNow();
+  }
+});
+$("#tts-rate").addEventListener("change", saveVoiceNow);
+
+$("#btn-test-voice").addEventListener("click", async () => {
+  const btn = $("#btn-test-voice");
+  btn.disabled = true;
+  const prevLabel = btn.textContent;
+  btn.textContent = "Playing…";
+  try {
+    await invoke("settings_test_voice", {
+      provider: $("#tts-provider").value,
+      voiceRu: voiceState.voiceRu,
+      voiceEn: voiceState.voiceEn,
+      rate: Number($("#tts-rate").value) || 1.1,
+    });
+  } catch (error) {
+    announce(String(error), true);
+  } finally {
+    btn.textContent = prevLabel;
+    btn.disabled = false;
+  }
+});
+
+$("#btn-delete-piper").addEventListener("click", async () => {
+  if (!window.confirm("Delete offline Piper voice weights from ~/.chief/models to free disk space?")) return;
+  const btn = $("#btn-delete-piper");
+  btn.disabled = true;
+  try {
+    await invoke("settings_delete_piper_voices");
+    announce("Piper voices deleted");
+    await refresh(true);
+  } catch (error) {
+    announce(String(error), true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 // ---------------------------------------------------------------- local speech models
 
 function showCatalog(models) {
   const list = $("#catalog");
   list.replaceChildren();
-  for (const model of models) {
+  const showPiper = $("#tts-provider").value === "piper";
+  const visible = models.filter((model) => {
+    const isPiper = model.role === "english_tts" || model.role === "russian_tts";
+    return showPiper || !isPiper;
+  });
+  for (const model of visible) {
     const item = node("li", null, "model-item");
     item.dataset.model = model.id;
 
@@ -704,8 +875,11 @@ $("#btn-run-wizard").addEventListener("click", async () => {
 
 async function refresh(catalogOnly = false) {
   const view = await invoke("settings_view");
-  showCatalog(view.models);
-  if (catalogOnly) return;
+  cachedModels = view.models;
+  if (catalogOnly) {
+    syncVoiceUI();
+    return;
+  }
 
   const { config } = view;
   $("#primary").value = config.brain.primary;
@@ -713,6 +887,13 @@ async function refresh(catalogOnly = false) {
   $("#daily").value = config.budget.daily_cap_usd;
   $("#monthly").value = config.budget.monthly_cap_usd;
   $("#web-search").checked = config.brain.web_search;
+
+  voiceState.provider = config.audio.tts_provider || "edge";
+  voiceState.voiceRu = config.audio.tts_voice_ru || "en-US-AndrewMultilingualNeural";
+  voiceState.voiceEn = config.audio.tts_voice_en || "en-US-AndrewMultilingualNeural";
+  voiceState.rate = Number.isFinite(config.audio.tts_rate) ? config.audio.tts_rate : 1.1;
+  $("#tts-provider").value = voiceState.provider;
+  syncVoiceUI();
 
   shortcuts.ptt = config.shortcuts.push_to_talk || "";
   shortcuts.text = config.shortcuts.text_input || "";

@@ -17,19 +17,23 @@ use tauri::AppHandle;
 use tokio::sync::oneshot;
 
 use super::capture::{Resampler, RmsMeter};
+use super::edge_tts::{self, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE};
 use crate::{
-    config::AudioConfig,
+    config::{AudioConfig, TtsProvider},
     hud,
     models::Models,
 };
 
+pub const TEST_SAMPLE_PHRASE: &str =
+    "Во Вроцлаве сейчас ноль градусов. Сообщение в Telegram отправлено.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
+pub(crate) enum Language {
     Russian,
     English,
 }
 
-fn language(text: &str) -> Language {
+pub(crate) fn language(text: &str) -> Language {
     if text.chars().any(|ch| {
         matches!(ch,
             '\u{0400}'..='\u{052f}' | '\u{1c80}'..='\u{1c8f}' | '\u{2de0}'..='\u{2dff}' |
@@ -39,6 +43,86 @@ fn language(text: &str) -> Language {
         Language::Russian
     } else {
         Language::English
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VoiceRoute {
+    Off,
+    Edge { voice: String, fallback_piper: String },
+    Piper { voice: String },
+}
+
+pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute {
+    let lang = language(text);
+    let piper_id = match lang {
+        Language::Russian => config.russian_voice.clone(),
+        Language::English => config.english_voice.clone(),
+    };
+    match config.tts_provider {
+        TtsProvider::Off => VoiceRoute::Off,
+        TtsProvider::Piper => VoiceRoute::Piper { voice: piper_id },
+        TtsProvider::Edge => {
+            let voice = match lang {
+                Language::Russian => config.tts_voice_ru.trim(),
+                Language::English => config.tts_voice_en.trim(),
+            };
+            let voice = if voice.is_empty() {
+                "en-US-AndrewMultilingualNeural".to_owned()
+            } else {
+                voice.to_owned()
+            };
+            VoiceRoute::Edge {
+                voice,
+                fallback_piper: piper_id,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeOutcome {
+    SpokeEdge,
+    FellBackToPiper,
+    SilentDegrade,
+    Cancelled,
+}
+
+/// Pure testable decision flow for Edge TTS -> optional Piper offline fallback -> silent degrade.
+pub(crate) fn execute_edge_with_fallback<Ctx, E, P>(
+    ctx: &mut Ctx,
+    cancelled: &AtomicBool,
+    piper_installed: bool,
+    mut run_edge: E,
+    mut run_piper: P,
+) -> Result<EdgeOutcome>
+where
+    E: FnMut(&mut Ctx) -> Result<()>,
+    P: FnMut(&mut Ctx) -> Result<()>,
+{
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(EdgeOutcome::Cancelled);
+    }
+    match run_edge(ctx) {
+        Ok(()) => {
+            if cancelled.load(Ordering::Acquire) {
+                Ok(EdgeOutcome::Cancelled)
+            } else {
+                Ok(EdgeOutcome::SpokeEdge)
+            }
+        }
+        Err(edge_err) => {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(EdgeOutcome::Cancelled);
+            }
+            tracing::warn!(error = %format!("{edge_err:#}"), "Edge TTS failed; trying offline fallback");
+            if piper_installed {
+                run_piper(ctx)?;
+                Ok(EdgeOutcome::FellBackToPiper)
+            } else {
+                Ok(EdgeOutcome::SilentDegrade)
+            }
+        }
     }
 }
 
@@ -369,6 +453,70 @@ impl Output {
             true
         })
     }
+
+    fn queue_edge(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        voice: &str,
+        rate: f32,
+        text: &str,
+    ) -> Result<()> {
+        self.wait_below(self.rate as usize * 2);
+        if self.ticket.cancelled() || self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let ticket = self.ticket.clone();
+        let samples = self.samples.clone();
+        let failed = self.failed.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_watch = cancel.clone();
+        let ticket_watch = ticket.clone();
+        let mut resampler = Resampler::new(EDGE_SAMPLE_RATE, self.rate);
+
+        rt.block_on(async {
+            // Mirror SpeechTurn stop/cancel into Edge's cancellation flag immediately.
+            let watcher = tokio::spawn(async move {
+                while !cancel_watch.load(Ordering::Acquire) {
+                    if ticket_watch.cancelled() {
+                        cancel_watch.store(true, Ordering::Release);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
+            let res = edge_tts::stream_pcm(
+                text,
+                voice,
+                rate,
+                cancel.clone(),
+                DEFAULT_TTFB_TIMEOUT,
+                |block| {
+                    if ticket.cancelled() || failed.load(Ordering::Acquire) {
+                        cancel.store(true, Ordering::Release);
+                        return false;
+                    }
+                    let mut converted = Vec::with_capacity(block.len() * 2);
+                    for &sample in block {
+                        resampler.push(sample, |s| converted.push(s));
+                    }
+                    if ticket.cancelled() {
+                        cancel.store(true, Ordering::Release);
+                        return false;
+                    }
+                    samples
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(converted);
+                    self.report_level();
+                    true
+                },
+            )
+            .await;
+            cancel.store(true, Ordering::Release);
+            watcher.abort();
+            res.map(|_| ())
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -420,9 +568,13 @@ where
 
 fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
     let mut output: Option<Output> = None;
-    let mut english = None;
-    let mut russian = None;
+    let mut english: Option<Piper> = None;
+    let mut russian: Option<Piper> = None;
     let mut report_at = Instant::now();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
     loop {
         let job = if output.is_some() {
             match receiver.recv_timeout(Duration::from_millis(40)) {
@@ -445,32 +597,78 @@ fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
         };
         match job {
             Job::Speak(ticket, text) if !ticket.cancelled() => {
-                let run = || -> Result<()> {
-                    let (voice, id) = match language(&text) {
-                        Language::Russian => (&mut russian, &config.russian_voice),
-                        Language::English => (&mut english, &config.english_voice),
-                    };
-                    if config.inactive_models.iter().any(|entry| entry == id) {
-                        bail!("This voice is inactive");
-                    }
-                    if voice.is_none() {
-                        *voice = Some(Piper::open(&models, id)?);
-                    }
-                    if ticket.cancelled() {
+                let mut run = || -> Result<()> {
+                    let route = select_voice_route(&config, &text);
+                    if route == VoiceRoute::Off {
                         return Ok(());
                     }
-                    if !output.as_ref().is_some_and(|active| {
-                        active.ticket.same(&ticket) && !active.failed.load(Ordering::Acquire)
-                    }) {
-                        output = Some(Output::open(ticket)?);
+
+                    let ensure_output = |out: &mut Option<Output>, ticket: &Ticket| -> Result<()> {
+                        if !out.as_ref().is_some_and(|active| {
+                            active.ticket.same(ticket) && !active.failed.load(Ordering::Acquire)
+                        }) {
+                            *out = Some(Output::open(ticket.clone())?);
+                        }
+                        Ok(())
+                    };
+
+                    let mut speak_piper = |out: &mut Option<Output>,
+                                           en: &mut Option<Piper>,
+                                           ru: &mut Option<Piper>,
+                                           id: &str|
+                     -> Result<()> {
+                        if config.inactive_models.iter().any(|entry| entry == id) {
+                            bail!("This voice is inactive");
+                        }
+                        let voice = match language(&text) {
+                            Language::Russian => ru,
+                            Language::English => en,
+                        };
+                        if voice.is_none() {
+                            *voice = Some(Piper::open(&models, id)?);
+                        }
+                        if ticket.cancelled() {
+                            return Ok(());
+                        }
+                        ensure_output(out, &ticket)?;
+                        let active = out.as_ref().context("Missing output stream")?;
+                        active.queue(voice.as_ref().context("Missing Piper voice")?, &text)?;
+                        if report_at.elapsed() >= Duration::from_millis(40) {
+                            active.report_level();
+                            report_at = Instant::now();
+                        }
+                        Ok(())
+                    };
+
+                    match route {
+                        VoiceRoute::Off => Ok(()),
+                        VoiceRoute::Piper { voice } => {
+                            speak_piper(&mut output, &mut english, &mut russian, &voice)
+                        }
+                        VoiceRoute::Edge {
+                            voice,
+                            fallback_piper,
+                        } => {
+                            let piper_ready = !config
+                                .inactive_models
+                                .iter()
+                                .any(|entry| entry == &fallback_piper)
+                                && models.piper(&fallback_piper).is_ok();
+                            let _ = execute_edge_with_fallback(
+                                &mut output,
+                                &ticket.cancel,
+                                piper_ready,
+                                |out| {
+                                    let rt = rt.as_ref().context("Async TTS runtime unavailable")?;
+                                    ensure_output(out, &ticket)?;
+                                    let active = out.as_ref().context("Missing output stream")?;
+                                    active.queue_edge(rt, &voice, config.tts_rate, &text)
+                                },
+                                |out| speak_piper(out, &mut english, &mut russian, &fallback_piper),
+                            )?;
+                            Ok(())
+                        }
                     }
-                    let active = output.as_ref().context("Missing output stream")?;
-                    active.queue(voice.as_ref().context("Missing Piper voice")?, &text)?;
-                    if report_at.elapsed() >= Duration::from_millis(40) {
-                        active.report_level();
-                        report_at = Instant::now();
-                    }
-                    Ok(())
                 };
                 if let Err(error) = run() {
                     tracing::warn!(%error, "Chief could not speak");
@@ -504,7 +702,8 @@ fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
     }
 }
 
-pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &'static str) -> Result<()> {
+pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> Result<()> {
+    let text = text.to_owned();
     let stopped = Arc::new(AtomicBool::new(false));
     let ticket = Ticket {
         app,
@@ -512,19 +711,53 @@ pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &'static 
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let task = tokio::task::spawn_blocking(move || -> Result<()> {
-        let voice_id = match language(text) {
-            Language::Russian => &config.russian_voice,
-            Language::English => &config.english_voice,
-        };
-        let voice = Piper::open(&Models::from_config(), voice_id)?;
-        let output = Output::open(ticket)?;
-        output.queue(&voice, text)?;
-        output.wait_below(0);
-        if output.failed.load(Ordering::Acquire) {
-            bail!("Playback device did not finish the voice sample");
+        let route = select_voice_route(&config, &text);
+        match route {
+            VoiceRoute::Off => bail!("Voice output is turned off"),
+            VoiceRoute::Piper { voice } => {
+                let piper = Piper::open(&Models::from_config(), &voice)?;
+                let output = Output::open(ticket)?;
+                output.queue(&piper, &text)?;
+                output.wait_below(0);
+                if output.failed.load(Ordering::Acquire) {
+                    bail!("Playback device did not finish the voice sample");
+                }
+                std::thread::sleep(Duration::from_millis(35));
+                Ok(())
+            }
+            VoiceRoute::Edge {
+                voice,
+                fallback_piper,
+            } => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let output = Output::open(ticket)?;
+                match output.queue_edge(&rt, &voice, config.tts_rate, &text) {
+                    Ok(()) => {
+                        output.wait_below(0);
+                        if output.failed.load(Ordering::Acquire) {
+                            bail!("Playback device did not finish the voice sample");
+                        }
+                        std::thread::sleep(Duration::from_millis(35));
+                        Ok(())
+                    }
+                    Err(edge_err) => {
+                        let models = Models::from_config();
+                        if models.piper(&fallback_piper).is_ok() {
+                            tracing::warn!(%edge_err, "Edge TTS preview fell back to Piper");
+                            let piper = Piper::open(&models, &fallback_piper)?;
+                            output.queue(&piper, &text)?;
+                            output.wait_below(0);
+                            std::thread::sleep(Duration::from_millis(35));
+                            Ok(())
+                        } else {
+                            Err(edge_err)
+                        }
+                    }
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(35));
-        Ok(())
     });
     match tokio::time::timeout(Duration::from_secs(30), task).await {
         Ok(result) => result?,
@@ -667,5 +900,98 @@ mod tests {
         assert!(!spoken.contains("Sources"));
         assert!(spoken.contains("Погода в Варшаве:"));
         assert!(spoken.contains("Температура: +18°C"));
+    }
+
+    #[test]
+    fn routes_tts_provider_and_language_voices_cleanly() {
+        let mut cfg = AudioConfig::default();
+        assert_eq!(cfg.tts_provider, TtsProvider::Edge);
+        assert_eq!(
+            select_voice_route(&cfg, "Во Вроцлаве сейчас ноль градусов."),
+            VoiceRoute::Edge {
+                voice: "en-US-AndrewMultilingualNeural".into(),
+                fallback_piper: crate::models::RUSSIAN_VOICE.into(),
+            }
+        );
+
+        cfg.tts_voice_ru = "ru-RU-DmitryNeural".into();
+        cfg.tts_voice_en = "en-US-AriaNeural".into();
+        assert_eq!(
+            select_voice_route(&cfg, "Сообщение в Telegram отправлено."),
+            VoiceRoute::Edge {
+                voice: "ru-RU-DmitryNeural".into(),
+                fallback_piper: crate::models::RUSSIAN_VOICE.into(),
+            }
+        );
+        assert_eq!(
+            select_voice_route(&cfg, "Message sent in Telegram."),
+            VoiceRoute::Edge {
+                voice: "en-US-AriaNeural".into(),
+                fallback_piper: crate::models::ENGLISH_VOICE.into(),
+            }
+        );
+
+        cfg.tts_provider = TtsProvider::Piper;
+        assert_eq!(
+            select_voice_route(&cfg, "Привет"),
+            VoiceRoute::Piper {
+                voice: crate::models::RUSSIAN_VOICE.into(),
+            }
+        );
+
+        cfg.tts_provider = TtsProvider::Off;
+        assert_eq!(select_voice_route(&cfg, "Hello"), VoiceRoute::Off);
+    }
+
+    #[test]
+    fn edge_failure_falls_back_to_piper_only_when_installed_and_respects_cancel() {
+        let cancel = AtomicBool::new(false);
+        let mut piper_calls = 0usize;
+
+        // Offline Edge error with Piper installed -> falls back to Piper cleanly.
+        let outcome = execute_edge_with_fallback(
+            &mut piper_calls,
+            &cancel,
+            true,
+            |_| bail!("timeout"),
+            |calls| {
+                *calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, EdgeOutcome::FellBackToPiper);
+        assert_eq!(piper_calls, 1);
+
+        // Offline Edge error WITHOUT Piper installed -> degrades silently without error.
+        let outcome = execute_edge_with_fallback(
+            &mut piper_calls,
+            &cancel,
+            false,
+            |_| bail!("offline"),
+            |calls| {
+                *calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, EdgeOutcome::SilentDegrade);
+        assert_eq!(piper_calls, 1);
+
+        // Barge-in cancel prevents fallback and aborts cleanly.
+        cancel.store(true, Ordering::Release);
+        let outcome = execute_edge_with_fallback(
+            &mut piper_calls,
+            &cancel,
+            true,
+            |_| bail!("aborted"),
+            |calls| {
+                *calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, EdgeOutcome::Cancelled);
+        assert_eq!(piper_calls, 1);
     }
 }

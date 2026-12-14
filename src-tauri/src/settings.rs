@@ -7,9 +7,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use crate::{
     audio::{self, RuntimeAudio},
     brain::Brain,
-    config::{BrainConfig, BudgetConfig, Config, LiveConfig},
+    config::{BrainConfig, BudgetConfig, Config, LiveConfig, TtsProvider},
     memory::{self, PlaybookEntry},
-    models::{ModelManager, ModelView},
+    models::{ModelManager, ModelView, ENGLISH_VOICE, RUSSIAN_VOICE},
     tools::custom::{self, SavedToolSummary},
 };
 
@@ -130,6 +130,91 @@ pub fn settings_save_brain(
             config.budget = budget;
         })
         .map_err(ui_error)
+}
+
+#[tauri::command]
+pub fn settings_save_voice(
+    window: WebviewWindow,
+    provider: TtsProvider,
+    voice_ru: String,
+    voice_en: String,
+    rate: f32,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let clamped_rate = if rate.is_finite() {
+        rate.clamp(0.5, 2.0)
+    } else {
+        1.1
+    };
+    let live = window.state::<LiveConfig>();
+    live.edit(|config| {
+        config.audio.tts_provider = provider;
+        if !voice_ru.trim().is_empty() {
+            config.audio.tts_voice_ru = voice_ru.trim().to_owned();
+        }
+        if !voice_en.trim().is_empty() {
+            config.audio.tts_voice_en = voice_en.trim().to_owned();
+        }
+        config.audio.tts_rate = clamped_rate;
+    })
+    .map_err(ui_error)?;
+    let audio_cfg = live.get().audio;
+    window
+        .state::<RuntimeAudio>()
+        .reload(window.app_handle(), audio_cfg)
+        .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_test_voice(
+    window: WebviewWindow,
+    provider: TtsProvider,
+    voice_ru: String,
+    voice_en: String,
+    rate: f32,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let mut cfg = window.state::<LiveConfig>().get().audio;
+    cfg.tts_provider = provider;
+    if !voice_ru.trim().is_empty() {
+        cfg.tts_voice_ru = voice_ru.trim().to_owned();
+    }
+    if !voice_en.trim().is_empty() {
+        cfg.tts_voice_en = voice_en.trim().to_owned();
+    }
+    cfg.tts_rate = if rate.is_finite() {
+        rate.clamp(0.5, 2.0)
+    } else {
+        1.1
+    };
+    audio::test_voice(
+        window.app_handle().clone(),
+        cfg,
+        audio::tts::TEST_SAMPLE_PHRASE,
+    )
+    .await
+    .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_delete_piper_voices(window: WebviewWindow) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let app = window.app_handle();
+    let manager = app.state::<ModelManager>();
+    let live = app.state::<LiveConfig>();
+    let mut retired = Vec::new();
+    for id in [ENGLISH_VOICE, RUSSIAN_VOICE] {
+        if let Ok(job) = manager.hold(id) {
+            if let Ok(tombstone) = job.retire(&live) {
+                retired.push(tombstone);
+            }
+        }
+    }
+    app.state::<RuntimeAudio>()
+        .reload(app, live.get().audio)
+        .map_err(ui_error)?;
+    drop(retired);
+    Ok(())
 }
 
 #[tauri::command]

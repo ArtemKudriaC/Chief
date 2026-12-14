@@ -39,6 +39,15 @@ pub struct ShortcutConfig {
     pub debug_cards: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsProvider {
+    #[default]
+    Edge,
+    Piper,
+    Off,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioConfig {
@@ -47,6 +56,10 @@ pub struct AudioConfig {
     /// headphones are not forced into HFP/SCO mode.
     pub preferred_input: String,
     pub initial_prompt: String,
+    pub tts_provider: TtsProvider,
+    pub tts_voice_ru: String,
+    pub tts_voice_en: String,
+    pub tts_rate: f32,
     pub russian_voice: String,
     pub english_voice: String,
     pub min_silence_duration_ms: u32,
@@ -112,6 +125,10 @@ impl Default for AudioConfig {
             enabled: true,
             preferred_input: "MacBook Pro Microphone".into(),
             initial_prompt: "Русский и English. Открой Terminal, IntelliJ IDEA, VS Code или Google Chrome. Проверь git status, pull request, Cargo, Rust, Tauri, API, JSON и clipboard.".into(),
+            tts_provider: TtsProvider::Edge,
+            tts_voice_ru: "en-US-AndrewMultilingualNeural".into(),
+            tts_voice_en: "en-US-AndrewMultilingualNeural".into(),
+            tts_rate: 1.1,
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
             min_silence_duration_ms: 1100,
@@ -155,6 +172,11 @@ impl Config {
         let mut cfg: Config = toml::from_str(text)?;
         cfg.hud.width = cfg.hud.width.clamp(380.0, 420.0);
         cfg.audio.min_silence_duration_ms = cfg.audio.min_silence_duration_ms.clamp(300, 4000);
+        cfg.audio.tts_rate = if cfg.audio.tts_rate.is_finite() {
+            cfg.audio.tts_rate.clamp(0.5, 2.0)
+        } else {
+            1.1
+        };
         Ok(cfg)
     }
 }

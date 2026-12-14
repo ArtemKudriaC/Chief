@@ -177,7 +177,11 @@ pub fn maybe_auto_open(app: &AppHandle) {
         crate::secrets::status(),
         "Missing" | "Keychain unavailable"
     );
-    let models_ready = models::all_installed();
+    let models_ready = if cfg.audio.tts_provider == crate::config::TtsProvider::Piper {
+        models::all_installed()
+    } else {
+        models::core_input_installed()
+    };
     let perms = permissions::check_permissions();
     match evaluate_startup(&cfg, has_key, models_ready, perms) {
         StartupDecision::Skip => {}

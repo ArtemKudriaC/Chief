@@ -156,6 +156,81 @@
             </form>
           </div>
 
+          <h2 class="group-label">Voice output</h2>
+          <div class="group" id="voice-group">
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="tts-provider">TTS Provider</label>
+                <span class="row-desc">Edge Neural is free, low-latency, and falls back offline if Piper is installed</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap">
+                  <select id="tts-provider">
+                    <option value="edge">Edge Neural (Free)</option>
+                    <option value="piper">Piper (Offline)</option>
+                    <option value="off">Off</option>
+                  </select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-voice-ru">
+              <div class="row-info">
+                <label class="row-label" for="tts-voice-ru">Russian voice</label>
+                <span class="row-desc">Used for Russian and mixed RU + EN replies</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap">
+                  <select id="tts-voice-ru"></select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-voice-en">
+              <div class="row-info">
+                <label class="row-label" for="tts-voice-en">English voice</label>
+                <span class="row-desc">Used for English replies</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap">
+                  <select id="tts-voice-en"></select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-voice-speed">
+              <div class="row-info">
+                <label class="row-label" for="tts-rate">Speech speed</label>
+                <span class="row-desc">Preview with a mixed RU + EN sample phrase</span>
+              </div>
+              <div class="row-control row-actions">
+                <div class="select-wrap select-compact" id="tts-rate-wrap">
+                  <select id="tts-rate" aria-label="Speech speed">
+                    <option value="0.9">0.9×</option>
+                    <option value="1">1.0×</option>
+                    <option value="1.1">1.1×</option>
+                    <option value="1.25">1.25×</option>
+                  </select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+                <button type="button" class="btn-ghost" id="btn-test-voice">Test</button>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-piper-cleanup" hidden>
+              <div class="row-info">
+                <span class="row-label">Unused offline Piper voices</span>
+                <span class="row-desc" id="piper-cleanup-desc">Stored locally in ~/.chief/models</span>
+              </div>
+              <div class="row-control">
+                <button type="button" class="btn-danger" id="btn-delete-piper">Delete Piper voices</button>
+              </div>
+            </div>
+          </div>
+
           <h2 class="group-label">Local speech models</h2>
           <ul class="group list-group" id="catalog"></ul>
         </section>

@@ -100,6 +100,15 @@ pub fn all_installed() -> bool {
     CATALOG.iter().all(|spec| spec.installed(&models))
 }
 
+/// Returns true when the local speech-input pipeline (Whisper, KWS, VAD) is installed.
+pub fn core_input_installed() -> bool {
+    let models = Models::from_config();
+    CATALOG
+        .iter()
+        .filter(|spec| matches!(spec.role, Role::Stt | Role::WakeWord | Role::Vad))
+        .all(|spec| spec.installed(&models))
+}
+
 const CATALOG: [ModelSpec; 5] = [
     ModelSpec {
         id: WHISPER, role: Role::Stt, display_name: "Whisper large-v3-turbo Q5_0",
