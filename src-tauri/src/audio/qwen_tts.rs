@@ -84,52 +84,6 @@ pub fn any_running() -> bool {
         .any(|inner| inner.running.load(Ordering::Acquire))
 }
 
-/// Expands compact temperature/unit symbols (`−0,7 °C`, `5 м/с`, `80%`) into
-/// spoken words so Qwen3-TTS pronounces Russian/English weather & metrics cleanly
-/// without switching languages mid-sentence.
-pub(crate) fn normalize_for_speech(text: &str, lang: Language) -> String {
-    let mut s = text.to_owned();
-    match lang {
-        Language::Russian => {
-            s = s.replace("°C", " градусов");
-            s = s.replace('℃', " градусов");
-            s = s.replace("°F", " градусов по Фаренгейту");
-            s = s.replace('℉', " градусов по Фаренгейту");
-            s = s.replace('°', " градусов");
-            s = s.replace("м/с", "метров в секунду");
-            s = s.replace("км/ч", "километров в час");
-            s = s.replace('%', " процентов");
-        }
-        Language::English => {
-            s = s.replace("°C", " degrees Celsius");
-            s = s.replace('℃', " degrees Celsius");
-            s = s.replace("°F", " degrees Fahrenheit");
-            s = s.replace('℉', " degrees Fahrenheit");
-            s = s.replace('°', " degrees");
-            s = s.replace('%', " percent");
-        }
-    }
-    let minus_word = match lang {
-        Language::Russian => "минус ",
-        Language::English => "minus ",
-    };
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len() + 16);
-    for (i, &ch) in chars.iter().enumerate() {
-        let next_is_digit = chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
-        let prev_is_boundary = i == 0
-            || chars
-                .get(i - 1)
-                .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ':' | ';'));
-        if (ch == '−' || (ch == '-' && prev_is_boundary)) && next_is_digit {
-            out.push_str(minus_word);
-        } else {
-            out.push(ch);
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Normalizes a configured Qwen speaker name to a valid CustomVoice ID.
 pub fn normalize_speaker(speaker: &str) -> &'static str {
     let trimmed = speaker.trim();
@@ -935,7 +889,7 @@ impl QwenTtsProvider {
             return Ok(());
         }
 
-        let spoken_text = normalize_for_speech(text, lang);
+        let spoken_text = super::text_norm::normalize_for_speech(text, lang_code);
         let req_id = format!("q-{}", self.inner.next_req_id.fetch_add(1, Ordering::Relaxed));
         let req = serde_json::json!({
             "type": "synthesize",
@@ -1177,21 +1131,6 @@ for line in sys.stdin:
         assert_eq!(normalize_speaker("  Aiden "), "aiden");
         assert_eq!(normalize_speaker("unknown_voice"), DEFAULT_QWEN_VOICE);
         assert_eq!(normalize_speaker(""), DEFAULT_QWEN_VOICE);
-    }
-
-    #[test]
-    fn normalizes_temperature_and_units_for_russian_speech() {
-        assert_eq!(
-            normalize_for_speech(
-                "Сейчас во Вроцлаве −0,7 °C, ветер 5 м/с, влажность 80%.",
-                Language::Russian
-            ),
-            "Сейчас во Вроцлаве минус 0,7 градусов, ветер 5 метров в секунду, влажность 80 процентов."
-        );
-        assert_eq!(
-            normalize_for_speech("It is -3°C with 50% humidity.", Language::English),
-            "It is minus 3 degrees Celsius with 50 percent humidity."
-        );
     }
 
     #[test]

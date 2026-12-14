@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod qwen_tts;
 pub mod sentence_stream;
 mod stt;
+pub mod text_norm;
 pub mod tts;
 mod vpio;
 

@@ -2202,6 +2202,14 @@ mod tests {
         assert!(!spoken.contains("Sources"));
         assert!(spoken.contains("Погода в Варшаве:"));
         assert!(spoken.contains("Температура: +18°C"));
+        // Verify HUD/history text keeps crisp digits while TTS normalizer expands strictly for speech.
+        let hud_line = "Сейчас −0,7 °C, вероятность 93%, дата 19 июля 2026 года.";
+        let history_clean = speech_text(hud_line);
+        assert!(history_clean.contains("−0,7 °C"));
+        assert!(history_clean.contains("93%"));
+        assert!(history_clean.contains("2026"));
+        let tts_spoken = crate::audio::text_norm::normalize_for_speech(&history_clean, "ru");
+        assert!(!tts_spoken.chars().any(|c| c.is_ascii_digit()));
     }
 
     #[test]

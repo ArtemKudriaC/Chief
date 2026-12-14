@@ -129,7 +129,7 @@ impl From<anyhow::Error> for StreamError {
     }
 }
 
-const VOICE_STYLE_DIRECTIVE: &str = "Voice mode: the user is speaking aloud. Reply in 1–3 crisp, natural spoken sentences strictly in the user's language (RU or EN). Avoid bullet lists, Markdown symbols, headings, or verbose preambles — sound like a sharp live partner.";
+const VOICE_STYLE_DIRECTIVE: &str = "Voice mode: the user is speaking aloud. Reply in 1–3 crisp, natural spoken sentences strictly in the user's language (RU or EN). Avoid bullet lists, Markdown symbols, headings, or verbose preambles — sound like a sharp live partner. When speaking weather or rough statistics aloud, prefer natural rounded phrasing (e.g., «около минус одного градуса» instead of «−0,7 °C») while keeping exact numbers when precision matters (dates, times, prices, scores).";
 
 pub fn request_body(
     model: Model,
