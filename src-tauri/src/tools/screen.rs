@@ -49,6 +49,7 @@ pub struct CapturedScreen {
     pub image_base64: String,
     pub context_line: String,
     pub hud_label: String,
+    pub window_frame: Option<crate::tools::gui::WindowFrameMeta>,
 }
 
 #[derive(Debug)]
@@ -384,12 +385,16 @@ pub async fn capture_screen(
                     None
                 }
             });
-            (chosen, url)
+            let bounds = chosen
+                .as_ref()
+                .and_then(|win| crate::os::current().window_bounds_for_pid(win.pid))
+                .filter(crate::os::ax::ScreenRect::is_valid);
+            (chosen, url, bounds)
         })
         .await
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, None));
 
-        let (front_window, browser_url) = front_info;
+        let (front_window, browser_url, front_window_rect) = front_info;
 
         let captured_window = match target {
             ScreenTarget::FrontWindow => {
@@ -421,11 +426,29 @@ pub async fn capture_screen(
                 (encoded, true)
             };
 
-        let context_line = format_screen_context(
+        let window_frame = if !used_full_screen {
+            front_window.as_ref().zip(front_window_rect).map(|(win, rect)| {
+                crate::tools::gui::WindowFrameMeta {
+                    app_name: win.app_name.clone(),
+                    pid: win.pid,
+                    window_rect: rect,
+                    image_width: width,
+                    image_height: height,
+                    protect_message_pane: crate::os::ax::is_messaging_app(&win.app_name),
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut context_line = format_screen_context(
             front_window.as_ref(),
             browser_url.as_deref(),
             used_full_screen,
         );
+        if window_frame.is_some() {
+            context_line.push_str(&format!(" (image size: {width}x{height} px)"));
+        }
         let hud_label = if used_full_screen {
             "Screen".into()
         } else {
@@ -450,6 +473,7 @@ pub async fn capture_screen(
             image_base64,
             context_line,
             hud_label,
+            window_frame,
         })
     }
 }
@@ -458,7 +482,11 @@ pub async fn capture_screen(
 pub async fn run_capture_screen_tool(
     target: ScreenTarget,
     app: Option<&AppHandle>,
-) -> Result<(Output, Option<String>)> {
+) -> Result<(
+    Output,
+    Option<String>,
+    Option<crate::tools::gui::WindowFrameMeta>,
+)> {
     match capture_screen(target, app).await {
         Ok(captured) => {
             let output = Output {
@@ -475,7 +503,7 @@ pub async fn run_capture_screen_tool(
                 ],
                 card: None,
             };
-            Ok((output, Some(captured.hud_label)))
+            Ok((output, Some(captured.hud_label), captured.window_frame))
         }
         Err(error) => {
             if let Some(denied) = error.downcast_ref::<ScreenPermissionDenied>() {
@@ -484,6 +512,7 @@ pub async fn run_capture_screen_tool(
                         content: vec![json!({"type": "text", "text": denied.message})],
                         card: Some(screen_permission_card()),
                     },
+                    None,
                     None,
                 ));
             }

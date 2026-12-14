@@ -249,6 +249,55 @@ pub fn is_telegram_app(app_name: &str) -> bool {
     app_name.trim().to_lowercase().contains("telegram")
 }
 
+/// Returns `true` when `app_name` is a two-pane messaging/chat desktop client where the
+/// right-hand pane holds message history (links/media) and the message composer.
+pub fn is_messaging_app(app_name: &str) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    [
+        "telegram",
+        "slack",
+        "discord",
+        "whatsapp",
+        "messages",
+        "signal",
+        "element",
+        "messenger",
+        "viber",
+        "google chat",
+    ]
+    .iter()
+    .any(|name| lower.contains(name))
+}
+
+/// Returns `true` when a logical screen point falls inside the right-hand message history or
+/// composer area of a two-pane messaging app window (`x >= 48%` width and below the top 68px header).
+///
+/// Safety invariant: vision-guided clicks MUST NEVER land inside the message history pane
+/// (where hyperlinks and media live) or the message composer.
+pub fn is_in_protected_message_pane(point: (i32, i32), window: ScreenRect) -> bool {
+    if !window.is_valid() {
+        return true;
+    }
+    let fx = f64::from(point.0);
+    let fy = f64::from(point.1);
+    fx >= window.x + window.width * 0.48 && fy >= window.y + 68.0
+}
+
+/// Returns `true` when a logical screen point is strictly inside the left-hand sidebar
+/// (chat list / search bar / folder rail) of a two-pane messaging app window — strictly outside
+/// the right-hand message history pane and composer.
+pub fn is_safe_sidebar_navigation_point(point: (i32, i32), window: ScreenRect) -> bool {
+    if !window.is_valid() {
+        return false;
+    }
+    let fx = f64::from(point.0);
+    let fy = f64::from(point.1);
+    fx >= window.x + 4.0
+        && fx < window.x + window.width * 0.48
+        && fy >= window.y + 24.0
+        && fy <= window.bottom() - 8.0
+}
+
 /// Extracts a safe `tg://resolve?domain=<handle>` deep link when `target_chat` contains a
 /// Telegram username (`@handle`), `t.me/<handle>` / `t.me/s/<handle>` URL, or `tg://resolve?domain=`.
 /// Returns `None` for plain display names or any handle containing invalid characters.
@@ -906,6 +955,69 @@ pub fn evaluate_post_switch_target(
         app_name.trim().to_owned()
     };
     PostSwitchVerification::InconclusiveGenericQt { observed }
+}
+
+/// Fail-closed scroll gate evaluated after attempting to switch to/verify `target_chat`.
+///
+/// Guarantees that when `target_chat` was requested, `borrow_focus_read` NEVER silently falls
+/// through to scrolling whatever unrelated chat happens to be currently open unless `target_chat`
+/// was confirmed (`VerifiedMatch`) or already verified earlier in this turn without a mismatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScrollGateDecision {
+    /// Safe to execute right-pane scrolling. `verified_target_chat` is `true` only when a requested
+    /// `target_chat` was positively confirmed (`VerifiedMatch` or prior confirmed switch).
+    AllowScroll { verified_target_chat: bool },
+    /// Do NOT scroll: `target_chat` could not be confirmed as active (e.g. Qt app did not expose
+    /// AX search or exposed only a generic title). Return a `front_window` view for vision-guided
+    /// chat selection or user handoff.
+    BlockScrollUnverified { observed: Option<String> },
+    /// Do NOT scroll: active chat positively matches a DIFFERENT chat than `target_chat`.
+    AbortWrongChat { observed: String },
+}
+
+/// Decides whether `borrow_focus_read` may proceed to scroll the active pane.
+pub fn decide_target_chat_scroll_gate(
+    target_chat: Option<&str>,
+    skip_redundant_chat_switch: bool,
+    verification: Option<&PostSwitchVerification>,
+) -> ScrollGateDecision {
+    let has_target = target_chat.map(str::trim).is_some_and(|s| !s.is_empty());
+    if !has_target {
+        return ScrollGateDecision::AllowScroll {
+            verified_target_chat: false,
+        };
+    }
+
+    match verification {
+        Some(PostSwitchVerification::VerifiedMatch) => ScrollGateDecision::AllowScroll {
+            verified_target_chat: true,
+        },
+        Some(PostSwitchVerification::ConfirmedMismatch { observed }) => {
+            ScrollGateDecision::AbortWrongChat {
+                observed: observed.clone(),
+            }
+        }
+        Some(PostSwitchVerification::InconclusiveGenericQt { observed }) => {
+            if skip_redundant_chat_switch {
+                ScrollGateDecision::AllowScroll {
+                    verified_target_chat: true,
+                }
+            } else {
+                ScrollGateDecision::BlockScrollUnverified {
+                    observed: Some(observed.clone()),
+                }
+            }
+        }
+        None => {
+            if skip_redundant_chat_switch {
+                ScrollGateDecision::AllowScroll {
+                    verified_target_chat: true,
+                }
+            } else {
+                ScrollGateDecision::BlockScrollUnverified { observed: None }
+            }
+        }
+    }
 }
 
 /// Mandatory post-switch verification gate executed before any scrolling occurs.
@@ -3462,5 +3574,82 @@ mod tests {
             ),
             PostSwitchVerification::VerifiedMatch
         );
+    }
+
+    #[test]
+    fn unverified_target_chat_blocks_scrolling_and_message_pane_click_guard_protects_right_pane() {
+        // 1. Scroll gate NEVER falls through to scrolling when target_chat is unverified.
+        assert_eq!(
+            decide_target_chat_scroll_gate(Some("Wishes"), false, None),
+            ScrollGateDecision::BlockScrollUnverified { observed: None }
+        );
+        let inconclusive = PostSwitchVerification::InconclusiveGenericQt {
+            observed: "Telegram".into(),
+        };
+        assert_eq!(
+            decide_target_chat_scroll_gate(Some("Wishes"), false, Some(&inconclusive)),
+            ScrollGateDecision::BlockScrollUnverified {
+                observed: Some("Telegram".into()),
+            }
+        );
+
+        // Confirmed mismatch ALWAYS aborts — even if skip_redundant_chat_switch was set.
+        let mismatch = PostSwitchVerification::ConfirmedMismatch {
+            observed: "Friend Alex".into(),
+        };
+        assert_eq!(
+            decide_target_chat_scroll_gate(Some("Wishes"), false, Some(&mismatch)),
+            ScrollGateDecision::AbortWrongChat {
+                observed: "Friend Alex".into(),
+            }
+        );
+        assert_eq!(
+            decide_target_chat_scroll_gate(Some("Wishes"), true, Some(&mismatch)),
+            ScrollGateDecision::AbortWrongChat {
+                observed: "Friend Alex".into(),
+            }
+        );
+
+        // VerifiedMatch permits scrolling and marks the target chat verified.
+        assert_eq!(
+            decide_target_chat_scroll_gate(
+                Some("Wishes"),
+                false,
+                Some(&PostSwitchVerification::VerifiedMatch)
+            ),
+            ScrollGateDecision::AllowScroll {
+                verified_target_chat: true,
+            }
+        );
+
+        // Omitting target_chat (e.g. after model visually verified header) allows scrolling.
+        assert_eq!(
+            decide_target_chat_scroll_gate(None, false, None),
+            ScrollGateDecision::AllowScroll {
+                verified_target_chat: false,
+            }
+        );
+
+        // 2. Messaging app detection & message-history/composer click guard.
+        assert!(is_messaging_app("Telegram"));
+        assert!(is_messaging_app("Telegram Desktop"));
+        assert!(is_messaging_app("Slack"));
+        assert!(!is_messaging_app("Google Chrome"));
+
+        let win = ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        // Right-hand message history pane & composer (x >= 100 + 576 = 676, y >= 118) are protected.
+        assert!(is_in_protected_message_pane((850, 420), win));
+        assert!(is_in_protected_message_pane((900, 810), win));
+        assert!(!is_safe_sidebar_navigation_point((850, 420), win));
+
+        // Left-hand sidebar chat list & search bar are safe navigation targets.
+        assert!(!is_in_protected_message_pane((240, 260), win));
+        assert!(is_safe_sidebar_navigation_point((240, 260), win));
+        assert!(is_safe_sidebar_navigation_point((210, 96), win));
     }
 }

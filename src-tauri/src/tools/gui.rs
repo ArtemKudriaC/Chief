@@ -9,7 +9,7 @@ use image::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::os::{
-    ax::{AppAutomation, PaneTarget},
+    ax::{self, AppAutomation, PaneTarget, ScreenRect},
     desktop::{self, Desktop},
     InputControl, ScreenCapture,
 };
@@ -18,7 +18,7 @@ const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 const MAX_STEPS: u8 = 15;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
     left: u32,
     top: u32,
@@ -27,20 +27,90 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    fn contains(self, x: u32, y: u32) -> bool {
+        x >= self.left && y >= self.top && x < self.left + self.width && y < self.top + self.height
+    }
+
     fn project(self, x: u32, y: u32, display: (i32, i32)) -> Result<(i32, i32)> {
-        if x < self.left
-            || y < self.top
-            || x >= self.left + self.width
-            || y >= self.top + self.height
-            || display.0 <= 0
-            || display.1 <= 0
-        {
+        if !self.contains(x, y) || display.0 <= 0 || display.1 <= 0 {
             bail!("The coordinates are outside the visible display in the screenshot");
         }
         let x = i64::from(x - self.left) * i64::from(display.0) / i64::from(self.width);
         let y = i64::from(y - self.top) * i64::from(display.1) / i64::from(self.height);
         Ok((x as i32, y as i32))
     }
+}
+
+/// Coordinate mapping for a `front_window` / `capture_window` / `borrow_focus_read` screenshot.
+/// Maps pixel coordinates `(x, y)` inside the captured window image directly onto the window's
+/// logical macOS screen bounds, enforcing window containment and messaging-pane click protection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowFrameMeta {
+    pub app_name: String,
+    pub pid: i32,
+    pub window_rect: ScreenRect,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub protect_message_pane: bool,
+}
+
+impl WindowFrameMeta {
+    pub fn project_point(&self, x: u32, y: u32) -> Result<(i32, i32)> {
+        if !self.window_rect.is_valid() || self.image_width == 0 || self.image_height == 0 {
+            bail!(
+                "Window geometry for {} is unavailable for coordinate projection",
+                self.app_name
+            );
+        }
+        if x >= self.image_width || y >= self.image_height {
+            bail!(
+                "Coordinates ({x}, {y}) are outside the {} window screenshot ({}x{} px)",
+                self.app_name,
+                self.image_width,
+                self.image_height
+            );
+        }
+        let raw_x =
+            self.window_rect.x + f64::from(x) * self.window_rect.width / f64::from(self.image_width);
+        let raw_y = self.window_rect.y
+            + f64::from(y) * self.window_rect.height / f64::from(self.image_height);
+        let min_x = (self.window_rect.x + 1.0).round() as i32;
+        let max_x = (self.window_rect.right() - 1.0)
+            .round()
+            .max(f64::from(min_x)) as i32;
+        let min_y = (self.window_rect.y + 1.0).round() as i32;
+        let max_y = (self.window_rect.bottom() - 1.0)
+            .round()
+            .max(f64::from(min_y)) as i32;
+        Ok((
+            (raw_x.round() as i32).clamp(min_x, max_x),
+            (raw_y.round() as i32).clamp(min_y, max_y),
+        ))
+    }
+
+    pub fn project_safe_click(&self, x: u32, y: u32) -> Result<(i32, i32)> {
+        let pt = self.project_point(x, y)?;
+        if self.protect_message_pane && ax::is_in_protected_message_pane(pt, self.window_rect) {
+            bail!(
+                "Refused to click inside the message history or composer pane of {} (screenshot x={x}, y={y}). Only click visible sidebar chat rows or the sidebar search bar.",
+                self.app_name
+            );
+        }
+        Ok(pt)
+    }
+
+    pub fn is_safe_sidebar_click(&self, x: u32, y: u32) -> bool {
+        self.protect_message_pane
+            && self
+                .project_point(x, y)
+                .is_ok_and(|pt| ax::is_safe_sidebar_navigation_point(pt, self.window_rect))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClickFrame {
+    FullDisplay(Viewport),
+    Window(WindowFrameMeta),
 }
 
 pub enum Action {
@@ -57,21 +127,25 @@ pub enum Action {
 /// Resolves target screen coordinates for `desktop_scroll`.
 ///
 /// - When explicit `(x, y)` coordinates are supplied: projects them through `frame` if a
-///   1280×800 `see_screen` viewport is active and contains `(x, y)`, otherwise treats them as
-///   logical screen coordinates clamped inside `display`.
+///   `see_screen` or `front_window` capture frame is active and contains `(x, y)`, otherwise
+///   treats them as logical screen coordinates clamped inside `display`.
 /// - When `(x, y)` are omitted: defaults to the frontmost window's main content pane center
 ///   (`frontmost_pane.scroll_point`) rather than wherever the mouse cursor happened to sit.
 pub fn resolve_desktop_scroll_point(
     explicit: Option<(i32, i32)>,
-    frame: Option<Viewport>,
+    frame: Option<&ClickFrame>,
     display: (i32, i32),
     frontmost_pane: Option<PaneTarget>,
 ) -> Option<(i32, i32)> {
     if let Some((x, y)) = explicit {
-        if let Some(vp) = frame {
+        if let Some(active_frame) = frame {
             if x >= 0 && y >= 0 {
-                if let Ok(projected) = vp.project(x as u32, y as u32, display) {
-                    return Some(projected);
+                let projected = match active_frame {
+                    ClickFrame::FullDisplay(vp) => vp.project(x as u32, y as u32, display),
+                    ClickFrame::Window(meta) => meta.project_point(x as u32, y as u32),
+                };
+                if let Ok(pt) = projected {
+                    return Some(pt);
                 }
             }
         }
@@ -89,7 +163,7 @@ pub fn resolve_desktop_scroll_point(
 #[derive(Default)]
 pub struct Gui {
     cursor: Option<(i32, i32)>,
-    frame: Option<Viewport>,
+    frame: Option<ClickFrame>,
     app_grounded: bool,
     steps: u8,
     pub interrupted: bool,
@@ -100,14 +174,41 @@ impl Gui {
         self.app_grounded = true;
     }
 
+    pub fn set_window_frame(&mut self, meta: WindowFrameMeta) {
+        self.frame = Some(ClickFrame::Window(meta));
+        self.app_grounded = true;
+    }
+
+    pub fn window_frame(&self) -> Option<&WindowFrameMeta> {
+        match self.frame.as_ref() {
+            Some(ClickFrame::Window(meta)) => Some(meta),
+            _ => None,
+        }
+    }
+
+    pub fn is_safe_sidebar_click(&self, x: u32, y: u32) -> bool {
+        self.window_frame()
+            .is_some_and(|meta| meta.is_safe_sidebar_click(x, y))
+    }
+
     fn check_grounding(&self, action: &Action) -> Result<()> {
         if self.steps >= MAX_STEPS {
             bail!("The desktop action limit for this turn was reached");
         }
         match action {
-            Action::Click { .. } => {
-                if self.frame.is_none() {
-                    bail!("Capture the current screen before requesting a pointer click");
+            Action::Click { x, y, .. } => {
+                let Some(ref frame) = self.frame else {
+                    bail!("Capture the current screen or active window before requesting a pointer click");
+                };
+                match frame {
+                    ClickFrame::FullDisplay(vp) => {
+                        if !vp.contains(*x, *y) {
+                            bail!("The coordinates are outside the visible display in the screenshot");
+                        }
+                    }
+                    ClickFrame::Window(meta) => {
+                        let _ = meta.project_safe_click(*x, *y)?;
+                    }
                 }
             }
             Action::Keys { .. } | Action::Text(_) | Action::Scroll { .. } => {
@@ -132,7 +233,7 @@ impl Gui {
             jpeg(image)
         })
         .await??;
-        self.frame = Some(frame);
+        self.frame = Some(ClickFrame::FullDisplay(frame));
         Ok(data)
     }
 
@@ -143,7 +244,7 @@ impl Gui {
 
     pub fn act(&mut self, action: Action, cancel: &AtomicBool) -> Result<String> {
         self.check_grounding(&action)?;
-        let frame = self.frame;
+        let mut frame = self.frame.clone();
         self.check_cursor()?;
         check_cancel(cancel)?;
         let is_scroll = matches!(action, Action::Scroll { .. });
@@ -151,6 +252,23 @@ impl Gui {
         self.frame = None;
         if !is_scroll {
             self.app_grounded = false;
+        }
+
+        // When clicking coordinates from a `front_window` / `borrow_focus_read` screenshot,
+        // bring that exact app window to the front and refresh its bounds before clicking so
+        // the pointer never clicks an unrelated foreground window.
+        if matches!(action, Action::Click { .. }) {
+            if let Some(ClickFrame::Window(ref mut meta)) = frame {
+                if crate::os::current().activate_pid(meta.pid).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                if let Some(live_rect) = crate::os::current()
+                    .window_bounds_for_pid(meta.pid)
+                    .filter(ScreenRect::is_valid)
+                {
+                    meta.window_rect = live_rect;
+                }
+            }
         }
 
         let frontmost_pane = match &action {
@@ -172,14 +290,20 @@ impl Gui {
             }
             match action {
                 Action::Click { x, y, double } => {
-                    let frame = frame
+                    let active_frame = frame
+                        .as_ref()
                         .context("Capture a fresh screenshot before another pointer click")?;
-                    let (x, y) = frame.project(x, y, input.0.main_display()?)?;
-                    input.0.move_mouse(x, y, Coordinate::Abs)?;
+                    let (sx, sy) = match active_frame {
+                        ClickFrame::FullDisplay(vp) => {
+                            vp.project(x, y, input.0.main_display()?)?
+                        }
+                        ClickFrame::Window(meta) => meta.project_safe_click(x, y)?,
+                    };
+                    input.0.move_mouse(sx, sy, Coordinate::Abs)?;
                     for _ in 0..(if double { 2 } else { 1 }) {
                         input.0.button(Button::Left, Direction::Click)?;
                     }
-                    return Ok(Some((x, y)));
+                    return Ok(Some((sx, sy)));
                 }
                 Action::Text(text) => input.0.text(&text)?,
                 Action::Keys { modifiers, key } => {
@@ -200,8 +324,12 @@ impl Gui {
                 Action::Scroll { lines, x, y } => {
                     let display = input.0.main_display().unwrap_or((0, 0));
                     let explicit = x.zip(y);
-                    let target =
-                        resolve_desktop_scroll_point(explicit, frame, display, frontmost_pane);
+                    let target = resolve_desktop_scroll_point(
+                        explicit,
+                        frame.as_ref(),
+                        display,
+                        frontmost_pane,
+                    );
                     if let Some((tx, ty)) = target {
                         input.0.move_mouse(tx, ty, Coordinate::Abs)?;
                         #[cfg(not(target_os = "macos"))]
@@ -437,9 +565,82 @@ mod tests {
 
         // Explicit coordinates with an active 1280x800 viewport frame project onto the display.
         let (_, viewport) = jpeg(RgbaImage::new(1920, 1080)).unwrap();
+        let full_frame = ClickFrame::FullDisplay(viewport);
         assert_eq!(
-            resolve_desktop_scroll_point(Some((640, 400)), Some(viewport), (1920, 1080), Some(pane)),
+            resolve_desktop_scroll_point(
+                Some((640, 400)),
+                Some(&full_frame),
+                (1920, 1080),
+                Some(pane)
+            ),
             Some((960, 540))
         );
+    }
+
+    #[test]
+    fn front_window_click_frame_projects_sidebar_clicks_and_rejects_message_pane_clicks() {
+        let meta = WindowFrameMeta {
+            app_name: "Telegram".into(),
+            pid: 4242,
+            window_rect: ScreenRect {
+                x: 100.0,
+                y: 50.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            image_width: 1500,
+            image_height: 1000,
+            protect_message_pane: true,
+        };
+
+        // Left-sidebar chat row (x=250 in 1500px image -> logical x = 100 + 250.5*1200/1500 = 300)
+        let projected = meta.project_safe_click(250, 300).unwrap();
+        assert_eq!(projected, (300, 290));
+        assert!(meta.is_safe_sidebar_click(250, 300));
+
+        // Right-hand message history pane (x=1000 in 1500px image -> logical x = 900) MUST be rejected!
+        assert!(meta.project_safe_click(1000, 500).is_err());
+        assert!(!meta.is_safe_sidebar_click(1000, 500));
+
+        // Bottom-right composer area MUST also be rejected!
+        assert!(meta.project_safe_click(950, 940).is_err());
+
+        // Out-of-bounds image coordinates are rejected.
+        assert!(meta.project_safe_click(1500, 300).is_err());
+
+        // Gui::check_grounding accepts left-sidebar click and rejects message-pane click.
+        let mut gui = Gui::default();
+        gui.set_window_frame(meta);
+        assert!(gui
+            .check_grounding(&Action::Click {
+                x: 250,
+                y: 300,
+                double: false
+            })
+            .is_ok());
+        assert!(gui
+            .check_grounding(&Action::Click {
+                x: 1000,
+                y: 500,
+                double: false
+            })
+            .is_err());
+
+        // Non-messaging app allows clicks anywhere inside the captured window bounds.
+        let browser_meta = WindowFrameMeta {
+            app_name: "Google Chrome".into(),
+            pid: 5151,
+            window_rect: ScreenRect {
+                x: 0.0,
+                y: 40.0,
+                width: 1400.0,
+                height: 900.0,
+            },
+            image_width: 1400,
+            image_height: 900,
+            protect_message_pane: false,
+        };
+        assert_eq!(browser_meta.project_safe_click(1000, 500).unwrap(), (1000, 540));
+        assert!(!browser_meta.is_safe_sidebar_click(200, 300));
     }
 }

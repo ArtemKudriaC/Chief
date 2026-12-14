@@ -129,6 +129,8 @@ pub struct ToolSession {
     gui: gui::Gui,
     user_requested_file_save: bool,
     active_chat_target: Option<(String, String)>,
+    pending_unverified_chat: Option<(String, String)>,
+    last_borrow_scrolled: bool,
 }
 
 pub struct Output {
@@ -186,6 +188,16 @@ impl Registry {
         };
         if let Operation::Desktop(ref action) = prepared.operation {
             session.gui.preflight(action)?;
+            if let gui::Action::Click {
+                x,
+                y,
+                double: false,
+            } = action
+            {
+                if session.is_read_safe_sidebar_click(*x, *y) {
+                    prepared.approval = None;
+                }
+            }
         }
         if let Operation::BorrowFocusRead(ref mut req) = prepared.operation {
             if let Some(ref target_chat) = req.target_chat {
@@ -273,11 +285,45 @@ impl Registry {
                 });
             }
             Operation::CaptureScreen { target } => {
-                let (out, _) = screen::run_capture_screen_tool(target, None).await?;
-                session.gui.mark_app_grounded();
+                let (out, _, window_frame) = screen::run_capture_screen_tool(target, None).await?;
+                if let Some(frame) = window_frame {
+                    session.set_window_frame(frame);
+                } else {
+                    session.gui.mark_app_grounded();
+                }
                 return Ok(out);
             }
-            Operation::Desktop(action) => session.gui.act(action, cancel)?,
+            Operation::Desktop(action) => {
+                let clicked_window = match &action {
+                    gui::Action::Click { x, y, .. } => {
+                        session.gui.window_frame().cloned().map(|meta| (meta, *x, *y))
+                    }
+                    _ => None,
+                };
+                let reply = session.gui.act(action, cancel)?;
+                if let Some((meta, cx, cy)) = clicked_window {
+                    let pending = session
+                        .pending_target_chat_for(&meta.app_name)
+                        .map(str::to_owned);
+                    let check = app_ui::capture_post_click_window_check(
+                        &meta.app_name,
+                        meta.pid,
+                        (cx, cy),
+                        pending.as_deref(),
+                    )
+                    .await;
+                    if let Some(new_frame) = check.window_frame {
+                        session.set_window_frame(new_frame);
+                    } else {
+                        session.gui.mark_app_grounded();
+                    }
+                    if let Some((app, chat)) = check.verified_target_chat {
+                        session.record_active_chat(&app, &chat);
+                    }
+                    return Ok(check.output);
+                }
+                reply
+            }
             Operation::ProposeMemory(proposal) => {
                 tokio::task::spawn_blocking(move || proposal.commit()).await??
             }
@@ -317,28 +363,28 @@ impl Registry {
                 value,
             } => return app_ui::ax_action(app_name, element_id, action, value).await,
             Operation::CaptureWindow(app_name) => {
-                let out = app_ui::capture_window(app_name).await?;
-                session.gui.mark_app_grounded();
+                let (out, window_frame) = app_ui::capture_window(app_name).await?;
+                if let Some(frame) = window_frame {
+                    session.set_window_frame(frame);
+                } else {
+                    session.gui.mark_app_grounded();
+                }
                 return Ok(out);
             }
             Operation::BorrowFocusRead(req) => {
-                let switched = req
-                    .target_chat
-                    .as_ref()
-                    .map(|chat| (req.app_name.clone(), chat.clone()));
-                let out = app_ui::borrow_focus_read(req, cancel).await?;
-                session.gui.mark_app_grounded();
-                let paused_for_visual_check = out
-                    .content
-                    .first()
-                    .and_then(|block| block["text"].as_str())
-                    .is_some_and(|t| t.contains("scrolling was paused for visual verification"));
-                if !paused_for_visual_check {
-                    if let Some((app, chat)) = switched {
-                        session.record_active_chat(&app, &chat);
-                    }
+                let outcome = app_ui::borrow_focus_read(req, cancel).await?;
+                if let Some(frame) = outcome.window_frame {
+                    session.set_window_frame(frame);
+                } else {
+                    session.gui.mark_app_grounded();
                 }
-                return Ok(out);
+                session.last_borrow_scrolled = outcome.scrolled;
+                if let Some((app, chat)) = outcome.verified_target_chat {
+                    session.record_active_chat(&app, &chat);
+                } else if let Some((app, chat)) = outcome.pending_unverified_chat {
+                    session.record_pending_unverified_chat(&app, &chat);
+                }
+                return Ok(outcome.output);
             }
             Operation::SaveTextFile {
                 path,
@@ -412,6 +458,14 @@ impl ToolSession {
         self.gui.mark_app_grounded();
     }
 
+    pub fn set_window_frame(&mut self, meta: gui::WindowFrameMeta) {
+        self.gui.set_window_frame(meta);
+    }
+
+    pub fn last_borrow_scrolled(&self) -> bool {
+        self.last_borrow_scrolled
+    }
+
     pub fn set_user_requested_file_save(&mut self, allowed: bool) {
         self.user_requested_file_save = allowed;
     }
@@ -421,7 +475,37 @@ impl ToolSession {
         let chat_norm = crate::os::ax::normalize_chat_label(target_chat);
         if !app_norm.is_empty() && !chat_norm.is_empty() {
             self.active_chat_target = Some((app_norm, chat_norm));
+            self.pending_unverified_chat = None;
         }
+    }
+
+    pub fn record_pending_unverified_chat(&mut self, app_name: &str, target_chat: &str) {
+        let app_norm = crate::os::ax::normalize_chat_label(app_name);
+        let trimmed = target_chat.trim();
+        if !app_norm.is_empty() && !trimmed.is_empty() {
+            if self
+                .active_chat_target
+                .as_ref()
+                .is_some_and(|(a, _)| a == &app_norm)
+            {
+                self.active_chat_target = None;
+            }
+            self.pending_unverified_chat = Some((app_norm, trimmed.to_owned()));
+        }
+    }
+
+    pub fn pending_target_chat_for(&self, app_name: &str) -> Option<&str> {
+        let (pending_app, pending_chat) = self.pending_unverified_chat.as_ref()?;
+        let app_norm = crate::os::ax::normalize_chat_label(app_name);
+        (!app_norm.is_empty() && pending_app == &app_norm).then_some(pending_chat.as_str())
+    }
+
+    pub fn is_read_safe_sidebar_click(&self, x: u32, y: u32) -> bool {
+        let Some(meta) = self.gui.window_frame() else {
+            return false;
+        };
+        self.pending_target_chat_for(&meta.app_name).is_some()
+            && self.gui.is_safe_sidebar_click(x, y)
     }
 
     pub fn already_switched_to_chat(&self, app_name: &str, target_chat: &str) -> bool {
@@ -912,9 +996,13 @@ impl Tool for Builtin {
             (
                 "x",
                 "integer",
-                "X in the latest 1280 by 800 screenshot, from the left",
+                "X pixel coordinate in the latest screenshot (1280x800 from see_screen, or the reported WxH size from front_window / capture_window / borrow_focus_read)",
             ),
-            ("y", "integer", "Y in the latest screenshot, from the top"),
+            (
+                "y",
+                "integer",
+                "Y pixel coordinate in the latest screenshot, from the top",
+            ),
         ];
         let (description, fields): (&str, &[(&str, &str, &str)]) = match self {
             Self::OpenUrl => ("Open a URL in the default browser", &URL),
@@ -953,7 +1041,7 @@ impl Tool for Builtin {
                 &[],
             ),
             Self::DesktopClick => (
-                "Click a location in the latest screen image after confirmation",
+                "Click explicit coordinates from the latest see_screen or front_window/borrow_focus_read screenshot (in messaging apps, strictly restricted to sidebar chat rows / search bar and rejects clicks inside the message history or composer pane; returns a fresh post-click window screenshot for header verification)",
                 &XY,
             ),
             Self::DesktopDoubleClick => (
@@ -1114,13 +1202,14 @@ impl Tool for Builtin {
             }
             Self::InspectImages => read(Operation::InspectImages(images::paths(&input["paths"])?)),
             Self::DesktopClick | Self::DesktopDoubleClick => {
+                let max_edge = u64::from(screen::MAX_SCREEN_VISION_EDGE);
                 let x = input["x"]
                     .as_u64()
-                    .filter(|x| *x < 1280)
+                    .filter(|x| *x < max_edge)
                     .context("Invalid screen X")? as u32;
                 let y = input["y"]
                     .as_u64()
-                    .filter(|y| *y < 800)
+                    .filter(|y| *y < max_edge)
                     .context("Invalid screen Y")? as u32;
                 let double = matches!(self, Self::DesktopDoubleClick);
                 let verb = if double { "Double click" } else { "Click" };
@@ -1853,5 +1942,64 @@ mod tests {
             panic!("expected BorrowFocusRead");
         };
         assert!(!req3.skip_redundant_chat_switch);
+    }
+
+    #[test]
+    fn unverified_target_chat_never_skips_verification_and_enables_safe_sidebar_vision_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // Simulate borrow_focus_read blocking scroll because Telegram Qt could not verify "Wishes".
+        session.record_pending_unverified_chat("Telegram", "Wishes");
+        session.set_window_frame(gui::WindowFrameMeta {
+            app_name: "Telegram".into(),
+            pid: 777,
+            window_rect: crate::os::ax::ScreenRect {
+                x: 80.0,
+                y: 40.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            image_width: 1500,
+            image_height: 1000,
+            protect_message_pane: true,
+        });
+
+        // A subsequent borrow_focus_read for "Wishes" MUST NOT treat it as already verified/switched
+        // (skip_redundant_chat_switch stays false so it cannot fall through to scrolling an open chat).
+        assert!(!session.already_switched_to_chat("Telegram", "Wishes"));
+        let retry = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "Wishes",
+                    "scroll_direction": "up",
+                    "scroll_steps": 3
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(retry_req) = retry.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(!retry_req.skip_redundant_chat_switch);
+
+        // Clicking a visible left-sidebar chat row from the front_window screenshot is read-safe.
+        assert!(session.is_read_safe_sidebar_click(240, 320));
+        assert!(!session.is_read_safe_sidebar_click(1050, 500));
+
+        // Clicking inside the right-hand message history pane MUST fail closed in prepare/preflight!
+        assert!(registry
+            .prepare("desktop_click", &json!({"x": 1050, "y": 500}), &mut session)
+            .is_err());
+
+        // Once post-click verification confirms "Wishes", pending state clears and active chat is recorded.
+        session.record_active_chat("Telegram", "Wishes");
+        assert!(session.pending_target_chat_for("Telegram").is_none());
+        assert!(session.already_switched_to_chat("Telegram", "Wishes"));
+        // Without a pending unverified switch, even sidebar clicks no longer bypass confirmation.
+        assert!(!session.is_read_safe_sidebar_click(240, 320));
     }
 }

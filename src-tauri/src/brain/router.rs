@@ -408,7 +408,11 @@ impl Brain {
                         );
                         preattached_image = Some(captured.image_base64);
                         preattached_context = Some(captured.context_line);
-                        tools.mark_app_grounded();
+                        if let Some(frame) = captured.window_frame {
+                            tools.set_window_frame(frame);
+                        } else {
+                            tools.mark_app_grounded();
+                        }
                     }
                     Err(error) => {
                         if error.is::<crate::tools::screen::ScreenPermissionDenied>() {
@@ -679,11 +683,15 @@ impl Brain {
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }
                     if let Operation::CaptureScreen { target } = prepared.operation {
-                        let (out, hud_label) =
+                        let (out, hud_label, window_frame) =
                             crate::tools::screen::run_capture_screen_tool(target, Some(app))
                                 .await?;
-                        if let Some(label) = hud_label {
+                        if let Some(frame) = window_frame {
+                            tools.set_window_frame(frame);
+                        } else if hud_label.is_some() {
                             tools.mark_app_grounded();
+                        }
+                        if let Some(label) = hud_label {
                             hud::emit(
                                 app,
                                 ChiefEvent::ScreenCaptured {
@@ -701,7 +709,9 @@ impl Brain {
                 }
                 match result {
                     Ok(result) => {
-                        if name == "borrow_focus_read" || name == "desktop_scroll" {
+                        if (name == "borrow_focus_read" && tools.last_borrow_scrolled())
+                            || name == "desktop_scroll"
+                        {
                             used_scroll_tool = true;
                         }
                         if name == "save_text_file" {

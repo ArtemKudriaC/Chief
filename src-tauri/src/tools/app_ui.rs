@@ -117,7 +117,7 @@ pub async fn ax_action(
     Ok(Output::text(serde_json::to_string(&result)?))
 }
 
-pub async fn capture_window(app_name: String) -> Result<Output> {
+pub async fn capture_window(app_name: String) -> Result<(Output, Option<gui::WindowFrameMeta>)> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app_name;
@@ -152,10 +152,10 @@ pub async fn capture_window(app_name: String) -> Result<Output> {
 }
 
 #[cfg(target_os = "macos")]
-async fn capture_window_jpeg_by_info(target: &WindowInfo) -> Result<String> {
+async fn capture_window_jpeg_by_info(target: &WindowInfo) -> Result<(String, u32, u32)> {
     let temp = TempWindowFile(temp_window_path());
     let status = tokio::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-l", &target.window_id.to_string()])
+        .args(["-x", "-o", "-l", &target.window_id.to_string()])
         .arg(&temp.0)
         .kill_on_drop(true)
         .status()
@@ -169,35 +169,70 @@ async fn capture_window_jpeg_by_info(target: &WindowInfo) -> Result<String> {
         );
     }
     let path = temp.0.clone();
-    let encoded =
-        tokio::task::spawn_blocking(move || crate::region::encode_for_vision(&path)).await??;
+    let (encoded, width, height, _) =
+        tokio::task::spawn_blocking(move || crate::tools::screen::encode_screen_file(&path))
+            .await??;
     // Drop guard immediately deletes /tmp/chief-win-<uuid>.png.
     drop(temp);
-    Ok(encoded)
+    Ok((encoded, width, height))
 }
 
 #[cfg(target_os = "macos")]
-async fn capture_window_by_info(target: &WindowInfo) -> Result<Output> {
-    let encoded = capture_window_jpeg_by_info(target).await?;
-    let label = if target.title.is_empty() {
-        format!("Captured window of {}", target.app_name)
-    } else {
-        format!("Captured window {:?} of {}", target.title, target.app_name)
-    };
-    Ok(Output {
-        content: vec![
-            json!({"type": "text", "text": label}),
-            json!({
-                "type": "image",
-                "source": {"type": "base64", "media_type": "image/jpeg", "data": encoded}
-            }),
-        ],
-        card: None,
+async fn build_window_frame_meta(
+    app_name: &str,
+    pid: i32,
+    image_width: u32,
+    image_height: u32,
+) -> Option<gui::WindowFrameMeta> {
+    let rect = tokio::task::spawn_blocking(move || crate::os::current().window_bounds_for_pid(pid))
+        .await
+        .ok()
+        .flatten()
+        .filter(ax::ScreenRect::is_valid)?;
+    Some(gui::WindowFrameMeta {
+        app_name: app_name.to_owned(),
+        pid,
+        window_rect: rect,
+        image_width,
+        image_height,
+        protect_message_pane: ax::is_messaging_app(app_name),
     })
 }
 
 #[cfg(target_os = "macos")]
-async fn capture_window_jpeg_for_app(app_name: &str) -> Option<String> {
+async fn capture_window_by_info(
+    target: &WindowInfo,
+) -> Result<(Output, Option<gui::WindowFrameMeta>)> {
+    let (encoded, width, height) = capture_window_jpeg_by_info(target).await?;
+    let frame_meta = build_window_frame_meta(&target.app_name, target.pid, width, height).await;
+    let label = if target.title.is_empty() {
+        format!(
+            "Captured window of {} (image size: {width}x{height} px)",
+            target.app_name
+        )
+    } else {
+        format!(
+            "Captured window {:?} of {} (image size: {width}x{height} px)",
+            target.title, target.app_name
+        )
+    };
+    Ok((
+        Output {
+            content: vec![
+                json!({"type": "text", "text": label}),
+                json!({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/jpeg", "data": encoded}
+                }),
+            ],
+            card: None,
+        },
+        frame_meta,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_window_jpeg_for_app(app_name: &str) -> Option<(String, u32, u32, i32)> {
     let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows())
         .await
         .ok()?
@@ -205,7 +240,130 @@ async fn capture_window_jpeg_for_app(app_name: &str) -> Option<String> {
     let win = select_window_for_app(&windows, app_name)
         .filter(|w| w.has_window && w.window_id != 0)?
         .clone();
-    capture_window_jpeg_by_info(&win).await.ok()
+    let (encoded, w, h) = capture_window_jpeg_by_info(&win).await.ok()?;
+    Some((encoded, w, h, win.pid))
+}
+
+/// Structured outcome of `borrow_focus_read` so `ToolSession` never relies on brittle text
+/// substring matching to decide whether `target_chat` was verified or whether scrolling ran.
+pub struct BorrowFocusOutcome {
+    pub output: Output,
+    /// `Some((app_name, target_chat))` ONLY when `target_chat` was positively confirmed active.
+    pub verified_target_chat: Option<(String, String)>,
+    /// `Some((app_name, target_chat))` when `target_chat` could not be verified and scrolling was
+    /// blocked pending vision-guided chat selection or user handoff.
+    pub pending_unverified_chat: Option<(String, String)>,
+    /// Coordinate frame for the attached `front_window` screenshot, enabling vision-guided clicks.
+    pub window_frame: Option<gui::WindowFrameMeta>,
+    /// Whether actual scroll steps executed during this call.
+    pub scrolled: bool,
+}
+
+/// Post-click verification result returned after a vision-guided `desktop_click` inside an app window.
+pub struct PostClickWindowCheck {
+    pub output: Output,
+    pub window_frame: Option<gui::WindowFrameMeta>,
+    pub verified_target_chat: Option<(String, String)>,
+}
+
+/// Captures a fresh `front_window` screenshot and checks AX chat headers right after a
+/// vision-guided `desktop_click` inside an app window so the model verifies the active chat
+/// header before starting any scroll batches.
+pub async fn capture_post_click_window_check(
+    app_name: &str,
+    pid: i32,
+    clicked_image_pt: (u32, u32),
+    pending_target_chat: Option<&str>,
+) -> PostClickWindowCheck {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, pending_target_chat);
+        return PostClickWindowCheck {
+            output: Output::text(format!(
+                "Clicked ({}, {}) in {app_name}. Capture a fresh screenshot to verify the result.",
+                clicked_image_pt.0, clicked_image_pt.1
+            )),
+            window_frame: None,
+            verified_target_chat: None,
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        let (title, snap, headers) = inspect_snapshot_title_and_headers(app_name, pid).await;
+        let empty_snap = ax::AxSnapshot {
+            app_name: app_name.to_owned(),
+            pid,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: Vec::new(),
+            truncated: false,
+        };
+        let snap_ref = snap.as_ref().unwrap_or(&empty_snap);
+
+        let captured = capture_window_jpeg_for_app(app_name).await;
+        let (img_b64, img_dims, window_frame) = if let Some((b64, w, h, cap_pid)) = captured {
+            let meta = build_window_frame_meta(app_name, cap_pid, w, h).await;
+            (Some(b64), Some((w, h)), meta)
+        } else {
+            (None, None, None)
+        };
+
+        let mut verified_target_chat = None;
+        let mut status = format!(
+            "Clicked ({}, {}) in {app_name}.",
+            clicked_image_pt.0, clicked_image_pt.1
+        );
+        if let Some((w, h)) = img_dims {
+            status.push_str(&format!(" Attached post-click front_window screenshot ({w}x{h} px)."));
+        }
+        if !title.trim().is_empty() {
+            status.push_str(&format!("\nActive window title: “{}”", title.trim()));
+        }
+
+        if let Some(target) = pending_target_chat.map(str::trim).filter(|s| !s.is_empty()) {
+            match ax::evaluate_post_switch_target(app_name, &title, &headers, snap_ref, target) {
+                ax::PostSwitchVerification::VerifiedMatch => {
+                    verified_target_chat = Some((app_name.to_owned(), target.to_owned()));
+                    status.push_str(&format!(
+                        "\nPost-click check verified: active chat header now matches “{target}”. You may now start scrolling with borrow_focus_read(app_name: \"{app_name}\", target_chat: \"{target}\", scroll_direction: \"up\", scroll_steps: 3)."
+                    ));
+                }
+                ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
+                    status.push_str(&format!(
+                        "\nPost-click check: active chat is still “{observed}” (does NOT match “{target}”). Do NOT scroll yet — inspect the attached screenshot to click the matching chat/search bar in the left sidebar, or ask the user to focus “{target}” / provide its @handle."
+                    ));
+                }
+                ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
+                    status.push_str(&format!(
+                        "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scrolling. If it now shows “{target}”, immediately call borrow_focus_read(app_name: \"{app_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat to start scrolling. If a different chat is still open, do NOT scroll it — click the visible matching chat row / search result in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
+                    ));
+                }
+            }
+        } else {
+            status.push_str(
+                "\nInspect the attached post-click screenshot to verify the UI state before continuing.",
+            );
+        }
+
+        let mut content = vec![json!({"type": "text", "text": status})];
+        if let Some(b64) = img_b64 {
+            content.push(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}
+            }));
+        }
+        PostClickWindowCheck {
+            output: Output {
+                content,
+                card: None,
+            },
+            window_frame,
+            verified_target_chat,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,7 +655,7 @@ async fn activate_and_verify_search_box(
 pub async fn borrow_focus_read(
     request: BorrowFocusRequest,
     cancel: &AtomicBool,
-) -> Result<Output> {
+) -> Result<BorrowFocusOutcome> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (request, cancel);
@@ -544,31 +702,43 @@ pub async fn borrow_focus_read(
         }
 
         let mut notes: Vec<String> = Vec::new();
-        let mut pause_scroll_for_visual_check = false;
         let (mut current_title, mut latest_snap, mut current_headers) =
             inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
+        let empty_snap = ax::AxSnapshot {
+            app_name: resolved_name.clone(),
+            pid: target_pid,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: Vec::new(),
+            truncated: false,
+        };
 
         // 1. Safe target chat/channel switching with mandatory AX search-focus verification BEFORE
         // typing/Return and mandatory post-switch target verification BEFORE any scrolling.
         // Never sends Cmd+K in Telegram; never types into a bottom message composer; never presses
-        // Return blindly when AX search focus is unavailable (clicks left-sidebar result row instead).
+        // Return blindly; NEVER silently falls through to scrolling an unrelated open chat when
+        // `target_chat` could not be confirmed (`VerifiedMatch`).
+        let mut switch_verification: Option<ax::PostSwitchVerification> = None;
+        let mut switch_context_note: Option<String> = None;
+
         if let Some(ref target_chat) = request.target_chat {
+            let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
             if request.skip_redundant_chat_switch {
+                // Still check for a confirmed mismatch in case the user switched chats mid-turn.
+                let eval = ax::evaluate_post_switch_target(
+                    &resolved_name,
+                    &current_title,
+                    &current_headers,
+                    snap_ref,
+                    target_chat,
+                );
+                switch_verification = Some(eval);
                 notes.push(format!(
-                    "Continuing in already-opened chat “{}” (skipped switcher to preserve scroll position).",
+                    "Continuing in already-verified chat “{}” (skipped switcher to preserve scroll position).",
                     target_chat.trim()
                 ));
             } else {
-                let empty_snap = ax::AxSnapshot {
-                    app_name: resolved_name.clone(),
-                    pid: target_pid,
-                    hidden: false,
-                    has_window: true,
-                    on_current_space: true,
-                    nodes: Vec::new(),
-                    truncated: false,
-                };
-                let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
                 match ax::plan_chat_switch_with_headers(
                     &resolved_name,
                     &current_title,
@@ -578,6 +748,7 @@ pub async fn borrow_focus_read(
                     request.shortcut.as_deref(),
                 ) {
                     ax::ChatSwitchPlan::AlreadyOnTarget { matched_target } => {
+                        switch_verification = Some(ax::PostSwitchVerification::VerifiedMatch);
                         notes.push(format!(
                             "Active chat already matches “{matched_target}” (no switcher needed)."
                         ));
@@ -603,31 +774,21 @@ pub async fn borrow_focus_read(
                         latest_snap = new_snap;
 
                         let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
-                        match ax::evaluate_post_switch_target(
+                        let eval = ax::evaluate_post_switch_target(
                             &resolved_name,
                             &current_title,
                             &current_headers,
                             verify_snap,
                             &query_text,
-                        ) {
-                            ax::PostSwitchVerification::VerifiedMatch => {
-                                notes.push(format!("Opened “{query_text}” directly via {url}."));
-                            }
-                            ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
-                                bail!(
-                                    "Aborted before scrolling: active chat in {resolved_name} is “{observed}”, which does not match “{query_text}”. Refusing to scroll the wrong chat."
-                                );
-                            }
-                            ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
-                                // `tg://resolve?domain=<handle>` targets the exact Telegram handle
-                                // directly (zero blind clicks/typing), so visual verification confirms
-                                // the opened channel header before scrolling.
-                                pause_scroll_for_visual_check = true;
-                                notes.push(format!(
-                                    "Opened “{query_text}” directly via {url}. AX exposed only generic title “{observed}”, so scrolling was paused for visual verification: confirm the channel header in the attached screenshot, then immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat."
-                                ));
-                            }
+                        );
+                        if matches!(eval, ax::PostSwitchVerification::VerifiedMatch) {
+                            notes.push(format!("Opened “{query_text}” directly via {url}."));
+                        } else {
+                            switch_context_note = Some(format!(
+                                "Opened “{query_text}” via {url}, but AX did not confirm the active chat header."
+                            ));
                         }
+                        switch_verification = Some(eval);
                     }
                     ax::ChatSwitchPlan::SwitchViaSidebarSearch {
                         target_chat: query_text,
@@ -690,35 +851,28 @@ pub async fn borrow_focus_read(
                             latest_snap = new_snap;
 
                             let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
-                            match ax::evaluate_post_switch_target(
+                            let eval = ax::evaluate_post_switch_target(
                                 &resolved_name,
                                 &current_title,
                                 &current_headers,
                                 verify_snap,
                                 &query_text,
-                            ) {
-                                ax::PostSwitchVerification::VerifiedMatch => {
-                                    notes.push(format!(
-                                        "Verified switch to “{query_text}” via AX sidebar search."
-                                    ));
-                                }
-                                ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
-                                    bail!(
-                                        "Aborted before scrolling: active chat in {resolved_name} is “{observed}”, which does not match “{query_text}”. Refusing to scroll the wrong chat."
-                                    );
-                                }
-                                ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
-                                    pause_scroll_for_visual_check = true;
-                                    notes.push(format!(
-                                        "Switched toward “{query_text}” via AX sidebar search. AX exposed only generic title “{observed}”, so scrolling was paused for visual verification: inspect the attached front-window screenshot to confirm the opened chat header matches “{query_text}”, then immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat to scroll."
-                                    ));
-                                }
+                            );
+                            if matches!(eval, ax::PostSwitchVerification::VerifiedMatch) {
+                                notes.push(format!(
+                                    "Verified switch to “{query_text}” via AX sidebar search."
+                                ));
+                            } else {
+                                switch_context_note = Some(format!(
+                                    "Attempted AX sidebar search for “{query_text}”, but AX did not confirm the active chat header."
+                                ));
                             }
+                            switch_verification = Some(eval);
                         } else {
                             drop(_cursor_restore);
-                            pause_scroll_for_visual_check = true;
-                            notes.push(format!(
-                                "{resolved_name} did not expose an AX sidebar search field for “{query_text}” (refusing to click guessed sidebar coordinates). Inspect the attached front-window screenshot: if “{query_text}” is already open, immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat; if you have its @handle or t.me/ link (check memory.md), pass target_chat: \"@handle\" to open it directly via tg://resolve."
+                            switch_verification = None;
+                            switch_context_note = Some(format!(
+                                "{resolved_name} did not expose an AX sidebar search field for “{query_text}” (refusing to click guessed sidebar coordinates or scroll an unverified chat)."
                             ));
                             let (new_title, new_snap, new_headers) =
                                 inspect_snapshot_title_and_headers(&resolved_name, target_pid)
@@ -733,79 +887,86 @@ pub async fn borrow_focus_read(
                         target_chat: query_text,
                     } => {
                         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
-                        let Some(win_rect) = activate_and_verify_search_box(
+                        if let Some(win_rect) = activate_and_verify_search_box(
                             &resolved_name,
                             target_pid,
                             Some(&shortcut),
                             false,
                         )
                         .await?
-                        else {
-                            bail!(
-                                "Aborted chat switch in {resolved_name}: search field was not exposed via AX."
-                            );
-                        };
-                        send_text_mac(query_text.clone()).await?;
-                        tokio::time::sleep(Duration::from_millis(320)).await;
+                        {
+                            send_text_mac(query_text.clone()).await?;
+                            tokio::time::sleep(Duration::from_millis(320)).await;
 
-                        let result_pt = tokio::task::spawn_blocking({
-                            let q = query_text.clone();
-                            move || crate::os::current().find_sidebar_result_point_for_pid(target_pid, &q)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some(pt) = ax::verified_sidebar_result_point(win_rect, result_pt) {
-                            send_focus_click_mac(pt).await?;
-                            tokio::time::sleep(Duration::from_millis(360)).await;
-                        } else {
-                            let focused_after = tokio::task::spawn_blocking(move || {
-                                crate::os::current().focused_element_for_pid(target_pid)
+                            let result_pt = tokio::task::spawn_blocking({
+                                let q = query_text.clone();
+                                move || {
+                                    crate::os::current()
+                                        .find_sidebar_result_point_for_pid(target_pid, &q)
+                                }
                             })
                             .await
                             .ok()
                             .flatten();
-                            verify_focused_search_for_typing(
-                                focused_after.as_ref(),
-                                Some(win_rect),
+                            if let Some(pt) = ax::verified_sidebar_result_point(win_rect, result_pt)
+                            {
+                                send_focus_click_mac(pt).await?;
+                                tokio::time::sleep(Duration::from_millis(360)).await;
+                            } else {
+                                let focused_after = tokio::task::spawn_blocking(move || {
+                                    crate::os::current().focused_element_for_pid(target_pid)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                verify_focused_search_for_typing(
+                                    focused_after.as_ref(),
+                                    Some(win_rect),
+                                    &resolved_name,
+                                    false,
+                                )?;
+                                send_single_key_mac(Key::Return).await?;
+                                tokio::time::sleep(Duration::from_millis(360)).await;
+                            }
+                            drop(_cursor_restore);
+
+                            let (new_title, new_snap, new_headers) =
+                                inspect_snapshot_title_and_headers(&resolved_name, target_pid)
+                                    .await;
+                            current_title = new_title;
+                            current_headers = new_headers;
+                            latest_snap = new_snap;
+
+                            let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
+                            let eval = ax::evaluate_post_switch_target(
                                 &resolved_name,
-                                false,
-                            )?;
-                            send_single_key_mac(Key::Return).await?;
-                            tokio::time::sleep(Duration::from_millis(360)).await;
-                        }
-                        drop(_cursor_restore);
-
-                        let (new_title, new_snap, new_headers) =
-                            inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
-                        current_title = new_title;
-                        current_headers = new_headers;
-                        latest_snap = new_snap;
-
-                        let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
-                        match ax::evaluate_post_switch_target(
-                            &resolved_name,
-                            &current_title,
-                            &current_headers,
-                            verify_snap,
-                            &query_text,
-                        ) {
-                            ax::PostSwitchVerification::VerifiedMatch => {
+                                &current_title,
+                                &current_headers,
+                                verify_snap,
+                                &query_text,
+                            );
+                            if matches!(eval, ax::PostSwitchVerification::VerifiedMatch) {
                                 notes.push(format!(
                                     "Verified switch to “{query_text}” via {shortcut}."
                                 ));
-                            }
-                            ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
-                                bail!(
-                                    "Aborted before scrolling: active chat in {resolved_name} is “{observed}”, which does not match “{query_text}”. Refusing to scroll the wrong chat."
-                                );
-                            }
-                            ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
-                                pause_scroll_for_visual_check = true;
-                                notes.push(format!(
-                                    "Switched toward “{query_text}” via {shortcut}. AX exposed only generic title “{observed}”, so scrolling was paused for visual verification: check the attached screenshot to verify “{query_text}” is open before scrolling."
+                            } else {
+                                switch_context_note = Some(format!(
+                                    "Switched toward “{query_text}” via {shortcut}, but AX did not confirm the active chat header."
                                 ));
                             }
+                            switch_verification = Some(eval);
+                        } else {
+                            drop(_cursor_restore);
+                            switch_verification = None;
+                            switch_context_note = Some(format!(
+                                "{resolved_name} did not expose an AX search field after {shortcut} for “{query_text}” (refusing to scroll an unverified chat)."
+                            ));
+                            let (new_title, new_snap, new_headers) =
+                                inspect_snapshot_title_and_headers(&resolved_name, target_pid)
+                                    .await;
+                            current_title = new_title;
+                            current_headers = new_headers;
+                            latest_snap = new_snap;
                         }
                     }
                 }
@@ -879,12 +1040,62 @@ pub async fn borrow_focus_read(
         }
         let _ = &current_headers;
 
+        // Unified fail-closed scroll gate: when `target_chat` was requested and NOT confirmed
+        // (`VerifiedMatch`), refuse to scroll whatever unrelated chat is open and return a
+        // `front_window` view for vision-guided sidebar click or user handoff.
+        let scroll_gate = ax::decide_target_chat_scroll_gate(
+            request.target_chat.as_deref(),
+            request.skip_redundant_chat_switch,
+            switch_verification.as_ref(),
+        );
+        let (allow_scroll, verified_target_chat, pending_unverified_chat) = match scroll_gate {
+            ax::ScrollGateDecision::AbortWrongChat { observed } => {
+                let target = request.target_chat.as_deref().unwrap_or("");
+                bail!(
+                    "Aborted before scrolling: active chat in {resolved_name} is “{observed}”, which does not match “{}”. Refusing to scroll the wrong chat.",
+                    target.trim()
+                );
+            }
+            ax::ScrollGateDecision::BlockScrollUnverified { observed } => {
+                let target = request.target_chat.as_deref().unwrap_or("").trim().to_owned();
+                if let Some(ctx) = switch_context_note.take() {
+                    notes.push(ctx);
+                }
+                let obs_suffix = observed
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|o| format!(" (AX observed only generic title “{o}”)"))
+                    .unwrap_or_default();
+                notes.push(format!(
+                    "Scrolling was blocked because “{target}” is NOT confirmed as the active chat in {resolved_name}{obs_suffix}. Inspect the attached front_window screenshot: (1) if the right-pane chat header ALREADY shows “{target}”, immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat; (2) if a DIFFERENT chat is currently open, DO NOT scroll it — click the visible matching “{target}” row or the top-left search bar in the left sidebar using desktop_click(x, y) with coordinates from this screenshot (never click inside the right-hand message history area), or pass target_chat: \"@handle\" if known in memory.md; (3) if “{target}” is not visible and no @handle is known, ask the user concisely to focus “{target}” or share its @handle."
+                ));
+                (false, None, Some((resolved_name.clone(), target)))
+            }
+            ax::ScrollGateDecision::AllowScroll {
+                verified_target_chat: is_verified,
+            } => {
+                let verified = if is_verified {
+                    request
+                        .target_chat
+                        .as_deref()
+                        .map(|t| (resolved_name.clone(), t.trim().to_owned()))
+                } else {
+                    None
+                };
+                (true, verified, None)
+            }
+        };
+
         // 2. Optional multi-step foreground scrolling targeted strictly at the right-hand message
         // history pane (>= 55% window width; fallback 72%/50%) using smooth chunked CGEvent wheel
         // bursts ONLY — ZERO clicks inside the message history pane (where hyperlinks/media live).
         let mut collected_digest: Vec<String> = Vec::new();
         let mut visual_checkpoints: Vec<(String, String, u64)> = Vec::new();
-        if let Some(dir) = request.scroll_direction.filter(|_| !pause_scroll_for_visual_check) {
+        let mut window_frame: Option<gui::WindowFrameMeta> = None;
+        let mut did_scroll = false;
+
+        if let Some(dir) = request.scroll_direction.filter(|_| allow_scroll) {
+            did_scroll = true;
             let requested_steps = request.scroll_steps.clamp(1, 12);
             let pane_target = tokio::task::spawn_blocking(move || {
                 crate::os::current().content_pane_target_for_pid(target_pid)
@@ -928,9 +1139,11 @@ pub async fn borrow_focus_read(
             let mut visual_fallback = ax_sparse;
             let mut initial_fp = initial_ax_fp;
             if visual_fallback {
-                if let Some(b64) = capture_window_jpeg_for_app(&resolved_name).await {
+                if let Some((b64, w, h, cap_pid)) = capture_window_jpeg_for_app(&resolved_name).await
+                {
                     let img_fp = ax::bytes_fingerprint(b64.as_bytes());
                     initial_fp = img_fp;
+                    window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
                     visual_checkpoints.push(("Initial view (before scrolling)".into(), b64, img_fp));
                 }
             }
@@ -970,7 +1183,7 @@ pub async fn borrow_focus_read(
                 let mut step_img: Option<(String, u64)> = if visual_fallback {
                     capture_window_jpeg_for_app(&resolved_name)
                         .await
-                        .map(|b64| {
+                        .map(|(b64, _, _, _)| {
                             let fp = ax::bytes_fingerprint(b64.as_bytes());
                             (b64, fp)
                         })
@@ -993,10 +1206,14 @@ pub async fn borrow_focus_read(
                     // If AX unexpectedly produced zero new lines on step 0 even after scrolling,
                     // switch on visual checkpoints so visible messages aren't missed.
                     if !visual_fallback && step_idx == 0 && added_lines_this_step == 0 {
-                        if let Some(b64) = capture_window_jpeg_for_app(&resolved_name).await {
+                        if let Some((b64, w, h, cap_pid)) =
+                            capture_window_jpeg_for_app(&resolved_name).await
+                        {
                             let img_fp = ax::bytes_fingerprint(b64.as_bytes());
                             visual_fallback = true;
                             last_visual_fp = Some(img_fp);
+                            window_frame =
+                                build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
                             visual_checkpoints.push((
                                 format!("Checkpoint after scroll step {}", step_idx + 1),
                                 b64,
@@ -1051,13 +1268,20 @@ pub async fn borrow_focus_read(
             if let Some(win) = select_window_for_app(&windows, &resolved_name)
                 .filter(|w| w.has_window && w.window_id != 0)
             {
-                capture_window_by_info(win).await.ok()
+                match capture_window_by_info(win).await {
+                    Ok((out, frame_meta)) => {
+                        window_frame = frame_meta;
+                        Some(out)
+                    }
+                    Err(_) => None,
+                }
             } else {
                 None
             }
         } else {
             // Ensure the very final scrolled frame is included if it differs from the last saved checkpoint.
-            if let Some(b64) = capture_window_jpeg_for_app(&resolved_name).await {
+            if let Some((b64, w, h, cap_pid)) = capture_window_jpeg_for_app(&resolved_name).await {
+                window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
                 let fp = ax::bytes_fingerprint(b64.as_bytes());
                 if visual_checkpoints.last().map(|(_, _, last_fp)| *last_fp) != Some(fp) {
                     if visual_checkpoints.len() >= 4 {
@@ -1079,6 +1303,12 @@ pub async fn borrow_focus_read(
         } else {
             format!("Briefly inspected {resolved_name} and restored focus.")
         };
+        if let Some(ref wf) = window_frame {
+            summary.push_str(&format!(
+                "\nFront window screenshot: {}x{} px (for vision-guided desktop_click coordinates inside {resolved_name}).",
+                wf.image_width, wf.image_height
+            ));
+        }
         if !current_title.trim().is_empty() {
             summary.push_str(&format!("\nActive window title: “{}”", current_title.trim()));
         }
@@ -1118,9 +1348,15 @@ pub async fn borrow_focus_read(
                 }
             }
         }
-        Ok(Output {
-            content,
-            card: None,
+        Ok(BorrowFocusOutcome {
+            output: Output {
+                content,
+                card: None,
+            },
+            verified_target_chat,
+            pending_unverified_chat,
+            window_frame,
+            scrolled: did_scroll,
         })
     }
 }
