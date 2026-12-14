@@ -1178,16 +1178,6 @@ pub fn combine_ax_label_parts(
     parts.join(" — ")
 }
 
-/// Computes a deterministic 64-bit FNV-1a fingerprint of arbitrary bytes (e.g. captured frames).
-pub fn bytes_fingerprint(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 /// Extracts readable text lines from an `AxSnapshot` for deduplicated multi-step scroll collection.
 /// Splits multiline message bodies (`\n` / `\r`) and inspects both `label` and `value` fields.
 pub fn extract_snapshot_text_lines(snapshot: &AxSnapshot) -> Vec<String> {
@@ -1292,6 +1282,7 @@ pub fn is_sparse_message_text(snapshot: &AxSnapshot, lines: &[String]) -> bool {
 
 /// Chooses 0-based scroll step indices at which to capture visual checkpoints when AX text is
 /// sparse/empty, distributing captures evenly across `total_steps` and always including the final step.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn select_visual_checkpoint_steps(total_steps: usize, max_checkpoints: usize) -> Vec<usize> {
     if total_steps == 0 || max_checkpoints == 0 {
         return Vec::new();

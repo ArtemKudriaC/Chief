@@ -244,6 +244,76 @@ async fn capture_window_jpeg_for_app(app_name: &str) -> Option<(String, u32, u32
     Some((encoded, w, h, win.pid))
 }
 
+#[cfg(target_os = "macos")]
+async fn capture_window_pane_frame(
+    app_name: &str,
+    crop_message_pane: bool,
+    window_rect: Option<ax::ScreenRect>,
+) -> Option<(String, u32, u32, i32, u64)> {
+    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows())
+        .await
+        .ok()?
+        .ok()?;
+    let win = select_window_for_app(&windows, app_name)
+        .filter(|w| w.has_window && w.window_id != 0)?
+        .clone();
+    let temp = TempWindowFile(temp_window_path());
+    let status = tokio::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &win.window_id.to_string()])
+        .arg(&temp.0)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .ok()?;
+    if !status.success() || !temp.0.is_file() {
+        return None;
+    }
+    let path = temp.0.clone();
+    let encoded = tokio::task::spawn_blocking(move || {
+        crate::tools::screen::crop_and_encode_screen_file(&path, crop_message_pane, window_rect, None)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    drop(temp);
+    Some((encoded.0, encoded.1, encoded.2, win.pid, encoded.3))
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_window_pane_fingerprint(
+    app_name: &str,
+    crop_message_pane: bool,
+    window_rect: Option<ax::ScreenRect>,
+) -> Option<u64> {
+    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows())
+        .await
+        .ok()?
+        .ok()?;
+    let win = select_window_for_app(&windows, app_name)
+        .filter(|w| w.has_window && w.window_id != 0)?
+        .clone();
+    let temp = TempWindowFile(temp_window_path());
+    let status = tokio::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &win.window_id.to_string()])
+        .arg(&temp.0)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .ok()?;
+    if !status.success() || !temp.0.is_file() {
+        return None;
+    }
+    let path = temp.0.clone();
+    let fp = tokio::task::spawn_blocking(move || {
+        crate::tools::screen::fingerprint_screen_file_pane(&path, crop_message_pane, window_rect, None)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    drop(temp);
+    Some(fp)
+}
+
 /// Structured outcome of `borrow_focus_read` so `ToolSession` never relies on brittle text
 /// substring matching to decide whether `target_chat` was verified or whether scrolling ran.
 pub struct BorrowFocusOutcome {
@@ -462,17 +532,27 @@ impl ScrollDirection {
 }
 
 /// Default number of overlapping scroll steps per `borrow_focus_read` batch.
-pub const DEFAULT_SCROLL_STEPS: usize = 2;
+pub const DEFAULT_SCROLL_STEPS: usize = 3;
 /// Maximum scroll steps in a single AX-readable batch.
 pub const MAX_SCROLL_STEPS: usize = 6;
 /// Maximum scroll steps in a dense visual-checkpoint batch (e.g. Telegram Desktop Qt) so
-/// every step produces an overlapping screenshot and zero intermediate posts are skipped.
-pub const MAX_VISUAL_SCROLL_STEPS: usize = 3;
-/// CoreGraphics scroll-wheel line units per step (~half to two-thirds of a viewport in
-/// Telegram/Slack/Electron/AppKit), ensuring visual overlap between consecutive checkpoints.
-pub const SCROLL_WHEEL_DELTA_LINES: i32 = 10;
-#[cfg(target_os = "macos")]
-const SCROLL_STEP_SETTLE_MS: u64 = 220;
+/// every step produces an overlapping cropped screenshot and zero intermediate posts are skipped.
+pub const MAX_VISUAL_SCROLL_STEPS: usize = 4;
+/// Default CoreGraphics scroll-wheel line units per step (~65–75% of an 800px message pane,
+/// retaining ~25–35% visual overlap between consecutive frames).
+pub const SCROLL_WHEEL_DELTA_LINES: i32 = 15;
+/// Initial post-scroll settle delay (ms) before frame-diff check.
+pub const SCROLL_STEP_SETTLE_MS: u64 = 260;
+/// First lazy-load backoff wait (ms) when a scroll step produces an identical pane fingerprint.
+pub const LAZY_LOAD_WAIT_MS: u64 = 700;
+/// Second lazy-load backoff wait (ms) after retrying the scroll burst once.
+pub const LAZY_LOAD_RETRY_WAIT_MS: u64 = 1200;
+/// Maximum fast downward scroll nudges for `reset_to_bottom`.
+pub const RESET_TO_BOTTOM_MAX_NUDGES: usize = 16;
+/// Downward scroll-wheel burst (negative = scroll down toward newest posts) for `reset_to_bottom`.
+pub const RESET_TO_BOTTOM_WHEEL_DELTA: i32 = -36;
+/// Fast settle delay (ms) between `reset_to_bottom` downward nudges.
+pub const RESET_TO_BOTTOM_SETTLE_MS: u64 = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollBatchPlan {
@@ -481,13 +561,25 @@ pub struct ScrollBatchPlan {
     pub max_visual_checkpoints: usize,
 }
 
-/// Computes safe, overlapping scroll batch parameters for `borrow_focus_read`.
-/// Dense visual feeds (`visual_fallback == true`) cap steps to `MAX_VISUAL_SCROLL_STEPS` so
-/// every step captures an overlapping frame instead of jumping over posts or days.
-pub fn effective_scroll_plan(
+/// Scales scroll-wheel line units to ~65–75% of message pane height (retaining ~25–35% visual
+/// overlap), clamped within `12..=18` lines (default `15` when window height is unavailable).
+pub fn scroll_wheel_delta_for_pane(dir: ScrollDirection, window_height: Option<f64>) -> i32 {
+    let mag = match window_height {
+        Some(h) if h.is_finite() && h >= 200.0 => (h / 54.0).round().clamp(12.0, 18.0) as i32,
+        _ => SCROLL_WHEEL_DELTA_LINES,
+    };
+    match dir {
+        ScrollDirection::Up => mag,
+        ScrollDirection::Down => -mag,
+    }
+}
+
+/// Computes calibrated, overlapping scroll batch parameters for `borrow_focus_read`.
+pub fn effective_scroll_plan_for_window(
     dir: ScrollDirection,
     requested_steps: usize,
     visual_fallback: bool,
+    window_height: Option<f64>,
 ) -> ScrollBatchPlan {
     let step_cap = if visual_fallback {
         MAX_VISUAL_SCROLL_STEPS
@@ -495,15 +587,148 @@ pub fn effective_scroll_plan(
         MAX_SCROLL_STEPS
     };
     let steps = requested_steps.clamp(1, step_cap);
-    let wheel_delta = match dir {
-        ScrollDirection::Up => SCROLL_WHEEL_DELTA_LINES,
-        ScrollDirection::Down => -SCROLL_WHEEL_DELTA_LINES,
-    };
+    let wheel_delta = scroll_wheel_delta_for_pane(dir, window_height);
     ScrollBatchPlan {
         steps,
         wheel_delta,
         max_visual_checkpoints: MAX_VISUAL_SCROLL_STEPS + 1,
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn effective_scroll_plan(
+    dir: ScrollDirection,
+    requested_steps: usize,
+    visual_fallback: bool,
+) -> ScrollBatchPlan {
+    effective_scroll_plan_for_window(dir, requested_steps, visual_fallback, None)
+}
+
+/// Outcome of a single visual scroll step with deterministic frame-diff lazy-load backoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScrollStepOutcome<T> {
+    Moved {
+        frame: T,
+        fingerprint: u64,
+        retried_lazy_load: bool,
+    },
+    Stalled {
+        fingerprint: u64,
+    },
+}
+
+/// Executes one scroll step with deterministic frame-diff stall detection & lazy-load backoff:
+/// 1. Send scroll burst + settle (`SCROLL_STEP_SETTLE_MS` = 260ms) + capture frame.
+/// 2. If pane fingerprint changed -> `Moved`.
+/// 3. If unchanged -> wait `LAZY_LOAD_WAIT_MS` (700ms) + re-capture (lets Telegram finish network fetch).
+/// 4. If still unchanged -> retry scroll burst once + wait `LAZY_LOAD_RETRY_WAIT_MS` (1200ms) + re-capture.
+/// 5. Only report `Stalled` if the pane fingerprint STILL has not moved after retry.
+pub async fn scroll_step_with_backoff<T, FScroll, FutScroll, FSleep, FutSleep, FCap, FutCap>(
+    prev_fp: u64,
+    mut send_scroll: FScroll,
+    mut sleep_ms: FSleep,
+    mut capture: FCap,
+) -> Result<Option<ScrollStepOutcome<T>>>
+where
+    FScroll: FnMut() -> FutScroll,
+    FutScroll: std::future::Future<Output = Result<()>>,
+    FSleep: FnMut(u64) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+    FCap: FnMut() -> FutCap,
+    FutCap: std::future::Future<Output = Option<(T, u64)>>,
+{
+    send_scroll().await?;
+    sleep_ms(SCROLL_STEP_SETTLE_MS).await;
+    let Some((frame1, fp1)) = capture().await else {
+        return Ok(None);
+    };
+    if fp1 != prev_fp {
+        return Ok(Some(ScrollStepOutcome::Moved {
+            frame: frame1,
+            fingerprint: fp1,
+            retried_lazy_load: false,
+        }));
+    }
+
+    // Backoff stage 1: wait for network lazy-loading without declaring stall yet.
+    sleep_ms(LAZY_LOAD_WAIT_MS).await;
+    let Some((frame2, fp2)) = capture().await else {
+        return Ok(None);
+    };
+    if fp2 != prev_fp {
+        return Ok(Some(ScrollStepOutcome::Moved {
+            frame: frame2,
+            fingerprint: fp2,
+            retried_lazy_load: true,
+        }));
+    }
+
+    // Backoff stage 2: retry scroll burst once and wait longer for older history page fetch.
+    send_scroll().await?;
+    sleep_ms(LAZY_LOAD_RETRY_WAIT_MS).await;
+    let Some((frame3, fp3)) = capture().await else {
+        return Ok(None);
+    };
+    if fp3 != prev_fp {
+        return Ok(Some(ScrollStepOutcome::Moved {
+            frame: frame3,
+            fingerprint: fp3,
+            retried_lazy_load: true,
+        }));
+    }
+
+    Ok(Some(ScrollStepOutcome::Stalled { fingerprint: fp3 }))
+}
+
+/// Summary of the deterministic `reset_to_bottom` downward scroll loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetBottomStats {
+    pub nudges: usize,
+    pub reached_bottom: bool,
+    pub final_fp: u64,
+}
+
+/// Fast deterministic downward scroll loop returning a previously scrolled message pane to the
+/// newest post (bottom) before an upward history scan — zero LLM turns, zero clicks.
+/// Stops as soon as two consecutive message-pane fingerprints match, capped at `max_nudges`.
+pub async fn reset_pane_to_bottom_loop<FScroll, FutScroll, FSleep, FutSleep, FCap, FutCap>(
+    initial_fp: u64,
+    max_nudges: usize,
+    mut send_down_scroll: FScroll,
+    mut sleep_ms: FSleep,
+    mut capture_fp: FCap,
+) -> Result<ResetBottomStats>
+where
+    FScroll: FnMut() -> FutScroll,
+    FutScroll: std::future::Future<Output = Result<()>>,
+    FSleep: FnMut(u64) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+    FCap: FnMut() -> FutCap,
+    FutCap: std::future::Future<Output = Option<u64>>,
+{
+    let mut prev_fp = initial_fp;
+    let mut nudges = 0usize;
+    for _ in 0..max_nudges {
+        send_down_scroll().await?;
+        nudges += 1;
+        sleep_ms(RESET_TO_BOTTOM_SETTLE_MS).await;
+        let Some(curr_fp) = capture_fp().await else {
+            break;
+        };
+        if curr_fp == prev_fp {
+            return Ok(ResetBottomStats {
+                nudges,
+                reached_bottom: true,
+                final_fp: curr_fp,
+            });
+        }
+        prev_fp = curr_fp;
+    }
+    Ok(ResetBottomStats {
+        nudges,
+        reached_bottom: false,
+        final_fp: prev_fp,
+    })
 }
 
 pub struct BorrowFocusRequest {
@@ -515,6 +740,9 @@ pub struct BorrowFocusRequest {
     pub scroll_direction: Option<ScrollDirection>,
     pub scroll_steps: usize,
     pub keep_focus: bool,
+    /// When `true` on an upward scan, deterministically scrolls the right-hand message pane down
+    /// to the newest post (bottom) via right-pane wheel nudges before capturing the initial frame.
+    pub reset_to_bottom: bool,
     /// Set by `ToolSession` when this turn already switched into the same `(app_name, target_chat)`,
     /// preventing `Cmd+K` -> `Return` from resetting the chat's scroll position back to the bottom.
     pub skip_redundant_chat_switch: bool,
@@ -1215,15 +1443,20 @@ pub async fn borrow_focus_read(
         let mut did_scroll = false;
 
         let mut captured_final_frame = false;
+        let crop_message_pane = ax::is_messaging_app(&resolved_name);
+        let mut did_reset_to_bottom = false;
 
         if let Some(dir) = request.scroll_direction.filter(|_| allow_scroll) {
             did_scroll = true;
-            let pane_target = tokio::task::spawn_blocking(move || {
-                crate::os::current().content_pane_target_for_pid(target_pid)
+            let (pane_target, window_rect) = tokio::task::spawn_blocking(move || {
+                let pane = crate::os::current().content_pane_target_for_pid(target_pid);
+                let rect = crate::os::current()
+                    .window_bounds_for_pid(target_pid)
+                    .filter(ax::ScreenRect::is_valid);
+                (pane, rect)
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, None));
             let _cursor_restore = CursorRestoreGuard(if pane_target.is_some() {
                 current_cursor_mac().await
             } else {
@@ -1239,6 +1472,53 @@ pub async fn borrow_focus_read(
                     "Targeted right-hand message pane at ({}, {}) [{source}] with zero clicks.",
                     pane.scroll_point.0, pane.scroll_point.1
                 ));
+            }
+
+            // Optional deterministic reset_to_bottom before an upward history scan so previously
+            // scrolled chats always start at the newest post (zero LLM turns, zero clicks).
+            if request.reset_to_bottom && matches!(dir, ScrollDirection::Up) {
+                if let Some(init_fp) =
+                    capture_window_pane_fingerprint(&resolved_name, crop_message_pane, window_rect)
+                        .await
+                {
+                    let stats = reset_pane_to_bottom_loop(
+                        init_fp,
+                        RESET_TO_BOTTOM_MAX_NUDGES,
+                        || async {
+                            if cancel.load(Ordering::SeqCst) {
+                                bail!("Turn stopped");
+                            }
+                            if let Some(pane) = pane_target {
+                                send_scroll_wheel_at_mac(
+                                    pane.scroll_point,
+                                    RESET_TO_BOTTOM_WHEEL_DELTA,
+                                )
+                                .await
+                            } else {
+                                send_single_key_mac(Key::PageDown).await
+                            }
+                        },
+                        |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                        || {
+                            capture_window_pane_fingerprint(
+                                &resolved_name,
+                                crop_message_pane,
+                                window_rect,
+                            )
+                        },
+                    )
+                    .await?;
+                    did_reset_to_bottom = true;
+                    let status = if stats.reached_bottom {
+                        "reached newest posts at bottom"
+                    } else {
+                        "reached nudge cap"
+                    };
+                    notes.push(format!(
+                        "Reset message pane to bottom before scanning upward ({status} in {} fast downward nudge(s), zero clicks).",
+                        stats.nudges
+                    ));
+                }
             }
 
             let mut seen_lines: HashSet<String> = HashSet::new();
@@ -1260,76 +1540,119 @@ pub async fn borrow_focus_read(
             let mut visual_fallback = ax_sparse;
             let mut initial_fp = initial_ax_fp;
             let mut last_visual_fp: Option<u64> = None;
+            let include_initial_view = !request.is_continuation_scroll || did_reset_to_bottom;
             if visual_fallback {
-                if let Some((b64, w, h, cap_pid)) = capture_window_jpeg_for_app(&resolved_name).await
+                if let Some((b64, w, h, cap_pid, pane_fp)) =
+                    capture_window_pane_frame(&resolved_name, crop_message_pane, window_rect).await
                 {
-                    let img_fp = ax::bytes_fingerprint(b64.as_bytes());
-                    initial_fp = img_fp;
-                    last_visual_fp = Some(img_fp);
-                    window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
-                    if !request.is_continuation_scroll {
+                    initial_fp = pane_fp;
+                    last_visual_fp = Some(pane_fp);
+                    if !crop_message_pane {
+                        window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                    }
+                    if include_initial_view {
                         visual_checkpoints.push((
                             "Initial view (before scrolling — extract newest visible posts/dates here first)".into(),
                             b64,
-                            img_fp,
+                            pane_fp,
                         ));
                     }
                 }
             }
 
-            let plan = effective_scroll_plan(dir, request.scroll_steps, visual_fallback);
+            let plan = effective_scroll_plan_for_window(
+                dir,
+                request.scroll_steps,
+                visual_fallback,
+                window_rect.map(|r| r.height),
+            );
             let mut tracker = ax::ScrollProgressTracker::new(initial_fp, 2);
-            let checkpoint_steps =
-                ax::select_visual_checkpoint_steps(plan.steps, plan.steps);
             let page_key = match dir {
                 ScrollDirection::Up => Key::PageUp,
                 ScrollDirection::Down => Key::PageDown,
             };
+            let mut stalled_after_backoff = false;
+            let mut lazy_load_retries = 0usize;
+            let mut visual_steps_moved = 0usize;
 
             for step_idx in 0..plan.steps {
                 if cancel.load(Ordering::SeqCst) {
                     bail!("Turn stopped");
                 }
+
+                if visual_fallback {
+                    let prev_fp = last_visual_fp.unwrap_or(initial_fp);
+                    let outcome = scroll_step_with_backoff(
+                        prev_fp,
+                        || async {
+                            if cancel.load(Ordering::SeqCst) {
+                                bail!("Turn stopped");
+                            }
+                            if let Some(pane) = pane_target {
+                                send_scroll_wheel_at_mac(pane.scroll_point, plan.wheel_delta).await
+                            } else {
+                                send_single_key_mac(page_key).await
+                            }
+                        },
+                        |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                        || async {
+                            capture_window_pane_frame(
+                                &resolved_name,
+                                crop_message_pane,
+                                window_rect,
+                            )
+                            .await
+                            .map(|(b64, w, h, cap_pid, fp)| ((b64, w, h, cap_pid), fp))
+                        },
+                    )
+                    .await?;
+
+                    match outcome {
+                        Some(ScrollStepOutcome::Moved {
+                            frame: (b64, w, h, cap_pid),
+                            fingerprint,
+                            retried_lazy_load,
+                        }) => {
+                            visual_steps_moved += 1;
+                            if retried_lazy_load {
+                                lazy_load_retries += 1;
+                            }
+                            if step_idx + 1 == plan.steps {
+                                if !crop_message_pane {
+                                    window_frame =
+                                        build_window_frame_meta(&resolved_name, cap_pid, w, h)
+                                            .await;
+                                }
+                                captured_final_frame = true;
+                            }
+                            if visual_checkpoints.len() < plan.max_visual_checkpoints {
+                                visual_checkpoints.push((
+                                    format!("Checkpoint after scroll step {}", step_idx + 1),
+                                    b64,
+                                    fingerprint,
+                                ));
+                            }
+                            last_visual_fp = Some(fingerprint);
+                            let _ = tracker.record_step(fingerprint);
+                        }
+                        Some(ScrollStepOutcome::Stalled { fingerprint }) => {
+                            stalled_after_backoff = true;
+                            captured_final_frame = true;
+                            let _ = tracker.record_step(fingerprint);
+                            tracker.stopped_early = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                    continue;
+                }
+
                 if let Some(pane) = pane_target {
-                    // Cursor positioning + smaller CGEvent scroll wheel bursts (~half to two-thirds
-                    // viewport) route directly to the right-hand scroll pane with ZERO clicks.
                     send_scroll_wheel_at_mac(pane.scroll_point, plan.wheel_delta).await?;
                 } else {
                     send_single_key_mac(page_key).await?;
                 }
                 tokio::time::sleep(Duration::from_millis(SCROLL_STEP_SETTLE_MS)).await;
-
-                if visual_fallback {
-                    // Skip redundant full AX tree walks on every step once visual fallback is active
-                    // to keep dense visual feed scrolling fast and low-latency.
-                    if let Some((b64, w, h, cap_pid)) =
-                        capture_window_jpeg_for_app(&resolved_name).await
-                    {
-                        let img_fp = ax::bytes_fingerprint(b64.as_bytes());
-                        let changed_visually = last_visual_fp != Some(img_fp);
-                        if step_idx + 1 == plan.steps {
-                            window_frame =
-                                build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
-                            captured_final_frame = true;
-                        }
-                        if changed_visually
-                            && (checkpoint_steps.contains(&step_idx)
-                                || step_idx + 1 == plan.steps)
-                            && visual_checkpoints.len() < plan.max_visual_checkpoints
-                        {
-                            visual_checkpoints.push((
-                                format!("Checkpoint after scroll step {}", step_idx + 1),
-                                b64,
-                                img_fp,
-                            ));
-                        }
-                        last_visual_fp = Some(img_fp);
-                        if !tracker.record_step(img_fp) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
 
                 let (new_title, new_snap, _) =
                     inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
@@ -1346,23 +1669,28 @@ pub async fn borrow_focus_read(
                     latest_snap = Some(snap);
 
                     // If AX unexpectedly produced zero new lines on step 0 even after scrolling,
-                    // switch on visual checkpoints so visible messages aren't missed.
+                    // switch on cropped visual checkpoints so visible messages aren't missed.
                     if step_idx == 0 && added_lines_this_step == 0 {
-                        if let Some((b64, w, h, cap_pid)) =
-                            capture_window_jpeg_for_app(&resolved_name).await
+                        if let Some((b64, w, h, cap_pid, pane_fp)) = capture_window_pane_frame(
+                            &resolved_name,
+                            crop_message_pane,
+                            window_rect,
+                        )
+                        .await
                         {
-                            let img_fp = ax::bytes_fingerprint(b64.as_bytes());
                             visual_fallback = true;
-                            last_visual_fp = Some(img_fp);
-                            window_frame =
-                                build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                            last_visual_fp = Some(pane_fp);
+                            if !crop_message_pane {
+                                window_frame =
+                                    build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                            }
                             if step_idx + 1 == plan.steps {
                                 captured_final_frame = true;
                             }
                             visual_checkpoints.push((
                                 format!("Checkpoint after scroll step {}", step_idx + 1),
                                 b64,
-                                img_fp,
+                                pane_fp,
                             ));
                             continue;
                         }
@@ -1374,15 +1702,31 @@ pub async fn borrow_focus_read(
                 }
             }
             drop(_cursor_restore);
-            notes.push(tracker.summary(dir.as_str(), plan.steps));
-            if !tracker.stopped_early {
+            if stalled_after_backoff {
+                notes.push(format!(
+                    "Scrolled {} {visual_steps_moved}/{} step(s); pane stayed unchanged after 700ms + retry/1200ms lazy-load backoff (top/bottom of history reached).",
+                    dir.as_str(),
+                    plan.steps
+                ));
+            } else {
+                notes.push(tracker.summary(dir.as_str(), plan.steps));
+                if lazy_load_retries > 0 {
+                    notes.push(format!(
+                        "Waited through {lazy_load_retries} network lazy-load pause(s) so older history loaded cleanly."
+                    ));
+                }
                 notes.push(
-                    "Extract visible dates, text, photo captions/links, and brief media notes from every attached frame (deduplicating overlap). As soon as posts OLDER than the requested start date appear, STOP scrolling immediately and call save_text_file with the complete filtered list; otherwise immediately call borrow_focus_read again to continue from this exact scroll position.".into(),
+                    "Extract structured per-batch notes (exact dates, items, captions/links, brief media notes) in your assistant text now because these screenshots will be pruned on your next batch. As soon as posts OLDER than the requested start date appear, STOP scrolling immediately and call save_text_file with the complete deduplicated list; otherwise call borrow_focus_read again immediately to continue from this exact scroll position.".into(),
                 );
             }
             if !visual_checkpoints.is_empty() {
+                let crop_desc = if crop_message_pane {
+                    "right-pane cropped"
+                } else {
+                    "window"
+                };
                 notes.push(format!(
-                    "Attached {} overlapping visual checkpoint(s) ({} line-unit steps) — read visible posts, dates, captions/links, and media notes directly from the images.",
+                    "Attached {} overlapping {crop_desc} visual checkpoint(s) ({} line-unit steps) — read visible posts, dates, captions/links, and media notes directly from the images.",
                     visual_checkpoints.len(),
                     plan.wheel_delta.abs()
                 ));
@@ -1406,10 +1750,20 @@ pub async fn borrow_focus_read(
                 None
             }
         } else if !captured_final_frame {
-            // Ensure the final scrolled frame is included if the last step did not already capture it.
-            if let Some((b64, w, h, cap_pid)) = capture_window_jpeg_for_app(&resolved_name).await {
-                window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
-                let fp = ax::bytes_fingerprint(b64.as_bytes());
+            let window_rect = tokio::task::spawn_blocking(move || {
+                crate::os::current()
+                    .window_bounds_for_pid(target_pid)
+                    .filter(ax::ScreenRect::is_valid)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((b64, w, h, cap_pid, fp)) =
+                capture_window_pane_frame(&resolved_name, crop_message_pane, window_rect).await
+            {
+                if !crop_message_pane {
+                    window_frame = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                }
                 if visual_checkpoints.last().map(|(_, _, last_fp)| *last_fp) != Some(fp) {
                     if visual_checkpoints.len() > MAX_VISUAL_SCROLL_STEPS {
                         visual_checkpoints.pop();
@@ -1690,27 +2044,33 @@ mod tests {
 
     #[test]
     fn dense_feed_scroll_plan_uses_small_overlapping_steps_and_preserves_right_pane_bounds() {
-        // Default scroll step count and line delta are intentionally small for ~50-65% viewport
-        // overlap so dense visual feeds never skip posts or days between checkpoints.
-        assert_eq!(DEFAULT_SCROLL_STEPS, 2);
-        assert_eq!(SCROLL_WHEEL_DELTA_LINES, 10);
-        assert_eq!(MAX_VISUAL_SCROLL_STEPS, 3);
+        // Default scroll step count and line delta target ~65-75% viewport advance (~25-35% overlap)
+        // with default 3 steps (cap 4 in visual mode) so multi-month feeds finish in fewer batches.
+        assert_eq!(DEFAULT_SCROLL_STEPS, 3);
+        assert_eq!(SCROLL_WHEEL_DELTA_LINES, 15);
+        assert_eq!(MAX_VISUAL_SCROLL_STEPS, 4);
 
-        // Visual-fallback batches (e.g. Telegram Qt) cap to MAX_VISUAL_SCROLL_STEPS (3) so EVERY
-        // step receives an overlapping checkpoint screenshot without dropping intermediate frames.
+        // Height-scaled wheel delta stays within 12..=18 lines and flips sign cleanly by direction.
+        assert_eq!(scroll_wheel_delta_for_pane(ScrollDirection::Up, Some(700.0)), 13);
+        assert_eq!(scroll_wheel_delta_for_pane(ScrollDirection::Up, Some(800.0)), 15);
+        assert_eq!(scroll_wheel_delta_for_pane(ScrollDirection::Down, Some(950.0)), -18);
+        assert_eq!(scroll_wheel_delta_for_pane(ScrollDirection::Up, Some(500.0)), 12);
+
+        // Visual-fallback batches (e.g. Telegram Qt) cap to MAX_VISUAL_SCROLL_STEPS (4) so EVERY
+        // step receives an overlapping cropped checkpoint without dropping intermediate frames.
         let visual_up = effective_scroll_plan(ScrollDirection::Up, 6, true);
-        assert_eq!(visual_up.steps, 3);
-        assert_eq!(visual_up.wheel_delta, 10);
+        assert_eq!(visual_up.steps, 4);
+        assert_eq!(visual_up.wheel_delta, 15);
         assert!(visual_up.max_visual_checkpoints > visual_up.steps);
 
         let visual_default = effective_scroll_plan(ScrollDirection::Down, DEFAULT_SCROLL_STEPS, true);
-        assert_eq!(visual_default.steps, 2);
-        assert_eq!(visual_default.wheel_delta, -10);
+        assert_eq!(visual_default.steps, 3);
+        assert_eq!(visual_default.wheel_delta, -15);
 
         // AX-readable batches allow up to MAX_SCROLL_STEPS (6) with the same controlled step size.
         let ax_plan = effective_scroll_plan(ScrollDirection::Up, 10, false);
         assert_eq!(ax_plan.steps, MAX_SCROLL_STEPS);
-        assert_eq!(ax_plan.wheel_delta, 10);
+        assert_eq!(ax_plan.wheel_delta, 15);
 
         // Right-pane scroll target remains strictly >= window.x + 0.55 * width (never left sidebar).
         for win in [
@@ -1731,5 +2091,199 @@ mod tests {
                 full_root_area.scroll_point
             );
         }
+    }
+
+    #[tokio::test]
+    async fn lazy_load_backoff_retries_before_declaring_stall() {
+        use std::cell::RefCell;
+
+        // 1. Immediate movement on first capture: 1 scroll, 260ms settle only.
+        let scrolls = RefCell::new(0usize);
+        let sleeps = RefCell::new(Vec::<u64>::new());
+        let outcome = scroll_step_with_backoff(
+            100,
+            || async {
+                *scrolls.borrow_mut() += 1;
+                Ok(())
+            },
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                async {}
+            },
+            || async { Some(("frame1", 200u64)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Some(ScrollStepOutcome::Moved {
+                frame: "frame1",
+                fingerprint: 200,
+                retried_lazy_load: false,
+            })
+        );
+        assert_eq!(*scrolls.borrow(), 1);
+        assert_eq!(*sleeps.borrow(), vec![SCROLL_STEP_SETTLE_MS]);
+
+        // 2. Telegram network lazy-load finishes during 700ms backoff wait: 1 scroll, no false stall.
+        let scrolls = RefCell::new(0usize);
+        let sleeps = RefCell::new(Vec::<u64>::new());
+        let captures = RefCell::new(std::collections::VecDeque::from([
+            Some(("same", 100u64)),
+            Some(("loaded_after_700ms", 300u64)),
+        ]));
+        let outcome = scroll_step_with_backoff(
+            100,
+            || async {
+                *scrolls.borrow_mut() += 1;
+                Ok(())
+            },
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                async {}
+            },
+            || async { captures.borrow_mut().pop_front().flatten() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Some(ScrollStepOutcome::Moved {
+                frame: "loaded_after_700ms",
+                fingerprint: 300,
+                retried_lazy_load: true,
+            })
+        );
+        assert_eq!(*scrolls.borrow(), 1);
+        assert_eq!(*sleeps.borrow(), vec![SCROLL_STEP_SETTLE_MS, LAZY_LOAD_WAIT_MS]);
+
+        // 3. Lazy-load completes after retry scroll + 1200ms wait: 2 scrolls, succeeds cleanly.
+        let scrolls = RefCell::new(0usize);
+        let sleeps = RefCell::new(Vec::<u64>::new());
+        let captures = RefCell::new(std::collections::VecDeque::from([
+            Some(("same1", 100u64)),
+            Some(("same2", 100u64)),
+            Some(("loaded_after_retry", 400u64)),
+        ]));
+        let outcome = scroll_step_with_backoff(
+            100,
+            || async {
+                *scrolls.borrow_mut() += 1;
+                Ok(())
+            },
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                async {}
+            },
+            || async { captures.borrow_mut().pop_front().flatten() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            Some(ScrollStepOutcome::Moved {
+                frame: "loaded_after_retry",
+                fingerprint: 400,
+                retried_lazy_load: true,
+            })
+        );
+        assert_eq!(*scrolls.borrow(), 2);
+        assert_eq!(
+            *sleeps.borrow(),
+            vec![SCROLL_STEP_SETTLE_MS, LAZY_LOAD_WAIT_MS, LAZY_LOAD_RETRY_WAIT_MS]
+        );
+
+        // 4. Genuine end-of-history stall: still unchanged after retry + 1200ms -> Stalled.
+        let scrolls = RefCell::new(0usize);
+        let sleeps = RefCell::new(Vec::<u64>::new());
+        let outcome: Option<ScrollStepOutcome<&str>> = scroll_step_with_backoff(
+            100,
+            || async {
+                *scrolls.borrow_mut() += 1;
+                Ok(())
+            },
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                async {}
+            },
+            || async { Some(("same", 100u64)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Some(ScrollStepOutcome::Stalled { fingerprint: 100 }));
+        assert_eq!(*scrolls.borrow(), 2);
+        assert_eq!(
+            *sleeps.borrow(),
+            vec![SCROLL_STEP_SETTLE_MS, LAZY_LOAD_WAIT_MS, LAZY_LOAD_RETRY_WAIT_MS]
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_to_bottom_loop_stops_on_consecutive_matching_fingerprints_and_caps_nudges() {
+        use std::cell::RefCell;
+
+        // Downward scroll delta is negative (scrolls toward newest posts) and uses right-pane x >= 55%.
+        const { assert!(RESET_TO_BOTTOM_WHEEL_DELTA < 0) };
+        let win = ax::ScreenRect { x: 100.0, y: 50.0, width: 1200.0, height: 800.0 };
+        let pane = ax::resolve_content_pane_target(win, &[]);
+        assert!(pane.scroll_point.0 >= (win.x + win.width * 0.55).round() as i32);
+
+        // 1. Already at bottom: stops after 1 nudge when consecutive fingerprints match.
+        let stats_at_bottom = reset_pane_to_bottom_loop(
+            500,
+            RESET_TO_BOTTOM_MAX_NUDGES,
+            || async { Ok(()) },
+            |_| async {},
+            || async { Some(500) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stats_at_bottom,
+            ResetBottomStats {
+                nudges: 1,
+                reached_bottom: true,
+                final_fp: 500,
+            }
+        );
+
+        // 2. Scrolled up 3 pages: stops on nudge 4 once two consecutive captures match (999 == 999).
+        let seq = RefCell::new(std::collections::VecDeque::from([600u64, 700, 999, 999]));
+        let stats_scrolled = reset_pane_to_bottom_loop(
+            500,
+            RESET_TO_BOTTOM_MAX_NUDGES,
+            || async { Ok(()) },
+            |_| async {},
+            || async { seq.borrow_mut().pop_front() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stats_scrolled,
+            ResetBottomStats {
+                nudges: 4,
+                reached_bottom: true,
+                final_fp: 999,
+            }
+        );
+
+        // 3. Always-changing feed respects RESET_TO_BOTTOM_MAX_NUDGES (16) cap.
+        let counter = RefCell::new(1u64);
+        let stats_capped = reset_pane_to_bottom_loop(
+            0,
+            RESET_TO_BOTTOM_MAX_NUDGES,
+            || async { Ok(()) },
+            |_| async {},
+            || async {
+                let mut c = counter.borrow_mut();
+                let v = *c;
+                *c += 1;
+                Some(v)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats_capped.nudges, RESET_TO_BOTTOM_MAX_NUDGES);
+        assert!(!stats_capped.reached_bottom);
     }
 }

@@ -589,7 +589,100 @@ fn is_non_empty_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn encode_screen_file(path: &Path) -> Result<(String, u32, u32, usize)> {
+/// Pixel crop rectangle clamped strictly within a decoded screenshot's dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelCropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Computes the pixel crop rectangle for a two-pane messaging app's right-hand message pane
+/// (retaining the top chat header bar at `y = 0` and excluding the left chat list sidebar).
+///
+/// Falls back to the full image on narrow single-pane windows (`window_rect.width < 700` or
+/// `img_width < 600`) and always clamps safely within `(img_width, img_height)`.
+pub fn compute_message_pane_crop_rect(
+    img_width: u32,
+    img_height: u32,
+    window_rect: Option<crate::os::ax::ScreenRect>,
+    ax_pane_rect: Option<crate::os::ax::ScreenRect>,
+) -> PixelCropRect {
+    if img_width == 0 || img_height == 0 {
+        return PixelCropRect {
+            x: 0,
+            y: 0,
+            width: img_width,
+            height: img_height,
+        };
+    }
+    if img_width < 600 || window_rect.is_some_and(|w| w.is_valid() && w.width < 700.0) {
+        return PixelCropRect {
+            x: 0,
+            y: 0,
+            width: img_width,
+            height: img_height,
+        };
+    }
+
+    let left_ratio = match (
+        window_rect.filter(crate::os::ax::ScreenRect::is_valid),
+        ax_pane_rect.filter(crate::os::ax::ScreenRect::is_valid),
+    ) {
+        (Some(win), Some(pane)) if pane.x > win.x && pane.x < win.right() => {
+            let raw = (pane.x - win.x) / win.width;
+            if (0.20..=0.52).contains(&raw) {
+                raw.clamp(0.24, 0.46)
+            } else {
+                0.32
+            }
+        }
+        _ => 0.32,
+    };
+
+    let x = ((f64::from(img_width) * left_ratio).round() as u32).min(img_width.saturating_sub(1));
+    let width = img_width.saturating_sub(x).max(1);
+    PixelCropRect {
+        x,
+        y: 0,
+        width,
+        height: img_height,
+    }
+}
+
+/// Computes a fast, deterministic 64-bit grayscale pixel fingerprint of a message pane's feed
+/// body (ignoring top header/clock, bottom composer, and right scrollbar chrome so scrollbar
+/// fade or clock ticks do not cause false motion, while real post scrolling always changes the hash).
+pub fn compute_pane_grayscale_fingerprint(img: &DynamicImage) -> u64 {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let body_y = if h >= 80 { h / 10 } else { 0 };
+    let body_bottom = if h >= 80 { h - (h * 8 / 100) } else { h };
+    let body_h = body_bottom.saturating_sub(body_y).max(1);
+    let body_w = if w >= 64 {
+        w - (w * 3 / 100).max(1)
+    } else {
+        w
+    };
+    let body = img.crop_imm(0, body_y, body_w, body_h);
+    let small = body.resize_exact(32, 32, FilterType::Triangle).to_luma8();
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for pixel in small.pixels() {
+        // Quantize luminance to 4-bit buckets (0..15) to stay resilient to minor subpixel/AA jitter
+        // while staying highly sensitive to actual feed scroll displacement.
+        let bucket = pixel.0[0] >> 4;
+        hash ^= u64::from(bucket);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn decode_screen_file(path: &Path) -> Result<DynamicImage> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INPUT_BYTES {
         bail!("Expected a non-empty screenshot under 64 MiB");
@@ -600,8 +693,51 @@ pub fn encode_screen_file(path: &Path) -> Result<(String, u32, u32, usize)> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let img = reader.decode().context("Could not decode screenshot")?;
+    reader.decode().context("Could not decode screenshot")
+}
+
+pub fn encode_screen_file(path: &Path) -> Result<(String, u32, u32, usize)> {
+    let img = decode_screen_file(path)?;
     encode_screen_image(img)
+}
+
+/// Decodes a captured window PNG, optionally crops strictly to the right-hand message pane
+/// (retaining the top header bar and excluding the left chat list sidebar) BEFORE downscaling,
+/// computes a deterministic grayscale feed-body fingerprint, and encodes a crisp JPEG.
+pub fn crop_and_encode_screen_file(
+    path: &Path,
+    crop_message_pane: bool,
+    window_rect: Option<crate::os::ax::ScreenRect>,
+    ax_pane_rect: Option<crate::os::ax::ScreenRect>,
+) -> Result<(String, u32, u32, u64)> {
+    let img = decode_screen_file(path)?;
+    let target = if crop_message_pane {
+        let rect = compute_message_pane_crop_rect(img.width(), img.height(), window_rect, ax_pane_rect);
+        img.crop_imm(rect.x, rect.y, rect.width, rect.height)
+    } else {
+        img
+    };
+    let pane_fp = compute_pane_grayscale_fingerprint(&target);
+    let (b64, width, height, _) = encode_screen_image(target)?;
+    Ok((b64, width, height, pane_fp))
+}
+
+/// Fast fingerprint-only decode for deterministic `reset_to_bottom` downward nudges (skips JPEG encoding).
+#[cfg(target_os = "macos")]
+pub fn fingerprint_screen_file_pane(
+    path: &Path,
+    crop_message_pane: bool,
+    window_rect: Option<crate::os::ax::ScreenRect>,
+    ax_pane_rect: Option<crate::os::ax::ScreenRect>,
+) -> Result<u64> {
+    let img = decode_screen_file(path)?;
+    let target = if crop_message_pane {
+        let rect = compute_message_pane_crop_rect(img.width(), img.height(), window_rect, ax_pane_rect);
+        img.crop_imm(rect.x, rect.y, rect.width, rect.height)
+    } else {
+        img
+    };
+    Ok(compute_pane_grayscale_fingerprint(&target))
 }
 
 /// Downscales an image in memory so its longest edge is `<= 1568px` and encodes a compact JPEG
@@ -895,5 +1031,103 @@ mod tests {
         assert!(line.contains("Dia"));
         assert!(line.contains("Anthropic Pricing"));
         assert!(line.contains("https://anthropic.com/pricing"));
+    }
+
+    #[test]
+    fn message_pane_crop_excludes_left_sidebar_retains_header_and_clamps_safely() {
+        let win = crate::os::ax::ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        // Default crop without AX pane rect: strips left 32% sidebar while preserving y=0 header.
+        let default_crop = compute_message_pane_crop_rect(1600, 1000, Some(win), None);
+        assert_eq!(default_crop.y, 0);
+        assert_eq!(default_crop.height, 1000);
+        assert_eq!(default_crop.x, 512);
+        assert_eq!(default_crop.width, 1088);
+        assert_eq!(default_crop.x + default_crop.width, 1600);
+
+        // AX-assisted crop aligns with right-hand AXScrollArea left edge (30% here), y=0 header intact.
+        let ax_pane = crate::os::ax::ScreenRect {
+            x: 460.0, // (460 - 100) / 1200 = 0.30
+            y: 120.0,
+            width: 840.0,
+            height: 700.0,
+        };
+        let ax_crop = compute_message_pane_crop_rect(2000, 1200, Some(win), Some(ax_pane));
+        assert_eq!(ax_crop.y, 0);
+        assert_eq!(ax_crop.height, 1200);
+        assert_eq!(ax_crop.x, 600);
+        assert_eq!(ax_crop.width, 1400);
+
+        // Narrow single-pane window does not crop away the sole column.
+        let narrow = crate::os::ax::ScreenRect {
+            x: 0.0,
+            y: 40.0,
+            width: 580.0,
+            height: 700.0,
+        };
+        assert_eq!(
+            compute_message_pane_crop_rect(1160, 1400, Some(narrow), None),
+            PixelCropRect {
+                x: 0,
+                y: 0,
+                width: 1160,
+                height: 1400,
+            }
+        );
+
+        // Tiny/zero dimensions clamp safely without underflow.
+        assert_eq!(
+            compute_message_pane_crop_rect(0, 0, None, None),
+            PixelCropRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn grayscale_pane_fingerprint_is_deterministic_and_detects_feed_scroll() {
+        let mut base = image::RgbImage::from_pixel(400, 500, image::Rgb([240, 240, 240]));
+        for y in 120..220 {
+            for x in 40..320 {
+                base.put_pixel(x, y, image::Rgb([30, 30, 30]));
+            }
+        }
+        let fp1 = compute_pane_grayscale_fingerprint(&DynamicImage::ImageRgb8(base.clone()));
+        let fp2 = compute_pane_grayscale_fingerprint(&DynamicImage::ImageRgb8(base.clone()));
+        assert_eq!(fp1, fp2);
+
+        // Mutating only the top header (< 10% height) or right scrollbar (> 97% width) does NOT change feed hash.
+        let mut chrome_changed = base.clone();
+        for y in 0..30 {
+            for x in 0..400 {
+                chrome_changed.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+        }
+        for y in 0..500 {
+            for x in 392..400 {
+                chrome_changed.put_pixel(x, y, image::Rgb([100, 100, 100]));
+            }
+        }
+        assert_eq!(
+            fp1,
+            compute_pane_grayscale_fingerprint(&DynamicImage::ImageRgb8(chrome_changed))
+        );
+
+        // Shifting the dark post bubble downward (simulating an upward scroll) MUST change fingerprint!
+        let mut scrolled = image::RgbImage::from_pixel(400, 500, image::Rgb([240, 240, 240]));
+        for y in 240..340 {
+            for x in 40..320 {
+                scrolled.put_pixel(x, y, image::Rgb([30, 30, 30]));
+            }
+        }
+        let fp_scrolled = compute_pane_grayscale_fingerprint(&DynamicImage::ImageRgb8(scrolled));
+        assert_ne!(fp1, fp_scrolled);
     }
 }

@@ -212,6 +212,7 @@ impl Registry {
                 }
             }
             if req.scroll_direction.is_some()
+                && !req.reset_to_bottom
                 && session.is_continuation_scroll_for(&req.app_name, req.target_chat.as_deref())
             {
                 req.is_continuation_scroll = true;
@@ -1076,7 +1077,8 @@ impl Tool for Builtin {
                             "query": {"type": "string", "description": "Optional search query text to type into an AX-verified search box"},
                             "press_enter": {"type": "boolean", "description": "Select top search result after typing query (default true; only runs when AX search focus is verified)"},
                             "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll right-hand message history via CGEvent wheel bursts (zero clicks inside message pane)"},
-                            "scroll_steps": {"type": "integer", "description": "Number of small overlapping scroll steps to attempt (1..=6, default 2 when scroll_direction is set; dense visual feeds cap at 3 overlapping steps per batch so no posts are skipped); stop as soon as posts older than the requested start date appear"},
+                            "scroll_steps": {"type": "integer", "description": "Number of overlapping scroll steps (~65–75% viewport per step, 1..=6, default 3; visual mode caps at 4 per batch); stop as soon as posts older than the requested start date appear"},
+                            "reset_to_bottom": {"type": "boolean", "description": "Set true on the FIRST upward scan when collecting posts up to now / latest so Chief deterministically scrolls down to the newest post before scanning upward (default false)"},
                             "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
                             "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}
                         },
@@ -1642,6 +1644,10 @@ impl Tool for Builtin {
                     None | Some(Value::Null) => false,
                     Some(v) => v.as_bool().context("keep_focus must be a boolean")?,
                 };
+                let reset_to_bottom = match input.get("reset_to_bottom") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().context("reset_to_bottom must be a boolean")?,
+                };
                 if let Some(v) = input.get("user_requested_app").filter(|v| !v.is_null()) {
                     let _ = v
                         .as_bool()
@@ -1656,6 +1662,7 @@ impl Tool for Builtin {
                     scroll_direction,
                     scroll_steps,
                     keep_focus,
+                    reset_to_bottom,
                     skip_redundant_chat_switch: false,
                     is_continuation_scroll: false,
                 }))
@@ -2340,5 +2347,25 @@ mod tests {
             panic!("expected BorrowFocusRead");
         };
         assert!(!req3.is_continuation_scroll);
+
+        // Passing reset_to_bottom: true always disables continuation skipping so the fresh bottom view is captured.
+        session.record_scroll_continuation("Telegram");
+        let reset_call = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "scroll_direction": "up",
+                    "reset_to_bottom": true
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req_reset) = reset_call.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(req_reset.reset_to_bottom);
+        assert!(!req_reset.is_continuation_scroll);
+        assert_eq!(req_reset.scroll_steps, app_ui::DEFAULT_SCROLL_STEPS);
     }
 }
