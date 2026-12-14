@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub const MAX_AX_OUTPUT_BYTES: usize = 16 * 1024;
-pub const DEFAULT_MAX_NODES: usize = 160;
-pub const MAX_NODES_CAP: usize = 200;
+pub const DEFAULT_MAX_NODES: usize = 180;
+pub const MAX_NODES_CAP: usize = 320;
 pub const ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
@@ -669,7 +669,45 @@ pub fn snapshot_content_fingerprint(snapshot: &AxSnapshot) -> u64 {
     hash
 }
 
+/// Combines distinct non-empty Accessibility label attributes (`AXTitle`, `AXDescription`,
+/// `AXHelp`, `AXPlaceholderValue`) without discarding `AXDescription` when `AXTitle` is present.
+pub fn combine_ax_label_parts(
+    title: Option<&str>,
+    desc: Option<&str>,
+    help: Option<&str>,
+    placeholder: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in [title, desc, help, placeholder].into_iter().flatten() {
+        let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            continue;
+        }
+        let lower = compact.to_lowercase();
+        let already_covered = parts
+            .iter()
+            .any(|existing| existing.to_lowercase().contains(&lower));
+        if !already_covered {
+            // If the new part completely subsumes an earlier shorter part, replace it.
+            parts.retain(|existing| !lower.contains(&existing.to_lowercase()));
+            parts.push(compact);
+        }
+    }
+    parts.join(" — ")
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint of arbitrary bytes (e.g. captured frames).
+pub fn bytes_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Extracts readable text lines from an `AxSnapshot` for deduplicated multi-step scroll collection.
+/// Splits multiline message bodies (`\n` / `\r`) and inspects both `label` and `value` fields.
 pub fn extract_snapshot_text_lines(snapshot: &AxSnapshot) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut lines = Vec::new();
@@ -678,13 +716,121 @@ pub fn extract_snapshot_text_lines(snapshot: &AxSnapshot) -> Vec<String> {
             .into_iter()
             .flatten()
         {
-            let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            if compact.chars().count() >= 3 && seen.insert(compact.clone()) {
-                lines.push(compact);
+            for segment in raw.split(['\n', '\r']) {
+                let compact = segment.split_whitespace().collect::<Vec<_>>().join(" ");
+                if compact.chars().count() >= 3 && seen.insert(compact.clone()) {
+                    lines.push(compact);
+                }
             }
         }
     }
     lines
+}
+
+fn is_ui_chrome_line(line: &str, app_name: &str) -> bool {
+    let lower = line.trim().to_lowercase();
+    if lower.is_empty() || lower == app_name.trim().to_lowercase() {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "close"
+            | "minimize"
+            | "zoom"
+            | "full screen"
+            | "search"
+            | "find"
+            | "back"
+            | "forward"
+            | "send"
+            | "mute"
+            | "unmute"
+            | "call"
+            | "video call"
+            | "attach"
+            | "emoji"
+            | "stickers"
+            | "menu"
+            | "settings"
+            | "chats"
+            | "contacts"
+            | "calls"
+            | "поиск"
+            | "назад"
+            | "отправить"
+            | "меню"
+            | "настройки"
+            | "чаты"
+            | "контакты"
+            | "звонки"
+            | "закрыть"
+            | "свернуть"
+            | "позвонить"
+    )
+}
+
+/// Returns `true` when AX text extraction produced empty or sparse message-body text (e.g.,
+/// Qt/Telegram Desktop exposing only window chrome or sidebar stubs without post bodies),
+/// indicating that visual window checkpoints should be captured during scrolling.
+pub fn is_sparse_message_text(snapshot: &AxSnapshot, lines: &[String]) -> bool {
+    if snapshot.nodes.is_empty() || lines.is_empty() {
+        return true;
+    }
+    let mut substantial_lines = 0usize;
+    let mut non_chrome_chars = 0usize;
+    let mut has_message_role_text = false;
+    for node in &snapshot.nodes {
+        if matches!(
+            node.role.as_str(),
+            "AXStaticText" | "AXTextArea" | "AXWebArea" | "AXGroup" | "AXCell" | "AXUnknown"
+        ) {
+            for raw in [Some(node.label.as_str()), node.value.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                if compact.chars().count() >= 18 && !is_ui_chrome_line(&compact, &snapshot.app_name) {
+                    has_message_role_text = true;
+                }
+            }
+        }
+    }
+    for line in lines {
+        if is_ui_chrome_line(line, &snapshot.app_name) {
+            continue;
+        }
+        let char_len = line.chars().count();
+        non_chrome_chars += char_len;
+        if char_len >= 18 {
+            substantial_lines += 1;
+        }
+    }
+    !has_message_role_text || substantial_lines < 2 || non_chrome_chars < 70
+}
+
+/// Chooses 0-based scroll step indices at which to capture visual checkpoints when AX text is
+/// sparse/empty, distributing captures evenly across `total_steps` and always including the final step.
+pub fn select_visual_checkpoint_steps(total_steps: usize, max_checkpoints: usize) -> Vec<usize> {
+    if total_steps == 0 || max_checkpoints == 0 {
+        return Vec::new();
+    }
+    if total_steps <= max_checkpoints {
+        return (0..total_steps).collect();
+    }
+    if max_checkpoints == 1 {
+        return vec![total_steps - 1];
+    }
+    let mut steps = Vec::with_capacity(max_checkpoints);
+    for i in 0..max_checkpoints {
+        let idx = i * (total_steps - 1) / (max_checkpoints - 1);
+        if steps.last() != Some(&idx) {
+            steps.push(idx);
+        }
+    }
+    if steps.last() != Some(&(total_steps - 1)) {
+        steps.push(total_steps - 1);
+    }
+    steps
 }
 
 /// Tracks scroll progress across consecutive steps and stops early when the UI tree content
@@ -1640,20 +1786,23 @@ pub mod macos_impl {
 
             let ax_type_id = AXUIElementGetTypeID();
             let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
-            let push_children = |parent: CFTypeRef, attr: &str, depth: usize, q: &mut VecDeque<(CfRef, usize)>| {
+            let push_children = |parent: CFTypeRef, attr: &str, depth: usize, q: &mut VecDeque<(CfRef, usize)>| -> usize {
+                let mut pushed = 0usize;
                 if let Some(arr) = ax_copy_attr(parent, attr) {
                     if CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() {
-                        let count = CFArrayGetCount(arr.as_ptr()).min(200);
+                        let count = CFArrayGetCount(arr.as_ptr()).min(250);
                         for i in 0..count {
                             let child = CFArrayGetValueAtIndex(arr.as_ptr(), i);
                             if !child.is_null() && CFGetTypeID(child) == ax_type_id {
                                 if let Some(retained) = CfRef::retain(child) {
                                     q.push_back((retained, depth));
+                                    pushed += 1;
                                 }
                             }
                         }
                     }
                 }
+                pushed
             };
 
             // Start from app windows (preferring focused/main window first).
@@ -1671,8 +1820,8 @@ pub mod macos_impl {
             let mut cached = HashMap::new();
             let mut visited = 0usize;
             let mut truncated = false;
-            const MAX_VISITED: usize = 2200;
-            const MAX_DEPTH: usize = 16;
+            const MAX_VISITED: usize = 4000;
+            const MAX_DEPTH: usize = 24;
 
             while let Some((el, depth)) = queue.pop_front() {
                 visited += 1;
@@ -1683,25 +1832,30 @@ pub mod macos_impl {
                 let role = ax_string_attr(el.as_ptr(), "AXRole").unwrap_or_default();
                 let title = ax_string_attr(el.as_ptr(), "AXTitle");
                 let desc = ax_string_attr(el.as_ptr(), "AXDescription");
+                let help = ax_string_attr(el.as_ptr(), "AXHelp");
                 let placeholder = ax_string_attr(el.as_ptr(), "AXPlaceholderValue");
                 let value = ax_string_attr(el.as_ptr(), "AXValue");
 
-                let label = title
-                    .or(desc)
-                    .or(placeholder)
-                    .unwrap_or_default();
+                let label = combine_ax_label_parts(
+                    title.as_deref(),
+                    desc.as_deref(),
+                    help.as_deref(),
+                    placeholder.as_deref(),
+                );
                 let actions = ax_actions(el.as_ptr());
                 let interactive = is_interactive_role(&role)
                     || actions.iter().any(|a| a == "AXPress" || a == "AXConfirm");
                 let informative = !label.is_empty() || value.as_deref().is_some_and(|v| !v.is_empty());
 
-                if is_relevant_role(&role) && (informative || interactive) {
+                // Keep any informative text-bearing node (including custom/nested message containers)
+                // as well as relevant interactive controls.
+                if informative || (is_relevant_role(&role) && interactive) {
                     let id = nodes.len() + 1;
                     let node = AxNode {
                         id,
                         role: role.clone(),
-                        label: truncate_chars(&label, 140),
-                        value: value.map(|v| truncate_chars(&v, 200)),
+                        label: truncate_chars(&label, 320),
+                        value: value.map(|v| truncate_chars(&v, 480)),
                         actions,
                     };
                     if let Some(retained) = CfRef::retain(el.as_ptr()) {
@@ -1715,7 +1869,16 @@ pub mod macos_impl {
                 }
 
                 if depth < MAX_DEPTH {
-                    push_children(el.as_ptr(), "AXChildren", depth + 1, &mut queue);
+                    let pushed = push_children(el.as_ptr(), "AXChildren", depth + 1, &mut queue);
+                    if pushed == 0 {
+                        // Virtualized AppKit/Qt/Electron containers sometimes expose visible items
+                        // via AXVisibleChildren, AXVisibleRows, AXRows, or AXContents.
+                        for alt in ["AXVisibleChildren", "AXVisibleRows", "AXRows", "AXContents"] {
+                            if push_children(el.as_ptr(), alt, depth + 1, &mut queue) > 0 {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2246,5 +2409,96 @@ mod tests {
         assert_eq!(chunk_scroll_delta(30, 6), vec![6, 6, 6, 6, 6]);
         assert_eq!(chunk_scroll_delta(-20, 6), vec![-6, -6, -6, -2]);
         assert!(chunk_scroll_delta(0, 6).is_empty());
+    }
+
+    #[test]
+    fn deeper_ax_text_extraction_preserves_descriptions_multiline_bodies_and_detects_sparsity() {
+        // Combining AXTitle + AXDescription + AXHelp must NOT discard description when title exists.
+        let combined = combine_ax_label_parts(
+            Some("Alisa"),
+            Some("14 сен: Хочу наушники Sony WH-1000XM5 и книгу про дизайн"),
+            Some("Message bubble"),
+            None,
+        );
+        assert!(combined.contains("Alisa"));
+        assert!(combined.contains("Sony WH-1000XM5"));
+        assert!(combined.contains("Message bubble"));
+
+        // Subsumed duplicate strings are collapsed cleanly.
+        assert_eq!(
+            combine_ax_label_parts(Some("Search"), Some("Search chats"), None, Some("Search")),
+            "Search chats"
+        );
+
+        // Chrome-only Qt/Telegram snapshot is flagged as sparse so visual checkpoints activate.
+        let sparse_qt = AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![
+                AxNode {
+                    id: 1,
+                    role: "AXWindow".into(),
+                    label: "Telegram".into(),
+                    value: None,
+                    actions: vec![],
+                },
+                AxNode {
+                    id: 2,
+                    role: "AXButton".into(),
+                    label: "Search".into(),
+                    value: None,
+                    actions: vec!["AXPress".into()],
+                },
+                AxNode {
+                    id: 3,
+                    role: "AXButton".into(),
+                    label: "Close".into(),
+                    value: None,
+                    actions: vec!["AXPress".into()],
+                },
+            ],
+            truncated: false,
+        };
+        let sparse_lines = extract_snapshot_text_lines(&sparse_qt);
+        assert!(is_sparse_message_text(&sparse_qt, &sparse_lines));
+
+        // Nested multiline message bodies extract cleanly and are classified as non-sparse.
+        let rich_chat = AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![
+                AxNode {
+                    id: 1,
+                    role: "AXGroup".into(),
+                    label: "Алиса — 18 сентября\nХочу новый термос Stanley розового цвета".into(),
+                    value: None,
+                    actions: vec![],
+                },
+                AxNode {
+                    id: 2,
+                    role: "AXUnknown".into(),
+                    label: "Пост".into(),
+                    value: Some("24 сентября\nЕще очень хочется пленочный фотоаппарат Olympus".into()),
+                    actions: vec![],
+                },
+            ],
+            truncated: false,
+        };
+        let rich_lines = extract_snapshot_text_lines(&rich_chat);
+        assert!(rich_lines.iter().any(|l| l.contains("термос Stanley")));
+        assert!(rich_lines.iter().any(|l| l.contains("фотоаппарат Olympus")));
+        assert!(!is_sparse_message_text(&rich_chat, &rich_lines));
+
+        // Visual checkpoint selector spreads captures evenly and always includes the final step.
+        assert_eq!(select_visual_checkpoint_steps(3, 3), vec![0, 1, 2]);
+        assert_eq!(select_visual_checkpoint_steps(6, 3), vec![0, 2, 5]);
+        assert_eq!(select_visual_checkpoint_steps(8, 3), vec![0, 3, 7]);
+        assert_eq!(select_visual_checkpoint_steps(1, 3), vec![0]);
     }
 }

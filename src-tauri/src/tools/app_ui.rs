@@ -152,7 +152,7 @@ pub async fn capture_window(app_name: String) -> Result<Output> {
 }
 
 #[cfg(target_os = "macos")]
-async fn capture_window_by_info(target: &WindowInfo) -> Result<Output> {
+async fn capture_window_jpeg_by_info(target: &WindowInfo) -> Result<String> {
     let temp = TempWindowFile(temp_window_path());
     let status = tokio::process::Command::new("/usr/sbin/screencapture")
         .args(["-x", "-l", &target.window_id.to_string()])
@@ -173,6 +173,12 @@ async fn capture_window_by_info(target: &WindowInfo) -> Result<Output> {
         tokio::task::spawn_blocking(move || crate::region::encode_for_vision(&path)).await??;
     // Drop guard immediately deletes /tmp/chief-win-<uuid>.png.
     drop(temp);
+    Ok(encoded)
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_window_by_info(target: &WindowInfo) -> Result<Output> {
+    let encoded = capture_window_jpeg_by_info(target).await?;
     let label = if target.title.is_empty() {
         format!("Captured window of {}", target.app_name)
     } else {
@@ -188,6 +194,18 @@ async fn capture_window_by_info(target: &WindowInfo) -> Result<Output> {
         ],
         card: None,
     })
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_window_jpeg_for_app(app_name: &str) -> Option<String> {
+    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows())
+        .await
+        .ok()?
+        .ok()?;
+    let win = select_window_for_app(&windows, app_name)
+        .filter(|w| w.has_window && w.window_id != 0)?
+        .clone();
+    capture_window_jpeg_by_info(&win).await.ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,7 +380,7 @@ async fn inspect_snapshot_and_title(app_name: &str) -> (String, Option<ax::AxSna
             .ok()
             .and_then(|wins| select_window_for_app(&wins, &name_for_wins).map(|w| w.title.clone()))
             .unwrap_or_default();
-        let snap = crate::os::current().inspect_app_ui(&name_for_ax, 120).ok();
+        let snap = crate::os::current().inspect_app_ui(&name_for_ax, 260).ok();
         (title, snap)
     })
     .await
@@ -498,10 +516,13 @@ pub async fn borrow_focus_read(
         // 2. Optional multi-step foreground scrolling targeted directly at the message history
         // content pane (right-hand AXScrollArea or 68%/45% window fallback) using smooth chunked
         // CGEvent scroll-wheel bursts, with a single neutral-padding focus click + PageUp/PageDown
-        // fallback if step 0 leaves the AX tree unchanged, stopping early on unchanged content.
+        // fallback if step 0 leaves content unchanged. When AX message text is sparse/empty (e.g.
+        // Telegram Desktop Qt), capture visual window checkpoints across scroll steps so visible
+        // posts/dates are never missed.
         let mut collected_digest: Vec<String> = Vec::new();
+        let mut visual_checkpoints: Vec<(String, String, u64)> = Vec::new();
         if let Some(dir) = request.scroll_direction {
-            let requested_steps = request.scroll_steps.clamp(1, 8);
+            let requested_steps = request.scroll_steps.clamp(1, 12);
             let pane_target = tokio::task::spawn_blocking(move || {
                 crate::os::current().content_pane_target_for_pid(target_pid)
             })
@@ -526,25 +547,34 @@ pub async fn borrow_focus_read(
             }
 
             let mut seen_lines: HashSet<String> = HashSet::new();
-            let initial_fp = latest_snap
+            let initial_lines = latest_snap
                 .as_ref()
-                .map(|snap| {
-                    for line in ax::extract_snapshot_text_lines(snap) {
-                        seen_lines.insert(line);
-                    }
-                    ax::snapshot_content_fingerprint(snap)
-                })
+                .map(ax::extract_snapshot_text_lines)
+                .unwrap_or_default();
+            for line in &initial_lines {
+                seen_lines.insert(line.clone());
+            }
+            let ax_sparse = latest_snap
+                .as_ref()
+                .is_none_or(|snap| ax::is_sparse_message_text(snap, &initial_lines));
+
+            let initial_ax_fp = latest_snap
+                .as_ref()
+                .map(ax::snapshot_content_fingerprint)
                 .unwrap_or(0);
-            let ax_exposed = latest_snap
-                .as_ref()
-                .is_some_and(|snap| !snap.nodes.is_empty());
+            let mut visual_fallback = ax_sparse;
+            let mut initial_fp = initial_ax_fp;
+            if visual_fallback {
+                if let Some(b64) = capture_window_jpeg_for_app(&resolved_name).await {
+                    let img_fp = ax::bytes_fingerprint(b64.as_bytes());
+                    initial_fp = img_fp;
+                    visual_checkpoints.push(("Initial view (before scrolling)".into(), b64, img_fp));
+                }
+            }
+
             let mut tracker = ax::ScrollProgressTracker::new(initial_fp, 2);
-            let effective_steps = if ax_exposed {
-                requested_steps
-            } else {
-                // Without AX nodes (custom Qt/Canvas views), bound blind scroll jumps.
-                requested_steps.min(3)
-            };
+            let effective_steps = requested_steps;
+            let checkpoint_steps = ax::select_visual_checkpoint_steps(effective_steps, 3);
             let page_key = match dir {
                 ScrollDirection::Up => Key::PageUp,
                 ScrollDirection::Down => Key::PageDown,
@@ -555,6 +585,7 @@ pub async fn borrow_focus_read(
                 ScrollDirection::Down => -30,
             };
             let mut did_focus_click = false;
+            let mut last_visual_fp = visual_checkpoints.last().map(|(_, _, fp)| *fp);
 
             for step_idx in 0..effective_steps {
                 if cancel.load(Ordering::SeqCst) {
@@ -577,16 +608,30 @@ pub async fn borrow_focus_read(
 
                 let (mut new_title, mut new_snap) =
                     inspect_snapshot_and_title(&resolved_name).await;
+                let mut step_img: Option<(String, u64)> = if visual_fallback {
+                    capture_window_jpeg_for_app(&resolved_name)
+                        .await
+                        .map(|b64| {
+                            let fp = ax::bytes_fingerprint(b64.as_bytes());
+                            (b64, fp)
+                        })
+                } else {
+                    None
+                };
 
-                // If step 0 did not change the AX tree (or no AX nodes are exposed, e.g. Qt),
+                // If step 0 did not change the AX tree (or visual frame when AX is sparse),
                 // perform one read-safe focus click on empty neutral padding inside the message
                 // history pane so PageUp/PageDown and subsequent wheel scrolls land in the pane.
                 if step_idx == 0 && !did_focus_click {
-                    let step0_unchanged = match &new_snap {
-                        Some(snap) if !snap.nodes.is_empty() => {
-                            ax::snapshot_content_fingerprint(snap) == initial_fp
+                    let step0_unchanged = if let Some((_, fp)) = &step_img {
+                        *fp == initial_fp
+                    } else {
+                        match &new_snap {
+                            Some(snap) if !snap.nodes.is_empty() => {
+                                ax::snapshot_content_fingerprint(snap) == initial_ax_fp
+                            }
+                            _ => true,
                         }
-                        _ => true,
                     };
                     if step0_unchanged {
                         if let Some(pane) = pane_target {
@@ -603,6 +648,14 @@ pub async fn borrow_focus_read(
                                 inspect_snapshot_and_title(&resolved_name).await;
                             new_title = retry_title;
                             new_snap = retry_snap;
+                            if visual_fallback {
+                                step_img = capture_window_jpeg_for_app(&resolved_name)
+                                    .await
+                                    .map(|b64| {
+                                        let fp = ax::bytes_fingerprint(b64.as_bytes());
+                                        (b64, fp)
+                                    });
+                            }
                             notes.push(format!(
                                 "Focused message pane via neutral padding click at ({}, {}) after initial scroll.",
                                 pane.focus_click_point.0, pane.focus_click_point.1
@@ -612,42 +665,88 @@ pub async fn borrow_focus_read(
                 }
 
                 current_title = new_title;
+                let mut added_lines_this_step = 0usize;
                 if let Some(snap) = new_snap {
-                    let has_nodes = !snap.nodes.is_empty();
-                    if has_nodes {
-                        for line in ax::extract_snapshot_text_lines(&snap) {
-                            if seen_lines.insert(line.clone()) && collected_digest.len() < 80 {
-                                collected_digest.push(line);
-                            }
+                    for line in ax::extract_snapshot_text_lines(&snap) {
+                        if seen_lines.insert(line.clone()) && collected_digest.len() < 160 {
+                            collected_digest.push(line);
+                            added_lines_this_step += 1;
                         }
-                        let fp = ax::snapshot_content_fingerprint(&snap);
-                        latest_snap = Some(snap);
-                        if !tracker.record_step(fp) {
-                            break;
+                    }
+                    let ax_fp = ax::snapshot_content_fingerprint(&snap);
+                    latest_snap = Some(snap);
+
+                    // If AX unexpectedly produced zero new lines on step 0 even after scrolling,
+                    // switch on visual checkpoints so visible messages aren't missed.
+                    if !visual_fallback && step_idx == 0 && added_lines_this_step == 0 {
+                        if let Some(b64) = capture_window_jpeg_for_app(&resolved_name).await {
+                            let img_fp = ax::bytes_fingerprint(b64.as_bytes());
+                            visual_fallback = true;
+                            last_visual_fp = Some(img_fp);
+                            visual_checkpoints.push((
+                                format!("Checkpoint after scroll step {}", step_idx + 1),
+                                b64,
+                                img_fp,
+                            ));
+                            step_img = None;
                         }
-                    } else {
-                        latest_snap = Some(snap);
+                    }
+
+                    if !visual_fallback && !tracker.record_step(ax_fp) {
+                        break;
+                    }
+                }
+
+                if let Some((b64, img_fp)) = step_img {
+                    let changed_visually = last_visual_fp != Some(img_fp);
+                    if changed_visually
+                        && (checkpoint_steps.contains(&step_idx)
+                            || step_idx + 1 == effective_steps)
+                        && visual_checkpoints.len() < 4
+                    {
+                        visual_checkpoints.push((
+                            format!("Checkpoint after scroll step {}", step_idx + 1),
+                            b64,
+                            img_fp,
+                        ));
+                    }
+                    last_visual_fp = Some(img_fp);
+                    if !tracker.record_step(img_fp) {
+                        break;
                     }
                 }
             }
             drop(_cursor_restore);
-            if ax_exposed {
-                notes.push(tracker.summary(dir.as_str(), requested_steps));
-            } else {
+            notes.push(tracker.summary(dir.as_str(), requested_steps));
+            if !visual_checkpoints.is_empty() {
                 notes.push(format!(
-                    "Sent {effective_steps} {} content-pane scroll step(s) to {resolved_name} (no AX nodes exposed; inspect the captured window image).",
-                    dir.as_str()
+                    "AX message body text was sparse/empty; attached {} visual window checkpoint(s) across scroll steps — read visible posts, dates, and items directly from the images.",
+                    visual_checkpoints.len()
                 ));
             }
         }
 
-        let windows =
-            tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
-        let captured = if let Some(win) = select_window_for_app(&windows, &resolved_name)
-            .filter(|w| w.has_window && w.window_id != 0)
-        {
-            capture_window_by_info(win).await.ok()
+        let final_captured = if visual_checkpoints.is_empty() {
+            let windows =
+                tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
+            if let Some(win) = select_window_for_app(&windows, &resolved_name)
+                .filter(|w| w.has_window && w.window_id != 0)
+            {
+                capture_window_by_info(win).await.ok()
+            } else {
+                None
+            }
         } else {
+            // Ensure the very final scrolled frame is included if it differs from the last saved checkpoint.
+            if let Some(b64) = capture_window_jpeg_for_app(&resolved_name).await {
+                let fp = ax::bytes_fingerprint(b64.as_bytes());
+                if visual_checkpoints.last().map(|(_, _, last_fp)| *last_fp) != Some(fp) {
+                    if visual_checkpoints.len() >= 4 {
+                        visual_checkpoints.pop();
+                    }
+                    visual_checkpoints.push(("Final scrolled view".into(), b64, fp));
+                }
+            }
             None
         };
         let ax_text = latest_snap.map(|snap| ax::format_snapshot(&snap, 8 * 1024));
@@ -673,7 +772,7 @@ pub async fn borrow_focus_read(
             let mut digest_bytes = 0usize;
             for line in &collected_digest {
                 let entry = format!("- {line}\n");
-                if digest_bytes + entry.len() > 3500 {
+                if digest_bytes + entry.len() > 6000 {
                     summary.push_str("...more lines omitted\n");
                     break;
                 }
@@ -686,7 +785,14 @@ pub async fn borrow_focus_read(
             summary.push_str(&ax_dump);
         }
         content.push(json!({"type": "text", "text": summary}));
-        if let Some(out) = captured {
+        for (label, b64, _) in visual_checkpoints {
+            content.push(json!({"type": "text", "text": label}));
+            content.push(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}
+            }));
+        }
+        if let Some(out) = final_captured {
             for block in out.content {
                 if block["type"] == "image" {
                     content.push(block);

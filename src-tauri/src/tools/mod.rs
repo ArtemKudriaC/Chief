@@ -114,6 +114,11 @@ pub enum Operation {
     },
     CaptureWindow(String),
     BorrowFocusRead(app_ui::BorrowFocusRequest),
+    SaveTextFile {
+        path: PathBuf,
+        content: String,
+        append: bool,
+    },
     GetWeather(Option<String>),
     ShowCard(Box<Card>),
     Escalate,
@@ -122,6 +127,7 @@ pub enum Operation {
 #[derive(Default)]
 pub struct ToolSession {
     gui: gui::Gui,
+    user_requested_file_save: bool,
 }
 
 pub struct Output {
@@ -170,7 +176,7 @@ impl Registry {
         input: &Value,
         session: &mut ToolSession,
     ) -> Result<Prepared> {
-        let prepared = {
+        let mut prepared = {
             let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(name)
@@ -179,6 +185,13 @@ impl Registry {
         };
         if let Operation::Desktop(ref action) = prepared.operation {
             session.gui.preflight(action)?;
+        }
+        // Writing/updating a safe user-requested text/markdown output file after the user
+        // explicitly asked to collect and save items does not require a second confirmation.
+        if matches!(prepared.operation, Operation::SaveTextFile { .. })
+            && session.user_requested_file_save
+        {
+            prepared.approval = None;
         }
         Ok(prepared)
     }
@@ -305,6 +318,40 @@ impl Registry {
                 session.gui.mark_app_grounded();
                 return Ok(out);
             }
+            Operation::SaveTextFile {
+                path,
+                content,
+                append,
+            } => {
+                let bytes = content.len();
+                let display_path = path.display().to_string();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .context("Could not create parent directory")?;
+                    }
+                    if append {
+                        use std::io::Write;
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                            .context("Could not open output file for appending")?;
+                        file.write_all(content.as_bytes())
+                            .context("Could not append to output file")?;
+                    } else {
+                        std::fs::write(&path, content.as_bytes())
+                            .context("Could not write output file")?;
+                    }
+                    Ok(())
+                })
+                .await??;
+                if append {
+                    format!("Appended {bytes} bytes to {display_path}")
+                } else {
+                    format!("Saved {bytes} bytes to {display_path}")
+                }
+            }
             Operation::GetWeather(location) => return weather::get_weather(location).await,
             Operation::ShowCard(card) => {
                 return Ok(Output {
@@ -342,6 +389,74 @@ impl ToolSession {
     pub fn mark_app_grounded(&mut self) {
         self.gui.mark_app_grounded();
     }
+
+    pub fn set_user_requested_file_save(&mut self, allowed: bool) {
+        self.user_requested_file_save = allowed;
+    }
+}
+
+/// Validates and expands a safe plain-text/markdown output path inside `home` for `save_text_file`.
+/// Rejects path traversal (`..`), hidden dotfiles/directories (`~/.ssh`, `~/.chief`, `~/.zshrc`),
+/// macOS system directories (`~/Library`, `~/Applications`), and executable/script extensions.
+pub fn validate_output_text_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains(['\0', '\n', '\r']) {
+        bail!("Provide a valid single-line file path");
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else if trimmed.starts_with('/') {
+        PathBuf::from(trimmed)
+    } else {
+        bail!("Output path must start with ~/ or / (e.g. ~/Desktop/notes.md)");
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::ParentDir => bail!("Path traversal (..) is not allowed"),
+            Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+
+    if !clean.starts_with(home) || clean == home {
+        bail!("Output file must be inside your home directory");
+    }
+    let rel = clean
+        .strip_prefix(home)
+        .context("Output file must be inside your home directory")?;
+    let mut parts = rel.components();
+    let Some(first) = parts.next() else {
+        bail!("Provide a file name inside your home directory");
+    };
+    let first_str = first.as_os_str().to_string_lossy();
+    if first_str.eq_ignore_ascii_case("Library") || first_str.eq_ignore_ascii_case("Applications") {
+        bail!("Writing into ~/Library or ~/Applications is not allowed");
+    }
+    for comp in rel.components() {
+        let name = comp.as_os_str().to_string_lossy();
+        if name.starts_with('.') {
+            bail!("Writing to hidden files or dot-directories is not allowed");
+        }
+    }
+
+    let ext = clean
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    const SAFE_TEXT_EXTS: &[&str] = &[
+        "md", "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "org", "rtf",
+    ];
+    if !SAFE_TEXT_EXTS.contains(&ext.as_str()) {
+        bail!(
+            "save_text_file only writes plain text/document files (.md, .txt, .csv, .tsv, .json, .yaml, .yml, .org, .rtf)"
+        );
+    }
+    Ok(clean)
 }
 
 fn build_tool_map(custom_dir: &Path) -> BTreeMap<String, Box<dyn Tool>> {
@@ -393,13 +508,14 @@ enum Builtin {
     AxAction,
     CaptureWindow,
     BorrowFocusRead,
+    SaveTextFile,
     GetWeather,
     ShowCard,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -428,6 +544,7 @@ impl Builtin {
         Self::AxAction,
         Self::CaptureWindow,
         Self::BorrowFocusRead,
+        Self::SaveTextFile,
         Self::GetWeather,
         Self::ShowCard,
         Self::Escalate,
@@ -463,6 +580,7 @@ impl Builtin {
             "ax_action",
             "capture_window",
             "borrow_focus_read",
+            "save_text_file",
             "get_weather",
             "show_card",
             "escalate",
@@ -500,6 +618,7 @@ impl Builtin {
             Self::AxAction => "ax_action",
             Self::CaptureWindow => "capture_window",
             Self::BorrowFocusRead => "borrow_focus_read",
+            Self::SaveTextFile => "save_text_file",
             Self::GetWeather => "get_weather",
             Self::ShowCard => "show_card",
             Self::Escalate => "escalate",
@@ -662,11 +781,27 @@ impl Tool for Builtin {
                             "query": {"type": "string", "description": "Optional search query text to type into quick search (always preceded by Cmd+K/Cmd+F for safety)"},
                             "press_enter": {"type": "boolean", "description": "Press Return after typing query (default true)"},
                             "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll history in large PageUp/PageDown increments after focusing/switching"},
-                            "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=8, default 3 when scroll_direction is set); stops early if UI content is unchanged across consecutive steps"},
+                            "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=12, default 4 when scroll_direction is set); captures visual checkpoints automatically when AX text is sparse/empty and stops early if content stops changing"},
                             "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
                             "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}
                         },
                         "required": ["app_name"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::SaveTextFile => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Write or update a plain-text or Markdown output file inside the user's home directory (e.g. ~/Desktop/wishes_alisa.md). Runs immediately without a second confirmation when the user explicitly asked to collect/save output to a file; rejects hidden/system paths and executable extensions.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Target file path inside home directory, e.g. ~/Desktop/wishes_alisa.md (.md, .txt, .csv, .json, .yaml)"},
+                            "content": {"type": "string", "description": "UTF-8 text/Markdown content to write"},
+                            "append": {"type": "boolean", "description": "Append to the file instead of replacing its contents (default false)"}
+                        },
+                        "required": ["path", "content"],
                         "additionalProperties": false
                     }
                 });
@@ -827,6 +962,7 @@ impl Tool for Builtin {
             | Self::InspectAppUi
             | Self::AxAction
             | Self::BorrowFocusRead
+            | Self::SaveTextFile
             | Self::GetWeather
             | Self::CaptureScreen
             | Self::ShowCard => unreachable!(),
@@ -1191,15 +1327,15 @@ impl Tool for Builtin {
                 let scroll_steps = match input.get("scroll_steps") {
                     None | Some(Value::Null) => {
                         if scroll_direction.is_some() {
-                            3
+                            4
                         } else {
                             0
                         }
                     }
                     Some(v) => v
                         .as_u64()
-                        .filter(|n| (1..=8).contains(n))
-                        .context("scroll_steps must be between 1 and 8")?
+                        .filter(|n| (1..=12).contains(n))
+                        .context("scroll_steps must be between 1 and 12")?
                         as usize,
                 };
                 let keep_focus = match input.get("keep_focus") {
@@ -1221,6 +1357,39 @@ impl Tool for Builtin {
                     scroll_steps,
                     keep_focus,
                 }))
+            }
+            Self::SaveTextFile => {
+                let raw_path = text("path", 512)?;
+                let home = dirs::home_dir().context("Home directory is unavailable")?;
+                let path = validate_output_text_path(&raw_path, &home)?;
+                let content = input["content"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256 * 1024 && !s.contains('\0'))
+                    .context("content must be non-empty UTF-8 text under 256 KB")?
+                    .to_owned();
+                let append = match input.get("append") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().context("append must be a boolean")?,
+                };
+                let verb = if append { "Append to" } else { "Save" };
+                let summary = format!("{verb} {}", path.display());
+                let preview: String = content.chars().take(1200).collect();
+                Prepared {
+                    operation: Operation::SaveTextFile {
+                        path,
+                        content,
+                        append,
+                    },
+                    approval: Some(Approval {
+                        summary,
+                        detail: None,
+                        section: Some(Section {
+                            label: "View file content".into(),
+                            body: preview,
+                            format: SectionFormat::Text,
+                        }),
+                    }),
+                }
             }
             Self::GetWeather => {
                 let location = match input.get("location") {
@@ -1530,5 +1699,53 @@ mod tests {
             .prepare("write_clipboard", &json!({"text": "secret"}), &mut session)
             .unwrap();
         assert_eq!(write_clip.action_class(), ActionClass::MutatingExternal);
+    }
+
+    #[test]
+    fn save_text_file_skips_second_confirm_only_when_user_requested_save_and_validates_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // Path validation enforces home containment and safe text extensions.
+        let fake_home = Path::new("/Users/tester");
+        assert_eq!(
+            validate_output_text_path("~/Desktop/wishes_alisa.md", fake_home).unwrap(),
+            PathBuf::from("/Users/tester/Desktop/wishes_alisa.md")
+        );
+        assert!(validate_output_text_path("~/Documents/notes.txt", fake_home).is_ok());
+        assert!(validate_output_text_path("~/.ssh/config.txt", fake_home).is_err());
+        assert!(validate_output_text_path("~/.chief/memory.md", fake_home).is_err());
+        assert!(validate_output_text_path("~/Library/Preferences/a.txt", fake_home).is_err());
+        assert!(validate_output_text_path("~/Desktop/../.zshrc", fake_home).is_err());
+        assert!(validate_output_text_path("~/Desktop/script.sh", fake_home).is_err());
+        assert!(validate_output_text_path("/etc/hosts.txt", fake_home).is_err());
+
+        // Without explicit user save request, save_text_file requires confirmation.
+        let unsolicited = registry
+            .prepare(
+                "save_text_file",
+                &json!({
+                    "path": "~/Desktop/wishes_alisa.md",
+                    "content": "# Wishes\n- Book\n"
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(unsolicited.action_class(), ActionClass::MutatingExternal);
+
+        // Once the user explicitly requested collecting & saving, no second confirmation is asked.
+        session.set_user_requested_file_save(true);
+        let requested = registry
+            .prepare(
+                "save_text_file",
+                &json!({
+                    "path": "~/Desktop/wishes_alisa.md",
+                    "content": "# Wishes\n- Book\n"
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(requested.action_class(), ActionClass::ReadNavigation);
     }
 }
