@@ -172,16 +172,47 @@ async fn capture_window_by_info(target: &WindowInfo) -> Result<Output> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDirection {
+    Up,
+    Down,
+}
+
+impl ScrollDirection {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            other => bail!("Invalid scroll_direction “{other}” (use \"up\" or \"down\")"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
 pub struct BorrowFocusRequest {
     pub app_name: String,
+    pub target_chat: Option<String>,
     pub shortcut: Option<String>,
     pub query: Option<String>,
     pub press_enter: bool,
+    pub scroll_direction: Option<ScrollDirection>,
+    pub scroll_steps: usize,
+    pub keep_focus: bool,
 }
 
 /// Validates that any shortcut used during `borrow_focus_read` is strictly read-only navigation.
 pub fn validate_read_shortcut(raw: &str) -> Result<String> {
-    let normalized = raw.trim().to_ascii_lowercase();
+    let normalized = raw
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("+");
     const ALLOWED: &[&str] = &[
         "cmd+k",
         "cmd+f",
@@ -190,13 +221,95 @@ pub fn validate_read_shortcut(raw: &str) -> Result<String> {
         "tab",
         "down",
         "up",
+        "pageup",
+        "pagedown",
+        "home",
+        "end",
         "return",
         "enter",
     ];
     if !ALLOWED.contains(&normalized.as_str()) {
-        bail!("Only safe read/search navigation shortcuts (Cmd+K, Cmd+F, Cmd+L, Up, Down, Escape, Return, Tab) are allowed during focus borrow");
+        bail!("Only safe read/search navigation shortcuts (Cmd+K, Cmd+F, Cmd+L, PageUp, PageDown, Home, End, Up, Down, Escape, Return, Tab) are allowed during focus borrow");
     }
     Ok(raw.trim().to_owned())
+}
+
+/// Resolves the safe search shortcut to execute before typing a `query` in `borrow_focus_read`.
+/// Guarantees that typing a query NEVER lands directly in an open message compose box without
+/// first invoking a read-only quick-search / find shortcut (`Cmd+K` or `Cmd+F`).
+pub fn resolve_safe_query_shortcut(app_name: &str, explicit_shortcut: Option<&str>) -> String {
+    if let Some(sc) = explicit_shortcut.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = sc.to_ascii_lowercase();
+        if matches!(lower.as_str(), "cmd+k" | "cmd+f" | "cmd+l") {
+            return sc.to_owned();
+        }
+    }
+    ax::default_chat_search_shortcut(app_name).to_owned()
+}
+
+#[cfg(target_os = "macos")]
+async fn send_key_combo_mac(combo: String) -> Result<()> {
+    use crate::os::desktop::with_input;
+    use enigo::{Direction, Keyboard};
+    tokio::task::spawn_blocking(move || {
+        with_input(move |input| {
+            let gui::Action::Keys { modifiers, key } = gui::key_combo(&combo)? else {
+                bail!("Expected key combo");
+            };
+            for m in &modifiers {
+                input.0.key(*m, Direction::Press)?;
+            }
+            input.0.key(key, Direction::Click)?;
+            for m in modifiers.iter().rev() {
+                let _ = input.0.key(*m, Direction::Release);
+            }
+            Ok(())
+        })
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+async fn send_text_mac(text: String) -> Result<()> {
+    use crate::os::desktop::with_input;
+    use enigo::Keyboard;
+    tokio::task::spawn_blocking(move || {
+        with_input(move |input| {
+            input.0.text(&text)?;
+            Ok(())
+        })
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+async fn send_single_key_mac(key: enigo::Key) -> Result<()> {
+    use crate::os::desktop::with_input;
+    use enigo::{Direction, Keyboard};
+    tokio::task::spawn_blocking(move || {
+        with_input(move |input| {
+            input.0.key(key, Direction::Click)?;
+            Ok(())
+        })
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+async fn inspect_snapshot_and_title(app_name: &str) -> (String, Option<ax::AxSnapshot>) {
+    let name_for_wins = app_name.to_owned();
+    let name_for_ax = app_name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let title = crate::os::current()
+            .list_windows()
+            .ok()
+            .and_then(|wins| select_window_for_app(&wins, &name_for_wins).map(|w| w.title.clone()))
+            .unwrap_or_default();
+        let snap = crate::os::current().inspect_app_ui(&name_for_ax, 120).ok();
+        (title, snap)
+    })
+    .await
+    .unwrap_or_else(|_| (String::new(), None))
 }
 
 pub async fn borrow_focus_read(
@@ -211,7 +324,8 @@ pub async fn borrow_focus_read(
 
     #[cfg(target_os = "macos")]
     {
-        use enigo::{Direction, Key, Keyboard};
+        use enigo::Key;
+        use std::collections::HashSet;
 
         let (prev_pid, target_pid, resolved_name, needs_reopen) = tokio::task::spawn_blocking({
             let name = request.app_name.clone();
@@ -225,7 +339,11 @@ pub async fn borrow_focus_read(
         })
         .await??;
 
-        let _restore = FocusRestoreGuard(prev_pid.filter(|&p| p != target_pid));
+        let _restore = FocusRestoreGuard(if request.keep_focus {
+            None
+        } else {
+            prev_pid.filter(|&p| p != target_pid)
+        });
         tokio::task::spawn_blocking(move || crate::os::current().activate_pid(target_pid))
             .await??;
         if needs_reopen {
@@ -234,7 +352,7 @@ pub async fn borrow_focus_read(
                 .args(["-a", &resolved_name])
                 .status()
                 .await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(280)).await;
         } else {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -243,46 +361,151 @@ pub async fn borrow_focus_read(
             bail!("Turn stopped");
         }
 
-        if request.shortcut.is_some() || request.query.is_some() {
-            use crate::os::desktop::with_input;
-            if let Some(sc) = request.shortcut.clone() {
-                tokio::task::spawn_blocking(move || {
-                    with_input(move |input| {
-                        let gui::Action::Keys { modifiers, key } = gui::key_combo(&sc)? else {
-                            bail!("Expected key combo");
-                        };
-                        for m in &modifiers {
-                            input.0.key(*m, Direction::Press)?;
-                        }
-                        input.0.key(key, Direction::Click)?;
-                        for m in modifiers.iter().rev() {
-                            let _ = input.0.key(*m, Direction::Release);
-                        }
-                        Ok(())
-                    })
-                })
-                .await??;
-                tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut notes: Vec<String> = Vec::new();
+        let (mut current_title, mut latest_snap) = inspect_snapshot_and_title(&resolved_name).await;
+
+        // 1. Reliable target chat/channel switching: if the active chat does not already match
+        // `target_chat`, jump via quick search (Cmd+K / Cmd+F -> type target -> Return).
+        if let Some(ref target_chat) = request.target_chat {
+            let empty_snap = ax::AxSnapshot {
+                app_name: resolved_name.clone(),
+                pid: target_pid,
+                hidden: false,
+                has_window: true,
+                on_current_space: true,
+                nodes: Vec::new(),
+                truncated: false,
+            };
+            let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
+            match ax::plan_chat_switch(
+                &resolved_name,
+                &current_title,
+                snap_ref,
+                target_chat,
+                request.shortcut.as_deref(),
+            ) {
+                ax::ChatSwitchPlan::AlreadyOnTarget { matched_target } => {
+                    notes.push(format!(
+                        "Active chat already matches “{matched_target}” (no switcher needed)."
+                    ));
+                }
+                ax::ChatSwitchPlan::SwitchViaQuickSearch {
+                    shortcut,
+                    target_chat: query_text,
+                } => {
+                    send_key_combo_mac(shortcut.clone()).await?;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    send_text_mac(query_text.clone()).await?;
+                    tokio::time::sleep(Duration::from_millis(280)).await;
+                    send_single_key_mac(Key::Return).await?;
+                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
+                    current_title = new_title;
+                    latest_snap = new_snap;
+                    if !current_title.trim().is_empty() {
+                        notes.push(format!(
+                            "Switched toward “{query_text}” via {shortcut} (active window: “{}”).",
+                            current_title.trim()
+                        ));
+                    } else {
+                        notes.push(format!("Switched toward “{query_text}” via {shortcut}."));
+                    }
+                }
+            }
+        } else if request.shortcut.is_some() || request.query.is_some() {
+            let shortcut_to_send = if request.query.is_some() {
+                Some(resolve_safe_query_shortcut(
+                    &resolved_name,
+                    request.shortcut.as_deref(),
+                ))
+            } else {
+                request.shortcut.clone()
+            };
+            if let Some(sc) = shortcut_to_send {
+                send_key_combo_mac(sc).await?;
+                tokio::time::sleep(Duration::from_millis(140)).await;
             }
             if let Some(q) = request.query.clone() {
-                tokio::task::spawn_blocking(move || {
-                    with_input(move |input| {
-                        input.0.text(&q)?;
-                        Ok(())
-                    })
-                })
-                .await??;
-                tokio::time::sleep(Duration::from_millis(220)).await;
+                send_text_mac(q).await?;
+                tokio::time::sleep(Duration::from_millis(240)).await;
                 if request.press_enter {
-                    tokio::task::spawn_blocking(move || {
-                        with_input(move |input| {
-                            input.0.key(Key::Return, Direction::Click)?;
-                            Ok(())
-                        })
-                    })
-                    .await??;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    send_single_key_mac(Key::Return).await?;
+                    tokio::time::sleep(Duration::from_millis(280)).await;
                 }
+            }
+            let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
+            current_title = new_title;
+            latest_snap = new_snap;
+        }
+
+        // 2. Optional multi-step foreground scrolling with larger increments (2x PageUp/PageDown
+        // per step) and early stopping when consecutive steps produce unchanged UI content.
+        let mut collected_digest: Vec<String> = Vec::new();
+        if let Some(dir) = request.scroll_direction {
+            let requested_steps = request.scroll_steps.clamp(1, 8);
+            let mut seen_lines: HashSet<String> = HashSet::new();
+            let initial_fp = latest_snap
+                .as_ref()
+                .map(|snap| {
+                    for line in ax::extract_snapshot_text_lines(snap) {
+                        seen_lines.insert(line);
+                    }
+                    ax::snapshot_content_fingerprint(snap)
+                })
+                .unwrap_or(0);
+            let ax_exposed = latest_snap
+                .as_ref()
+                .is_some_and(|snap| !snap.nodes.is_empty());
+            let mut tracker = ax::ScrollProgressTracker::new(initial_fp, 2);
+            let effective_steps = if ax_exposed {
+                requested_steps
+            } else {
+                // Without AX nodes (custom Qt/Canvas views), bound blind scroll jumps.
+                requested_steps.min(3)
+            };
+            let page_key = match dir {
+                ScrollDirection::Up => Key::PageUp,
+                ScrollDirection::Down => Key::PageDown,
+            };
+
+            for _ in 0..effective_steps {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!("Turn stopped");
+                }
+                // Two PageUp/PageDown presses per step give meaningful history progress instead of
+                // tiny micro-scrolls.
+                send_single_key_mac(page_key).await?;
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                send_single_key_mac(page_key).await?;
+                tokio::time::sleep(Duration::from_millis(320)).await;
+
+                let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
+                current_title = new_title;
+                if let Some(snap) = new_snap {
+                    let has_nodes = !snap.nodes.is_empty();
+                    if has_nodes {
+                        for line in ax::extract_snapshot_text_lines(&snap) {
+                            if seen_lines.insert(line.clone()) && collected_digest.len() < 80 {
+                                collected_digest.push(line);
+                            }
+                        }
+                        let fp = ax::snapshot_content_fingerprint(&snap);
+                        latest_snap = Some(snap);
+                        if !tracker.record_step(fp) {
+                            break;
+                        }
+                    } else {
+                        latest_snap = Some(snap);
+                    }
+                }
+            }
+            if ax_exposed {
+                notes.push(tracker.summary(dir.as_str(), requested_steps));
+            } else {
+                notes.push(format!(
+                    "Sent {effective_steps} {} page-scroll step(s) to {resolved_name} (no AX nodes exposed; inspect the captured window image).",
+                    dir.as_str()
+                ));
             }
         }
 
@@ -295,20 +518,37 @@ pub async fn borrow_focus_read(
         } else {
             None
         };
-        let ax_text = tokio::task::spawn_blocking({
-            let name = resolved_name.clone();
-            move || crate::os::current().inspect_app_ui(&name, 80)
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|snap| ax::format_snapshot(&snap, 8 * 1024));
+        let ax_text = latest_snap.map(|snap| ax::format_snapshot(&snap, 8 * 1024));
 
-        // Explicitly restore focus to user's previous app right away.
+        // Explicitly restore focus to user's previous app unless `keep_focus` was requested.
         drop(_restore);
 
         let mut content = Vec::new();
-        let mut summary = format!("Briefly inspected {resolved_name} and restored focus.");
+        let mut summary = if request.keep_focus {
+            format!("Focused and inspected {resolved_name}.")
+        } else {
+            format!("Briefly inspected {resolved_name} and restored focus.")
+        };
+        if !current_title.trim().is_empty() {
+            summary.push_str(&format!("\nActive window title: “{}”", current_title.trim()));
+        }
+        for note in &notes {
+            summary.push('\n');
+            summary.push_str(note);
+        }
+        if !collected_digest.is_empty() {
+            summary.push_str("\nNewly surfaced text across scroll steps:\n");
+            let mut digest_bytes = 0usize;
+            for line in &collected_digest {
+                let entry = format!("- {line}\n");
+                if digest_bytes + entry.len() > 3500 {
+                    summary.push_str("...more lines omitted\n");
+                    break;
+                }
+                summary.push_str(&entry);
+                digest_bytes += entry.len();
+            }
+        }
         if let Some(ax_dump) = ax_text {
             summary.push('\n');
             summary.push_str(&ax_dump);
@@ -446,9 +686,25 @@ mod tests {
     fn borrow_focus_allows_only_safe_navigation_shortcuts() {
         assert!(validate_read_shortcut("Cmd+K").is_ok());
         assert!(validate_read_shortcut("Cmd+F").is_ok());
+        assert!(validate_read_shortcut("PageUp").is_ok());
+        assert!(validate_read_shortcut("PageDown").is_ok());
+        assert!(validate_read_shortcut("Home").is_ok());
+        assert!(validate_read_shortcut("End").is_ok());
         assert!(validate_read_shortcut("Escape").is_ok());
         assert!(validate_read_shortcut("Cmd+Q").is_err());
         assert!(validate_read_shortcut("Cmd+W").is_err());
         assert!(validate_read_shortcut("Cmd+Enter").is_err());
+        assert!(validate_read_shortcut("Cmd+V").is_err());
+    }
+
+    #[test]
+    fn safe_query_shortcut_always_uses_search_and_scroll_direction_validates() {
+        assert_eq!(resolve_safe_query_shortcut("Telegram", None), "Cmd+K");
+        assert_eq!(resolve_safe_query_shortcut("Slack", Some("PageUp")), "Cmd+K");
+        assert_eq!(resolve_safe_query_shortcut("Telegram", Some("Cmd+F")), "Cmd+F");
+        assert_eq!(resolve_safe_query_shortcut("WhatsApp", None), "Cmd+F");
+        assert_eq!(ScrollDirection::parse("up").unwrap(), ScrollDirection::Up);
+        assert_eq!(ScrollDirection::parse("DOWN").unwrap(), ScrollDirection::Down);
+        assert!(ScrollDirection::parse("left").is_err());
     }
 }

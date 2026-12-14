@@ -126,15 +126,11 @@ fn contains_negation(tokens: &[String]) -> bool {
         }
     }
     // Any Russian "не" combined with an approve/cancel token in a short utterance is never safe.
-    if tokens.len() <= 5
+    tokens.len() <= 5
         && tokens.iter().any(|t| t == "не")
         && tokens
             .iter()
             .any(|t| APPROVE_WORDS.contains(&t.as_str()) || NEGATED_RU_ACTIONS.contains(&t.as_str()))
-    {
-        return true;
-    }
-    false
 }
 
 fn contains_cancel_word(tokens: &[String]) -> bool {

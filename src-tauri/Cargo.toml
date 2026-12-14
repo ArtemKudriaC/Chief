@@ -73,6 +73,9 @@ window-vibrancy = "0.8"
 [target.'cfg(target_os = "windows")'.dependencies]
 window-vibrancy = "0.8"
 
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

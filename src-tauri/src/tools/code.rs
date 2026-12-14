@@ -575,6 +575,7 @@ async fn bounded(
         if n == 0 {
             break;
         }
+        #[allow(deprecated)]
         let prior = remaining
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
                 Some(value.saturating_sub(n))

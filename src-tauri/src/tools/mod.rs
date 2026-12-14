@@ -24,6 +24,14 @@ use std::{
 use crate::hud::{new_card_id, Card, CardBody, ListRow, Section, SectionFormat};
 use crate::memory::{self, MemoryEdit, PlaybookEdit, WriteProposal};
 
+/// High-level safety classification separating read/navigation actions (no confirmation gate)
+/// from destructive, external, or state-mutating actions (confirmation required).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionClass {
+    ReadNavigation,
+    MutatingExternal,
+}
+
 pub struct Approval {
     pub summary: String,
     pub detail: Option<String>,
@@ -33,6 +41,16 @@ pub struct Approval {
 pub struct Prepared {
     pub operation: Operation,
     pub approval: Option<Approval>,
+}
+
+impl Prepared {
+    pub fn action_class(&self) -> ActionClass {
+        if self.approval.is_some() {
+            ActionClass::MutatingExternal
+        } else {
+            ActionClass::ReadNavigation
+        }
+    }
 }
 
 pub trait Tool: Send + Sync {
@@ -495,12 +513,12 @@ impl Tool for Builtin {
             Self::OpenApp => {
                 return json!({
                     "name": self.name(),
-                    "description": "Launch or reopen an installed app by name. Defaults to background=true (macOS `open -g`) so it starts/reopens silently without stealing focus and waits until its window is ready.",
+                    "description": "Launch, unhide, or focus an installed app by name (read/navigation action, no confirmation required). Defaults to background=true (macOS `open -g`); pass background=false when bringing an app window to the foreground for reading/scrolling.",
                     "input_schema": {
                         "type": "object",
                         "properties": {
                             "name": {"type": "string", "description": "Installed app name, e.g. Telegram, Slack, Notes"},
-                            "background": {"type": "boolean", "description": "Launch/reopen in background without stealing focus (default true)"}
+                            "background": {"type": "boolean", "description": "Launch/reopen in background without stealing focus (default true); set false to bring the app window to the foreground"}
                         },
                         "required": ["name"],
                         "additionalProperties": false
@@ -634,17 +652,21 @@ impl Tool for Builtin {
             Self::BorrowFocusRead => {
                 return json!({
                     "name": self.name(),
-                    "description": "Fallback when an app blocks background AX (e.g. Qt/Telegram): briefly activates the app, optionally runs a read-only search shortcut/query, captures its window + AX tree, and immediately restores focus to the user's previous app.",
+                    "description": "Read/navigation helper for foreground inspection, chat switching, and history scrolling (no confirmation required): brings the app to the foreground, switches to `target_chat` via quick search (Cmd+K / Cmd+F -> type -> Return) if the active chat does not already match, optionally scrolls multiple PageUp/PageDown steps while stopping early if UI content stops changing, captures the window + AX tree, and restores focus (unless keep_focus=true).",
                     "input_schema": {
                         "type": "object",
                         "properties": {
-                            "app_name": {"type": "string", "description": "Running app name to inspect briefly"},
-                            "shortcut": {"type": "string", "description": "Optional safe search/nav shortcut such as Cmd+K or Cmd+F"},
-                            "query": {"type": "string", "description": "Optional search query text to type"},
+                            "app_name": {"type": "string", "description": "Running app name to inspect, e.g. Telegram, Slack, Chrome"},
+                            "target_chat": {"type": "string", "description": "Requested chat, channel, or conversation name; automatically switches via Cmd+K/Cmd+F + Return if the active chat does not already match"},
+                            "shortcut": {"type": "string", "description": "Optional read/search navigation shortcut such as Cmd+K, Cmd+F, PageUp, PageDown"},
+                            "query": {"type": "string", "description": "Optional search query text to type into quick search (always preceded by Cmd+K/Cmd+F for safety)"},
                             "press_enter": {"type": "boolean", "description": "Press Return after typing query (default true)"},
-                            "user_requested_app": {"type": "boolean", "description": "Set true only if the user explicitly asked to inspect this app; false requests confirmation first"}
+                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll history in large PageUp/PageDown increments after focusing/switching"},
+                            "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=8, default 3 when scroll_direction is set); stops early if UI content is unchanged across consecutive steps"},
+                            "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
+                            "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}
                         },
-                        "required": ["app_name", "user_requested_app"],
+                        "required": ["app_name"],
                         "additionalProperties": false
                     }
                 });
@@ -750,12 +772,12 @@ impl Tool for Builtin {
                 &[("text", "string", "Text to type")],
             ),
             Self::DesktopKeys => (
-                "Press a desktop keyboard shortcut after confirmation",
-                &[("keys", "string", "For example Cmd+Shift+A or Escape")],
+                "Press a desktop keyboard shortcut (read/navigation keys like PageUp, PageDown, Up, Down, Escape, Cmd+K, Cmd+F run immediately; mutating keys like Return or Cmd+W require confirmation)",
+                &[("keys", "string", "For example PageUp, PageDown, Cmd+K, Cmd+F, or Escape")],
             ),
             Self::DesktopScroll => (
-                "Scroll the desktop after confirmation",
-                &[("lines", "integer", "Positive down, negative up")],
+                "Scroll the active window vertically in large or small increments (read/navigation action, no confirmation required)",
+                &[("lines", "integer", "Positive down, negative up (-150..=150; use larger steps like -60..-100 for reading chat history)")],
             ),
             Self::LoadPlaybook => (
                 "Load the full markdown steps of a saved playbook from ~/.chief/playbooks/",
@@ -847,12 +869,8 @@ impl Tool for Builtin {
                     None | Some(Value::Null) => true,
                     Some(v) => v.as_bool().context("background must be a boolean")?,
                 };
-                if background {
-                    read(Operation::OpenApp { name, background })
-                } else {
-                    let summary = format!("Open {name}");
-                    approved(Operation::OpenApp { name, background }, summary)
-                }
+                // Launching, unhiding, or focusing an app window is a read/navigation action.
+                read(Operation::OpenApp { name, background })
             }
             Self::ClipboardRead => approved(
                 Operation::ReadClipboard,
@@ -922,22 +940,23 @@ impl Tool for Builtin {
             }
             Self::DesktopKeys => {
                 let raw = text("keys", 40)?;
-                approved(
-                    Operation::Desktop(gui::key_combo(&raw)?),
-                    format!("Press {raw} in the active app"),
-                )
+                let action = gui::key_combo(&raw)?;
+                if gui::is_read_navigation_key_combo(&raw) {
+                    read(Operation::Desktop(action))
+                } else {
+                    approved(
+                        Operation::Desktop(action),
+                        format!("Press {raw} in the active app"),
+                    )
+                }
             }
             Self::DesktopScroll => {
                 let lines = input["lines"]
                     .as_i64()
-                    .filter(|n| (-30..=30).contains(n) && *n != 0)
-                    .context("Scroll must be between 1 and 30 lines in either direction")?
+                    .filter(|n| (-150..=150).contains(n) && *n != 0)
+                    .context("Scroll must be between 1 and 150 lines in either direction")?
                     as i32;
-                let direction = if lines > 0 { "down" } else { "up" };
-                approved(
-                    Operation::Desktop(gui::Action::Scroll { lines }),
-                    format!("Scroll {direction} {} lines", lines.abs()),
-                )
+                read(Operation::Desktop(gui::Action::Scroll { lines }))
             }
             Self::ProposeMemory => {
                 let edit: MemoryEdit =
@@ -1093,6 +1112,16 @@ impl Tool for Builtin {
             Self::CaptureWindow => read(Operation::CaptureWindow(text("app_name", 120)?)),
             Self::BorrowFocusRead => {
                 let app_name = text("app_name", 120)?;
+                let target_chat = match input.get("target_chat") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("target_chat must be a string")?.trim();
+                        if s.len() > 200 || s.contains(['\n', '\r', '\0']) {
+                            bail!("target_chat must be a short single line");
+                        }
+                        (!s.is_empty()).then(|| s.to_owned())
+                    }
+                };
                 let shortcut = match input.get("shortcut") {
                     None | Some(Value::Null) => None,
                     Some(v) => {
@@ -1118,23 +1147,50 @@ impl Tool for Builtin {
                     .get("press_enter")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let user_requested = input["user_requested_app"]
-                    .as_bool()
-                    .context("Missing user_requested_app boolean")?;
-                let approval = (!user_requested).then(|| Approval {
-                    summary: format!("Briefly switch to {app_name} to read it, then return focus"),
-                    detail: query.clone(),
-                    section: None,
-                });
-                Prepared {
-                    operation: Operation::BorrowFocusRead(app_ui::BorrowFocusRequest {
-                        app_name,
-                        shortcut,
-                        query,
-                        press_enter,
-                    }),
-                    approval,
+                let scroll_direction = match input.get("scroll_direction") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("scroll_direction must be a string")?;
+                        if s.trim().is_empty() {
+                            None
+                        } else {
+                            Some(app_ui::ScrollDirection::parse(s)?)
+                        }
+                    }
+                };
+                let scroll_steps = match input.get("scroll_steps") {
+                    None | Some(Value::Null) => {
+                        if scroll_direction.is_some() {
+                            3
+                        } else {
+                            0
+                        }
+                    }
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| (1..=8).contains(n))
+                        .context("scroll_steps must be between 1 and 8")?
+                        as usize,
+                };
+                let keep_focus = match input.get("keep_focus") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().context("keep_focus must be a boolean")?,
+                };
+                if let Some(v) = input.get("user_requested_app").filter(|v| !v.is_null()) {
+                    let _ = v
+                        .as_bool()
+                        .context("user_requested_app must be a boolean")?;
                 }
+                read(Operation::BorrowFocusRead(app_ui::BorrowFocusRequest {
+                    app_name,
+                    target_chat,
+                    shortcut,
+                    query,
+                    press_enter,
+                    scroll_direction,
+                    scroll_steps,
+                    keep_focus,
+                }))
             }
             Self::GetWeather => {
                 let location = match input.get("location") {
@@ -1267,11 +1323,11 @@ mod tests {
             .prepare("capture_screen", &json!({"target": "invalid"}), &mut session)
             .is_err());
 
-        // Background open_app runs silently without confirmation; foreground asks confirmation
+        // Both background and foreground open_app are read/navigation actions (no confirmation).
         let bg_open = registry
             .prepare("open_app", &json!({"name": "Telegram"}), &mut session)
             .unwrap();
-        assert!(bg_open.approval.is_none());
+        assert_eq!(bg_open.action_class(), ActionClass::ReadNavigation);
         let fg_open = registry
             .prepare(
                 "open_app",
@@ -1279,7 +1335,7 @@ mod tests {
                 &mut session,
             )
             .unwrap();
-        assert!(fg_open.approval.is_some());
+        assert_eq!(fg_open.action_class(), ActionClass::ReadNavigation);
     }
 
     #[tokio::test]
@@ -1337,5 +1393,100 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.content[0]["text"].as_str().unwrap().trim(), "42");
+    }
+
+    #[test]
+    fn read_navigation_actions_do_not_require_confirmation_while_mutating_actions_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+        session.mark_app_grounded();
+
+        // Read/navigation actions: focusing app, switching chats, scrolling, PageUp/PageDown/Cmd+K.
+        let borrow_switch = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "AI News",
+                    "scroll_direction": "up",
+                    "scroll_steps": 4
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(borrow_switch.action_class(), ActionClass::ReadNavigation);
+
+        let borrow_legacy_false = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "Saved Messages",
+                    "user_requested_app": false
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(
+            borrow_legacy_false.action_class(),
+            ActionClass::ReadNavigation,
+            "chat read/navigation must not block on redundant confirmation"
+        );
+
+        let big_scroll = registry
+            .prepare("desktop_scroll", &json!({"lines": -80}), &mut session)
+            .unwrap();
+        assert_eq!(big_scroll.action_class(), ActionClass::ReadNavigation);
+
+        for nav_key in ["PageUp", "PageDown", "Up", "Down", "Escape", "Cmd+K", "Cmd+F"] {
+            let prep = registry
+                .prepare("desktop_key_combo", &json!({"keys": nav_key}), &mut session)
+                .unwrap();
+            assert_eq!(
+                prep.action_class(),
+                ActionClass::ReadNavigation,
+                "expected read/navigation classification for {nav_key}"
+            );
+        }
+
+        // Destructive / external / state-mutating actions MUST keep strict confirmation gates.
+        for mutating_key in ["Return", "Enter", "Delete", "Backspace", "Cmd+W", "Cmd+Q", "Cmd+V"] {
+            let prep = registry
+                .prepare(
+                    "desktop_key_combo",
+                    &json!({"keys": mutating_key}),
+                    &mut session,
+                )
+                .unwrap();
+            assert_eq!(
+                prep.action_class(),
+                ActionClass::MutatingExternal,
+                "expected strict confirmation gate for {mutating_key}"
+            );
+        }
+
+        let type_text = registry
+            .prepare(
+                "desktop_type_text",
+                &json!({"text": "hello world"}),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(type_text.action_class(), ActionClass::MutatingExternal);
+
+        let open_url = registry
+            .prepare(
+                "open_url",
+                &json!({"url": "https://example.com"}),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(open_url.action_class(), ActionClass::MutatingExternal);
+
+        let write_clip = registry
+            .prepare("write_clipboard", &json!({"text": "secret"}), &mut session)
+            .unwrap();
+        assert_eq!(write_clip.action_class(), ActionClass::MutatingExternal);
     }
 }

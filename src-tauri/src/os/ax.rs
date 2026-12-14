@@ -353,6 +353,254 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Normalizes a chat/channel/window label for case- and punctuation-insensitive matching.
+/// Strips trailing numeric unread badges like `" (12)"` and folds Cyrillic `ё -> е`.
+pub fn normalize_chat_label(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    // Strip trailing unread count suffix such as " (3)" or " [12]".
+    while let Some((head, tail)) = trimmed
+        .rsplit_once('(')
+        .filter(|(_, t)| t.ends_with(')'))
+        .or_else(|| trimmed.rsplit_once('[').filter(|(_, t)| t.ends_with(']')))
+    {
+        let inner = &tail[..tail.len() - 1].trim();
+        if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit() || c == '+') {
+            trimmed = head.trim_end();
+        } else {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        let mapped = match ch {
+            'Ё' | 'ё' => 'е',
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        };
+        for lc in mapped.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Returns the preferred read-only quick-search shortcut to jump to a chat or channel in `app_name`.
+pub fn default_chat_search_shortcut(app_name: &str) -> &'static str {
+    let lower = app_name.trim().to_lowercase();
+    if lower.contains("whatsapp")
+        || lower == "messages"
+        || lower == "mail"
+        || lower == "notes"
+    {
+        "Cmd+F"
+    } else {
+        "Cmd+K"
+    }
+}
+
+fn is_generic_app_title(norm_title: &str, norm_app: &str) -> bool {
+    if norm_title.is_empty() || norm_title == norm_app {
+        return true;
+    }
+    matches!(
+        norm_title,
+        "telegram"
+            | "telegram desktop"
+            | "telegram lite"
+            | "slack"
+            | "discord"
+            | "messages"
+            | "whatsapp"
+            | "whatsapp desktop"
+            | "google chat"
+            | "chats"
+            | "чаты"
+    )
+}
+
+fn label_matches_target(candidate_raw: &str, norm_app: &str, norm_target: &str) -> bool {
+    let cand = normalize_chat_label(candidate_raw);
+    if is_generic_app_title(&cand, norm_app) {
+        return false;
+    }
+    if cand == norm_target {
+        return true;
+    }
+    let padded_cand = format!(" {cand} ");
+    let padded_target = format!(" {norm_target} ");
+    padded_cand.contains(&padded_target)
+}
+
+/// Returns `true` when the active window title or active pane heading clearly matches `target_chat`.
+/// Intentionally ignores sidebar list rows (`AXRow`, `AXOutlineRow`, `AXCell`) so merely having a
+/// chat visible in the sidebar does not suppress switching into it.
+pub fn active_chat_matches_target(
+    window_title: &str,
+    snapshot: &AxSnapshot,
+    target_chat: &str,
+) -> bool {
+    let norm_target = normalize_chat_label(target_chat);
+    if norm_target.is_empty() {
+        return true;
+    }
+    let norm_app = normalize_chat_label(&snapshot.app_name);
+    if label_matches_target(window_title, &norm_app, &norm_target) {
+        return true;
+    }
+    snapshot.nodes.iter().any(|node| {
+        matches!(node.role.as_str(), "AXWindow" | "AXHeading" | "AXWebArea")
+            && (label_matches_target(&node.label, &norm_app, &norm_target)
+                || node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| label_matches_target(v, &norm_app, &norm_target)))
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatSwitchPlan {
+    AlreadyOnTarget {
+        matched_target: String,
+    },
+    SwitchViaQuickSearch {
+        shortcut: String,
+        target_chat: String,
+    },
+}
+
+/// Decides whether we are already viewing `target_chat` or should switch via quick search
+/// (`Cmd+K` / `Cmd+F` -> type target -> `Return`).
+pub fn plan_chat_switch(
+    app_name: &str,
+    window_title: &str,
+    snapshot: &AxSnapshot,
+    target_chat: &str,
+    shortcut_override: Option<&str>,
+) -> ChatSwitchPlan {
+    let cleaned = target_chat.trim();
+    if active_chat_matches_target(window_title, snapshot, cleaned) {
+        ChatSwitchPlan::AlreadyOnTarget {
+            matched_target: cleaned.to_owned(),
+        }
+    } else {
+        let shortcut = shortcut_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_chat_search_shortcut(app_name))
+            .to_owned();
+        ChatSwitchPlan::SwitchViaQuickSearch {
+            shortcut,
+            target_chat: cleaned.to_owned(),
+        }
+    }
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint of the snapshot's visible UI tree content.
+/// Used to detect unchanged UI state across consecutive scroll steps and stop early.
+pub fn snapshot_content_fingerprint(snapshot: &AxSnapshot) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for node in &snapshot.nodes {
+        mix(node.role.as_bytes());
+        mix(node.label.as_bytes());
+        if let Some(val) = node.value.as_deref() {
+            mix(val.as_bytes());
+        }
+    }
+    hash
+}
+
+/// Extracts readable text lines from an `AxSnapshot` for deduplicated multi-step scroll collection.
+pub fn extract_snapshot_text_lines(snapshot: &AxSnapshot) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for node in &snapshot.nodes {
+        for raw in [Some(node.label.as_str()), node.value.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if compact.chars().count() >= 3 && seen.insert(compact.clone()) {
+                lines.push(compact);
+            }
+        }
+    }
+    lines
+}
+
+/// Tracks scroll progress across consecutive steps and stops early when the UI tree content
+/// stops changing (e.g., top/bottom reached or background container ignored scroll input).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrollProgressTracker {
+    last_fingerprint: u64,
+    max_unchanged: usize,
+    pub steps_attempted: usize,
+    pub steps_changed: usize,
+    pub consecutive_unchanged: usize,
+    pub stopped_early: bool,
+}
+
+impl ScrollProgressTracker {
+    pub fn new(initial_fingerprint: u64, max_unchanged: usize) -> Self {
+        Self {
+            last_fingerprint: initial_fingerprint,
+            max_unchanged: max_unchanged.max(1),
+            steps_attempted: 0,
+            steps_changed: 0,
+            consecutive_unchanged: 0,
+            stopped_early: false,
+        }
+    }
+
+    /// Records the UI tree fingerprint after a scroll step.
+    /// Returns `true` if scrolling should continue, or `false` to stop early.
+    pub fn record_step(&mut self, fingerprint: u64) -> bool {
+        self.steps_attempted += 1;
+        if fingerprint != self.last_fingerprint {
+            self.last_fingerprint = fingerprint;
+            self.steps_changed += 1;
+            self.consecutive_unchanged = 0;
+            true
+        } else {
+            self.consecutive_unchanged += 1;
+            if self.consecutive_unchanged >= self.max_unchanged {
+                self.stopped_early = true;
+                false
+            } else {
+                true
+            }
+        }
+    }
+
+    pub fn summary(&self, direction: &str, requested_steps: usize) -> String {
+        if self.stopped_early {
+            if self.steps_changed == 0 {
+                format!(
+                    "Scroll {direction} stopped early after {}/{} steps: UI tree content did not change (already at boundary or scroll target did not move).",
+                    self.steps_attempted, requested_steps
+                )
+            } else {
+                format!(
+                    "Scrolled {direction} {}/{} steps ({} loaded new content; stopped early after {} consecutive unchanged steps — likely reached boundary).",
+                    self.steps_attempted, requested_steps, self.steps_changed, self.consecutive_unchanged
+                )
+            }
+        } else {
+            format!(
+                "Scrolled {direction} {}/{} steps ({} loaded new content; more history may remain if you need earlier entries).",
+                self.steps_attempted, requested_steps, self.steps_changed
+            )
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub mod macos_impl {
     use super::*;
@@ -1417,5 +1665,142 @@ mod tests {
         let formatted = format_snapshot(&hidden_snap, MAX_AX_OUTPUT_BYTES);
         assert!(formatted.contains("no_open_window"));
         assert!(formatted.contains("App IS running"));
+    }
+
+    #[test]
+    fn chat_target_mismatch_plans_quick_search_switch_instead_of_aborting() {
+        let telegram_with_wrong_chat = AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![
+                AxNode {
+                    id: 1,
+                    role: "AXHeading".into(),
+                    label: "Saved Messages".into(),
+                    value: None,
+                    actions: vec![],
+                },
+                // Even if the target channel is listed in the sidebar, that does NOT mean it is open.
+                AxNode {
+                    id: 2,
+                    role: "AXRow".into(),
+                    label: "AI News Channel".into(),
+                    value: None,
+                    actions: vec!["AXPress".into()],
+                },
+            ],
+            truncated: false,
+        };
+
+        assert!(!active_chat_matches_target(
+            "Saved Messages — Telegram",
+            &telegram_with_wrong_chat,
+            "AI News Channel"
+        ));
+        assert_eq!(
+            plan_chat_switch(
+                "Telegram",
+                "Saved Messages — Telegram",
+                &telegram_with_wrong_chat,
+                "AI News Channel",
+                None
+            ),
+            ChatSwitchPlan::SwitchViaQuickSearch {
+                shortcut: "Cmd+K".into(),
+                target_chat: "AI News Channel".into(),
+            }
+        );
+
+        // WhatsApp / Messages default to Cmd+F quick search when active chat mismatches.
+        assert_eq!(
+            plan_chat_switch(
+                "WhatsApp",
+                "WhatsApp (2)",
+                &telegram_with_wrong_chat,
+                "Family Chat",
+                None
+            ),
+            ChatSwitchPlan::SwitchViaQuickSearch {
+                shortcut: "Cmd+F".into(),
+                target_chat: "Family Chat".into(),
+            }
+        );
+
+        // Once the active window title or heading matches the target chat (ignoring unread badges
+        // and Cyrillic ё/е), no switcher keystrokes are needed.
+        let telegram_on_target = AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![AxNode {
+                id: 1,
+                role: "AXHeading".into(),
+                label: "Артём и Команда (12)".into(),
+                value: None,
+                actions: vec![],
+            }],
+            truncated: false,
+        };
+        assert!(active_chat_matches_target(
+            "Telegram (12)",
+            &telegram_on_target,
+            "Артем и Команда"
+        ));
+        assert_eq!(
+            plan_chat_switch(
+                "Telegram",
+                "Telegram (12)",
+                &telegram_on_target,
+                "Артем и Команда",
+                None
+            ),
+            ChatSwitchPlan::AlreadyOnTarget {
+                matched_target: "Артем и Команда".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_progress_tracker_stops_early_when_ui_tree_is_unchanged() {
+        let make_snap = |msg: &str| AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![AxNode {
+                id: 1,
+                role: "AXStaticText".into(),
+                label: msg.into(),
+                value: None,
+                actions: vec![],
+            }],
+            truncated: false,
+        };
+
+        let fp0 = snapshot_content_fingerprint(&make_snap("Today 18:00: latest post"));
+        let fp1 = snapshot_content_fingerprint(&make_snap("Yesterday 21:10: earlier post"));
+        let fp2 = snapshot_content_fingerprint(&make_snap("Yesterday 09:00: morning post"));
+        assert_ne!(fp0, fp1);
+        assert_ne!(fp1, fp2);
+
+        let mut tracker = ScrollProgressTracker::new(fp0, 2);
+        assert!(tracker.record_step(fp1));
+        assert!(tracker.record_step(fp2));
+        // Two consecutive unchanged steps stop the loop early instead of spinning.
+        assert!(tracker.record_step(fp2));
+        assert!(!tracker.record_step(fp2));
+        assert!(tracker.stopped_early);
+        assert_eq!(tracker.steps_attempted, 4);
+        assert_eq!(tracker.steps_changed, 2);
+        let summary = tracker.summary("up", 8);
+        assert!(summary.contains("4/8"));
+        assert!(summary.contains("2 loaded new content"));
+        assert!(summary.contains("stopped early"));
     }
 }

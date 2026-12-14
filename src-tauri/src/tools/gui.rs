@@ -109,9 +109,12 @@ impl Gui {
         let frame = self.frame;
         self.check_cursor()?;
         check_cancel(cancel)?;
+        let is_scroll = matches!(action, Action::Scroll { .. });
         self.steps += 1;
         self.frame = None;
-        self.app_grounded = false;
+        if !is_scroll {
+            self.app_grounded = false;
+        }
 
         let expected_cursor = self.cursor;
         let result = desktop::with_input(move |input| -> Result<Option<(i32, i32)>> {
@@ -161,6 +164,12 @@ impl Gui {
                 return Err(err);
             }
         }
+        if is_scroll {
+            return Ok(
+                "Scroll completed. Inspect the app UI or capture the window to check whether new content appeared; stop if content is unchanged."
+                    .into(),
+            );
+        }
         Ok("Desktop action completed. Capture a fresh screenshot before another step.".into())
     }
 
@@ -190,6 +199,29 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
         bail!("Turn stopped");
     }
     Ok(())
+}
+
+/// Returns `true` for strictly read-only/navigation keyboard shortcuts that cannot send
+/// messages, delete data, submit forms, or mutate state (e.g. PageUp/PageDown, arrows, quick search).
+pub fn is_read_navigation_key_combo(raw: &str) -> bool {
+    let normalized = raw
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join("+");
+    matches!(
+        normalized.as_str(),
+        "pageup"
+            | "pagedown"
+            | "up"
+            | "down"
+            | "home"
+            | "end"
+            | "escape"
+            | "cmd+k"
+            | "cmd+f"
+            | "cmd+l"
+    )
 }
 
 pub fn key_combo(raw: &str) -> Result<Action> {
@@ -225,6 +257,8 @@ pub fn key_combo(raw: &str) -> Result<Action> {
         "right" => Key::RightArrow,
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
+        "home" => Key::Home,
+        "end" => Key::End,
         other if other.len() == 1 && other.as_bytes()[0].is_ascii_alphanumeric() => {
             Key::Unicode(char::from(other.as_bytes()[0]))
         }

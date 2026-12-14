@@ -441,6 +441,7 @@ impl Brain {
         let mut model = config.brain.primary;
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
+        let execution_hint = read_navigation_execution_hint(prompt, !history.is_empty());
 
         for _ in 0..MAX_ROUNDS {
             let mut definitions = self.tools.definitions(!escalated);
@@ -453,12 +454,13 @@ impl Brain {
                 String::new()
             });
             let (request, input_tokens) = loop {
-                let request = anthropic::request_body(
+                let request = anthropic::request_body_with_hint(
                     model,
                     &messages,
                     definitions.clone(),
                     &memory_context,
                     voice_mode,
+                    execution_hint,
                 );
                 let tokens = self.api.count(&key, &request).await?;
                 if tokens <= CONTEXT_CEILING {
@@ -614,6 +616,11 @@ impl Brain {
                 set_phase(app, Phase::Acting);
                 let result = async {
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
+                    tracing::debug!(
+                        tool = %name,
+                        action_class = ?prepared.action_class(),
+                        "Prepared Chief tool call"
+                    );
                     if matches!(prepared.operation, Operation::Escalate) {
                         if escalated || escalate {
                             bail!("An escalation is already in effect");
@@ -1045,6 +1052,98 @@ fn normalized_command(text: &str) -> String {
         .to_lowercase()
 }
 
+const READ_NAV_EXECUTION_HINT: &str = "Execution directive: the user requested or confirmed proceeding with a read/navigation task. Execute the full chain immediately in this turn (focus/unhide app if needed -> switch to the target chat/channel via borrow_focus_read(target_chat) if another chat is currently open -> scroll with PageUp/PageDown or large increments, stopping early if content stops changing -> answer in 1–3 concise, action-oriented sentences). Do not pause or re-ask confirmation for reading, focusing, switching chats, or scrolling; keep confirmation strictly for destructive, external, or state-mutating actions.";
+
+fn normalize_intent_tokens(text: &str) -> String {
+    let lower = text.to_lowercase().replace('ё', "е").replace(['’', '‘', 'ʼ'], "'");
+    let cleaned: String = lower
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '\'' {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Returns `true` when the user prompt explicitly directs or confirms a read/navigation chain
+/// (focusing an app, switching chats/channels, scrolling history) without negation.
+pub fn is_navigation_confirmation_prompt(prompt: &str, has_prior_history: bool) -> bool {
+    if parse_voice_confirm(prompt) == ConfirmDecision::Cancel {
+        return false;
+    }
+    let norm = normalize_intent_tokens(prompt);
+    if norm.is_empty() {
+        return false;
+    }
+    let padded = format!(" {norm} ");
+    const NEGATIONS: &[&str] = &[
+        " не надо ",
+        " не нужно ",
+        " не переключай ",
+        " не открывай ",
+        " не листай ",
+        " не крути ",
+        " не делай ",
+        " отмена ",
+        " стоп ",
+        " стой ",
+        " don't ",
+        " dont ",
+        " do not ",
+        " cancel ",
+        " stop ",
+    ];
+    if NEGATIONS.iter().any(|neg| padded.contains(neg)) {
+        return false;
+    }
+    if has_prior_history && parse_voice_confirm(prompt) == ConfirmDecision::Approve {
+        return true;
+    }
+    const DIRECTIVES: &[&str] = &[
+        // Russian read/switch/scroll confirmations & direct imperatives
+        " переключи ",
+        " переключить ",
+        " прокрути ",
+        " пролистай ",
+        " полистай ",
+        " открой и ",
+        " зайди и ",
+        " посмотри сам ",
+        " сделай сам ",
+        " делай сам ",
+        " давай сам ",
+        " перейди в ",
+        " перейди на ",
+        " открой чат ",
+        " открой канал ",
+        // English read/switch/scroll confirmations & direct imperatives
+        " go ahead ",
+        " switch window ",
+        " switch to ",
+        " switch and ",
+        " scroll up ",
+        " scroll down ",
+        " scroll yourself ",
+        " open and read ",
+        " open it and ",
+        " just do it ",
+        " do it yourself ",
+    ];
+    DIRECTIVES.iter().any(|cue| padded.contains(cue))
+}
+
+pub fn read_navigation_execution_hint(
+    prompt: &str,
+    has_prior_history: bool,
+) -> Option<&'static str> {
+    is_navigation_confirmation_prompt(prompt, has_prior_history)
+        .then_some(READ_NAV_EXECUTION_HINT)
+}
+
 pub fn expects_followup(reply: &str, has_active_confirm: bool) -> bool {
     if has_active_confirm {
         return true;
@@ -1467,5 +1566,51 @@ mod tests {
             snap.followup_armed_ms,
             snap.playback_drained_ms
         );
+    }
+
+    #[test]
+    fn detects_read_navigation_confirmation_prompts_and_rejects_negations() {
+        // Standalone confirmation after a prior turn triggers immediate execution hint.
+        for prompt in ["да", "давай", "ок", "go ahead", "yes"] {
+            assert!(
+                is_navigation_confirmation_prompt(prompt, true),
+                "expected confirmation follow-up match for {prompt:?}"
+            );
+            assert!(read_navigation_execution_hint(prompt, true).is_some());
+        }
+
+        // Explicit RU/EN switch-and-scroll directives trigger even on a fresh turn.
+        for prompt in [
+            "Давай, переключи окно и прокрути сам",
+            "Переключи и сделай",
+            "Открой канал и пролистай вверх",
+            "Go ahead and switch to the AI News channel",
+            "Switch window and scroll up",
+        ] {
+            assert!(
+                is_navigation_confirmation_prompt(prompt, false),
+                "expected navigation directive match for {prompt:?}"
+            );
+            let hint = read_navigation_execution_hint(prompt, false).unwrap();
+            assert!(hint.contains("borrow_focus_read"));
+            assert!(hint.contains("destructive, external, or state-mutating"));
+        }
+
+        // Negations, cancellations, and normal non-navigation queries must NOT match.
+        for non_match in [
+            "нет",
+            "отмена",
+            "не переключай окно",
+            "не надо, стоп",
+            "don't switch",
+            "cancel",
+            "Какая сегодня погода?",
+            "Что у меня в календаре?",
+        ] {
+            assert!(
+                !is_navigation_confirmation_prompt(non_match, true),
+                "must not match negation/unrelated prompt {non_match:?}"
+            );
+        }
     }
 }
