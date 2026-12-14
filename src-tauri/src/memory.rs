@@ -96,6 +96,100 @@ pub fn saved_location() -> Option<String> {
     extract_location_from_markdown(&content)
 }
 
+/// Returns a compact, comma-separated vocabulary hint extracted from `~/.chief/memory.md`
+/// (people, chat/channel names, projects, apps) so Whisper accurately transcribes mixed
+/// RU+EN proper nouns without restarting Chief.
+pub fn stt_vocabulary_hint() -> String {
+    let path = Config::chief_dir().join("memory.md");
+    let Ok(Some(content)) = read(&path) else {
+        return String::new();
+    };
+    extract_stt_vocabulary(&content)
+}
+
+pub fn extract_stt_vocabulary(markdown: &str) -> String {
+    const MAX_CHARS: usize = 220;
+    let mut terms: Vec<String> = Vec::new();
+    let mut push_term = |raw: &str| {
+        let cleaned = raw
+            .trim()
+            .trim_matches(['"', '\'', '`', '«', '»', '*', '_', '(', ')', '[', ']', ',', '.', ';'])
+            .trim();
+        if cleaned.len() < 2
+            || cleaned.len() > 40
+            || cleaned.contains("://")
+            || cleaned.starts_with('/')
+            || cleaned.starts_with("~/")
+        {
+            return;
+        }
+        let lower = cleaned.to_lowercase();
+        if matches!(
+            lower.as_str(),
+            "location" | "home city" | "city" | "город" | "default" | "preferences"
+        ) {
+            return;
+        }
+        if !terms.iter().any(|t| t.eq_ignore_ascii_case(cleaned) || t.to_lowercase() == lower) {
+            terms.push(cleaned.to_owned());
+        }
+    };
+
+    for raw in markdown.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.trim_start_matches(['-', '*', '•']).trim();
+        if let Some((key, value)) = body.split_once(':') {
+            push_term(key);
+            // Extract concise comma/semicolon-separated segments or quoted/Latin phrases from value.
+            for part in value.split([',', ';', '|', '—', '–']) {
+                let seg = part.trim();
+                if seg.contains("://") || seg.starts_with('/') || seg.starts_with("~/") {
+                    continue;
+                }
+                if seg.chars().count() <= 32 {
+                    push_term(seg);
+                } else {
+                    // Pick out Latin/mixed tokens (e.g. "AI Lab Sync", "Google Chat") from longer descriptions.
+                    let mut run: Vec<&str> = Vec::new();
+                    for tok in seg.split_whitespace() {
+                        let w = tok.trim_matches(['"', '\'', '`', '«', '»', '(', ')', ',', '.']);
+                        let has_latin = w.chars().any(|c| c.is_ascii_alphabetic());
+                        if has_latin && !w.contains("://") && !w.contains('/') {
+                            run.push(w);
+                        } else if !run.is_empty() {
+                            push_term(&run.join(" "));
+                            run.clear();
+                        }
+                    }
+                    if !run.is_empty() {
+                        push_term(&run.join(" "));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for term in terms {
+        let add_len = if out.is_empty() {
+            term.chars().count()
+        } else {
+            2 + term.chars().count()
+        };
+        if out.chars().count() + add_len > MAX_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&term);
+    }
+    out
+}
+
 /// Extracts a saved home city / location from `memory.md` entries such as
 /// `- Home city: Wrocław`, `- Location: Warsaw`, `- Город: Вроцлав`, etc.
 pub fn extract_location_from_markdown(markdown: &str) -> Option<String> {
@@ -396,5 +490,17 @@ mod tests {
         assert_eq!(index[0].trigger, "check overnight work");
         assert!(read(&dir.path().join("review.md")).unwrap().unwrap().contains("Read the branch diff"));
         assert!(slug("../review").is_err());
+    }
+
+    #[test]
+    fn extracts_compact_stt_vocabulary_from_memory_without_urls() {
+        let md = "# Chief memory\n\n## People & Channels\n- Google Chat: work account https://chat.google.com/u/1/ in Dia\n- AI Lab Sync: main team channel in Google Chat\n- Boss: Maria\n\n## Projects & Paths\n- Chief: ~/IdeaProjects/Chief\n";
+        let hint = extract_stt_vocabulary(md);
+        assert!(hint.contains("Google Chat"), "got {hint}");
+        assert!(hint.contains("AI Lab Sync"), "got {hint}");
+        assert!(hint.contains("Maria"), "got {hint}");
+        assert!(hint.contains("Chief"), "got {hint}");
+        assert!(!hint.contains("https://"), "URLs must be excluded: {hint}");
+        assert!(!hint.contains("~/"), "paths must be excluded: {hint}");
     }
 }

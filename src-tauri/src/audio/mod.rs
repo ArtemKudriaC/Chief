@@ -1466,8 +1466,9 @@ fn transcribe(
                     continue;
                 }
                 let whisper_ref = whisper.as_ref().expect("Whisper initialized");
+                let dynamic_prompt = build_whisper_prompt(&prompt);
                 if let Ok(raw) =
-                    whisper_ref.transcribe_partial(&req.samples, &prompt, req.cancel.clone())
+                    whisper_ref.transcribe_partial(&req.samples, &dynamic_prompt, req.cancel.clone())
                 {
                     if req.cancel.load(Ordering::Acquire)
                         || state.cancel.load(Ordering::Acquire)
@@ -1489,10 +1490,12 @@ fn transcribe(
                     continue;
                 }
                 let is_confirm = matches!(recording.target, Target::Confirmation(_));
+                let dynamic_prompt;
                 let decode_prompt = if is_confirm {
                     CONFIRM_WHISPER_PROMPT
                 } else {
-                    &prompt
+                    dynamic_prompt = build_whisper_prompt(&prompt);
+                    &dynamic_prompt
                 };
                 let prepared_samples = stt::prepare_stt_pcm(&recording.samples);
                 let wav_dumped = stt::maybe_dump_stt_wav(&prepared_samples);
@@ -1566,6 +1569,21 @@ fn transcribe(
                 }
             }
         }
+    }
+}
+
+fn build_whisper_prompt(base: &str) -> String {
+    let hint = crate::memory::stt_vocabulary_hint();
+    if hint.is_empty() {
+        return base.to_owned();
+    }
+    let trimmed = base.trim_end();
+    if trimmed.is_empty() {
+        hint
+    } else if trimmed.ends_with(['.', '!', '?']) {
+        format!("{trimmed} {hint}.")
+    } else {
+        format!("{trimmed}. {hint}.")
     }
 }
 

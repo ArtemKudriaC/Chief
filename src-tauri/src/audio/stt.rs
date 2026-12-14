@@ -76,7 +76,7 @@ impl Whisper {
         let prompt: String = initial_prompt
             .chars()
             .filter(|ch| *ch != '\0')
-            .take(512)
+            .take(768)
             .collect();
         let tokens = self
             .0

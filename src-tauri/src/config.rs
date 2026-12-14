@@ -132,7 +132,7 @@ impl Default for AudioConfig {
         Self {
             enabled: true,
             preferred_input: "MacBook Pro Microphone".into(),
-            initial_prompt: "Русский и English. Открой Terminal, IntelliJ IDEA, VS Code или Google Chrome. Проверь git status, pull request, Cargo, Rust, Tauri, API, JSON и clipboard.".into(),
+            initial_prompt: "Русский и English. Google Chat, Gmail, Slack, Telegram, Calendar, Notion, Linear, GitHub, Dia, Google Chrome, Terminal, IntelliJ IDEA, VS Code. Чат, канал, AI Lab Sync, standup, git status, pull request, Cargo, Rust, Tauri, API, JSON, clipboard.".into(),
             tts_provider: TtsProvider::Qwen,
             qwen_voice: crate::audio::qwen_tts::DEFAULT_QWEN_VOICE.into(),
             tts_idle_unload_secs: crate::audio::qwen_tts::DEFAULT_IDLE_UNLOAD_SECS,
