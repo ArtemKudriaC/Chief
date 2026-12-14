@@ -308,9 +308,9 @@ impl Brain {
             let gen = state.stop_generation();
             let grace_ms = (effective_followup_secs.clamp(1, 30) * 1000) as u32;
             tauri::async_runtime::spawn(async move {
-                // Brief room-decay pad strictly AFTER `speech.finish().await` drained speakers;
-                // session-scoped VoiceProcessingIO remains warm across the transition.
-                tokio::time::sleep(Duration::from_millis(120)).await;
+                // Brief pad strictly AFTER `speech.finish().await` drained speakers;
+                // capture_loop tears down VpioUnit and hands FollowUpListening to clean cpal.
+                tokio::time::sleep(Duration::from_millis(30)).await;
                 let state = app_handle.state::<AppState>();
                 if state.stop_generation() != gen
                     || state.phase() != Phase::Idle

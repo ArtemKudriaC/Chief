@@ -2117,4 +2117,222 @@ mod tests {
             snap.followup_frames
         );
     }
+
+    fn read_wav_16k_f32(path: &str) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let mut pos = 12usize;
+        while pos + 8 <= bytes.len() {
+            let chunk_id = &bytes[pos..pos + 4];
+            let chunk_len = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            pos += 8;
+            if chunk_id == b"data" {
+                let end = (pos + chunk_len).min(bytes.len());
+                return bytes[pos..end]
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    .collect();
+            }
+            pos += chunk_len + (chunk_len % 2);
+        }
+        panic!("no data chunk in WAV {path}");
+    }
+
+    #[tokio::test]
+    #[ignore = "live WAV STT check: cargo test live_two_turn_wav_pipeline_e2e -- --ignored --nocapture"]
+    async fn live_two_turn_wav_pipeline_e2e() {
+        use crate::audio::stt::Whisper;
+        use crate::models::WHISPER;
+
+        let models = Models::from_config();
+        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model")).expect("open whisper");
+        let prompt = AudioConfig::default().initial_prompt;
+
+        for (label, path) in [
+            ("ACOUSTIC_TURN1", "/tmp/chief-stt-turn1.wav"),
+            ("ACOUSTIC_TURN2", "/tmp/chief-stt-turn2.wav"),
+            ("WAV_TURN1", "/tmp/test-turn1.wav"),
+            ("WAV_TURN2", "/tmp/test-turn2.wav"),
+            ("WAV_BARGEIN", "/tmp/test-bargein.wav"),
+        ] {
+            if !std::path::Path::new(path).exists() {
+                eprintln!("{label}: MISSING ({path})");
+                continue;
+            }
+            let samples = read_wav_16k_f32(path);
+            let t0 = Instant::now();
+            let text = whisper
+                .transcribe(&samples, &prompt, Arc::new(AtomicBool::new(false)))
+                .expect("transcribe");
+            eprintln!(
+                "{label}: path={path} samples={} ({:.2}s) stt_ms={} text={text:?}",
+                samples.len(),
+                samples.len() as f64 / 16_000.0,
+                t0.elapsed().as_millis()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "live barge-in + 1000ms pre-roll check: cargo test live_barge_in_preroll_integration -- --ignored --nocapture"]
+    async fn live_barge_in_preroll_integration() {
+        use crate::audio::capture::FRAME;
+        use crate::audio::duplex::{BargeInAction, BargeInGate, DuplexBus, VpioUnit, VPIO_OUTPUT_RATE};
+        use crate::audio::edge_tts::{stream_pcm_with_hooks, EDGE_SAMPLE_RATE};
+        use crate::audio::kws_vad::{Endpoint, Utterance};
+        use crate::audio::stt::Whisper;
+        use crate::models::WHISPER;
+
+        let models = Models::from_config();
+        let mut endpoint = Endpoint::open(&models, 1100).expect("open Silero VAD");
+        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model")).expect("open whisper");
+        let prompt = AudioConfig::default().initial_prompt;
+
+        let (mic_tx, _mic_rx) = crossbeam_channel::bounded(128);
+        let bus = DuplexBus::new(mic_tx);
+        let vpio = VpioUnit::open(bus.clone()).expect("open VpioUnit");
+        vpio.set_bypass_voice_processing(false);
+
+        let metrics = Arc::new(VoiceTurnMetrics::start());
+        bus.begin_turn(Some(metrics.clone()));
+        metrics.mark_llm_first_token();
+        metrics.mark_first_sentence_enqueued();
+        metrics.mark_audio_unit_ready(true);
+
+        let s1 = "Во Вроцлаве сейчас ноль градусов. Сообщение в Telegram отправлено.";
+        let s2 = "Привет! Чем могу помочь?";
+        let mut sentences_played: Vec<(String, u64)> = Vec::new();
+        let mut resampler = Resampler::new(EDGE_SAMPLE_RATE, vpio.sample_rate());
+        for sentence in [s1, s2] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let m_ws = metrics.clone();
+            let m_first = metrics.clone();
+            let m_pcm = metrics.clone();
+            let bus_push = bus.clone();
+            let mut count = 0u64;
+            let res = stream_pcm_with_hooks(
+                sentence,
+                "en-US-AndrewMultilingualNeural",
+                1.1,
+                cancel,
+                Duration::from_secs(6),
+                None,
+                move || m_ws.mark_tts_ws_connect(),
+                move || m_first.mark_tts_first_audio_chunk(),
+                |pcm_24k| {
+                    let mut out = Vec::with_capacity(pcm_24k.len() * 2 + 8);
+                    for &s in pcm_24k {
+                        resampler.push(s, |v| out.push(v));
+                    }
+                    m_pcm.observe_tts_pcm_rms(crate::audio::capture::rms(&out));
+                    count += out.len() as u64;
+                    bus_push.extend_samples(&out);
+                    true
+                },
+            )
+            .await;
+            assert!(res.is_ok(), "Edge TTS playback setup failed: {res:?}");
+            sentences_played.push((sentence.to_owned(), count));
+        }
+        metrics.set_provider("edge");
+
+        let target_samples = (VPIO_OUTPUT_RATE as u64) * 500 / 1000;
+        let wait_start = Instant::now();
+        while bus.played_samples() < target_samples && wait_start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let played_before_cut = bus.played_samples();
+        assert!(
+            played_before_cut >= target_samples && bus.queued_len() > 0,
+            "Expected >=500ms rendered audio before barge-in (played={played_before_cut}, queued={})",
+            bus.queued_len()
+        );
+
+        let barge_samples = read_wav_16k_f32("/tmp/test-bargein.wav");
+        let mut gate = BargeInGate::default();
+        let mut ducked = false;
+        let mut triggered_preroll: Option<(Vec<f32>, usize)> = None;
+        let mut cut_elapsed_us = 0u128;
+
+        let mut stream_in = vec![0.0_f32; 4000];
+        stream_in.extend_from_slice(&barge_samples);
+
+        for (idx, chunk) in stream_in.chunks_exact(FRAME).enumerate() {
+            let vad_detected = endpoint.detect_barge_in(chunk);
+            match gate.push(chunk, vad_detected) {
+                BargeInAction::None => {}
+                BargeInAction::Duck => {
+                    ducked = true;
+                    bus.set_duck(true);
+                }
+                BargeInAction::Restore => {
+                    bus.set_duck(false);
+                }
+                BargeInAction::Trigger(preroll) => {
+                    let t_cut = Instant::now();
+                    bus.flush_speaker();
+                    cut_elapsed_us = t_cut.elapsed().as_micros();
+                    metrics.set_interrupt_reason("voice_barge_in");
+                    triggered_preroll = Some((preroll, (idx + 1) * FRAME));
+                    break;
+                }
+            }
+        }
+
+        let (preroll, resume_offset) = triggered_preroll.expect("BargeInGate must trigger on real speech");
+        assert!(ducked, "BargeInGate must duck at ~120ms before hard cut");
+        assert_eq!(bus.queued_len(), 0, "Speaker queue must be flushed immediately");
+        assert!(cut_elapsed_us < 50_000, "Cut latency must be <50ms, got {cut_elapsed_us}us");
+
+        let played_at_cut = bus.played_samples();
+        let truncated_history = spoken_text_from_sentences(&sentences_played, played_at_cut)
+            .expect("spoken text at interrupt");
+        assert!(
+            truncated_history.ends_with(" [interrupted by user]"),
+            "History must end with [interrupted by user], got {truncated_history:?}"
+        );
+
+        endpoint.seed_preroll(&preroll);
+        let mut captured_utt = None;
+        let tail = &stream_in[resume_offset..];
+        let mut remaining = tail.to_vec();
+        remaining.extend(vec![0.0_f32; 16_000 * 13 / 10]);
+        for chunk in remaining.chunks(FRAME) {
+            if let Utterance::Speech(audio) = endpoint.accept(chunk) {
+                captured_utt = Some(audio);
+                break;
+            }
+        }
+        let utt = captured_utt.expect("Endpoint must complete barge-in utterance");
+        let transcript = whisper
+            .transcribe(&utt, &prompt, Arc::new(AtomicBool::new(false)))
+            .expect("Whisper transcribe barge-in");
+
+        let snap = metrics.snapshot();
+        eprintln!(
+            "LIVE BARGE-IN RESULT:\n  output_cb_rms_peak={:.4} output_cb_frames={}\n  played_at_cut_ms={:.0} cut_latency_us={} queued_after_cut={}\n  interrupt_reason={:?}\n  truncated_history={:?}\n  preroll_samples={} barge_in_transcript={:?}",
+            snap.output_cb_rms_peak,
+            snap.output_cb_frames,
+            played_at_cut as f64 * 1000.0 / f64::from(VPIO_OUTPUT_RATE),
+            cut_elapsed_us,
+            bus.queued_len(),
+            snap.interrupt_reason,
+            truncated_history,
+            preroll.len(),
+            transcript
+        );
+
+        drop(vpio);
+        assert!(snap.output_cb_rms_peak > 0.01);
+        assert_eq!(snap.interrupt_reason.as_deref(), Some("voice_barge_in"));
+        let lower = transcript.to_lowercase();
+        assert!(
+            lower.contains("стоп"),
+            "1000ms pre-roll must preserve first word 'Стоп', got {transcript:?}"
+        );
+    }
 }

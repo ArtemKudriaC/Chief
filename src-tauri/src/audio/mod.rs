@@ -499,9 +499,26 @@ fn capture_loop(
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
-                        // Do NOT block on cold VpioUnit::open() (~800ms) before capturing Turn 1:
-                        // capture immediately on the warm cpal stream (0ms first-word latency),
-                        // then open VpioUnit in parallel with STT + Anthropic Thinking!
+                        // Isolate VpioUnit strictly to Speaking: tear down if active and
+                        // capture the new utterance on clean full-gain cpal.
+                        if duplex.is_some() {
+                            teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                            if cpal_stream.is_none() {
+                                match capture::start(
+                                    &config.preferred_input,
+                                    frames_tx.clone(),
+                                    errors_tx.clone(),
+                                    sequence.clone(),
+                                ) {
+                                    Ok(input) => cpal_stream = Some(input),
+                                    Err(error) => {
+                                        tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic after barge-in");
+                                        publish_mic(&app, false);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         while frames_rx.try_recv().is_ok() {}
                         while vpio_mic_rx.try_recv().is_ok() {}
                         last_sequence = None;
@@ -583,8 +600,27 @@ fn capture_loop(
                             }
                             continue;
                         }
-                        // Ensure ALL barge-in / ducking / suppression flags are fully cleared on
-                        // transition Speaking -> FollowUpListening so speech triggers immediately.
+                        // Isolate VpioUnit strictly to Speaking: tear down VpioUnit immediately
+                        // after playback_drained and switch FollowUpListening to clean full-gain cpal!
+                        teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                        if cpal_stream.is_none() {
+                            match capture::start(
+                                &config.preferred_input,
+                                frames_tx.clone(),
+                                errors_tx.clone(),
+                                sequence.clone(),
+                            ) {
+                                Ok(input) => cpal_stream = Some(input),
+                                Err(error) => {
+                                    tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic for follow-up");
+                                    if let Some(m) = metrics {
+                                        m.log_followup_end("error");
+                                    }
+                                    publish_mic(&app, false);
+                                    continue;
+                                }
+                            }
+                        }
                         barge_in_gate.reset();
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
@@ -605,11 +641,8 @@ fn capture_loop(
                                 wake.reset();
                                 endpoint.reset_with_grace(grace_ms);
                             }
-                        } else {
-                            if let Some(m) = metrics {
-                                m.log_followup_end("error");
-                            }
-                            teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                        } else if let Some(m) = metrics {
+                            m.log_followup_end("error");
                         }
                     }
                     Ok(Control::BargeInListen) if held.is_none() && state.mic_enabled() && (duplex.is_some() || cpal_stream.is_some()) => {
@@ -624,6 +657,24 @@ fn capture_loop(
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
+                        if duplex.is_some() {
+                            teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                            if cpal_stream.is_none() {
+                                match capture::start(
+                                    &config.preferred_input,
+                                    frames_tx.clone(),
+                                    errors_tx.clone(),
+                                    sequence.clone(),
+                                ) {
+                                    Ok(input) => cpal_stream = Some(input),
+                                    Err(error) => {
+                                        tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic for HUD barge-in");
+                                        publish_mic(&app, false);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         while frames_rx.try_recv().is_ok() {}
                         while vpio_mic_rx.try_recv().is_ok() {}
                         last_sequence = None;
@@ -635,8 +686,6 @@ fn capture_loop(
                                 wake.reset();
                                 endpoint.reset_with_grace(DEFAULT_GRACE_MS);
                             }
-                        } else {
-                            teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         }
                     }
                     Ok(Control::CancelFollowUp) if in_followup => {
@@ -671,14 +720,22 @@ fn capture_loop(
                             && state.mic_enabled()
                             && app.state::<Confirmations>().is_pending(&id) =>
                     {
-                        ensure_duplex(
-                            &mut duplex,
-                            &mut cpal_stream,
-                            &playback,
-                            &vpio_mic_tx,
-                            &vpio_mic_rx,
-                            &frames_rx,
-                        );
+                        teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                        if cpal_stream.is_none() {
+                            match capture::start(
+                                &config.preferred_input,
+                                frames_tx.clone(),
+                                errors_tx.clone(),
+                                sequence.clone(),
+                            ) {
+                                Ok(input) => cpal_stream = Some(input),
+                                Err(error) => {
+                                    tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic for confirm listen");
+                                    publish_mic(&app, false);
+                                    continue;
+                                }
+                            }
+                        }
                         barge_in_gate.reset();
                         playback.set_duck(false);
                         while frames_rx.try_recv().is_ok() {}
@@ -717,14 +774,22 @@ fn capture_loop(
                             && state.mic_enabled()
                             && app.state::<Confirmations>().is_pending(&id)
                         {
-                            ensure_duplex(
-                                &mut duplex,
-                                &mut cpal_stream,
-                                &playback,
-                                &vpio_mic_tx,
-                                &vpio_mic_rx,
-                                &frames_rx,
-                            );
+                            teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                            if cpal_stream.is_none() {
+                                match capture::start(
+                                    &config.preferred_input,
+                                    frames_tx.clone(),
+                                    errors_tx.clone(),
+                                    sequence.clone(),
+                                ) {
+                                    Ok(input) => cpal_stream = Some(input),
+                                    Err(error) => {
+                                        tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic for confirm listen");
+                                        publish_mic(&app, false);
+                                        continue;
+                                    }
+                                }
+                            }
                             barge_in_gate.reset();
                             playback.set_duck(false);
                             while frames_rx.try_recv().is_ok() {}
@@ -952,6 +1017,27 @@ fn capture_loop(
                                 level_at = Instant::now() - LEVEL_INTERVAL;
                                 wake.reset();
                                 endpoint.seed_preroll(&preroll);
+                                // Tear down VpioUnit immediately on barge-in cut and continue
+                                // capturing the rest of the user's utterance on clean cpal.
+                                teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                                if cpal_stream.is_none() {
+                                    match capture::start(
+                                        &config.preferred_input,
+                                        frames_tx.clone(),
+                                        errors_tx.clone(),
+                                        sequence.clone(),
+                                    ) {
+                                        Ok(input) => {
+                                            cpal_stream = Some(input);
+                                            last_sequence = None;
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic after voice barge-in");
+                                            finish_capture(&app, target.take(), &mut rms_meter);
+                                            publish_mic(&app, false);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

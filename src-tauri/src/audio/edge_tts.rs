@@ -1000,4 +1000,86 @@ mod tests {
         assert!(bytes > 1024, "expected non-empty MP3 audio");
         assert!(total_samples > 24_000, "expected >1s of decoded PCM");
     }
+
+    #[tokio::test]
+    #[ignore = "controlled uncached Edge TTS benchmark: cargo test edge_tts_uncached_bench -- --ignored --nocapture"]
+    async fn edge_tts_uncached_bench() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let plain_1 = format!("Сегодня отличный день, номер проверки {ts} для голоса.");
+        let temp_2 = format!("Сейчас во Вроцлаве −0,7°C, пасмурно, проверка номер {}.", ts + 1);
+        let plain_3 = format!("Чемпионом мира стала Испания, тест номер {}.", ts + 2);
+
+        let cases: &[(&str, &str, bool, &str)] = &[
+            ("fresh-dmitry-plain", "ru-RU-DmitryNeural", false, &plain_1),
+            ("fresh-svetlana-plain", "ru-RU-SvetlanaNeural", false, &plain_3),
+            ("fresh-andrew-plain", "en-US-AndrewMultilingualNeural", false, &plain_1),
+            ("fresh-andrew-temp-minus", "en-US-AndrewMultilingualNeural", false, &temp_2),
+            ("fresh-dmitry-temp-minus", "ru-RU-DmitryNeural", false, &temp_2),
+            ("prewarm2s-andrew-plain", "en-US-AndrewMultilingualNeural", true, &plain_3),
+            ("prewarm2s-dmitry-plain", "ru-RU-DmitryNeural", true, &plain_3),
+        ];
+
+        eprintln!("EDGE_TTS_UNCACHED_BENCH (ts={ts}):");
+        for (label, voice, use_prewarm_2s, phrase) in cases {
+            let warm = if *use_prewarm_2s {
+                match prewarm_ws(Duration::from_secs(4)).await {
+                    Ok(w) => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Some(w)
+                    }
+                    Err(e) => {
+                        eprintln!("  {label:24} | {voice:30} | prewarm_err={e:#}");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let t0 = Instant::now();
+            let ws_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+            let first_ms = Arc::new(std::sync::atomic::AtomicI64::new(-1));
+            let ws_c = ws_ms.clone();
+            let first_c = first_ms.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut samples = 0usize;
+            let res = stream_pcm_with_hooks(
+                phrase,
+                voice,
+                1.1,
+                cancel,
+                Duration::from_secs(10),
+                warm,
+                move || {
+                    ws_c.store(t0.elapsed().as_millis() as i64, Ordering::Relaxed);
+                },
+                move || {
+                    first_c.store(t0.elapsed().as_millis() as i64, Ordering::Relaxed);
+                },
+                |pcm| {
+                    samples += pcm.len();
+                    true
+                },
+            )
+            .await;
+            let total_ms = t0.elapsed().as_millis();
+            match res {
+                Ok(bytes) => eprintln!(
+                    "  {label:24} | {voice:30} | ws_ms={:4} | first_audio_ms={:4} | total_ms={:4} | bytes={:5} | samples={}",
+                    ws_ms.load(Ordering::Relaxed),
+                    first_ms.load(Ordering::Relaxed),
+                    total_ms,
+                    bytes,
+                    samples
+                ),
+                Err(err) => eprintln!(
+                    "  {label:24} | {voice:30} | ws_ms={:4} | ERR ({total_ms}ms): {err:#}",
+                    ws_ms.load(Ordering::Relaxed)
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 }

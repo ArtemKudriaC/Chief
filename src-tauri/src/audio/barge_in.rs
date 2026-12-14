@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 
 use super::capture::{rms, RATE};
 
-pub const PREROLL_MS: u32 = 500;
+pub const PREROLL_MS: u32 = 1000;
 pub const DUCK_ONSET_MS: u32 = 120;
-pub const CUT_ONSET_MS: u32 = 300;
-pub const RESTORE_SILENCE_MS: u32 = 160;
+pub const CUT_ONSET_MS: u32 = 240;
+pub const RESTORE_SILENCE_MS: u32 = 300;
 /// Residual-echo energy gate on top of Silero VAD during active TTS playback.
 pub const DEFAULT_MIN_RMS: f32 = 0.015;
 
@@ -131,13 +131,13 @@ mod tests {
         assert_eq!(gate.push(&speech, true), BargeInAction::Duck);
         assert!(gate.is_ducked());
 
-        // 2 more blocks = 192ms (<300ms): stay ducked, do not cut
+        // 2 more blocks = 192ms (<240ms): stay ducked, do not cut
         for _ in 0..2 {
             assert_eq!(gate.push(&speech, true), BargeInAction::None);
         }
 
-        // Speech stops (brief cough): after 160ms silence (5 * 32ms), restore TTS to 100%
-        for _ in 0..4 {
+        // Speech stops (brief cough): after 300ms silence (10 * 32ms = 320ms), restore TTS to 100%
+        for _ in 0..9 {
             assert_eq!(gate.push(&quiet, false), BargeInAction::None);
         }
         assert_eq!(gate.push(&quiet, false), BargeInAction::Restore);
@@ -145,19 +145,19 @@ mod tests {
     }
 
     #[test]
-    fn sustained_speech_cuts_at_300ms_and_prepends_500ms_preroll() {
+    fn sustained_speech_cuts_at_240ms_and_prepends_1000ms_preroll() {
         let mut gate = BargeInGate::default();
         let lead = vec![0.005_f32; 512]; // quiet lead-in (tagged 0.005)
         let speech = vec![0.09_f32; 512]; // 32ms per block
 
-        // Fill 320ms lead-in before speech starts
-        for _ in 0..10 {
+        // Fill 800ms lead-in before speech starts so the 1000ms ring buffer starts with lead-in.
+        for _ in 0..25 {
             assert_eq!(gate.push(&lead, false), BargeInAction::None);
         }
 
         let mut ducked = false;
         let mut triggered = None;
-        for _ in 0..12 {
+        for _ in 0..10 {
             match gate.push(&speech, true) {
                 BargeInAction::None => {}
                 BargeInAction::Duck => ducked = true,
@@ -169,9 +169,9 @@ mod tests {
             }
         }
         assert!(ducked, "must duck at ~120ms before hard cut");
-        let preroll = triggered.expect("must trigger hard cut at >=300ms");
+        let preroll = triggered.expect("must trigger hard cut at >=240ms");
         assert_eq!(preroll.len(), ms_to_samples(PREROLL_MS));
-        // Beginning of 500ms ring buffer retains the pre-speech lead-in so first syllable isn't clipped.
+        // Beginning of 1000ms ring buffer retains pre-speech lead-in so first word ("Стоп") isn't clipped.
         assert_eq!(preroll[0], 0.005_f32);
         assert_eq!(*preroll.last().unwrap(), 0.09_f32);
         assert!(!gate.is_ducked());
