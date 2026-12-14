@@ -43,6 +43,7 @@ pub struct ShortcutConfig {
 #[serde(rename_all = "snake_case")]
 pub enum TtsProvider {
     #[default]
+    Qwen,
     Edge,
     Piper,
     Off,
@@ -57,6 +58,8 @@ pub struct AudioConfig {
     pub preferred_input: String,
     pub initial_prompt: String,
     pub tts_provider: TtsProvider,
+    pub qwen_voice: String,
+    pub tts_idle_unload_secs: u64,
     pub tts_voice_ru: String,
     pub tts_voice_en: String,
     pub tts_rate: f32,
@@ -130,7 +133,9 @@ impl Default for AudioConfig {
             enabled: true,
             preferred_input: "MacBook Pro Microphone".into(),
             initial_prompt: "Русский и English. Открой Terminal, IntelliJ IDEA, VS Code или Google Chrome. Проверь git status, pull request, Cargo, Rust, Tauri, API, JSON и clipboard.".into(),
-            tts_provider: TtsProvider::Edge,
+            tts_provider: TtsProvider::Qwen,
+            qwen_voice: crate::audio::qwen_tts::DEFAULT_QWEN_VOICE.into(),
+            tts_idle_unload_secs: crate::audio::qwen_tts::DEFAULT_IDLE_UNLOAD_SECS,
             tts_voice_ru: "ru-RU-DmitryNeural".into(),
             tts_voice_en: "en-US-AndrewMultilingualNeural".into(),
             tts_rate: 1.1,
@@ -185,6 +190,7 @@ impl Config {
             1.1
         };
         cfg.audio.voice_followup_secs = cfg.audio.voice_followup_secs.min(30);
+        cfg.audio.tts_idle_unload_secs = cfg.audio.tts_idle_unload_secs.min(3600);
         Ok(cfg)
     }
 }
@@ -223,7 +229,11 @@ mod tests {
 
     #[test]
     fn empty_file_is_all_defaults() {
-        assert_eq!(Config::parse("").unwrap(), Config::default());
+        let cfg = Config::parse("").unwrap();
+        assert_eq!(cfg, Config::default());
+        assert_eq!(cfg.audio.tts_provider, TtsProvider::Qwen);
+        assert_eq!(cfg.audio.qwen_voice, crate::audio::qwen_tts::DEFAULT_QWEN_VOICE);
+        assert_eq!(cfg.audio.tts_idle_unload_secs, 180);
     }
 
     #[test]

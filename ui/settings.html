@@ -161,17 +161,45 @@
             <div class="setting-row">
               <div class="row-info">
                 <label class="row-label" for="tts-provider">TTS Provider</label>
-                <span class="row-desc">Edge Neural is free, low-latency, and falls back offline if Piper is installed</span>
+                <span class="row-desc" id="tts-provider-desc">Local Qwen3-TTS 0.6B on Apple Silicon Metal (~30 ms streaming TTFA, auto-unloads when idle)</span>
               </div>
               <div class="row-control">
                 <div class="select-wrap">
                   <select id="tts-provider">
+                    <option value="qwen">Qwen3-TTS 0.6B (Local Metal)</option>
                     <option value="edge">Edge Neural (Free)</option>
                     <option value="piper">Piper (Offline)</option>
                     <option value="off">Off</option>
                   </select>
                   <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
                 </div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-qwen-voice">
+              <div class="row-info">
+                <label class="row-label" for="qwen-voice">Speaker</label>
+                <span class="row-desc">Multilingual voice for Russian, English, and 8 other languages</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap">
+                  <select id="qwen-voice"></select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="setting-row" id="row-qwen-status">
+              <div class="row-info">
+                <span class="row-label">Qwen3-TTS runtime</span>
+                <span class="row-desc" id="qwen-status-desc">Checking local speech.cpp binary and model cache…</span>
+              </div>
+              <div class="row-control row-actions">
+                <span class="status-pill" id="qwen-status-pill">
+                  <span class="pill-dot" id="qwen-status-dot" aria-hidden="true"></span>
+                  <span id="qwen-status-label">Checking…</span>
+                </span>
+                <button type="button" class="btn-ghost" id="btn-install-qwen" hidden>Download ~1.2 GB</button>
               </div>
             </div>
 
@@ -203,7 +231,7 @@
 
             <div class="setting-row" id="row-voice-speed">
               <div class="row-info">
-                <label class="row-label" for="tts-rate">Speech speed</label>
+                <label class="row-label" for="tts-rate" id="voice-speed-label">Voice preview</label>
                 <span class="row-desc">Preview with a mixed RU + EN sample phrase</span>
               </div>
               <div class="row-control row-actions">

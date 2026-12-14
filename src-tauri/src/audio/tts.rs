@@ -21,9 +21,10 @@ use super::capture::{Resampler, RmsMeter};
 use super::duplex::{DuplexBus, VPIO_OUTPUT_RATE};
 use super::edge_tts::{self, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE};
 use super::metrics::VoiceTurnMetrics;
+use super::qwen_tts::{self, QwenTtsProvider, QWEN_SAMPLE_RATE};
 use crate::{
     config::{AudioConfig, TtsProvider as TtsProviderKind},
-    hud,
+    hud::{self, ChiefEvent},
     models::Models,
     state::CancellationToken,
 };
@@ -53,6 +54,7 @@ pub(crate) fn language(text: &str) -> Language {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VoiceRoute {
     Off,
+    Qwen { voice: String, fallback_piper: String },
     Edge { voice: String, fallback_piper: String },
     Piper { voice: String },
 }
@@ -66,6 +68,10 @@ pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute
     match config.tts_provider {
         TtsProviderKind::Off => VoiceRoute::Off,
         TtsProviderKind::Piper => VoiceRoute::Piper { voice: piper_id },
+        TtsProviderKind::Qwen => VoiceRoute::Qwen {
+            voice: qwen_tts::normalize_speaker(&config.qwen_voice).to_owned(),
+            fallback_piper: piper_id,
+        },
         TtsProviderKind::Edge => {
             let voice = match lang {
                 Language::Russian => config.tts_voice_ru.trim(),
@@ -486,10 +492,12 @@ impl Ticket {
 }
 
 enum Job {
+    PrewarmSidecar,
     Prewarm(Ticket),
     Speak(Ticket, String),
     Finish(Ticket, oneshot::Sender<()>),
     Abort(Ticket),
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -498,6 +506,8 @@ pub struct Playback {
     target_gain: Arc<AtomicU32>,
     duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
     speaking: Arc<AtomicBool>,
+    qwen: Arc<QwenTtsProvider>,
+    provider_kind: TtsProviderKind,
 }
 
 impl Playback {
@@ -506,18 +516,46 @@ impl Playback {
         let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>> = Arc::new(Mutex::new(None));
         let speaking = Arc::new(AtomicBool::new(false));
+        let qwen = Arc::new(QwenTtsProvider::from_config(&config));
+        let provider_kind = config.tts_provider;
         let gain_bg = target_gain.clone();
         let bus_bg = duplex_bus.clone();
         let speaking_bg = speaking.clone();
+        let qwen_bg = qwen.clone();
         tauri::async_runtime::spawn(async move {
-            playback_actor(receiver, models, config, gain_bg, bus_bg, speaking_bg).await;
+            playback_actor(receiver, models, config, gain_bg, bus_bg, speaking_bg, qwen_bg).await;
         });
         Ok(Self {
             sender,
             target_gain,
             duplex_bus,
             speaking,
+            qwen,
+            provider_kind,
         })
+    }
+
+    /// Asynchronously pre-spawns the local Qwen3-TTS `speech worker` when a voice session
+    /// enters `Listening` so model load (~310ms) overlaps with speech + Whisper + Claude.
+    /// Dispatches to the Tokio playback actor so it is safe to call from OS audio threads.
+    pub fn prewarm_sidecar(&self) {
+        if self.provider_kind == TtsProviderKind::Qwen {
+            let _ = self.sender.send(Job::PrewarmSidecar);
+        }
+    }
+
+    /// Returns the shared managed `QwenTtsProvider` for low-latency Settings previews.
+    pub fn qwen_provider(&self) -> Arc<QwenTtsProvider> {
+        self.qwen.clone()
+    }
+
+    /// Tears down the playback actor and terminates any running `speech worker` cleanly.
+    pub fn shutdown(&self) {
+        let _ = self.sender.send(Job::Shutdown);
+        let qwen = self.qwen.clone();
+        tauri::async_runtime::spawn(async move {
+            qwen.shutdown().await;
+        });
     }
 
     /// Attaches the warm session-scoped `DuplexBus` (`VoiceProcessingIO`) for zero-latency output.
@@ -1033,11 +1071,13 @@ impl TurnOutput {
 }
 
 enum SynthItem {
-    /// First sentence of a turn: streams decoded PCM chunks LIVE into `SinkWriter` as MP3 frames arrive.
+    /// First sentence of a turn: streams decoded PCM chunks LIVE into `SinkWriter` as chunks arrive.
     LiveStream {
         ticket: Ticket,
         text: String,
         fallback_piper: String,
+        provider_label: &'static str,
+        cooperative_cancel: bool,
         handle: tokio::task::JoinHandle<Result<u64>>,
     },
     /// Lookahead sentence N+1: synthesizes concurrently into RAM while sentence N plays.
@@ -1045,6 +1085,8 @@ enum SynthItem {
         ticket: Ticket,
         text: String,
         fallback_piper: String,
+        provider_label: &'static str,
+        cooperative_cancel: bool,
         handle: tokio::task::JoinHandle<Result<PcmAudio>>,
     },
     /// Piper-direct sentence (when `tts_provider == "piper"`).
@@ -1074,6 +1116,17 @@ impl SynthItem {
 
     fn abort(self) {
         match self {
+            // For Qwen sidecar tasks, `ticket.token.cancel()` triggers clean protocol-4
+            // `{"type":"cancel"}` drain (~26ms) keeping the warm worker intact; detaching
+            // instead of `handle.abort()` avoids killing the task mid-stdin-write.
+            Self::LiveStream {
+                cooperative_cancel: true,
+                ..
+            }
+            | Self::Buffered {
+                cooperative_cancel: true,
+                ..
+            } => {}
             Self::LiveStream { handle, .. } => handle.abort(),
             Self::Buffered { handle, .. } => handle.abort(),
             Self::PiperDirect { .. } => {}
@@ -1121,9 +1174,11 @@ async fn playback_actor(
     target_gain: Arc<AtomicU32>,
     duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
     speaking: Arc<AtomicBool>,
+    qwen_provider: Arc<QwenTtsProvider>,
 ) {
     let edge_provider = Arc::new(EdgeTtsProvider::from_config(&config));
     let piper_cache: Arc<Mutex<(Option<Piper>, Option<Piper>)>> = Arc::new(Mutex::new((None, None)));
+    let qwen_notice_shown = Arc::new(AtomicBool::new(false));
     let mut active_output: Option<TurnOutput> = None;
     let mut queue: VecDeque<SynthItem> = VecDeque::new();
     let mut prewarm_slot: Option<(Ticket, tokio::task::JoinHandle<Result<edge_tts::PrewarmedWs>>)> =
@@ -1150,6 +1205,7 @@ async fn playback_actor(
                         &duplex_bus,
                         &piper_cache,
                         &speaking,
+                        &qwen_notice_shown,
                         None,
                     ).await;
                     if let Some(out) = active_output.as_mut() {
@@ -1174,8 +1230,30 @@ async fn playback_actor(
 
         let Some(job) = job else { continue };
         match job {
-            Job::Prewarm(ticket) if !ticket.cancelled() => {
-                if config.tts_provider == TtsProviderKind::Edge {
+            Job::Shutdown => {
+                if let Some((_, h)) = prewarm_slot.take() {
+                    h.abort();
+                }
+                while let Some(item) = queue.pop_front() {
+                    item.abort();
+                }
+                if let Some(out) = active_output.take() {
+                    out.abort_now();
+                }
+                speaking.store(false, Ordering::Release);
+                qwen_provider.shutdown().await;
+                break;
+            }
+            Job::PrewarmSidecar => {
+                if config.tts_provider == TtsProviderKind::Qwen {
+                    qwen_provider.prewarm();
+                }
+            }
+            Job::Prewarm(ticket) if !ticket.cancelled() => match config.tts_provider {
+                TtsProviderKind::Qwen => {
+                    qwen_provider.prewarm();
+                }
+                TtsProviderKind::Edge => {
                     if let Some((_, old)) = prewarm_slot.take() {
                         old.abort();
                     }
@@ -1183,7 +1261,8 @@ async fn playback_actor(
                     let handle = tokio::spawn(async move { edge_tts::prewarm_ws(ttfb).await });
                     prewarm_slot = Some((ticket, handle));
                 }
-            }
+                TtsProviderKind::Piper | TtsProviderKind::Off => {}
+            },
             Job::Prewarm(_) => {}
             Job::Speak(ticket, text) if !ticket.cancelled() => {
                 let route = select_voice_route(&config, &text);
@@ -1207,9 +1286,108 @@ async fn playback_actor(
                             &duplex_bus,
                             &piper_cache,
                             &speaking,
+                            &qwen_notice_shown,
                             None,
                         )
                         .await;
+                    }
+                    VoiceRoute::Qwen {
+                        voice,
+                        fallback_piper,
+                    } => {
+                        let is_first_for_turn = !active_output
+                            .as_ref()
+                            .is_some_and(|out| out.ticket.same(&ticket) && !out.failed())
+                            && queue.iter().all(|item| !item.ticket().same(&ticket));
+
+                        if is_first_for_turn {
+                            if let Some(prev) = active_output.take() {
+                                prev.abort_now();
+                            }
+                            match TurnOutput::open_or_attach(
+                                ticket.clone(),
+                                target_gain.clone(),
+                                &duplex_bus,
+                            ) {
+                                Ok(out) => {
+                                    let writer = out.writer();
+                                    active_output = Some(out);
+                                    speaking.store(true, Ordering::Release);
+                                    let provider = qwen_provider.clone();
+                                    let synth_ticket = ticket.clone();
+                                    let synth_text = text.clone();
+                                    let lang = language(&synth_text);
+                                    let handle = tokio::spawn(async move {
+                                        stream_qwen_sentence_live(
+                                            &provider,
+                                            &synth_text,
+                                            &voice,
+                                            lang,
+                                            synth_ticket,
+                                            writer,
+                                        )
+                                        .await
+                                    });
+                                    queue.push_back(SynthItem::LiveStream {
+                                        ticket,
+                                        text,
+                                        fallback_piper,
+                                        provider_label: "qwen",
+                                        cooperative_cancel: true,
+                                        handle,
+                                    });
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "Could not open speaker output for Qwen TTS");
+                                }
+                            }
+                        } else {
+                            let provider = qwen_provider.clone();
+                            let synth_text = text.clone();
+                            let lang = language(&synth_text);
+                            let rate = config.tts_rate;
+                            let synth_ticket = ticket.clone();
+                            let handle = tokio::spawn(async move {
+                                let token = synth_ticket.token.clone();
+                                let watch_token = token.clone();
+                                let watch_ticket = synth_ticket.clone();
+                                let watcher = tokio::spawn(async move {
+                                    while !watch_token.is_cancelled() {
+                                        if watch_ticket.cancelled() {
+                                            watch_token.cancel();
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(10)).await;
+                                    }
+                                });
+                                let res = provider
+                                    .synthesize(&synth_text, lang, rate, token)
+                                    .await;
+                                watcher.abort();
+                                res
+                            });
+                            queue.push_back(SynthItem::Buffered {
+                                ticket,
+                                text,
+                                fallback_piper,
+                                provider_label: "qwen",
+                                cooperative_cancel: true,
+                                handle,
+                            });
+                            drain_completed(
+                                &mut queue,
+                                &mut active_output,
+                                &models,
+                                &config,
+                                &target_gain,
+                                &duplex_bus,
+                                &piper_cache,
+                                &speaking,
+                                &qwen_notice_shown,
+                                None,
+                            )
+                            .await;
+                        }
                     }
                     VoiceRoute::Edge {
                         voice,
@@ -1262,6 +1440,8 @@ async fn playback_actor(
                                         ticket,
                                         text,
                                         fallback_piper,
+                                        provider_label: "edge",
+                                        cooperative_cancel: false,
                                         handle,
                                     });
                                 }
@@ -1300,6 +1480,8 @@ async fn playback_actor(
                                 ticket,
                                 text,
                                 fallback_piper,
+                                provider_label: "edge",
+                                cooperative_cancel: false,
                                 handle,
                             });
                             drain_completed(
@@ -1311,6 +1493,7 @@ async fn playback_actor(
                                 &duplex_bus,
                                 &piper_cache,
                                 &speaking,
+                                &qwen_notice_shown,
                                 None,
                             )
                             .await;
@@ -1328,6 +1511,7 @@ async fn playback_actor(
                     &duplex_bus,
                     &piper_cache,
                     &speaking,
+                    &qwen_notice_shown,
                     Some(&ticket),
                 )
                 .await;
@@ -1346,6 +1530,7 @@ async fn playback_actor(
                 let _ = complete.send(());
             }
             Job::Abort(ticket) => {
+                ticket.token.cancel();
                 if prewarm_slot
                     .as_ref()
                     .is_some_and(|(t, _)| t.same(&ticket))
@@ -1376,6 +1561,78 @@ async fn playback_actor(
             Job::Speak(_, _) => {}
         }
     }
+}
+
+async fn stream_qwen_sentence_live(
+    provider: &QwenTtsProvider,
+    text: &str,
+    voice: &str,
+    lang: Language,
+    ticket: Ticket,
+    writer: SinkWriter,
+) -> Result<u64> {
+    let token = ticket.token.clone();
+    let watch_token = token.clone();
+    let watch_ticket = ticket.clone();
+    let watcher = tokio::spawn(async move {
+        while !watch_token.is_cancelled() {
+            if watch_ticket.cancelled() {
+                watch_token.cancel();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let mut resampler = Resampler::new(QWEN_SAMPLE_RATE, writer.sample_rate());
+    let mut pushed_samples = 0u64;
+    let metrics_ready = ticket.metrics.clone();
+    let metrics_first = ticket.metrics.clone();
+
+    let res = provider
+        .stream_pcm_with_hooks(
+            text,
+            Some(voice),
+            lang,
+            token.clone(),
+            move || {
+                metrics_ready.mark_tts_ws_connect();
+            },
+            move || {
+                metrics_first.mark_tts_first_audio_chunk();
+            },
+            |pcm_24k| {
+                if ticket.cancelled() || writer.is_failed() {
+                    token.cancel();
+                    return false;
+                }
+                let mut converted = Vec::with_capacity(pcm_24k.len() * 2 + 16);
+                for &s in pcm_24k {
+                    resampler.push(s, |out| converted.push(out));
+                }
+                if ticket.cancelled() {
+                    token.cancel();
+                    return false;
+                }
+                let count = converted.len() as u64;
+                pushed_samples += count;
+                ticket
+                    .metrics
+                    .observe_tts_pcm_rms(super::capture::rms(&converted));
+                ticket.queued_samples.fetch_add(count, Ordering::Relaxed);
+                writer.push_resampled(&converted);
+                true
+            },
+        )
+        .await;
+
+    watcher.abort();
+    res?;
+    if !ticket.cancelled() {
+        ticket.metrics.set_provider("qwen");
+        ticket.record_sentence(text, pushed_samples);
+    }
+    Ok(pushed_samples)
 }
 
 async fn stream_sentence_live(
@@ -1461,6 +1718,7 @@ async fn drain_completed(
     duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
     piper_cache: &Arc<Mutex<(Option<Piper>, Option<Piper>)>>,
     speaking: &Arc<AtomicBool>,
+    qwen_notice_shown: &Arc<AtomicBool>,
     wait_for_ticket: Option<&Ticket>,
 ) {
     while let Some(front) = queue.front() {
@@ -1478,7 +1736,9 @@ async fn drain_completed(
                 ticket,
                 text,
                 fallback_piper,
+                provider_label,
                 handle,
+                ..
             } => {
                 let res = handle.await;
                 if ticket.cancelled() {
@@ -1486,13 +1746,25 @@ async fn drain_completed(
                 }
                 match res {
                     Ok(Ok(_)) => {}
-                    Ok(Err(edge_err)) => {
-                        let err_msg = format!("{edge_err:#}");
+                    Ok(Err(tts_err)) => {
+                        let err_msg = format!("{tts_err:#}");
                         ticket.metrics.set_edge_error(err_msg.clone());
                         tracing::warn!(
+                            provider = provider_label,
                             error = %err_msg,
-                            "Live Edge TTS stream failed; trying Piper offline fallback"
+                            "Live TTS stream failed; trying Piper offline fallback"
                         );
+                        if provider_label == "qwen"
+                            && !qwen_notice_shown.swap(true, Ordering::AcqRel)
+                        {
+                            hud::emit(
+                                &ticket.app,
+                                ChiefEvent::Progress {
+                                    text: "Qwen3-TTS unavailable — install in Settings → Models"
+                                        .into(),
+                                },
+                            );
+                        }
                         if let Ok(Some(pcm)) = run_piper_fallback(
                             models,
                             config,
@@ -1516,7 +1788,7 @@ async fn drain_completed(
                         }
                     }
                     Err(join_err) => {
-                        tracing::warn!(%join_err, "Live Edge TTS task aborted");
+                        tracing::warn!(provider = provider_label, %join_err, "Live TTS task aborted");
                     }
                 }
             }
@@ -1524,7 +1796,9 @@ async fn drain_completed(
                 ticket,
                 text,
                 fallback_piper,
+                provider_label,
                 handle,
+                ..
             } => {
                 let res = handle.await;
                 if ticket.cancelled() {
@@ -1532,7 +1806,7 @@ async fn drain_completed(
                 }
                 match res {
                     Ok(Ok(pcm)) => {
-                        ticket.metrics.set_provider("edge");
+                        ticket.metrics.set_provider(provider_label);
                         if let Some(out) = ensure_turn_output(
                             active_output,
                             &ticket,
@@ -1543,13 +1817,25 @@ async fn drain_completed(
                             out.queue_pcm(&pcm, &text);
                         }
                     }
-                    Ok(Err(edge_err)) => {
-                        let err_msg = format!("{edge_err:#}");
+                    Ok(Err(tts_err)) => {
+                        let err_msg = format!("{tts_err:#}");
                         ticket.metrics.set_edge_error(err_msg.clone());
                         tracing::warn!(
+                            provider = provider_label,
                             error = %err_msg,
-                            "Pipelined Edge TTS sentence failed; trying Piper offline fallback"
+                            "Pipelined TTS sentence failed; trying Piper offline fallback"
                         );
+                        if provider_label == "qwen"
+                            && !qwen_notice_shown.swap(true, Ordering::AcqRel)
+                        {
+                            hud::emit(
+                                &ticket.app,
+                                ChiefEvent::Progress {
+                                    text: "Qwen3-TTS unavailable — install in Settings → Models"
+                                        .into(),
+                                },
+                            );
+                        }
                         if let Ok(Some(pcm)) = run_piper_fallback(
                             models,
                             config,
@@ -1573,7 +1859,7 @@ async fn drain_completed(
                         }
                     }
                     Err(join_err) => {
-                        tracing::warn!(%join_err, "Pipelined Edge TTS task aborted");
+                        tracing::warn!(provider = provider_label, %join_err, "Pipelined TTS task aborted");
                     }
                 }
             }
@@ -1639,7 +1925,12 @@ fn ensure_turn_output<'a>(
     active_output.as_mut()
 }
 
-pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> Result<()> {
+pub(super) async fn preview(
+    app: AppHandle,
+    config: AudioConfig,
+    text: &str,
+    shared_qwen: Option<Arc<QwenTtsProvider>>,
+) -> Result<()> {
     let text = text.to_owned();
     let stopped = Arc::new(AtomicBool::new(false));
     let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
@@ -1658,6 +1949,37 @@ pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> 
     let fut = async move {
         match route {
             VoiceRoute::Off => bail!("Voice output is turned off"),
+            VoiceRoute::Qwen { voice, .. } => {
+                let mut out = TurnOutput::open_or_attach(
+                    ticket.clone(),
+                    target_gain,
+                    &Arc::new(Mutex::new(None)),
+                )?;
+                let writer = out.writer();
+                let owned_temp = shared_qwen.is_none();
+                let provider = shared_qwen
+                    .unwrap_or_else(|| Arc::new(QwenTtsProvider::from_config(&config)));
+                let lang = language(&text);
+                let res = stream_qwen_sentence_live(
+                    &provider,
+                    &text,
+                    &voice,
+                    lang,
+                    ticket.clone(),
+                    writer,
+                )
+                .await;
+                if owned_temp {
+                    provider.shutdown().await;
+                }
+                res?;
+                out.wait_drained().await;
+                if out.failed() {
+                    bail!("Playback device did not finish the voice sample");
+                }
+                out.finish_to_silence();
+                Ok(())
+            }
             VoiceRoute::Piper { voice } => {
                 let models = Models::from_config();
                 let piper_cache = Arc::new(Mutex::new((None, None)));
@@ -1885,15 +2207,18 @@ mod tests {
     #[test]
     fn routes_tts_provider_and_language_voices_cleanly() {
         let mut cfg = AudioConfig::default();
-        assert_eq!(cfg.tts_provider, TtsProviderKind::Edge);
+        assert_eq!(cfg.tts_provider, TtsProviderKind::Qwen);
+        assert_eq!(cfg.qwen_voice, qwen_tts::DEFAULT_QWEN_VOICE);
+        assert_eq!(cfg.tts_idle_unload_secs, qwen_tts::DEFAULT_IDLE_UNLOAD_SECS);
         assert_eq!(
             select_voice_route(&cfg, "Во Вроцлаве сейчас ноль градусов."),
-            VoiceRoute::Edge {
-                voice: "ru-RU-DmitryNeural".into(),
+            VoiceRoute::Qwen {
+                voice: qwen_tts::DEFAULT_QWEN_VOICE.into(),
                 fallback_piper: crate::models::RUSSIAN_VOICE.into(),
             }
         );
 
+        cfg.tts_provider = TtsProviderKind::Edge;
         cfg.tts_voice_ru = "ru-RU-DmitryNeural".into();
         cfg.tts_voice_en = "en-US-AriaNeural".into();
         assert_eq!(
@@ -2178,12 +2503,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "live barge-in + 1000ms pre-roll check: cargo test live_barge_in_preroll_integration -- --ignored --nocapture"]
+    #[ignore = "live barge-in + 1000ms pre-roll check via Qwen3-TTS: cargo test live_barge_in_preroll_integration -- --ignored --nocapture"]
     async fn live_barge_in_preroll_integration() {
         use crate::audio::capture::FRAME;
         use crate::audio::duplex::{BargeInAction, BargeInGate, DuplexBus, VpioUnit, VPIO_OUTPUT_RATE};
-        use crate::audio::edge_tts::{stream_pcm_with_hooks, EDGE_SAMPLE_RATE};
         use crate::audio::kws_vad::{Endpoint, Utterance};
+        use crate::audio::qwen_tts::{QwenTtsProvider, QWEN_SAMPLE_RATE};
         use crate::audio::stt::Whisper;
         use crate::models::WHISPER;
 
@@ -2191,6 +2516,9 @@ mod tests {
         let mut endpoint = Endpoint::open(&models, 1100).expect("open Silero VAD");
         let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model")).expect("open whisper");
         let prompt = AudioConfig::default().initial_prompt;
+
+        let cfg = AudioConfig::default();
+        let qwen = QwenTtsProvider::from_config(&cfg);
 
         let (mic_tx, _mic_rx) = crossbeam_channel::bounded(128);
         let bus = DuplexBus::new(mic_tx);
@@ -2203,42 +2531,43 @@ mod tests {
         metrics.mark_first_sentence_enqueued();
         metrics.mark_audio_unit_ready(true);
 
-        let s1 = "Во Вроцлаве сейчас ноль градусов. Сообщение в Telegram отправлено.";
+        let s1 = "Сейчас во Вроцлаве −0,7 °C, пасмурно. Сообщение в Telegram отправлено.";
         let s2 = "Привет! Чем могу помочь?";
         let mut sentences_played: Vec<(String, u64)> = Vec::new();
-        let mut resampler = Resampler::new(EDGE_SAMPLE_RATE, vpio.sample_rate());
+        let mut resampler = Resampler::new(QWEN_SAMPLE_RATE, vpio.sample_rate());
         for sentence in [s1, s2] {
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = CancellationToken::new();
             let m_ws = metrics.clone();
             let m_first = metrics.clone();
             let m_pcm = metrics.clone();
             let bus_push = bus.clone();
             let mut count = 0u64;
-            let res = stream_pcm_with_hooks(
-                sentence,
-                "en-US-AndrewMultilingualNeural",
-                1.1,
-                cancel,
-                Duration::from_secs(6),
-                None,
-                move || m_ws.mark_tts_ws_connect(),
-                move || m_first.mark_tts_first_audio_chunk(),
-                |pcm_24k| {
-                    let mut out = Vec::with_capacity(pcm_24k.len() * 2 + 8);
-                    for &s in pcm_24k {
-                        resampler.push(s, |v| out.push(v));
-                    }
-                    m_pcm.observe_tts_pcm_rms(crate::audio::capture::rms(&out));
-                    count += out.len() as u64;
-                    bus_push.extend_samples(&out);
-                    true
-                },
-            )
-            .await;
-            assert!(res.is_ok(), "Edge TTS playback setup failed: {res:?}");
+            let res = qwen
+                .stream_pcm_with_hooks(
+                    sentence,
+                    None,
+                    Language::Russian,
+                    cancel,
+                    move || m_ws.mark_tts_ws_connect(),
+                    move || m_first.mark_tts_first_audio_chunk(),
+                    |pcm_24k| {
+                        let mut out = Vec::with_capacity(pcm_24k.len() * 2 + 8);
+                        for &s in pcm_24k {
+                            resampler.push(s, |v| out.push(v));
+                        }
+                        m_pcm.observe_tts_pcm_rms(crate::audio::capture::rms(&out));
+                        count += out.len() as u64;
+                        bus_push.extend_samples(&out);
+                        true
+                    },
+                )
+                .await;
+            assert!(res.is_ok(), "Qwen3-TTS playback setup failed: {res:?}");
             sentences_played.push((sentence.to_owned(), count));
         }
-        metrics.set_provider("edge");
+        metrics.set_provider("qwen");
+        let pid_before_cut = qwen.active_pid();
+        assert_ne!(pid_before_cut, 0, "Qwen worker should be running");
 
         let target_samples = (VPIO_OUTPUT_RATE as u64) * 500 / 1000;
         let wait_start = Instant::now();
@@ -2312,9 +2641,20 @@ mod tests {
             .transcribe(&utt, &prompt, Arc::new(AtomicBool::new(false)))
             .expect("Whisper transcribe barge-in");
 
+        // Verify the warm Qwen3-TTS sidecar stays healthy immediately after barge-in!
+        let t_next = Instant::now();
+        let next_pcm = qwen
+            .synthesize("Хорошо, рассказываю про Go.", Language::Russian, 1.0, CancellationToken::new())
+            .await
+            .expect("Qwen sidecar must remain healthy for next turn after barge-in");
+        let next_turn_ms = t_next.elapsed().as_millis();
+        assert!(!next_pcm.samples.is_empty());
+        assert_eq!(qwen.active_pid(), pid_before_cut, "Same warm sidecar PID reused");
+
         let snap = metrics.snapshot();
         eprintln!(
-            "LIVE BARGE-IN RESULT:\n  output_cb_rms_peak={:.4} output_cb_frames={}\n  played_at_cut_ms={:.0} cut_latency_us={} queued_after_cut={}\n  interrupt_reason={:?}\n  truncated_history={:?}\n  preroll_samples={} barge_in_transcript={:?}",
+            "LIVE BARGE-IN RESULT (Qwen3-TTS):\n  provider={} output_cb_rms_peak={:.4} output_cb_frames={}\n  played_at_cut_ms={:.0} cut_latency_us={} queued_after_cut={}\n  interrupt_reason={:?}\n  truncated_history={:?}\n  preroll_samples={} barge_in_transcript={:?}\n  next_turn_same_pid={} next_turn_total_ms={} next_turn_samples={}",
+            snap.provider,
             snap.output_cb_rms_peak,
             snap.output_cb_frames,
             played_at_cut as f64 * 1000.0 / f64::from(VPIO_OUTPUT_RATE),
@@ -2323,9 +2663,13 @@ mod tests {
             snap.interrupt_reason,
             truncated_history,
             preroll.len(),
-            transcript
+            transcript,
+            qwen.active_pid() == pid_before_cut,
+            next_turn_ms,
+            next_pcm.samples.len()
         );
 
+        qwen.shutdown().await;
         drop(vpio);
         assert!(snap.output_cb_rms_peak > 0.01);
         assert_eq!(snap.interrupt_reason.as_deref(), Some("voice_barge_in"));

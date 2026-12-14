@@ -230,7 +230,26 @@ $("#key-remove").addEventListener("click", async () => {
   }
 });
 
-// ---------------------------------------------------------------- voice output (Edge Neural / Piper / Off)
+// ---------------------------------------------------------------- voice output (Qwen3-TTS / Edge Neural / Piper / Off)
+
+const QWEN_SPEAKERS = [
+  ["serena", "Serena (Female · Default)"],
+  ["ryan", "Ryan (Male · Dynamic)"],
+  ["aiden", "Aiden (Male · Sunny)"],
+  ["vivian", "Vivian (Female · Bright)"],
+  ["uncle_fu", "Uncle Fu (Male · Mellow)"],
+  ["dylan", "Dylan (Male · Youthful)"],
+  ["eric", "Eric (Male · Lively)"],
+  ["ono_anna", "Ono Anna (Female · Playful)"],
+  ["sohee", "Sohee (Female · Warm)"],
+];
+
+const PROVIDER_DESCS = {
+  qwen: "Local Qwen3-TTS 0.6B on Apple Silicon Metal (~30 ms streaming TTFA, auto-unloads when idle)",
+  edge: "Cloud Edge Neural TTS with optional offline Piper fallback",
+  piper: "Lightweight offline VITS neural voices stored in ~/.chief/models",
+  off: "Voice replies disabled; responses appear silently in the HUD",
+};
 
 const VOICE_PRESETS = {
   edge: {
@@ -253,8 +272,18 @@ const VOICE_PRESETS = {
 };
 
 let cachedModels = [];
+let qwenStatus = {
+  binary_installed: false,
+  model_installed: false,
+  ready: false,
+  running: false,
+  download_size_label: "~1.2 GB",
+};
+let qwenInstalling = false;
 let voiceState = {
-  provider: "edge",
+  provider: "qwen",
+  qwenVoice: "serena",
+  idleUnloadSecs: 180,
   voiceRu: "ru-RU-DmitryNeural",
   voiceEn: "en-US-AndrewMultilingualNeural",
   rate: 1.1,
@@ -287,18 +316,59 @@ function closestRateOption(rate) {
   return String(best);
 }
 
+function renderQwenStatus() {
+  const pill = $("#qwen-status-pill");
+  const label = $("#qwen-status-label");
+  const desc = $("#qwen-status-desc");
+  const btn = $("#btn-install-qwen");
+  if (qwenInstalling) {
+    pill.classList.remove("is-active");
+    label.textContent = "Downloading…";
+    btn.hidden = true;
+    return;
+  }
+  if (qwenStatus.ready) {
+    pill.classList.add("is-active");
+    label.textContent = "Installed";
+    desc.textContent = qwenStatus.binary_path
+      ? `${qwenStatus.binary_path} · qwen3-tts-0.6b`
+      : "speech.cpp Metal runtime and qwen3-tts-0.6b ready";
+    btn.hidden = true;
+  } else {
+    pill.classList.remove("is-active");
+    label.textContent = "Not installed";
+    if (!qwenStatus.binary_installed) {
+      desc.textContent = "Installs speech.cpp (Metal) into ~/.chief/bin and pulls qwen3-tts-0.6b";
+    } else {
+      desc.textContent = "speech.cpp found · model qwen3-tts-0.6b not downloaded yet";
+    }
+    btn.textContent = `Download ${qwenStatus.download_size_label || "~1.2 GB"}`;
+    btn.disabled = false;
+    btn.hidden = false;
+  }
+}
+
 function syncVoiceUI() {
   const provider = $("#tts-provider").value;
   voiceState.provider = provider;
   const isOff = provider === "off";
+  const isQwen = provider === "qwen";
+  const isEdge = provider === "edge";
   const isPiper = provider === "piper";
 
-  $("#row-voice-ru").hidden = isOff;
-  $("#row-voice-en").hidden = isOff;
+  $("#tts-provider-desc").textContent = PROVIDER_DESCS[provider] || PROVIDER_DESCS.qwen;
+  $("#row-qwen-voice").hidden = !isQwen;
+  $("#row-qwen-status").hidden = !isQwen;
+  $("#row-voice-ru").hidden = isOff || isQwen;
+  $("#row-voice-en").hidden = isOff || isQwen;
   $("#row-voice-speed").hidden = isOff;
-  $("#tts-rate-wrap").hidden = isPiper;
+  $("#tts-rate-wrap").hidden = !isEdge;
+  $("#voice-speed-label").textContent = isEdge ? "Speech speed" : "Voice preview";
 
-  if (!isOff) {
+  if (isQwen) {
+    populateVoiceSelect($("#qwen-voice"), QWEN_SPEAKERS, voiceState.qwenVoice);
+    renderQwenStatus();
+  } else if (!isOff) {
     const presets = VOICE_PRESETS[provider] || VOICE_PRESETS.edge;
     populateVoiceSelect($("#tts-voice-ru"), presets.ru, isPiper ? presets.ru[0][0] : voiceState.voiceRu);
     populateVoiceSelect($("#tts-voice-en"), presets.en, isPiper ? presets.en[0][0] : voiceState.voiceEn);
@@ -323,8 +393,9 @@ function syncVoiceUI() {
 
 async function saveVoiceNow() {
   const provider = $("#tts-provider").value;
-  const isEdge = provider === "edge";
-  if (isEdge) {
+  if (provider === "qwen") {
+    voiceState.qwenVoice = $("#qwen-voice").value || "serena";
+  } else if (provider === "edge") {
     voiceState.voiceRu = $("#tts-voice-ru").value;
     voiceState.voiceEn = $("#tts-voice-en").value;
   }
@@ -335,6 +406,8 @@ async function saveVoiceNow() {
   try {
     await invoke("settings_save_voice", {
       provider,
+      qwenVoice: voiceState.qwenVoice,
+      ttsIdleUnloadSecs: voiceState.idleUnloadSecs,
       voiceRu: voiceState.voiceRu,
       voiceEn: voiceState.voiceEn,
       rate,
@@ -350,6 +423,12 @@ async function saveVoiceNow() {
 $("#tts-provider").addEventListener("change", () => {
   syncVoiceUI();
   saveVoiceNow();
+});
+$("#qwen-voice").addEventListener("change", () => {
+  if ($("#tts-provider").value === "qwen") {
+    voiceState.qwenVoice = $("#qwen-voice").value;
+    saveVoiceNow();
+  }
 });
 $("#tts-voice-ru").addEventListener("change", () => {
   if ($("#tts-provider").value === "edge") {
@@ -367,6 +446,32 @@ $("#tts-rate").addEventListener("change", saveVoiceNow);
 $("#voice-barge-in").addEventListener("change", saveVoiceNow);
 $("#voice-followup-secs").addEventListener("change", saveVoiceNow);
 
+$("#btn-install-qwen").addEventListener("click", async () => {
+  if (qwenInstalling) return;
+  qwenInstalling = true;
+  renderQwenStatus();
+  $("#qwen-status-desc").textContent = "Starting download…";
+  try {
+    qwenStatus = await invoke("settings_install_qwen");
+    announce("Qwen3-TTS ready");
+  } catch (error) {
+    announce(String(error), true);
+  } finally {
+    qwenInstalling = false;
+    renderQwenStatus();
+  }
+});
+
+listen("chief:qwen-install", ({ payload }) => {
+  if (!payload) return;
+  if (payload.detail) {
+    $("#qwen-status-desc").textContent = payload.detail;
+  }
+  if (typeof payload.percent === "number") {
+    $("#qwen-status-label").textContent = `${payload.percent}%`;
+  }
+});
+
 $("#btn-test-voice").addEventListener("click", async () => {
   const btn = $("#btn-test-voice");
   btn.disabled = true;
@@ -375,6 +480,7 @@ $("#btn-test-voice").addEventListener("click", async () => {
   try {
     await invoke("settings_test_voice", {
       provider: $("#tts-provider").value,
+      qwenVoice: voiceState.qwenVoice,
       voiceRu: voiceState.voiceRu,
       voiceEn: voiceState.voiceEn,
       rate: Number($("#tts-rate").value) || 1.1,
@@ -882,6 +988,9 @@ $("#btn-run-wizard").addEventListener("click", async () => {
 async function refresh(catalogOnly = false) {
   const view = await invoke("settings_view");
   cachedModels = view.models;
+  if (view.qwen_status) {
+    qwenStatus = view.qwen_status;
+  }
   if (catalogOnly) {
     syncVoiceUI();
     return;
@@ -894,7 +1003,11 @@ async function refresh(catalogOnly = false) {
   $("#monthly").value = config.budget.monthly_cap_usd;
   $("#web-search").checked = config.brain.web_search;
 
-  voiceState.provider = config.audio.tts_provider || "edge";
+  voiceState.provider = config.audio.tts_provider || "qwen";
+  voiceState.qwenVoice = config.audio.qwen_voice || "serena";
+  voiceState.idleUnloadSecs = Number.isFinite(config.audio.tts_idle_unload_secs)
+    ? config.audio.tts_idle_unload_secs
+    : 180;
   voiceState.voiceRu = config.audio.tts_voice_ru || "ru-RU-DmitryNeural";
   voiceState.voiceEn = config.audio.tts_voice_en || "en-US-AndrewMultilingualNeural";
   voiceState.rate = Number.isFinite(config.audio.tts_rate) ? config.audio.tts_rate : 1.1;

@@ -4,6 +4,7 @@ pub mod duplex;
 pub mod edge_tts;
 mod kws_vad;
 pub mod metrics;
+pub mod qwen_tts;
 pub mod sentence_stream;
 mod stt;
 pub mod tts;
@@ -65,6 +66,7 @@ enum Control {
 
 struct Audio {
     mic: Sender<Control>,
+    playback: Playback,
 }
 
 pub struct RuntimeAudio {
@@ -82,10 +84,12 @@ impl RuntimeAudio {
 
     pub fn reload(&self, app: &AppHandle, config: AudioConfig) -> Result<()> {
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if current.is_some() && app.state::<AppState>().phase() != Phase::Idle {
-            crate::kill_switch(app);
+        if let Some(prev) = current.take() {
+            if app.state::<AppState>().phase() != Phase::Idle {
+                crate::kill_switch(app);
+            }
+            prev.playback.shutdown();
         }
-        *current = None;
         let available = [KWS, VAD, WHISPER]
             .into_iter()
             .all(|id| !config.inactive_models.iter().any(|entry| entry == id));
@@ -97,6 +101,28 @@ impl RuntimeAudio {
             *current = Some(Audio::start(app.clone(), config)?);
         }
         Ok(())
+    }
+
+    /// Returns the managed `QwenTtsProvider` if the audio pipeline is running.
+    pub fn qwen_provider(&self) -> Option<Arc<qwen_tts::QwenTtsProvider>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| a.playback.qwen_provider())
+    }
+
+    /// Cleanly terminates active audio capture and any running local TTS sidecar.
+    pub fn shutdown(&self) {
+        if let Some(prev) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            prev.playback.shutdown();
+        }
+        qwen_tts::shutdown_all_sync();
     }
 
     pub fn toggle(&self, app: &AppHandle) {
@@ -175,13 +201,17 @@ impl RuntimeAudio {
 }
 
 pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &str) -> Result<()> {
-    tts::preview(app, config, text).await
+    let shared_qwen = app
+        .try_state::<RuntimeAudio>()
+        .and_then(|audio| audio.qwen_provider());
+    tts::preview(app, config, text, shared_qwen).await
 }
 
 impl Audio {
     pub fn start(app: AppHandle, config: AudioConfig) -> Result<Self> {
         let models = Models::from_config();
         let playback = Playback::spawn(models.clone(), config.clone())?;
+        let audio_playback = playback.clone();
         let (mic, settings) = crossbeam_channel::unbounded();
         let (utterances, speech) = crossbeam_channel::bounded(1);
         let (partials_tx, partials_rx) = crossbeam_channel::bounded(1);
@@ -224,7 +254,10 @@ impl Audio {
                     capture_playback,
                 )
             })?;
-        Ok(Self { mic })
+        Ok(Self {
+            mic,
+            playback: audio_playback,
+        })
     }
 }
 
@@ -524,6 +557,9 @@ fn capture_loop(
                         last_sequence = None;
                         target = begin_capture(&app, "hotkey_barge_in");
                         if target.is_some() {
+                            // Pre-spawn local Qwen3-TTS worker asynchronously while user speaks
+                            // so model load overlaps completely with speech + Whisper + Claude.
+                            playback.prewarm_sidecar();
                             held = Some(Vec::new());
                             push_started_at = Some(Instant::now());
                             rms_meter.reset();

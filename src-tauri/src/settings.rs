@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -87,6 +87,7 @@ pub struct SettingsView {
     models: Vec<ModelView>,
     key_status: &'static str,
     launch_at_login: bool,
+    qwen_status: audio::qwen_tts::QwenStatus,
 }
 
 #[tauri::command]
@@ -101,11 +102,15 @@ pub async fn settings_view(window: WebviewWindow) -> Result<SettingsView, String
     let key_status = tokio::task::spawn_blocking(crate::secrets::status)
         .await
         .map_err(ui_error)?;
+    let qwen_status = tokio::task::spawn_blocking(audio::qwen_tts::status)
+        .await
+        .map_err(ui_error)?;
     Ok(SettingsView {
         config,
         models,
         key_status,
         launch_at_login,
+        qwen_status,
     })
 }
 
@@ -133,9 +138,12 @@ pub fn settings_save_brain(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn settings_save_voice(
     window: WebviewWindow,
     provider: TtsProvider,
+    qwen_voice: Option<String>,
+    tts_idle_unload_secs: Option<u64>,
     voice_ru: String,
     voice_en: String,
     rate: f32,
@@ -151,6 +159,12 @@ pub fn settings_save_voice(
     let live = window.state::<LiveConfig>();
     live.edit(|config| {
         config.audio.tts_provider = provider;
+        if let Some(qwen) = qwen_voice.as_deref() {
+            config.audio.qwen_voice = audio::qwen_tts::normalize_speaker(qwen).to_owned();
+        }
+        if let Some(unload) = tts_idle_unload_secs {
+            config.audio.tts_idle_unload_secs = unload.min(3600);
+        }
         if !voice_ru.trim().is_empty() {
             config.audio.tts_voice_ru = voice_ru.trim().to_owned();
         }
@@ -173,6 +187,7 @@ pub fn settings_save_voice(
 pub async fn settings_test_voice(
     window: WebviewWindow,
     provider: TtsProvider,
+    qwen_voice: Option<String>,
     voice_ru: String,
     voice_en: String,
     rate: f32,
@@ -180,6 +195,9 @@ pub async fn settings_test_voice(
     require_settings(&window).map_err(ui_error)?;
     let mut cfg = window.state::<LiveConfig>().get().audio;
     cfg.tts_provider = provider;
+    if let Some(qwen) = qwen_voice.as_deref() {
+        cfg.qwen_voice = audio::qwen_tts::normalize_speaker(qwen).to_owned();
+    }
     if !voice_ru.trim().is_empty() {
         cfg.tts_voice_ru = voice_ru.trim().to_owned();
     }
@@ -196,6 +214,19 @@ pub async fn settings_test_voice(
         cfg,
         audio::tts::TEST_SAMPLE_PHRASE,
     )
+    .await
+    .map_err(ui_error)
+}
+
+#[tauri::command]
+pub async fn settings_install_qwen(
+    window: WebviewWindow,
+) -> Result<audio::qwen_tts::QwenStatus, String> {
+    require_settings(&window).map_err(ui_error)?;
+    let win = window.clone();
+    audio::qwen_tts::install_qwen_runtime(move |progress| {
+        let _ = win.emit("chief:qwen-install", progress);
+    })
     .await
     .map_err(ui_error)
 }

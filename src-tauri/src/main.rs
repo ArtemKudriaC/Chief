@@ -542,6 +542,7 @@ fn main() {
             settings::settings_save_brain,
             settings::settings_save_voice,
             settings::settings_test_voice,
+            settings::settings_install_qwen,
             settings::settings_delete_piper_voices,
             settings::settings_key,
             settings::settings_general,
@@ -614,10 +615,19 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to build Chief")
-        .run(|_app, ev| {
-            // Closing the HUD must not quit the menu-bar app.
-            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = ev {
-                api.prevent_exit();
+        .run(|app, ev| {
+            match ev {
+                // Closing the HUD must not quit the menu-bar app.
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                    api.prevent_exit();
+                }
+                tauri::RunEvent::Exit => {
+                    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                        audio.shutdown();
+                    }
+                    audio::qwen_tts::shutdown_all_sync();
+                }
+                _ => {}
             }
         });
 }
