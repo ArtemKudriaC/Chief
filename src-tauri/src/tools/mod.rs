@@ -128,6 +128,7 @@ pub enum Operation {
 pub struct ToolSession {
     gui: gui::Gui,
     user_requested_file_save: bool,
+    active_chat_target: Option<(String, String)>,
 }
 
 pub struct Output {
@@ -185,6 +186,13 @@ impl Registry {
         };
         if let Operation::Desktop(ref action) = prepared.operation {
             session.gui.preflight(action)?;
+        }
+        if let Operation::BorrowFocusRead(ref mut req) = prepared.operation {
+            if let Some(ref target_chat) = req.target_chat {
+                if session.already_switched_to_chat(&req.app_name, target_chat) {
+                    req.skip_redundant_chat_switch = true;
+                }
+            }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
         // explicitly asked to collect and save items does not require a second confirmation.
@@ -314,8 +322,15 @@ impl Registry {
                 return Ok(out);
             }
             Operation::BorrowFocusRead(req) => {
+                let switched = req
+                    .target_chat
+                    .as_ref()
+                    .map(|chat| (req.app_name.clone(), chat.clone()));
                 let out = app_ui::borrow_focus_read(req, cancel).await?;
                 session.gui.mark_app_grounded();
+                if let Some((app, chat)) = switched {
+                    session.record_active_chat(&app, &chat);
+                }
                 return Ok(out);
             }
             Operation::SaveTextFile {
@@ -392,6 +407,26 @@ impl ToolSession {
 
     pub fn set_user_requested_file_save(&mut self, allowed: bool) {
         self.user_requested_file_save = allowed;
+    }
+
+    pub fn record_active_chat(&mut self, app_name: &str, target_chat: &str) {
+        let app_norm = crate::os::ax::normalize_chat_label(app_name);
+        let chat_norm = crate::os::ax::normalize_chat_label(target_chat);
+        if !app_norm.is_empty() && !chat_norm.is_empty() {
+            self.active_chat_target = Some((app_norm, chat_norm));
+        }
+    }
+
+    pub fn already_switched_to_chat(&self, app_name: &str, target_chat: &str) -> bool {
+        let Some((prev_app, prev_chat)) = &self.active_chat_target else {
+            return false;
+        };
+        let app_norm = crate::os::ax::normalize_chat_label(app_name);
+        let chat_norm = crate::os::ax::normalize_chat_label(target_chat);
+        !app_norm.is_empty()
+            && !chat_norm.is_empty()
+            && prev_app == &app_norm
+            && prev_chat == &chat_norm
     }
 }
 
@@ -1356,6 +1391,7 @@ impl Tool for Builtin {
                     scroll_direction,
                     scroll_steps,
                     keep_focus,
+                    skip_redundant_chat_switch: false,
                 }))
             }
             Self::SaveTextFile => {
@@ -1747,5 +1783,68 @@ mod tests {
             )
             .unwrap();
         assert_eq!(requested.action_class(), ActionClass::ReadNavigation);
+    }
+
+    #[test]
+    fn borrow_focus_read_preserves_scroll_position_across_multi_batch_calls_in_same_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // First batch in a turn switches into the requested chat normally.
+        let batch1 = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "Алиса",
+                    "scroll_direction": "up",
+                    "scroll_steps": 6
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req1) = batch1.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(!req1.skip_redundant_chat_switch);
+
+        // Once switched during this turn, a subsequent batch targeting the same chat skips Cmd+K
+        // so Telegram does not jump back to the bottom and lose scroll progress.
+        session.record_active_chat("Telegram", "Алиса");
+        let batch2 = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "Алиса",
+                    "scroll_direction": "up",
+                    "scroll_steps": 6
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req2) = batch2.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(req2.skip_redundant_chat_switch);
+
+        // Switching to a DIFFERENT chat in the same turn still performs the quick-search switch.
+        let other_chat = registry
+            .prepare(
+                "borrow_focus_read",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "AI News",
+                    "scroll_direction": "up",
+                    "scroll_steps": 4
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::BorrowFocusRead(req3) = other_chat.operation else {
+            panic!("expected BorrowFocusRead");
+        };
+        assert!(!req3.skip_redundant_chat_switch);
     }
 }

@@ -444,8 +444,11 @@ impl Brain {
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
         let execution_hint = turn_execution_hint(prompt, !history.is_empty(), user_save_requested);
+        let mut used_scroll_tool = false;
+        let mut saved_output_file = false;
+        let mut auto_nudges = 0usize;
 
-        for _ in 0..MAX_ROUNDS {
+        for round_idx in 0..MAX_ROUNDS {
             let mut definitions = self.tools.definitions(!escalated);
             let max_searches = u64::from(config.brain.web_search);
             if max_searches != 0 {
@@ -555,11 +558,46 @@ impl Brain {
                     continue;
                 }
                 "end_turn" | "stop_sequence" => {
-                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
                     let mut final_output = round_text.trim().to_owned();
                     if final_output.is_empty() {
                         bail!("Claude did not return any reply text");
                     }
+                    let rounds_remaining = MAX_ROUNDS.saturating_sub(round_idx + 1);
+                    if auto_nudges < 3 && rounds_remaining >= 2 {
+                        if let Some(nudge) = mid_task_continuation_nudge(
+                            &final_output,
+                            user_save_requested,
+                            saved_output_file,
+                            used_scroll_tool,
+                            rounds_remaining,
+                        ) {
+                            auto_nudges += 1;
+                            stream_sentences.reset();
+                            if streamed_any_sentence {
+                                if let Some(speech) = speech {
+                                    speech.stop_playback();
+                                }
+                            }
+                            hud::emit(
+                                app,
+                                ChiefEvent::Progress {
+                                    text: "Continuing collection…".into(),
+                                },
+                            );
+                            hud::emit(
+                                app,
+                                ChiefEvent::Assistant {
+                                    delta: String::new(),
+                                    reset: true,
+                                },
+                            );
+                            messages.push(json!({"role": "assistant", "content": reply.content}));
+                            messages.push(json!({"role": "user", "content": nudge}));
+                            set_phase(app, Phase::Thinking);
+                            continue;
+                        }
+                    }
+                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
                     // Flush any trailing partial sentence into pipelined TTS.
                     if let Some(speech) = speech {
                         stream_sentences.flush(|sentence| speech.sentence(&sentence));
@@ -663,6 +701,12 @@ impl Brain {
                 }
                 match result {
                     Ok(result) => {
+                        if name == "borrow_focus_read" || name == "desktop_scroll" {
+                            used_scroll_tool = true;
+                        }
+                        if name == "save_text_file" {
+                            saved_output_file = true;
+                        }
                         if let Some(card) = result.card {
                             hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
                         }
@@ -676,6 +720,17 @@ impl Brain {
                         }));
                     }
                 }
+            }
+            let rounds_remaining_after = MAX_ROUNDS.saturating_sub(round_idx + 1);
+            if user_save_requested
+                && !saved_output_file
+                && used_scroll_tool
+                && rounds_remaining_after == 2
+            {
+                results.push(json!({
+                    "type": "text",
+                    "text": "[Budget notice: 2 tool rounds remaining. Immediately call save_text_file now with all items collected so far (including a clear note of the exact date range reached), then summarize concisely.]"
+                }));
             }
             messages.push(json!({"role": "user", "content": results}));
             trim_images(&mut messages);
@@ -1056,7 +1111,80 @@ fn normalized_command(text: &str) -> String {
 
 const READ_NAV_EXECUTION_HINT: &str = "Execution directive: the user requested or confirmed proceeding with a read/navigation task. Execute the full chain immediately in this turn (focus/unhide app if needed -> switch to the target chat/channel via borrow_focus_read(target_chat) if another chat is currently open -> scroll with content-pane wheel/PageUp increments, reading visual checkpoints if AX text is sparse/empty and stopping early if content stops changing -> answer in 1–3 concise, action-oriented sentences). Do not pause or re-ask confirmation for reading, focusing, switching chats, or scrolling; keep confirmation strictly for destructive, external, or state-mutating actions.";
 
-const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. Execute the full collect-and-save chain in this turn without stopping mid-scroll to ask 'Продолжить?' or asking for a second confirmation to save: switch to the requested chat/channel, scroll in larger batches toward the requested date/boundary (reading visual checkpoints or capture_screen whenever AX text is empty/sparse, and stopping early once the boundary is reached or consecutive scroll steps produce no new content), write the collected items directly with save_text_file, and report concisely in 1–3 sentences what was collected, the exact date boundary reached, and where the file was saved.";
+const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. Run autonomously across multiple borrow_focus_read scroll batches in subsequent rounds whenever the requested target date/boundary is not yet visible (scroll position in the active chat is preserved automatically across consecutive batches). Never stop mid-way to ask 'Продолжить?', 'скажи, и я продолжу', or ask for a second confirmation when no destructive/external blocker exists. Read visual checkpoints or capture_screen whenever AX text is empty/sparse, and stop scrolling once the requested boundary is reached, history stops moving, or the round budget nears its end. Even if the target date is not reached before hitting the top of chat history or round budget, ALWAYS call save_text_file before ending to persist every collected item seen so far with a clear note of the exact date range actually reached, then report concisely in 1–3 sentences what was collected, what date range was reached, and where the file was saved.";
+
+/// Detects mid-task continuation/permission bailout phrases (e.g. `"скажи, и я продолжу"`,
+/// `"продолжить?"`, `"want me to keep scrolling?"`) when an autonomous read/scroll/save task
+/// should continue or persist collected findings instead of pausing.
+pub fn is_mid_task_continuation_bailout(reply: &str) -> bool {
+    let norm = normalize_intent_tokens(reply);
+    if norm.is_empty() {
+        return false;
+    }
+    let padded = format!(" {norm} ");
+    const BAILOUT_PHRASES: &[&str] = &[
+        // Russian
+        " скажи и я продолжу ",
+        " скажи если продолжить ",
+        " скажи продолжить ",
+        " продолжить ",
+        " продолжать ",
+        " хочешь продолжу ",
+        " хочешь чтобы я продолжил ",
+        " если хочешь я продолжу ",
+        " могу продолжить ",
+        " продолжить прокрутку ",
+        " крутить дальше ",
+        " листать дальше ",
+        " идти дальше ",
+        " сохранить то что нашел ",
+        " сохранить найденное ",
+        // English
+        " should i continue ",
+        " shall i continue ",
+        " want me to continue ",
+        " want me to keep scrolling ",
+        " would you like me to continue ",
+        " let me know if you want me to continue ",
+        " let me know if i should continue ",
+        " say the word and i'll continue ",
+        " tell me if you want me to keep ",
+        " should i keep scrolling ",
+        " should i keep going ",
+        " want me to keep going ",
+    ];
+    BAILOUT_PHRASES.iter().any(|phrase| padded.contains(phrase))
+}
+
+/// Returns a bounded internal continuation/save nudge when the model tries to end a
+/// scroll-and-collect turn mid-way without finishing or without persisting collected items.
+pub fn mid_task_continuation_nudge(
+    reply: &str,
+    user_save_requested: bool,
+    saved_output_file: bool,
+    used_scroll_tool: bool,
+    rounds_remaining: usize,
+) -> Option<&'static str> {
+    if !used_scroll_tool {
+        return None;
+    }
+    if user_save_requested && !saved_output_file {
+        if rounds_remaining <= 3 {
+            return Some(
+                "You are near the round budget and have not written the requested output file yet. Immediately call save_text_file now with all items collected so far (including a clear note of the exact date range reached), then report concisely in 1–3 sentences.",
+            );
+        }
+        return Some(
+            "Do not stop mid-task or ask 'скажи, и я продолжу' without saving. If the requested date/boundary is not yet visible and more history remains, immediately call borrow_focus_read again to keep scrolling from the current position; otherwise immediately call save_text_file now with all items collected so far (noting the exact date range actually reached) so partial progress is never lost.",
+        );
+    }
+    if is_mid_task_continuation_bailout(reply) {
+        return Some(
+            "Do not pause mid-task to ask for continuation on a read/scroll task. Immediately call borrow_focus_read again to continue scrolling toward the requested date/boundary, or summarize all findings collected so far if the top of history was reached.",
+        );
+    }
+    None
+}
 
 fn normalize_intent_tokens(text: &str) -> String {
     let lower = text.to_lowercase().replace('ё', "е").replace(['’', '‘', 'ʼ'], "'");
@@ -1827,5 +1955,84 @@ mod tests {
             !session_requests_file_save("давай", &injected_history),
             "untrusted tool_result text must never grant file-save permission"
         );
+    }
+
+    #[test]
+    fn multi_batch_continuation_and_partial_save_enforcement() {
+        // Updated execution hint covers multi-batch autonomous scrolling and partial-save persistence.
+        let hint = turn_execution_hint(
+            "Собери все виши Алисы с начала сентября и сохрани в ~/Desktop/wishes_alisa.md",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(hint.contains("multiple borrow_focus_read"));
+        assert!(hint.contains("скажи, и я продолжу"));
+        assert!(hint.contains("ALWAYS call save_text_file"));
+
+        // Bailout phrase detector catches RU/EN mid-task continuation prompts, not finished summaries.
+        for bailout in [
+            "Я дошёл до октября — скажи, и я продолжу до сентября.",
+            "Нашел 5 вишей за ноябрь. Продолжить?",
+            "Дошёл до середины октября, могу продолжить прокрутку выше.",
+            "I reached October so far — should I continue scrolling?",
+            "Let me know if you want me to continue back to September.",
+        ] {
+            assert!(
+                is_mid_task_continuation_bailout(bailout),
+                "expected bailout match for {bailout:?}"
+            );
+        }
+        assert!(!is_mid_task_continuation_bailout(
+            "Собрал 9 вишей за сентябрь–декабрь и сохранил в ~/Desktop/wishes_alisa.md."
+        ));
+        assert!(!is_mid_task_continuation_bailout(
+            "Saved 7 items (October–December; top of history reached) to ~/Desktop/wishes_alisa.md."
+        ));
+
+        // Unsaved collect+scroll turn triggers continuation/save nudge while rounds remain.
+        let mid_nudge = mid_task_continuation_nudge(
+            "Дошёл до октября, скажи, и я продолжу.",
+            true,
+            false,
+            true,
+            10,
+        )
+        .unwrap();
+        assert!(mid_nudge.contains("borrow_focus_read"));
+        assert!(mid_nudge.contains("save_text_file"));
+
+        // Near round limit, urgent partial-save nudge forces writing collected items before budget ends.
+        let urgent_nudge = mid_task_continuation_nudge(
+            "Дошёл до октября.",
+            true,
+            false,
+            true,
+            3,
+        )
+        .unwrap();
+        assert!(urgent_nudge.contains("near the round budget"));
+        assert!(urgent_nudge.contains("save_text_file"));
+
+        // Once the file has been saved and reply is complete, turn finishes cleanly with no nudge.
+        assert!(mid_task_continuation_nudge(
+            "Сохранил 6 вишей (октябрь–декабрь) в ~/Desktop/wishes_alisa.md.",
+            true,
+            true,
+            true,
+            8,
+        )
+        .is_none());
+
+        // Read-only scroll task that tries to bail out mid-way is also nudged to continue.
+        let read_nudge = mid_task_continuation_nudge(
+            "Дошёл до ноября, скажи, и я продолжу.",
+            false,
+            false,
+            true,
+            10,
+        )
+        .unwrap();
+        assert!(read_nudge.contains("borrow_focus_read"));
     }
 }

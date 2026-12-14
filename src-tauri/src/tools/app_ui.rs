@@ -240,6 +240,9 @@ pub struct BorrowFocusRequest {
     pub scroll_direction: Option<ScrollDirection>,
     pub scroll_steps: usize,
     pub keep_focus: bool,
+    /// Set by `ToolSession` when this turn already switched into the same `(app_name, target_chat)`,
+    /// preventing `Cmd+K` -> `Return` from resetting the chat's scroll position back to the bottom.
+    pub skip_redundant_chat_switch: bool,
 }
 
 /// Validates that any shortcut used during `borrow_focus_read` is strictly read-only navigation.
@@ -441,49 +444,58 @@ pub async fn borrow_focus_read(
 
         // 1. Reliable target chat/channel switching: if the active chat does not already match
         // `target_chat`, jump via quick search (Cmd+K / Cmd+F -> type target -> Return).
+        // When continuing multi-batch scrolling in the same chat within this turn, skip repeating
+        // the switcher so the chat does not jump back to the bottom and lose scroll progress.
         if let Some(ref target_chat) = request.target_chat {
-            let empty_snap = ax::AxSnapshot {
-                app_name: resolved_name.clone(),
-                pid: target_pid,
-                hidden: false,
-                has_window: true,
-                on_current_space: true,
-                nodes: Vec::new(),
-                truncated: false,
-            };
-            let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
-            match ax::plan_chat_switch(
-                &resolved_name,
-                &current_title,
-                snap_ref,
-                target_chat,
-                request.shortcut.as_deref(),
-            ) {
-                ax::ChatSwitchPlan::AlreadyOnTarget { matched_target } => {
-                    notes.push(format!(
-                        "Active chat already matches “{matched_target}” (no switcher needed)."
-                    ));
-                }
-                ax::ChatSwitchPlan::SwitchViaQuickSearch {
-                    shortcut,
-                    target_chat: query_text,
-                } => {
-                    send_key_combo_mac(shortcut.clone()).await?;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    send_text_mac(query_text.clone()).await?;
-                    tokio::time::sleep(Duration::from_millis(280)).await;
-                    send_single_key_mac(Key::Return).await?;
-                    tokio::time::sleep(Duration::from_millis(320)).await;
-                    let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
-                    current_title = new_title;
-                    latest_snap = new_snap;
-                    if !current_title.trim().is_empty() {
+            if request.skip_redundant_chat_switch {
+                notes.push(format!(
+                    "Continuing in already-opened chat “{}” (skipped switcher to preserve scroll position).",
+                    target_chat.trim()
+                ));
+            } else {
+                let empty_snap = ax::AxSnapshot {
+                    app_name: resolved_name.clone(),
+                    pid: target_pid,
+                    hidden: false,
+                    has_window: true,
+                    on_current_space: true,
+                    nodes: Vec::new(),
+                    truncated: false,
+                };
+                let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
+                match ax::plan_chat_switch(
+                    &resolved_name,
+                    &current_title,
+                    snap_ref,
+                    target_chat,
+                    request.shortcut.as_deref(),
+                ) {
+                    ax::ChatSwitchPlan::AlreadyOnTarget { matched_target } => {
                         notes.push(format!(
-                            "Switched toward “{query_text}” via {shortcut} (active window: “{}”).",
-                            current_title.trim()
+                            "Active chat already matches “{matched_target}” (no switcher needed)."
                         ));
-                    } else {
-                        notes.push(format!("Switched toward “{query_text}” via {shortcut}."));
+                    }
+                    ax::ChatSwitchPlan::SwitchViaQuickSearch {
+                        shortcut,
+                        target_chat: query_text,
+                    } => {
+                        send_key_combo_mac(shortcut.clone()).await?;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        send_text_mac(query_text.clone()).await?;
+                        tokio::time::sleep(Duration::from_millis(280)).await;
+                        send_single_key_mac(Key::Return).await?;
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                        let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
+                        current_title = new_title;
+                        latest_snap = new_snap;
+                        if !current_title.trim().is_empty() {
+                            notes.push(format!(
+                                "Switched toward “{query_text}” via {shortcut} (active window: “{}”).",
+                                current_title.trim()
+                            ));
+                        } else {
+                            notes.push(format!("Switched toward “{query_text}” via {shortcut}."));
+                        }
                     }
                 }
             }
@@ -718,6 +730,11 @@ pub async fn borrow_focus_read(
             }
             drop(_cursor_restore);
             notes.push(tracker.summary(dir.as_str(), requested_steps));
+            if !tracker.stopped_early {
+                notes.push(
+                    "If the requested target date/boundary is not yet visible, immediately call borrow_focus_read again in the next round to continue scrolling from this exact position (do not stop to ask the user).".into(),
+                );
+            }
             if !visual_checkpoints.is_empty() {
                 notes.push(format!(
                     "AX message body text was sparse/empty; attached {} visual window checkpoint(s) across scroll steps — read visible posts, dates, and items directly from the images.",
