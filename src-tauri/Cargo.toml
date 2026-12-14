@@ -8,6 +8,7 @@ license = "MIT"
 
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
+cc = "1"
 
 [dependencies]
 tauri = { version = "2.13", features = ["tray-icon", "image-png", "macos-private-api"] }

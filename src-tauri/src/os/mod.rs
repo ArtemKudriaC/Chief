@@ -68,6 +68,7 @@ pub fn cue(_accept: bool) {}
 pub mod ax;
 pub mod context;
 pub mod permissions;
+pub mod vision_ocr;
 
 #[cfg(target_os = "macos")]
 mod event_kit;

@@ -524,6 +524,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "bzip2",
+ "cc",
  "chrono",
  "cpal",
  "crossbeam-channel",

@@ -3,7 +3,8 @@ use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
 
 use crate::os::ax::{
     self, AppAutomation, AxActionKind, WindowInfo, DEFAULT_MAX_NODES, MAX_AX_OUTPUT_BYTES,
@@ -44,6 +45,58 @@ impl Drop for CursorRestoreGuard {
                 let _ = input.0.move_mouse(x, y, Coordinate::Abs);
                 Ok(())
             });
+        }
+    }
+}
+
+/// RAII guard that makes Chief's floating HUD windows ignore mouse events (`setIgnoresMouseEvents`)
+/// for the duration of a local scroll pass and unconditionally restores them on `Drop` — even on
+/// early error, cancel, or unwind.
+#[cfg(target_os = "macos")]
+struct HudMousePassthroughGuard {
+    windows: Vec<tauri::WebviewWindow>,
+    rects: Vec<ax::ScreenRect>,
+}
+
+#[cfg(target_os = "macos")]
+impl HudMousePassthroughGuard {
+    fn acquire(app: Option<&AppHandle>) -> Self {
+        let mut windows = Vec::new();
+        let mut rects = Vec::new();
+        if let Some(app) = app {
+            for label in ["hud", "settings", "onboarding"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    if let (Ok(pos), Ok(size), Ok(scale)) = (
+                        win.outer_position(),
+                        win.outer_size(),
+                        win.scale_factor(),
+                    ) {
+                        let s = if scale > 0.0 { scale } else { 1.0 };
+                        let rect = ax::ScreenRect {
+                            x: f64::from(pos.x) / s,
+                            y: f64::from(pos.y) / s,
+                            width: f64::from(size.width) / s,
+                            height: f64::from(size.height) / s,
+                        };
+                        if rect.is_valid() {
+                            rects.push(rect);
+                        }
+                    }
+                    if win.set_ignore_cursor_events(true).is_ok() {
+                        windows.push(win);
+                    }
+                }
+            }
+        }
+        Self { windows, rects }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HudMousePassthroughGuard {
+    fn drop(&mut self) {
+        for win in &self.windows {
+            let _ = win.set_ignore_cursor_events(false);
         }
     }
 }
@@ -314,6 +367,119 @@ async fn capture_window_pane_fingerprint(
     Some(fp)
 }
 
+#[cfg(target_os = "macos")]
+async fn capture_window_temp_with_pane_fingerprint(
+    app_name: &str,
+    crop_message_pane: bool,
+    window_rect: Option<ax::ScreenRect>,
+) -> Option<(TempWindowFile, u64)> {
+    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows())
+        .await
+        .ok()?
+        .ok()?;
+    let win = select_window_for_app(&windows, app_name)
+        .filter(|w| w.has_window && w.window_id != 0)?
+        .clone();
+    let temp = TempWindowFile(temp_window_path());
+    let status = tokio::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &win.window_id.to_string()])
+        .arg(&temp.0)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .ok()?;
+    if !status.success() || !temp.0.is_file() {
+        return None;
+    }
+    let path = temp.0.clone();
+    let fp = tokio::task::spawn_blocking(move || {
+        crate::tools::screen::fingerprint_screen_file_pane(
+            &path,
+            crop_message_pane,
+            window_rect,
+            None,
+        )
+    })
+    .await
+    .ok()?
+    .ok()?;
+    Some((temp, fp))
+}
+
+#[cfg(target_os = "macos")]
+async fn ocr_temp_window_file(
+    temp: TempWindowFile,
+    crop_message_pane: bool,
+    window_rect: Option<ax::ScreenRect>,
+) -> Result<Vec<String>> {
+    let path = temp.0.clone();
+    let (lines, _) = tokio::task::spawn_blocking(move || {
+        crate::tools::screen::ocr_and_fingerprint_screen_file(
+            &path,
+            crop_message_pane,
+            window_rect,
+            None,
+        )
+    })
+    .await??;
+    drop(temp);
+    Ok(lines)
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_window_pane_ocr_and_fingerprint(
+    app_name: &str,
+    crop_message_pane: bool,
+    window_rect: Option<ax::ScreenRect>,
+) -> Result<(Vec<String>, u64)> {
+    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
+    let win = select_window_for_app(&windows, app_name)
+        .filter(|w| w.has_window && w.window_id != 0)
+        .with_context(|| format!("No open window found for {app_name}"))?
+        .clone();
+    let temp = TempWindowFile(temp_window_path());
+    let status = tokio::process::Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-o", "-l", &win.window_id.to_string()])
+        .arg(&temp.0)
+        .kill_on_drop(true)
+        .status()
+        .await
+        .context("Could not run macOS screencapture")?;
+    if !status.success() || !temp.0.is_file() {
+        bail!(
+            "Could not capture window {} of {} for Vision OCR (check Screen Recording permission)",
+            win.window_id,
+            win.app_name
+        );
+    }
+    let path = temp.0.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::tools::screen::ocr_and_fingerprint_screen_file(
+            &path,
+            crop_message_pane,
+            window_rect,
+            None,
+        )
+    })
+    .await??;
+    drop(temp);
+    Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+async fn send_verified_scroll_wheel_mac(
+    target_pid: i32,
+    point: (i32, i32),
+    total_wheel_delta: i32,
+) -> Result<(i32, i32)> {
+    tokio::task::spawn_blocking(move || {
+        let verified = ax::macos_impl::position_cursor_for_scroll(target_pid, point)?;
+        ax::macos_impl::post_chunked_scroll_wheel(point, total_wheel_delta)?;
+        Ok(verified)
+    })
+    .await?
+}
+
 /// Structured outcome of `borrow_focus_read` so `ToolSession` never relies on brittle text
 /// substring matching to decide whether `target_chat` was verified or whether scrolling ran.
 pub struct BorrowFocusOutcome {
@@ -399,7 +565,7 @@ pub async fn capture_post_click_window_check(
                 ax::PostSwitchVerification::VerifiedMatch => {
                     verified_target_chat = Some((app_name.to_owned(), target.to_owned()));
                     status.push_str(&format!(
-                        "\nPost-click check verified: active chat header now matches “{target}”. You may now start scrolling with borrow_focus_read(app_name: \"{app_name}\", target_chat: \"{target}\", scroll_direction: \"up\", scroll_steps: {DEFAULT_SCROLL_STEPS})."
+                        "\nPost-click check verified: active chat header now matches “{target}”. For multi-page history, call scan_scroll_ocr(app_name: \"{app_name}\", target_chat: \"{target}\", direction: \"up\", reset_to_bottom: true, stop_patterns: [...]) once."
                     ));
                 }
                 ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
@@ -420,7 +586,7 @@ pub async fn capture_post_click_window_check(
                         ));
                     } else {
                         status.push_str(&format!(
-                            "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scrolling. If it now shows “{target}”, immediately call borrow_focus_read(app_name: \"{app_name}\", scroll_direction: \"up\", scroll_steps: {DEFAULT_SCROLL_STEPS}) without target_chat to start scrolling. If a different chat is still open, do NOT scroll it — click the visible matching chat row or top-left Search bar in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
+                            "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scanning. If it now shows “{target}”, immediately call scan_scroll_ocr(app_name: \"{app_name}\", direction: \"up\", reset_to_bottom: true, stop_patterns: [...]) without target_chat (or borrow_focus_read for a single frame). If a different chat is still open, do NOT scan it — click the visible matching chat row or top-left Search bar in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
                         ));
                     }
                 }
@@ -553,6 +719,22 @@ pub const RESET_TO_BOTTOM_MAX_NUDGES: usize = 16;
 pub const RESET_TO_BOTTOM_WHEEL_DELTA: i32 = -36;
 /// Fast settle delay (ms) between `reset_to_bottom` downward nudges.
 pub const RESET_TO_BOTTOM_SETTLE_MS: u64 = 120;
+/// Single probe scroll tick (line units) for probe-first scrollability verification.
+pub const PROBE_SCROLL_LINES: i32 = 6;
+/// Settle wait (ms) after emitting a single probe scroll tick.
+pub const PROBE_SETTLE_MS: u64 = 180;
+/// Post-scroll settle delay (ms) inside the fast local `scan_scroll_ocr` loop.
+pub const SCAN_STEP_SETTLE_MS: u64 = 200;
+/// First lazy-load backoff wait (ms) inside `scan_scroll_ocr`.
+pub const SCAN_LAZY_LOAD_WAIT_MS: u64 = 600;
+/// Second lazy-load backoff wait (ms) after retrying scroll inside `scan_scroll_ocr`.
+pub const SCAN_LAZY_LOAD_RETRY_WAIT_MS: u64 = 1000;
+/// Default maximum pages scanned by `scan_scroll_ocr`.
+pub const DEFAULT_SCAN_MAX_PAGES: usize = 35;
+/// Hard ceiling on pages scanned by a single `scan_scroll_ocr` call.
+pub const HARD_CAP_SCAN_MAX_PAGES: usize = 60;
+#[cfg(target_os = "macos")]
+const MAX_STITCHED_TRANSCRIPT_CHARS: usize = 48_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollBatchPlan {
@@ -617,14 +799,12 @@ pub enum ScrollStepOutcome<T> {
     },
 }
 
-/// Executes one scroll step with deterministic frame-diff stall detection & lazy-load backoff:
-/// 1. Send scroll burst + settle (`SCROLL_STEP_SETTLE_MS` = 260ms) + capture frame.
-/// 2. If pane fingerprint changed -> `Moved`.
-/// 3. If unchanged -> wait `LAZY_LOAD_WAIT_MS` (700ms) + re-capture (lets Telegram finish network fetch).
-/// 4. If still unchanged -> retry scroll burst once + wait `LAZY_LOAD_RETRY_WAIT_MS` (1200ms) + re-capture.
-/// 5. Only report `Stalled` if the pane fingerprint STILL has not moved after retry.
-pub async fn scroll_step_with_backoff<T, FScroll, FutScroll, FSleep, FutSleep, FCap, FutCap>(
+/// Executes one scroll step with configurable settle and lazy-load backoff timings.
+pub async fn scroll_step_with_backoff_delays<T, FScroll, FutScroll, FSleep, FutSleep, FCap, FutCap>(
     prev_fp: u64,
+    settle_ms: u64,
+    wait1_ms: u64,
+    wait2_ms: u64,
     mut send_scroll: FScroll,
     mut sleep_ms: FSleep,
     mut capture: FCap,
@@ -638,7 +818,7 @@ where
     FutCap: std::future::Future<Output = Option<(T, u64)>>,
 {
     send_scroll().await?;
-    sleep_ms(SCROLL_STEP_SETTLE_MS).await;
+    sleep_ms(settle_ms).await;
     let Some((frame1, fp1)) = capture().await else {
         return Ok(None);
     };
@@ -651,7 +831,7 @@ where
     }
 
     // Backoff stage 1: wait for network lazy-loading without declaring stall yet.
-    sleep_ms(LAZY_LOAD_WAIT_MS).await;
+    sleep_ms(wait1_ms).await;
     let Some((frame2, fp2)) = capture().await else {
         return Ok(None);
     };
@@ -665,7 +845,7 @@ where
 
     // Backoff stage 2: retry scroll burst once and wait longer for older history page fetch.
     send_scroll().await?;
-    sleep_ms(LAZY_LOAD_RETRY_WAIT_MS).await;
+    sleep_ms(wait2_ms).await;
     let Some((frame3, fp3)) = capture().await else {
         return Ok(None);
     };
@@ -678,6 +858,685 @@ where
     }
 
     Ok(Some(ScrollStepOutcome::Stalled { fingerprint: fp3 }))
+}
+
+/// Executes one scroll step with deterministic frame-diff stall detection & lazy-load backoff:
+/// 1. Send scroll burst + settle (`SCROLL_STEP_SETTLE_MS` = 260ms) + capture frame.
+/// 2. If pane fingerprint changed -> `Moved`.
+/// 3. If unchanged -> wait `LAZY_LOAD_WAIT_MS` (700ms) + re-capture (lets Telegram finish network fetch).
+/// 4. If still unchanged -> retry scroll burst once + wait `LAZY_LOAD_RETRY_WAIT_MS` (1200ms) + re-capture.
+/// 5. Only report `Stalled` if the pane fingerprint STILL has not moved after retry.
+pub async fn scroll_step_with_backoff<T, FScroll, FutScroll, FSleep, FutSleep, FCap, FutCap>(
+    prev_fp: u64,
+    send_scroll: FScroll,
+    sleep_ms: FSleep,
+    capture: FCap,
+) -> Result<Option<ScrollStepOutcome<T>>>
+where
+    FScroll: FnMut() -> FutScroll,
+    FutScroll: std::future::Future<Output = Result<()>>,
+    FSleep: FnMut(u64) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+    FCap: FnMut() -> FutCap,
+    FutCap: std::future::Future<Output = Option<(T, u64)>>,
+{
+    scroll_step_with_backoff_delays(
+        prev_fp,
+        SCROLL_STEP_SETTLE_MS,
+        LAZY_LOAD_WAIT_MS,
+        LAZY_LOAD_RETRY_WAIT_MS,
+        send_scroll,
+        sleep_ms,
+        capture,
+    )
+    .await
+}
+
+/// Result of the probe-first check before entering a local scroll-and-OCR scan loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Moved {
+        active_point: (i32, i32),
+        moved_fp: u64,
+    },
+    Unscrollable {
+        primary: (i32, i32),
+        fallback: (i32, i32),
+        cursor_pos: Option<(i32, i32)>,
+        frontmost_app: Option<String>,
+    },
+}
+
+/// Probe-first scrollability check: emits a single small scroll tick at `primary` and checks the
+/// 32×32 grayscale pane fingerprint after `PROBE_SETTLE_MS` (~180ms); if unchanged, tries
+/// `fallback` once; if still unchanged, fails fast immediately with diagnostics instead of looping.
+pub async fn probe_scrollable_pane<FProbe, FutProbe, FSleep, FutSleep, FCap, FutCap, FDiag>(
+    initial_fp: u64,
+    primary: (i32, i32),
+    fallback: (i32, i32),
+    mut send_probe_at: FProbe,
+    mut sleep_ms: FSleep,
+    mut capture_fp: FCap,
+    mut diagnostics: FDiag,
+) -> Result<ProbeOutcome>
+where
+    FProbe: FnMut((i32, i32)) -> FutProbe,
+    FutProbe: std::future::Future<Output = Result<()>>,
+    FSleep: FnMut(u64) -> FutSleep,
+    FutSleep: std::future::Future<Output = ()>,
+    FCap: FnMut() -> FutCap,
+    FutCap: std::future::Future<Output = Option<u64>>,
+    FDiag: FnMut() -> (Option<(i32, i32)>, Option<String>),
+{
+    send_probe_at(primary).await?;
+    sleep_ms(PROBE_SETTLE_MS).await;
+    if let Some(fp1) = capture_fp().await {
+        if fp1 != initial_fp {
+            return Ok(ProbeOutcome::Moved {
+                active_point: primary,
+                moved_fp: fp1,
+            });
+        }
+    }
+
+    if fallback != primary {
+        send_probe_at(fallback).await?;
+        sleep_ms(PROBE_SETTLE_MS).await;
+        if let Some(fp2) = capture_fp().await {
+            if fp2 != initial_fp {
+                return Ok(ProbeOutcome::Moved {
+                    active_point: fallback,
+                    moved_fp: fp2,
+                });
+            }
+        }
+    }
+
+    let (cursor_pos, frontmost_app) = diagnostics();
+    Ok(ProbeOutcome::Unscrollable {
+        primary,
+        fallback,
+        cursor_pos,
+        frontmost_app,
+    })
+}
+
+/// Normalizes an OCR line for overlap comparison and case/whitespace/ё-insensitive matching.
+pub fn normalize_ocr_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let mapped = match ch {
+            'Ё' | 'ё' => 'е',
+            c => c,
+        };
+        for lc in mapped.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Returns the first `stop_patterns` entry matching any line (or the joined text) of a scanned
+/// page using case- and `ё/е`-insensitive substring matching.
+pub fn matches_stop_pattern(page_lines: &[String], stop_patterns: &[String]) -> Option<String> {
+    if page_lines.is_empty() || stop_patterns.is_empty() {
+        return None;
+    }
+    let norm_lines: Vec<String> = page_lines.iter().map(|l| normalize_ocr_line(l)).collect();
+    let joined = norm_lines.join(" ");
+    for pat in stop_patterns {
+        let norm_pat = normalize_ocr_line(pat);
+        if norm_pat.is_empty() {
+            continue;
+        }
+        if norm_lines.iter().any(|l| l.contains(&norm_pat)) || joined.contains(&norm_pat) {
+            return Some(pat.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn is_short_noisy_timestamp(norm: &str) -> bool {
+    if norm.chars().count() >= 12 {
+        return false;
+    }
+    norm.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | 'a' | 'p' | 'm' | 'k' | 'м' | 'к'))
+}
+
+/// Stitches consecutive overlapping OCR pages into one clean, deduplicated chronological sequence
+/// (oldest-to-newest when `direction == ScrollDirection::Up`, newest-to-oldest when `Down`).
+///
+/// Uses normalized whitespace/case comparison with a small sliding edge window (`0..=2` lines)
+/// so clipped partial lines or floating timestamps at frame borders do not break overlap matching.
+pub fn stitch_ocr_pages(pages: &[Vec<String>], direction: ScrollDirection) -> Vec<String> {
+    let ordered: Vec<&Vec<String>> = match direction {
+        ScrollDirection::Up => pages.iter().rev().collect(),
+        ScrollDirection::Down => pages.iter().collect(),
+    };
+
+    let mut acc: Vec<String> = Vec::new();
+    let mut acc_norm: Vec<String> = Vec::new();
+
+    for page in ordered {
+        let next: Vec<String> = page
+            .iter()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|l| !l.is_empty())
+            .collect();
+        if next.is_empty() {
+            continue;
+        }
+        let next_norm: Vec<String> = next.iter().map(|l| normalize_ocr_line(l)).collect();
+
+        if acc.is_empty() {
+            acc = next;
+            acc_norm = next_norm;
+            continue;
+        }
+
+        // Find the longest matching overlap block between the tail of `acc` and head of `next`,
+        // allowing up to 2 clipped/noisy edge lines on either side of the seam.
+        let max_tail_trim = acc_norm.len().saturating_sub(1).min(2);
+        let max_head_trim = next_norm.len().saturating_sub(1).min(2);
+        let mut best: Option<(usize, usize, usize)> = None; // (overlap_len, tail_trim, head_trim)
+
+        for tail_trim in 0..=max_tail_trim {
+            let acc_end = acc_norm.len() - tail_trim;
+            for head_trim in 0..=max_head_trim {
+                let next_slice = &next_norm[head_trim..];
+                let max_k = acc_end.min(next_slice.len()).min(24);
+                for k in (1..=max_k).rev() {
+                    if k == 1 {
+                        let single = &next_slice[0];
+                        if single.chars().count() < 12 || is_short_noisy_timestamp(single) {
+                            continue;
+                        }
+                    }
+                    let tail_slice = &acc_norm[acc_end - k..acc_end];
+                    if tail_slice == &next_slice[..k] {
+                        let better = match best {
+                            None => true,
+                            Some((best_k, best_tt, best_ht)) => {
+                                k > best_k || (k == best_k && (tail_trim + head_trim) < (best_tt + best_ht))
+                            }
+                        };
+                        if better {
+                            best = Some((k, tail_trim, head_trim));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((overlap_len, tail_trim, head_trim)) = best {
+            if overlap_len >= 2 && tail_trim > 0 {
+                let new_len = acc.len().saturating_sub(tail_trim);
+                acc.truncate(new_len);
+                acc_norm.truncate(new_len);
+            }
+            for (line, norm) in next
+                .into_iter()
+                .zip(next_norm)
+                .skip(head_trim + overlap_len)
+            {
+                if acc_norm.last().is_some_and(|prev| prev == &norm) {
+                    continue;
+                }
+                acc.push(line);
+                acc_norm.push(norm);
+            }
+        } else {
+            for (line, norm) in next.into_iter().zip(next_norm) {
+                if acc_norm.last().is_some_and(|prev| prev == &norm) {
+                    continue;
+                }
+                acc.push(line);
+                acc_norm.push(norm);
+            }
+        }
+    }
+
+    acc
+}
+
+/// Request parameters for the deterministic local scroll + native Vision OCR scanner.
+pub struct ScanScrollOcrRequest {
+    pub app_name: String,
+    pub target_chat: Option<String>,
+    pub direction: ScrollDirection,
+    pub reset_to_bottom: bool,
+    pub stop_patterns: Vec<String>,
+    pub max_pages: usize,
+    pub skip_redundant_chat_switch: bool,
+}
+
+/// Outcome of `scan_scroll_ocr` preserving fail-closed chat verification & session state.
+pub struct ScanScrollOcrOutcome {
+    pub output: Output,
+    pub verified_target_chat: Option<(String, String)>,
+    pub pending_unverified_chat: Option<(String, String)>,
+    pub window_frame: Option<gui::WindowFrameMeta>,
+    pub scanned: bool,
+}
+
+/// Fast, deterministic local scroll + native macOS Vision OCR scanner.
+///
+/// Executes the entire multi-page scroll loop locally in Rust (zero LLM round-trips inside the
+/// loop, zero base64 images attached on success), with HUD mouse-passthrough RAII safety,
+/// verified pointer placement, probe-first fail-fast diagnostics, lazy-load backoff, and
+/// overlap line stitching.
+pub async fn scan_scroll_ocr(
+    request: ScanScrollOcrRequest,
+    app: Option<&AppHandle>,
+    cancel: &AtomicBool,
+) -> Result<ScanScrollOcrOutcome> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (request, app, cancel);
+        bail!("Local scroll + Vision OCR scanning is available on macOS");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let started = Instant::now();
+        let max_pages = request.max_pages.clamp(1, HARD_CAP_SCAN_MAX_PAGES);
+
+        let (prev_pid, target_pid, resolved_name, needs_reopen) = tokio::task::spawn_blocking({
+            let name = request.app_name.clone();
+            move || -> Result<(Option<i32>, i32, String, bool)> {
+                let prev = crate::os::current().frontmost_app().map(|(pid, _)| pid);
+                let (pid, resolved) = crate::os::current().find_app_pid(&name)?;
+                let wins = crate::os::current().list_windows().unwrap_or_default();
+                let has_win = wins.iter().any(|w| w.pid == pid && w.has_window);
+                Ok((prev, pid, resolved, !has_win))
+            }
+        })
+        .await??;
+
+        let _restore = FocusRestoreGuard(prev_pid.filter(|&p| p != target_pid));
+        tokio::task::spawn_blocking(move || crate::os::current().activate_pid(target_pid))
+            .await??;
+        if needs_reopen {
+            let _ = tokio::process::Command::new("/usr/bin/open")
+                .args(["-a", &resolved_name])
+                .status()
+                .await;
+            tokio::time::sleep(Duration::from_millis(280)).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+
+        if cancel.load(Ordering::SeqCst) {
+            bail!("Turn stopped");
+        }
+
+        // Enforce the exact same fail-closed target_chat verification guard for messaging apps:
+        // NEVER scan an unrelated open chat when target_chat was requested but not confirmed.
+        let mut verified_target_chat = None;
+        if let Some(ref target_chat) = request.target_chat {
+            let (current_title, latest_snap, current_headers) =
+                inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
+            let empty_snap = ax::AxSnapshot {
+                app_name: resolved_name.clone(),
+                pid: target_pid,
+                hidden: false,
+                has_window: true,
+                on_current_space: true,
+                nodes: Vec::new(),
+                truncated: false,
+            };
+            let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
+            let eval = ax::evaluate_post_switch_target(
+                &resolved_name,
+                &current_title,
+                &current_headers,
+                snap_ref,
+                target_chat,
+            );
+            match ax::decide_target_chat_scroll_gate(
+                Some(target_chat.as_str()),
+                request.skip_redundant_chat_switch,
+                Some(&eval),
+            ) {
+                ax::ScrollGateDecision::AbortWrongChat { observed } => {
+                    bail!(
+                        "Aborted scan_scroll_ocr: active chat in {resolved_name} is “{observed}”, which does not match “{}”. Open/verify the target chat first before scanning.",
+                        target_chat.trim()
+                    );
+                }
+                ax::ScrollGateDecision::BlockScrollUnverified { observed } => {
+                    let target = target_chat.trim().to_owned();
+                    let obs_suffix = observed
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|o| format!(" (AX observed only generic title “{o}”)"))
+                        .unwrap_or_default();
+                    let captured = capture_window_jpeg_for_app(&resolved_name).await;
+                    let (img_b64, img_dims, window_frame) =
+                        if let Some((b64, w, h, cap_pid)) = captured {
+                            let meta = build_window_frame_meta(&resolved_name, cap_pid, w, h).await;
+                            (Some(b64), Some((w, h)), meta)
+                        } else {
+                            (None, None, None)
+                        };
+                    drop(_restore);
+                    let mut text = format!(
+                        "scan_scroll_ocr paused because “{target}” is NOT confirmed as the active chat in {resolved_name}{obs_suffix}."
+                    );
+                    if let Some((w, h)) = img_dims {
+                        text.push_str(&format!(
+                            "\nFront window screenshot: {w}x{h} px (for vision-guided desktop_click coordinates inside {resolved_name})."
+                        ));
+                    }
+                    text.push_str(&format!(
+                        "\nInspect the attached front_window screenshot: (1) if the right-pane chat header ALREADY shows “{target}”, immediately call scan_scroll_ocr(app_name: \"{resolved_name}\", direction: \"{}\", reset_to_bottom: {}, stop_patterns: {:?}) without target_chat; (2) if a DIFFERENT chat is open, do NOT scan it — click the matching “{target}” row or top-left Search bar via desktop_click(x, y) (or use borrow_focus_read with @handle), verify the header, then call scan_scroll_ocr.",
+                        request.direction.as_str(),
+                        request.reset_to_bottom,
+                        request.stop_patterns
+                    ));
+                    let mut content = vec![json!({"type": "text", "text": text})];
+                    if let Some(b64) = img_b64 {
+                        content.push(json!({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}
+                        }));
+                    }
+                    return Ok(ScanScrollOcrOutcome {
+                        output: Output {
+                            content,
+                            card: None,
+                        },
+                        verified_target_chat: None,
+                        pending_unverified_chat: Some((resolved_name, target)),
+                        window_frame,
+                        scanned: false,
+                    });
+                }
+                ax::ScrollGateDecision::AllowScroll {
+                    verified_target_chat: true,
+                } => {
+                    verified_target_chat = Some((resolved_name.clone(), target_chat.trim().to_owned()));
+                }
+                ax::ScrollGateDecision::AllowScroll {
+                    verified_target_chat: false,
+                } => {}
+            }
+        }
+
+        // Acquire HUD mouse-passthrough RAII guard so Chief's floating HUD never intercepts wheel
+        // events and ALWAYS restores even on error/abort.
+        let hud_guard = HudMousePassthroughGuard::acquire(app);
+        let hud_rects = hud_guard.rects.clone();
+        let is_messaging = ax::is_messaging_app(&resolved_name);
+
+        let (scroll_points, window_rect) = tokio::task::spawn_blocking(move || {
+            ax::macos_impl::scroll_points_for_pid(target_pid, is_messaging, &hud_rects)
+        })
+        .await
+        .ok()
+        .flatten()
+        .with_context(|| {
+            format!("Could not resolve visible window bounds for {resolved_name} to start scan_scroll_ocr")
+        })?;
+
+        let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+
+        // Optional fast deterministic reset_to_bottom before scanning upward (zero LLM turns, zero clicks).
+        let mut reset_note: Option<String> = None;
+        if request.reset_to_bottom && matches!(request.direction, ScrollDirection::Up) {
+            if let Some(init_fp) = capture_window_pane_fingerprint(
+                &resolved_name,
+                is_messaging,
+                Some(window_rect),
+            )
+            .await
+            {
+                let stats = reset_pane_to_bottom_loop(
+                    init_fp,
+                    RESET_TO_BOTTOM_MAX_NUDGES,
+                    || async {
+                        if cancel.load(Ordering::SeqCst) {
+                            bail!("Turn stopped");
+                        }
+                        let _ = send_verified_scroll_wheel_mac(
+                            target_pid,
+                            scroll_points.primary,
+                            RESET_TO_BOTTOM_WHEEL_DELTA,
+                        )
+                        .await?;
+                        Ok(())
+                    },
+                    |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                    || {
+                        capture_window_pane_fingerprint(
+                            &resolved_name,
+                            is_messaging,
+                            Some(window_rect),
+                        )
+                    },
+                )
+                .await?;
+                reset_note = Some(format!(
+                    "reset_to_bottom: {} ({} nudge(s))",
+                    if stats.reached_bottom {
+                        "reached_bottom"
+                    } else {
+                        "nudge_cap"
+                    },
+                    stats.nudges
+                ));
+            }
+        }
+
+        // Page 0: capture initial native-resolution pane OCR + grayscale fingerprint before probing.
+        let (page0_lines, page0_fp) = capture_pane_ocr_and_fingerprint(
+            &resolved_name,
+            is_messaging,
+            Some(window_rect),
+        )
+        .await?;
+        let mut collected_pages: Vec<Vec<String>> = vec![page0_lines];
+
+        let mut stop_reason = String::from("reached_max_pages");
+        if let Some(matched) = matches_stop_pattern(&collected_pages[0], &request.stop_patterns) {
+            stop_reason = format!("matched_stop_pattern ({matched:?})");
+        } else if max_pages > 1 {
+            // Probe-first check: emit 1 small scroll tick at primary (fallback once if unchanged)
+            // and fail fast with diagnostics if the pane does not move at all.
+            let probe_delta = match request.direction {
+                ScrollDirection::Up => PROBE_SCROLL_LINES,
+                ScrollDirection::Down => -PROBE_SCROLL_LINES,
+            };
+            let probe = probe_scrollable_pane(
+                page0_fp,
+                scroll_points.primary,
+                scroll_points.fallback,
+                |pt| async move {
+                    if cancel.load(Ordering::SeqCst) {
+                        bail!("Turn stopped");
+                    }
+                    let _ = send_verified_scroll_wheel_mac(target_pid, pt, probe_delta).await?;
+                    Ok(())
+                },
+                |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                || {
+                    capture_window_pane_fingerprint(
+                        &resolved_name,
+                        is_messaging,
+                        Some(window_rect),
+                    )
+                },
+                || {
+                    let cursor = ax::macos_impl::current_cg_cursor_location();
+                    let front = ax::macos_impl::frontmost_app().map(|(_, n)| n);
+                    (cursor, front)
+                },
+            )
+            .await?;
+
+            let (active_point, mut prev_fp) = match probe {
+                ProbeOutcome::Moved {
+                    active_point,
+                    moved_fp,
+                } => (active_point, moved_fp),
+                ProbeOutcome::Unscrollable {
+                    primary,
+                    fallback,
+                    cursor_pos,
+                    frontmost_app,
+                } => {
+                    drop(_cursor_restore);
+                    drop(hud_guard);
+                    drop(_restore);
+                    bail!(
+                        "Scroll probe failed fast in {resolved_name}: pane fingerprint did not change after probing primary={primary:?} and fallback={fallback:?} (cursor_pos={cursor_pos:?}, scroll_point={primary:?}, frontmost_app={frontmost_app:?}). The pane may already be at the top/bottom boundary or not scrollable at that point."
+                    );
+                }
+            };
+
+            let full_step_delta =
+                scroll_wheel_delta_for_pane(request.direction, Some(window_rect.height));
+            // Complete the first ~65–70% viewport step beyond the small probe tick so page 1 has
+            // clean ~25–35% overlap with page 0 without duplicating almost the entire screen.
+            let remainder_mag = (full_step_delta.abs() - PROBE_SCROLL_LINES).max(4);
+            let first_remainder_delta = match request.direction {
+                ScrollDirection::Up => remainder_mag,
+                ScrollDirection::Down => -remainder_mag,
+            };
+
+            for page_idx in 1..max_pages {
+                if cancel.load(Ordering::SeqCst) {
+                    bail!("Turn stopped");
+                }
+                let step_delta = if page_idx == 1 {
+                    first_remainder_delta
+                } else {
+                    full_step_delta
+                };
+
+                let step_outcome = scroll_step_with_backoff_delays(
+                    prev_fp,
+                    SCAN_STEP_SETTLE_MS,
+                    SCAN_LAZY_LOAD_WAIT_MS,
+                    SCAN_LAZY_LOAD_RETRY_WAIT_MS,
+                    || async {
+                        if cancel.load(Ordering::SeqCst) {
+                            bail!("Turn stopped");
+                        }
+                        let _ = send_verified_scroll_wheel_mac(
+                            target_pid,
+                            active_point,
+                            step_delta,
+                        )
+                        .await?;
+                        Ok(())
+                    },
+                    |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                    || {
+                        capture_window_temp_with_pane_fingerprint(
+                            &resolved_name,
+                            is_messaging,
+                            Some(window_rect),
+                        )
+                    },
+                )
+                .await?;
+
+                match step_outcome {
+                    Some(ScrollStepOutcome::Moved {
+                        frame: temp_png,
+                        fingerprint,
+                        ..
+                    }) => {
+                        prev_fp = fingerprint;
+                        let lines =
+                            ocr_temp_window_file(temp_png, is_messaging, Some(window_rect)).await?;
+                        let matched = matches_stop_pattern(&lines, &request.stop_patterns);
+                        collected_pages.push(lines);
+                        if let Some(pat) = matched {
+                            stop_reason = format!("matched_stop_pattern ({pat:?})");
+                            break;
+                        }
+                    }
+                    Some(ScrollStepOutcome::Stalled { .. }) => {
+                        // On page 1 the probe tick already moved the pane slightly; capture its
+                        // OCR if we stalled right after the probe so nothing is missed.
+                        if page_idx == 1 {
+                            if let Ok((lines, _)) = capture_pane_ocr_and_fingerprint(
+                                &resolved_name,
+                                is_messaging,
+                                Some(window_rect),
+                            )
+                            .await
+                            {
+                                collected_pages.push(lines);
+                            }
+                        }
+                        stop_reason = "reached_boundary".into();
+                        break;
+                    }
+                    None => {
+                        stop_reason = "capture_unavailable".into();
+                        break;
+                    }
+                }
+            }
+        }
+
+        drop(_cursor_restore);
+        drop(hud_guard);
+        drop(_restore);
+
+        let stitched = stitch_ocr_pages(&collected_pages, request.direction);
+        let mut transcript = stitched.join("\n");
+        let mut truncated_note = "";
+        if transcript.chars().count() > MAX_STITCHED_TRANSCRIPT_CHARS {
+            let cut: String = transcript
+                .chars()
+                .take(MAX_STITCHED_TRANSCRIPT_CHARS)
+                .collect();
+            transcript = cut;
+            truncated_note = "\n[transcript truncated at 48,000 chars]";
+        }
+
+        let order_desc = match request.direction {
+            ScrollDirection::Up => "oldest-to-newest (chronological)",
+            ScrollDirection::Down => "newest-to-oldest (top-to-bottom)",
+        };
+        let elapsed_ms = started.elapsed().as_millis();
+        let mut header = format!(
+            "scan_scroll_ocr completed for {resolved_name}.\nstop_reason: {stop_reason}\npages_scanned: {}\nelapsed_ms: {elapsed_ms}\norder: {order_desc}",
+            collected_pages.len()
+        );
+        if let Some(rn) = reset_note {
+            header.push('\n');
+            header.push_str(&rn);
+        }
+        let body = if transcript.trim().is_empty() {
+            format!("{header}\n\n(No text recognized by Vision OCR.)")
+        } else {
+            format!("{header}\n\n--- Extracted Transcript ---\n{transcript}{truncated_note}")
+        };
+
+        Ok(ScanScrollOcrOutcome {
+            output: Output::text(body),
+            verified_target_chat,
+            pending_unverified_chat: None,
+            window_frame: None,
+            scanned: true,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_pane_ocr_and_fingerprint(
+    app_name: &str,
+    crop_message_pane: bool,
+    window_rect: Option<ax::ScreenRect>,
+) -> Result<(Vec<String>, u64)> {
+    capture_window_pane_ocr_and_fingerprint(app_name, crop_message_pane, window_rect).await
 }
 
 /// Summary of the deterministic `reset_to_bottom` downward scroll loop.
@@ -1415,7 +2274,7 @@ pub async fn borrow_focus_read(
                     .map(|o| format!(" (AX observed only generic title “{o}”)"))
                     .unwrap_or_default();
                 notes.push(format!(
-                    "Scrolling was blocked because “{target}” is NOT confirmed as the active chat in {resolved_name}{obs_suffix}. Inspect the attached front_window screenshot: (1) if the right-pane chat header ALREADY shows “{target}”, immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: {DEFAULT_SCROLL_STEPS}) without target_chat; (2) if a DIFFERENT chat is currently open, DO NOT scroll it — click the visible matching “{target}” row or the top-left search bar in the left sidebar using desktop_click(x, y) with coordinates from this screenshot (never click inside the right-hand message history area), or pass target_chat: \"@handle\" if known in memory.md; (3) if “{target}” is not visible and no @handle is known, ask the user concisely to focus “{target}” or share its @handle."
+                    "Scrolling was blocked because “{target}” is NOT confirmed as the active chat in {resolved_name}{obs_suffix}. Inspect the attached front_window screenshot: (1) if the right-pane chat header ALREADY shows “{target}”, immediately call scan_scroll_ocr(app_name: \"{resolved_name}\", direction: \"up\", reset_to_bottom: true, stop_patterns: [...]) without target_chat for multi-page extraction (or borrow_focus_read without target_chat for a single view); (2) if a DIFFERENT chat is currently open, DO NOT scroll or scan it — click the visible matching “{target}” row or the top-left search bar in the left sidebar using desktop_click(x, y) with coordinates from this screenshot (never click inside the right-hand message history area), or pass target_chat: \"@handle\" if known in memory.md; (3) if “{target}” is not visible and no @handle is known, ask the user concisely to focus “{target}” or share its @handle."
                 ));
                 (false, None, Some((resolved_name.clone(), target)))
             }
@@ -2285,5 +3144,182 @@ mod tests {
         .unwrap();
         assert_eq!(stats_capped.nudges, RESET_TO_BOTTOM_MAX_NUDGES);
         assert!(!stats_capped.reached_bottom);
+    }
+
+    #[test]
+    fn overlap_line_stitching_handles_up_down_partial_overlaps_and_noisy_timestamps() {
+        // Scanning UP: page 0 is newest (bottom), page 2 is oldest (top).
+        // Includes noisy short timestamps ("18:45") and a clipped edge line at seam.
+        let up_pages = vec![
+            vec![
+                "18:45".into(), // sticky/edge noise at top of page 0
+                "10 декабря".into(),
+                "Dyson Airwrap Coanda".into(),
+                "14 декабря".into(),
+                "Шёлковая наволочка".into(),
+                "18:45".into(),
+            ],
+            vec![
+                "25 ноября".into(),
+                "Керамическая кружка Matcha".into(),
+                "10 декабря".into(),
+                "Dyson Airwrap Coanda".into(),
+                "14 дек...".into(), // clipped trailing edge on page 1
+            ],
+            vec![
+                "12 сентября".into(),
+                "Книга про архитектуру".into(),
+                "25 ноября".into(),
+                "Керамическая кружка Matcha".into(),
+            ],
+        ];
+        let stitched_up = stitch_ocr_pages(&up_pages, ScrollDirection::Up);
+        assert_eq!(
+            stitched_up,
+            vec![
+                "12 сентября",
+                "Книга про архитектуру",
+                "25 ноября",
+                "Керамическая кружка Matcha",
+                "10 декабря",
+                "Dyson Airwrap Coanda",
+                "14 декабря",
+                "Шёлковая наволочка",
+                "18:45",
+            ]
+        );
+
+        // Scanning DOWN: preserves top-to-bottom order and deduplicates overlap.
+        let down_pages = vec![
+            vec![
+                "Section 1: Overview".into(),
+                "Bullet A".into(),
+                "Bullet B".into(),
+            ],
+            vec![
+                "Bullet A".into(),
+                "Bullet B".into(),
+                "Section 2: Details".into(),
+            ],
+        ];
+        let stitched_down = stitch_ocr_pages(&down_pages, ScrollDirection::Down);
+        assert_eq!(
+            stitched_down,
+            vec![
+                "Section 1: Overview",
+                "Bullet A",
+                "Bullet B",
+                "Section 2: Details",
+            ]
+        );
+
+        // Case- and ё/е-insensitive stop_patterns detection.
+        let lines = vec![
+            "29 АВГУСТА 2026".into(),
+            "Тёплый плед".into(),
+        ];
+        assert_eq!(
+            matches_stop_pattern(&lines, &["август".into(), "июль".into()]).as_deref(),
+            Some("август")
+        );
+        assert_eq!(
+            matches_stop_pattern(&lines, &["теплый плед".into()]).as_deref(),
+            Some("теплый плед")
+        );
+        assert_eq!(
+            matches_stop_pattern(&lines, &["июнь".into(), "may".into()]),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_first_tries_fallback_once_and_fails_fast_with_diagnostics() {
+        use std::cell::RefCell;
+
+        let primary = (920, 440);
+        let fallback = (840, 560);
+
+        // 1. Primary succeeds immediately on 1 probe tick.
+        let probed = RefCell::new(Vec::new());
+        let outcome = probe_scrollable_pane(
+            111,
+            primary,
+            fallback,
+            |pt| {
+                probed.borrow_mut().push(pt);
+                async { Ok(()) }
+            },
+            |_| async {},
+            || async { Some(222) },
+            || (Some(primary), Some("Telegram".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Moved {
+                active_point: primary,
+                moved_fp: 222,
+            }
+        );
+        assert_eq!(*probed.borrow(), vec![primary]);
+
+        // 2. Primary unchanged -> tries fallback once -> succeeds.
+        let probed = RefCell::new(Vec::new());
+        let fps = RefCell::new(std::collections::VecDeque::from([111u64, 333]));
+        let outcome = probe_scrollable_pane(
+            111,
+            primary,
+            fallback,
+            |pt| {
+                probed.borrow_mut().push(pt);
+                async { Ok(()) }
+            },
+            |_| async {},
+            || async { fps.borrow_mut().pop_front() },
+            || (Some(fallback), Some("Telegram".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Moved {
+                active_point: fallback,
+                moved_fp: 333,
+            }
+        );
+        assert_eq!(*probed.borrow(), vec![primary, fallback]);
+
+        // 3. Both unchanged -> fails fast immediately with (cursor_pos, scroll_point, frontmost_app).
+        let probed = RefCell::new(Vec::new());
+        let sleeps = RefCell::new(Vec::new());
+        let outcome = probe_scrollable_pane(
+            111,
+            primary,
+            fallback,
+            |pt| {
+                probed.borrow_mut().push(pt);
+                async { Ok(()) }
+            },
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                async {}
+            },
+            || async { Some(111) },
+            || (Some((840, 560)), Some("Telegram".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ProbeOutcome::Unscrollable {
+                primary,
+                fallback,
+                cursor_pos: Some((840, 560)),
+                frontmost_app: Some("Telegram".into()),
+            }
+        );
+        assert_eq!(*probed.borrow(), vec![primary, fallback]);
+        assert_eq!(*sleeps.borrow(), vec![PROBE_SETTLE_MS, PROBE_SETTLE_MS]);
     }
 }

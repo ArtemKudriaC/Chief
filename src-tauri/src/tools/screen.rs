@@ -740,6 +740,48 @@ pub fn fingerprint_screen_file_pane(
     Ok(compute_pane_grayscale_fingerprint(&target))
 }
 
+/// Native-resolution Vision OCR + 32×32 grayscale pane fingerprinting in a single pass.
+/// Feeds the raw native-resolution PNG buffer directly to Apple Vision (never downscales or
+/// re-encodes to JPEG before OCR), optionally cropping strictly to the right-hand message pane.
+#[cfg(target_os = "macos")]
+pub fn ocr_and_fingerprint_screen_file(
+    path: &Path,
+    crop_message_pane: bool,
+    window_rect: Option<crate::os::ax::ScreenRect>,
+    ax_pane_rect: Option<crate::os::ax::ScreenRect>,
+) -> Result<(Vec<String>, u64)> {
+    let bytes = fs::read(path)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_INPUT_BYTES {
+        bail!("Expected a non-empty screenshot under 64 MiB");
+    }
+    let mut reader = ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().context("Could not decode screenshot")?;
+
+    let crop = if crop_message_pane {
+        Some(compute_message_pane_crop_rect(
+            img.width(),
+            img.height(),
+            window_rect,
+            ax_pane_rect,
+        ))
+    } else {
+        None
+    };
+    let target_for_fp = match crop {
+        Some(rect) => img.crop_imm(rect.x, rect.y, rect.width, rect.height),
+        None => img,
+    };
+    let pane_fp = compute_pane_grayscale_fingerprint(&target_for_fp);
+    let ocr_lines = crate::os::vision_ocr::ocr_png_bytes(&bytes, crop)?;
+    let texts = ocr_lines.into_iter().map(|line| line.text).collect();
+    Ok((texts, pane_fp))
+}
+
 /// Downscales an image in memory so its longest edge is `<= 1568px` and encodes a compact JPEG
 /// targeting `< 400 KB` (starting at quality 82).
 pub fn encode_screen_image(img: DynamicImage) -> Result<(String, u32, u32, usize)> {

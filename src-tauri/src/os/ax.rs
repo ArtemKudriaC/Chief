@@ -216,6 +216,140 @@ pub fn resolve_content_pane_target(window: ScreenRect, scroll_areas: &[ScreenRec
     }
 }
 
+/// Primary and fallback cursor points inside a scrollable window pane that avoid the top header,
+/// bottom composer/footer, right scrollbar, and any overlapping Chief floating HUD rect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollPoints {
+    pub primary: (i32, i32),
+    pub fallback: (i32, i32),
+    pub from_ax_scroll_area: bool,
+}
+
+fn point_overlaps_any_rect(pt: (i32, i32), rects: &[ScreenRect], margin: f64) -> bool {
+    let fx = f64::from(pt.0);
+    let fy = f64::from(pt.1);
+    rects.iter().any(|r| {
+        r.is_valid()
+            && fx >= r.x - margin
+            && fx <= r.right() + margin
+            && fy >= r.y - margin
+            && fy <= r.bottom() + margin
+    })
+}
+
+/// Computes HUD-safe primary and fallback scroll points strictly inside `window`'s scrollable body.
+///
+/// - For messaging/two-pane apps (`is_messaging == true`): guarantees BOTH `primary.0` and
+///   `fallback.0` are `>= (window.x + window.width * 0.55).round()` while avoiding header,
+///   bottom composer, right scrollbar, and any overlapping `hud_rects`.
+/// - For general apps (`is_messaging == false`): targets the center-body interior while avoiding
+///   header, footer, scrollbar, and any overlapping `hud_rects`.
+pub fn resolve_safe_scroll_points(
+    window: ScreenRect,
+    scroll_areas: &[ScreenRect],
+    is_messaging: bool,
+    hud_rects: &[ScreenRect],
+) -> ScrollPoints {
+    let min_x = if is_messaging {
+        (window.x + window.width * 0.55).ceil()
+    } else {
+        (window.x + window.width * 0.18).ceil()
+    };
+    let max_x = (window.right() - 28.0).max(min_x);
+    let min_y = (window.y + 84.0).min(window.center_y());
+    let bottom_pad = if is_messaging { 92.0 } else { 48.0 };
+    let max_y = (window.bottom() - bottom_pad).max(min_y);
+
+    let clamp_pt = |x: f64, y: f64| -> (i32, i32) {
+        (
+            x.clamp(min_x, max_x).round() as i32,
+            y.clamp(min_y, max_y).round() as i32,
+        )
+    };
+
+    let base = resolve_content_pane_target(window, scroll_areas);
+    let mut candidates: Vec<(i32, i32)> = Vec::with_capacity(6);
+    if is_messaging {
+        candidates.push(clamp_pt(
+            f64::from(base.scroll_point.0),
+            f64::from(base.scroll_point.1),
+        ));
+        // Lower-left of right pane (avoids top-right floating Chief HUD).
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.62,
+            window.y + window.height * 0.64,
+        ));
+        // Lower-center of right pane.
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.72,
+            window.y + window.height * 0.74,
+        ));
+        // Upper-left of right pane (below header, left of top-right HUD).
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.60,
+            window.y + window.height * 0.34,
+        ));
+        // Far-right lower body.
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.84,
+            window.y + window.height * 0.76,
+        ));
+    } else {
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.50,
+            window.y + window.height * 0.50,
+        ));
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.36,
+            window.y + window.height * 0.62,
+        ));
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.36,
+            window.y + window.height * 0.34,
+        ));
+        candidates.push(clamp_pt(
+            window.x + window.width * 0.52,
+            window.y + window.height * 0.74,
+        ));
+        candidates.push(clamp_pt(
+            f64::from(base.scroll_point.0),
+            f64::from(base.scroll_point.1),
+        ));
+    }
+
+    // Deduplicate while preserving preference order.
+    let mut unique: Vec<(i32, i32)> = Vec::new();
+    for pt in candidates {
+        if !unique.contains(&pt) {
+            unique.push(pt);
+        }
+    }
+
+    let safe: Vec<(i32, i32)> = unique
+        .iter()
+        .copied()
+        .filter(|&pt| !point_overlaps_any_rect(pt, hud_rects, 8.0))
+        .collect();
+
+    let primary = safe
+        .first()
+        .copied()
+        .or_else(|| unique.first().copied())
+        .unwrap_or(base.scroll_point);
+    let fallback = safe
+        .iter()
+        .copied()
+        .find(|&pt| pt != primary)
+        .or_else(|| unique.iter().copied().find(|&pt| pt != primary))
+        .unwrap_or(primary);
+
+    ScrollPoints {
+        primary,
+        fallback,
+        from_ax_scroll_area: base.from_ax_scroll_area,
+    }
+}
+
 /// Splits a total vertical CoreGraphics wheel delta (`> 0` up / earlier, `< 0` down / newer)
 /// into smooth chunked increments so Qt/Electron/AppKit scroll panes process every tick cleanly.
 pub fn chunk_scroll_delta(total_wheel_delta: i32, max_chunk: i32) -> Vec<i32> {
@@ -1401,6 +1535,7 @@ pub mod macos_impl {
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
     const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_AX_ERROR_SUCCESS: i32 = 0;
     const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
@@ -1470,6 +1605,15 @@ pub mod macos_impl {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+        fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+        fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+        fn CGEventCreateMouseEvent(
+            source: CFTypeRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CFTypeRef;
         fn CGEventCreateScrollWheelEvent2(
             source: CFTypeRef,
             units: u32,
@@ -2324,6 +2468,117 @@ pub mod macos_impl {
             .iter()
             .find(|w| w.pid != self_pid && w.has_window && !w.hidden)?;
         content_pane_target_for_pid(top.pid)
+    }
+
+    /// Reads the live macOS pointer location directly via `CGEventGetLocation`.
+    pub fn current_cg_cursor_location() -> Option<(i32, i32)> {
+        unsafe {
+            let ev = CfRef::wrap_owned(CGEventCreate(ptr::null()))?;
+            let loc = CGEventGetLocation(ev.as_ptr());
+            if loc.x.is_finite() && loc.y.is_finite() {
+                Some((loc.x.round() as i32, loc.y.round() as i32))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Returns on-screen window rects belonging to Chief's own process (e.g. floating HUD) so
+    /// scroll points avoid overlapping Chief's HUD even before mouse-passthrough kicks in.
+    pub fn own_window_rects() -> Vec<ScreenRect> {
+        let self_pid = std::process::id() as i32;
+        let mut rects = Vec::new();
+        unsafe {
+            let raw = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            );
+            let Some(arr) = CfRef::wrap_owned(raw) else {
+                return rects;
+            };
+            let count = CFArrayGetCount(arr.as_ptr());
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let pid = cf_to_i32(dict_val(dict, "kCGWindowOwnerPID")).unwrap_or(0);
+                if pid != self_pid {
+                    continue;
+                }
+                let bounds = dict_val(dict, "kCGWindowBounds");
+                if bounds.is_null() || CFGetTypeID(bounds) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let rect = ScreenRect {
+                    x: cf_to_f64(dict_val(bounds, "X")).unwrap_or(0.0),
+                    y: cf_to_f64(dict_val(bounds, "Y")).unwrap_or(0.0),
+                    width: cf_to_f64(dict_val(bounds, "Width")).unwrap_or(0.0),
+                    height: cf_to_f64(dict_val(bounds, "Height")).unwrap_or(0.0),
+                };
+                if rect.is_valid() {
+                    rects.push(rect);
+                }
+            }
+        }
+        rects
+    }
+
+    /// Resolves HUD-safe primary & fallback scroll points plus window bounds for `pid`.
+    pub fn scroll_points_for_pid(
+        pid: i32,
+        is_messaging: bool,
+        extra_hud_rects: &[ScreenRect],
+    ) -> Option<(ScrollPoints, ScreenRect)> {
+        let (ax_rect, scroll_areas) = ax_window_and_scroll_areas(pid);
+        let win = window_bounds_for_pid(pid)
+            .or(ax_rect)
+            .filter(ScreenRect::is_valid)?;
+        let mut hud_rects = own_window_rects();
+        hud_rects.extend(extra_hud_rects.iter().copied().filter(ScreenRect::is_valid));
+        let points = resolve_safe_scroll_points(win, &scroll_areas, is_messaging, &hud_rects);
+        Some((points, win))
+    }
+
+    /// Deterministically positions and verifies the macOS cursor over `point` before scrolling:
+    /// confirms `target_pid` is frontmost, warps pointer via `CGWarpMouseCursorPosition`, posts a
+    /// synthetic `CGEventType::MouseMoved` at `point` with ~25ms settle pause, and verifies the
+    /// live cursor location via `CGEventGetLocation`.
+    pub fn position_cursor_for_scroll(target_pid: i32, point: (i32, i32)) -> Result<(i32, i32)> {
+        if frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
+            let _ = activate_pid(target_pid);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        let loc = CGPoint {
+            x: f64::from(point.0),
+            y: f64::from(point.1),
+        };
+        for attempt in 0..2 {
+            unsafe {
+                let _ = CGWarpMouseCursorPosition(loc);
+                if let Some(ev) = CfRef::wrap_owned(CGEventCreateMouseEvent(
+                    ptr::null(),
+                    K_CG_EVENT_MOUSE_MOVED,
+                    loc,
+                    0,
+                )) {
+                    CGEventSetLocation(ev.as_ptr(), loc);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Some(actual) = current_cg_cursor_location() {
+                let dx = (actual.0 - point.0).abs();
+                let dy = (actual.1 - point.1).abs();
+                if dx <= 6 && dy <= 6 {
+                    return Ok(actual);
+                }
+                if attempt == 1 {
+                    return Ok(actual);
+                }
+            }
+        }
+        Ok(current_cg_cursor_location().unwrap_or(point))
     }
 
     /// Posts smooth/chunked CoreGraphics vertical scroll-wheel events at exact screen coordinates.
@@ -3653,5 +3908,48 @@ mod tests {
         assert!(!is_in_protected_message_pane((240, 260), win));
         assert!(is_safe_sidebar_navigation_point((240, 260), win));
         assert!(is_safe_sidebar_navigation_point((210, 96), win));
+    }
+
+    #[test]
+    fn safe_scroll_points_avoid_hud_rect_and_stay_in_right_pane_for_messaging_apps() {
+        let win = ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let min_right_x = (win.x + win.width * 0.55).round() as i32; // 760
+
+        // Place Chief's floating HUD directly over the default right-pane center (964, 450).
+        let hud = ScreenRect {
+            x: 840.0,
+            y: 200.0,
+            width: 380.0,
+            height: 360.0,
+        };
+        let pts = resolve_safe_scroll_points(win, &[], true, &[hud]);
+        assert!(pts.primary.0 >= min_right_x, "primary {:?} must stay >= 55%", pts.primary);
+        assert!(pts.fallback.0 >= min_right_x, "fallback {:?} must stay >= 55%", pts.fallback);
+        assert!(
+            !point_overlaps_any_rect(pts.primary, &[hud], 8.0),
+            "primary {:?} must avoid HUD rect {:?}",
+            pts.primary,
+            hud
+        );
+        assert_ne!(pts.primary, pts.fallback);
+        // Header (y < 134) and bottom composer (y > 758) are avoided.
+        assert!(pts.primary.1 >= 134 && pts.primary.1 <= 758);
+        assert!(pts.fallback.1 >= 134 && pts.fallback.1 <= 758);
+
+        // General (non-messaging) app targets center-body and avoids HUD rect as well.
+        let general_hud = ScreenRect {
+            x: 620.0,
+            y: 360.0,
+            width: 240.0,
+            height: 180.0,
+        };
+        let gen_pts = resolve_safe_scroll_points(win, &[], false, &[general_hud]);
+        assert!(!point_overlaps_any_rect(gen_pts.primary, &[general_hud], 8.0));
+        assert_ne!(gen_pts.primary, gen_pts.fallback);
     }
 }

@@ -28,7 +28,7 @@ use crate::{
     tools::{Approval, Operation, Registry, ToolSession},
 };
 
-const MAX_ROUNDS: usize = 24;
+const MAX_ROUNDS: usize = 12;
 const CONTEXT_CEILING: u64 = 72_000;
 const MAX_TURNS: usize = 8;
 const STALE_TOOL_RESULT_BYTES: usize = 1024;
@@ -703,6 +703,12 @@ impl Brain {
                         }
                         return Ok(out);
                     }
+                    if let Operation::ScanScrollOcr(req) = prepared.operation {
+                        return self
+                            .tools
+                            .run_scan_scroll_ocr(req, Some(app), &mut tools, &state.cancel)
+                            .await;
+                    }
                     self.tools.run(prepared.operation, &mut tools, &state.cancel).await
                 }.await;
                 if tools.interrupted() {
@@ -710,7 +716,8 @@ impl Brain {
                 }
                 match result {
                     Ok(result) => {
-                        if (name == "borrow_focus_read" && tools.last_borrow_scrolled())
+                        if ((name == "borrow_focus_read" || name == "scan_scroll_ocr")
+                            && tools.last_borrow_scrolled())
                             || name == "desktop_scroll"
                         {
                             used_scroll_tool = true;
@@ -744,7 +751,6 @@ impl Brain {
                 }));
             }
             messages.push(json!({"role": "user", "content": results}));
-            anthropic::prune_older_borrow_focus_images(&mut messages);
             trim_images(&mut messages);
             if escalate {
                 model = config.brain.escalation;
@@ -1121,9 +1127,9 @@ fn normalized_command(text: &str) -> String {
         .to_lowercase()
 }
 
-const READ_NAV_EXECUTION_HINT: &str = "Execution directive: the user requested or confirmed proceeding with a read/navigation task. Execute the full chain immediately in this turn (focus/unhide app if needed -> switch to the target chat/channel via borrow_focus_read(target_chat) if another chat is currently open -> scroll with content-pane wheel/PageUp increments, reading visual checkpoints if AX text is sparse/empty and stopping early if content stops changing -> answer in 1–3 concise, action-oriented sentences). Do not pause or re-ask confirmation for reading, focusing, switching chats, or scrolling; keep confirmation strictly for destructive, external, or state-mutating actions.";
+const READ_NAV_EXECUTION_HINT: &str = "Execution directive: the user requested or confirmed proceeding with a read/navigation task. Execute the full chain immediately in this turn (focus/unhide app if needed -> verify/open the target view or chat via borrow_focus_read + sidebar click/armed search if needed -> for multi-page history, call scan_scroll_ocr ONCE to scan and OCR locally -> answer in 1–3 concise, action-oriented sentences). Do not pause or re-ask confirmation for reading, focusing, switching chats, or scanning; keep confirmation strictly for destructive, external, or state-mutating actions.";
 
-const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. On the FIRST upward borrow_focus_read call when collecting up to now / latest posts, pass reset_to_bottom: true so Chief deterministically jumps to the newest post before scanning upward. Run autonomously across multiple borrow_focus_read scroll batches (overlapping ~65–75% viewport steps, default scroll_steps: 3, cropped to the message pane) in subsequent rounds whenever the requested start date is not yet visible (scroll position in the active chat is preserved automatically across consecutive batches). IMPORTANT: earlier scroll screenshots are pruned as soon as you call the next batch, so ALWAYS write concise, structured per-batch extracted notes (exact dates, item names, photo captions/links, brief media notes) in your assistant text alongside each next borrow_focus_read call — starting from the initial/newest view so trailing recent days are never lost. Check visible post dates after EVERY batch: as soon as posts OLDER than the requested start date appear (e.g. August/July/earlier when asked for 'до начала сентября' / 'с сентября'), STOP scrolling immediately (do not keep scrolling into earlier months), deduplicate and combine your extracted notes, filter to the requested range, and call save_text_file right away with the full result. Never stop mid-way to ask 'Продолжить?', 'скажи, и я продолжу', or ask for a second confirmation when no destructive/external blocker exists. Read visual checkpoints or capture_screen whenever AX text is empty/sparse, and stop scrolling once the requested start date is passed, history stops moving, or the round budget nears its end. Even if the target date is not reached before hitting the top of chat history or round budget, ALWAYS call save_text_file before ending to persist every collected item seen so far with a clear note of the exact date range actually reached, then report concisely in 1–3 sentences what was collected, what date range was reached, and where the file was saved.";
+const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. Follow the fast 3-step workflow instead of multi-round screenshot loops: (1) Open/focus the app and visually verify the target view or chat header is active (using borrow_focus_read / sidebar click / armed top-left search if needed). (2) Call scan_scroll_ocr ONCE (omitting target_chat if you just visually verified the header; pass reset_to_bottom: true when collecting up to the present/latest posts, and set stop_patterns to the month/date markers just older than the requested start date, e.g. ['август', 'июль', 'august', 'july'] when asked for 'до начала сентября' / 'с сентября'). (3) From the returned stitched chronological OCR transcript, filter strictly to the requested range, synthesize the structured output, and call save_text_file right away in one final turn. Never stop mid-way to ask 'Продолжить?', 'скажи, и я продолжу', or ask for a second confirmation when no destructive/external blocker exists. Even if the target date is not reached before hitting the top of history or page cap, ALWAYS call save_text_file before ending to persist every collected item seen so far with a clear note of the exact date range actually reached, then report concisely in 1–3 sentences what was collected, what date range was reached, and where the file was saved.";
 
 /// Detects mid-task continuation/permission bailout phrases (e.g. `"скажи, и я продолжу"`,
 /// `"продолжить?"`, `"want me to keep scrolling?"`) when an autonomous read/scroll/save task
@@ -1978,7 +1984,9 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(hint.contains("multiple borrow_focus_read"));
+        assert!(hint.contains("scan_scroll_ocr"));
+        assert!(hint.contains("reset_to_bottom: true"));
+        assert!(hint.contains("stop_patterns"));
         assert!(hint.contains("скажи, и я продолжу"));
         assert!(hint.contains("ALWAYS call save_text_file"));
 

@@ -114,6 +114,7 @@ pub enum Operation {
     },
     CaptureWindow(String),
     BorrowFocusRead(app_ui::BorrowFocusRequest),
+    ScanScrollOcr(app_ui::ScanScrollOcrRequest),
     SaveTextFile {
         path: PathBuf,
         content: String,
@@ -216,6 +217,13 @@ impl Registry {
                 && session.is_continuation_scroll_for(&req.app_name, req.target_chat.as_deref())
             {
                 req.is_continuation_scroll = true;
+            }
+        }
+        if let Operation::ScanScrollOcr(ref mut req) = prepared.operation {
+            if let Some(ref target_chat) = req.target_chat {
+                if session.already_switched_to_chat(&req.app_name, target_chat) {
+                    req.skip_redundant_chat_switch = true;
+                }
             }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
@@ -450,6 +458,9 @@ impl Registry {
                 }
                 return Ok(outcome.output);
             }
+            Operation::ScanScrollOcr(req) => {
+                return self.run_scan_scroll_ocr(req, None, session, cancel).await;
+            }
             Operation::SaveTextFile {
                 path,
                 content,
@@ -494,6 +505,30 @@ impl Registry {
             Operation::Escalate => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
+    }
+
+    pub async fn run_scan_scroll_ocr(
+        &self,
+        req: app_ui::ScanScrollOcrRequest,
+        app: Option<&tauri::AppHandle>,
+        session: &mut ToolSession,
+        cancel: &AtomicBool,
+    ) -> Result<Output> {
+        session.clear_armed_sidebar_search();
+        session.clear_scroll_continuation();
+        let outcome = app_ui::scan_scroll_ocr(req, app, cancel).await?;
+        if let Some(frame) = outcome.window_frame {
+            session.set_window_frame(frame);
+        } else {
+            session.gui.mark_app_grounded();
+        }
+        session.last_borrow_scrolled = outcome.scanned;
+        if let Some((app_name, chat)) = outcome.verified_target_chat {
+            session.record_active_chat(&app_name, &chat);
+        } else if let Some((app_name, chat)) = outcome.pending_unverified_chat {
+            session.record_pending_unverified_chat(&app_name, &chat);
+        }
+        Ok(outcome.output)
     }
 
     fn clipboard<T>(
@@ -804,6 +839,7 @@ enum Builtin {
     AxAction,
     CaptureWindow,
     BorrowFocusRead,
+    ScanScrollOcr,
     SaveTextFile,
     GetWeather,
     ShowCard,
@@ -811,7 +847,7 @@ enum Builtin {
 }
 
 impl Builtin {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 33] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -840,6 +876,7 @@ impl Builtin {
         Self::AxAction,
         Self::CaptureWindow,
         Self::BorrowFocusRead,
+        Self::ScanScrollOcr,
         Self::SaveTextFile,
         Self::GetWeather,
         Self::ShowCard,
@@ -876,6 +913,7 @@ impl Builtin {
             "ax_action",
             "capture_window",
             "borrow_focus_read",
+            "scan_scroll_ocr",
             "save_text_file",
             "get_weather",
             "show_card",
@@ -914,6 +952,7 @@ impl Builtin {
             Self::AxAction => "ax_action",
             Self::CaptureWindow => "capture_window",
             Self::BorrowFocusRead => "borrow_focus_read",
+            Self::ScanScrollOcr => "scan_scroll_ocr",
             Self::SaveTextFile => "save_text_file",
             Self::GetWeather => "get_weather",
             Self::ShowCard => "show_card",
@@ -1067,7 +1106,7 @@ impl Tool for Builtin {
             Self::BorrowFocusRead => {
                 return json!({
                     "name": self.name(),
-                    "description": "Strictly read-only foreground inspection, verified chat switching, and right-pane history scrolling (no confirmation required): brings the app to the foreground, opens Telegram handles/t.me links directly via tg://resolve or switches via AX-verified search (never Cmd+K in Telegram, never guessed sidebar pixel clicks), verifies the active chat before scrolling, and scrolls the right-hand message pane via cursor positioning + CGEvent wheel bursts with ZERO clicks inside the message pane.",
+                    "description": "Quick single-frame visual inspection and verified chat navigation (no confirmation required): brings the app to the foreground, opens Telegram handles/t.me links directly via tg://resolve or returns a front_window screenshot for vision-guided sidebar click / armed top-left search. For multi-page history or multi-month feeds, use scan_scroll_ocr once the target view/chat is verified open.",
                     "input_schema": {
                         "type": "object",
                         "properties": {
@@ -1076,11 +1115,35 @@ impl Tool for Builtin {
                             "shortcut": {"type": "string", "description": "Optional read/search navigation shortcut such as Cmd+K (Slack/Discord only, never Telegram), Cmd+F, PageUp, PageDown"},
                             "query": {"type": "string", "description": "Optional search query text to type into an AX-verified search box"},
                             "press_enter": {"type": "boolean", "description": "Select top search result after typing query (default true; only runs when AX search focus is verified)"},
-                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll right-hand message history via CGEvent wheel bursts (zero clicks inside message pane)"},
-                            "scroll_steps": {"type": "integer", "description": "Number of overlapping scroll steps (~65–75% viewport per step, 1..=6, default 3; visual mode caps at 4 per batch); stop as soon as posts older than the requested start date appear"},
-                            "reset_to_bottom": {"type": "boolean", "description": "Set true on the FIRST upward scan when collecting posts up to now / latest so Chief deterministically scrolls down to the newest post before scanning upward (default false)"},
+                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional single-step scroll direction (prefer scan_scroll_ocr for multi-page history extraction)"},
+                            "scroll_steps": {"type": "integer", "description": "Number of overlapping scroll steps (1..=6, default 3; prefer scan_scroll_ocr for multi-page feeds)"},
+                            "reset_to_bottom": {"type": "boolean", "description": "Deterministically scroll to the bottom before scanning upward (default false)"},
                             "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
                             "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}
+                        },
+                        "required": ["app_name"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::ScanScrollOcr => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Fast, deterministic local scroll + native macOS Vision OCR scanner (read-only, no confirmation required). Works on any scrollable macOS app window (Telegram, Slack, Notion, browsers, docs) in a SINGLE tool call (~10–15s, zero LLM round-trips inside the scroll loop, zero base64 images returned). Captures native-resolution cropped panes, runs Russian+English Vision OCR, handles Telegram network lazy-loading, stops immediately when any stop_pattern matches or boundary is reached, and returns one stitched, overlap-deduplicated chronological transcript.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "app_name": {"type": "string", "description": "Running app name to scan, e.g. Telegram, Slack, Notion, Google Chrome"},
+                            "target_chat": {"type": "string", "description": "Optional chat/channel name to verify is open before scanning (omit if you just visually verified the chat header in a front_window screenshot)"},
+                            "direction": {"type": "string", "enum": ["up", "down"], "description": "Scroll direction: 'up' scans upward into older history and returns oldest-to-newest chronological text; 'down' scans downward (default 'up')"},
+                            "reset_to_bottom": {"type": "boolean", "description": "Set true when extracting up to the present/latest posts so Chief deterministically returns to the bottom before scanning upward (default false)"},
+                            "stop_patterns": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "maxItems": 16,
+                                "description": "Case-insensitive substrings (RU/EN) checked on each page's OCR text — stops immediately after capturing the first page that matches (e.g. ['август', 'июль', 'august', 'july'] when collecting from September)"
+                            },
+                            "max_pages": {"type": "integer", "description": "Maximum pages to scan (1..=60, default 35)"}
                         },
                         "required": ["app_name"],
                         "additionalProperties": false
@@ -1263,6 +1326,7 @@ impl Tool for Builtin {
             | Self::InspectAppUi
             | Self::AxAction
             | Self::BorrowFocusRead
+            | Self::ScanScrollOcr
             | Self::SaveTextFile
             | Self::GetWeather
             | Self::CaptureScreen
@@ -1665,6 +1729,78 @@ impl Tool for Builtin {
                     reset_to_bottom,
                     skip_redundant_chat_switch: false,
                     is_continuation_scroll: false,
+                }))
+            }
+            Self::ScanScrollOcr => {
+                let app_name = text("app_name", 120)?;
+                let target_chat = match input.get("target_chat") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("target_chat must be a string")?.trim();
+                        if s.len() > 200 || s.contains(['\n', '\r', '\0']) {
+                            bail!("target_chat must be a short single line");
+                        }
+                        (!s.is_empty()).then(|| s.to_owned())
+                    }
+                };
+                let direction = match input.get("direction") {
+                    None | Some(Value::Null) => app_ui::ScrollDirection::Up,
+                    Some(v) => {
+                        let s = v.as_str().context("direction must be a string")?;
+                        if s.trim().is_empty() {
+                            app_ui::ScrollDirection::Up
+                        } else {
+                            app_ui::ScrollDirection::parse(s)?
+                        }
+                    }
+                };
+                let reset_to_bottom = match input.get("reset_to_bottom") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v
+                        .as_bool()
+                        .context("reset_to_bottom must be a boolean")?,
+                };
+                let stop_patterns = match input.get("stop_patterns") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => {
+                        let arr = v
+                            .as_array()
+                            .context("stop_patterns must be an array of strings")?;
+                        if arr.len() > 16 {
+                            bail!("Provide at most 16 stop_patterns");
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .context("Each stop_pattern must be a string")?
+                                .trim();
+                            if s.len() > 120 || s.contains(['\n', '\r', '\0']) {
+                                bail!("Each stop_pattern must be a short single line");
+                            }
+                            if !s.is_empty() {
+                                out.push(s.to_owned());
+                            }
+                        }
+                        out
+                    }
+                };
+                let max_pages = match input.get("max_pages") {
+                    None | Some(Value::Null) => app_ui::DEFAULT_SCAN_MAX_PAGES,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| (1..=(app_ui::HARD_CAP_SCAN_MAX_PAGES as u64)).contains(n))
+                        .context("max_pages must be between 1 and 60")?
+                        as usize,
+                };
+                read(Operation::ScanScrollOcr(app_ui::ScanScrollOcrRequest {
+                    app_name,
+                    target_chat,
+                    direction,
+                    reset_to_bottom,
+                    stop_patterns,
+                    max_pages,
+                    skip_redundant_chat_switch: false,
                 }))
             }
             Self::SaveTextFile => {
@@ -2367,5 +2503,70 @@ mod tests {
         assert!(req_reset.reset_to_bottom);
         assert!(!req_reset.is_continuation_scroll);
         assert_eq!(req_reset.scroll_steps, app_ui::DEFAULT_SCROLL_STEPS);
+    }
+
+    #[test]
+    fn scan_scroll_ocr_parses_defaults_caps_stop_patterns_and_preserves_read_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // Default scan_scroll_ocr: ReadNavigation, direction=up, reset_to_bottom=false, max_pages=35.
+        let prep = registry
+            .prepare(
+                "scan_scroll_ocr",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "Wishes",
+                    "reset_to_bottom": true,
+                    "stop_patterns": ["август", "июль"]
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(prep.action_class(), ActionClass::ReadNavigation);
+        let Operation::ScanScrollOcr(req) = prep.operation else {
+            panic!("expected ScanScrollOcr");
+        };
+        assert_eq!(req.direction, app_ui::ScrollDirection::Up);
+        assert!(req.reset_to_bottom);
+        assert_eq!(req.max_pages, app_ui::DEFAULT_SCAN_MAX_PAGES);
+        assert_eq!(req.stop_patterns, vec!["август", "июль"]);
+        assert!(!req.skip_redundant_chat_switch);
+
+        // Once verified active in this session, skip_redundant_chat_switch becomes true for same chat.
+        session.record_active_chat("Telegram", "Wishes");
+        let verified = registry
+            .prepare(
+                "scan_scroll_ocr",
+                &json!({
+                    "app_name": "Telegram",
+                    "target_chat": "Wishes",
+                    "max_pages": 60
+                }),
+                &mut session,
+            )
+            .unwrap();
+        let Operation::ScanScrollOcr(req2) = verified.operation else {
+            panic!("expected ScanScrollOcr");
+        };
+        assert!(req2.skip_redundant_chat_switch);
+        assert_eq!(req2.max_pages, app_ui::HARD_CAP_SCAN_MAX_PAGES);
+
+        // Exceeding hard cap (60) or passing 0 must be rejected.
+        assert!(registry
+            .prepare(
+                "scan_scroll_ocr",
+                &json!({"app_name": "Telegram", "max_pages": 61}),
+                &mut session,
+            )
+            .is_err());
+        assert!(registry
+            .prepare(
+                "scan_scroll_ocr",
+                &json!({"app_name": "Telegram", "max_pages": 0}),
+                &mut session,
+            )
+            .is_err());
     }
 }
