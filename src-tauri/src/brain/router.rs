@@ -679,6 +679,14 @@ impl Brain {
                         confirm(app, approval, speech)
                             .await
                             .map_err(anyhow::Error::from)?;
+                        // Allow a brief hand-settle window after clicking Approve in the HUD and
+                        // reset the pointer-takeover baseline so lifting a hand off the trackpad
+                        // never self-aborts the approved action.
+                        tokio::time::sleep(Duration::from_millis(
+                            crate::tools::gui::POST_APPROVAL_GRACE_MS,
+                        ))
+                        .await;
+                        tools.note_user_approval();
                     }
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }

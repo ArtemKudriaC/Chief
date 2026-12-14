@@ -4,7 +4,7 @@ mod cards;
 mod cdp;
 pub mod code;
 pub mod custom;
-mod gui;
+pub mod gui;
 mod images;
 pub mod screen;
 pub mod shell;
@@ -553,6 +553,10 @@ impl ToolSession {
         self.gui.interrupted
     }
 
+    pub fn note_user_approval(&mut self) {
+        self.gui.note_user_approval();
+    }
+
     pub fn mark_app_grounded(&mut self) {
         self.gui.mark_app_grounded();
     }
@@ -705,12 +709,12 @@ impl ToolSession {
         (!app_norm.is_empty() && pending_app == &app_norm).then_some(pending_chat.as_str())
     }
 
+    /// Returns `true` when `(x, y)` is a read-only left-sidebar navigation click (`x < 40%`)
+    /// inside a framed two-pane messaging app window (strictly outside the protected message
+    /// history / composer area at `x >= 45%`), allowing smooth chat selection without a generic
+    /// desktop-click confirmation modal.
     pub fn is_read_safe_sidebar_click(&self, x: u32, y: u32) -> bool {
-        let Some(meta) = self.gui.window_frame() else {
-            return false;
-        };
-        self.pending_target_chat_for(&meta.app_name).is_some()
-            && self.gui.is_safe_sidebar_click(x, y)
+        self.gui.is_safe_sidebar_click(x, y)
     }
 
     pub fn already_switched_to_chat(&self, app_name: &str, target_chat: &str) -> bool {
@@ -2299,20 +2303,44 @@ mod tests {
         };
         assert!(!retry_req.skip_redundant_chat_switch);
 
-        // Clicking a visible left-sidebar chat row from the front_window screenshot is read-safe.
+        // Clicking a visible left-sidebar chat row (x < 40%) from the front_window screenshot
+        // is strictly ReadNavigation (no generic desktop-click confirmation modal).
         assert!(session.is_read_safe_sidebar_click(240, 320));
         assert!(!session.is_read_safe_sidebar_click(1050, 500));
 
-        // Clicking inside the right-hand message history pane MUST fail closed in prepare/preflight!
+        // Clicking inside the right-hand message history pane (x >= 45%) MUST fail closed!
+        assert!(registry
+            .prepare("desktop_click", &json!({"x": 700, "y": 500}), &mut session)
+            .is_err());
         assert!(registry
             .prepare("desktop_click", &json!({"x": 1050, "y": 500}), &mut session)
             .is_err());
+
+        // Divider band (40% <= x < 45%, e.g. x=630 in 1500px image -> 42%) is NOT auto-approved
+        // as sidebar navigation, while double-clicks always require confirmation.
+        assert!(!session.is_read_safe_sidebar_click(630, 320));
 
         // Once post-click verification confirms "Wishes", pending state clears and active chat is recorded.
         session.record_active_chat("Telegram", "Wishes");
         assert!(session.pending_target_chat_for("Telegram").is_none());
         assert!(session.already_switched_to_chat("Telegram", "Wishes"));
-        // Without a pending unverified switch, even sidebar clicks no longer bypass confirmation.
+        // Read-only left-sidebar chat selection (x < 40%) in a messaging app stays ReadNavigation
+        // even without pending_unverified_chat (zero generic desktop-click confirmation friction),
+        // while non-messaging apps remain confirmation-gated.
+        assert!(session.is_read_safe_sidebar_click(240, 320));
+        session.set_window_frame(gui::WindowFrameMeta {
+            app_name: "Google Chrome".into(),
+            pid: 999,
+            window_rect: crate::os::ax::ScreenRect {
+                x: 0.0,
+                y: 40.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            image_width: 1500,
+            image_height: 1000,
+            protect_message_pane: false,
+        });
         assert!(!session.is_read_safe_sidebar_click(240, 320));
     }
 

@@ -41,10 +41,12 @@ impl Drop for CursorRestoreGuard {
         if let Some((x, y)) = self.0 {
             use crate::os::desktop::with_input;
             use enigo::{Coordinate, Mouse};
+            gui::record_programmatic_move_start((x, y));
             let _ = with_input(move |input| {
                 let _ = input.0.move_mouse(x, y, Coordinate::Abs);
                 Ok(())
             });
+            gui::record_programmatic_move_finish((x, y));
         }
     }
 }
@@ -1376,11 +1378,15 @@ pub async fn scan_scroll_ocr(
             )
             .await?;
 
-            let (active_point, mut prev_fp) = match probe {
+            let (active_point, mut prev_fp, mut last_verified_cursor) = match probe {
                 ProbeOutcome::Moved {
                     active_point,
                     moved_fp,
-                } => (active_point, moved_fp),
+                } => (
+                    active_point,
+                    moved_fp,
+                    ax::macos_impl::current_cg_cursor_location().or(Some(active_point)),
+                ),
                 ProbeOutcome::Unscrollable {
                     primary,
                     fallback,
@@ -1409,6 +1415,20 @@ pub async fn scan_scroll_ocr(
             for page_idx in 1..max_pages {
                 if cancel.load(Ordering::SeqCst) {
                     bail!("Turn stopped");
+                }
+                // Check for genuine user pointer takeover between pages (outside Chief's own
+                // programmatic warp window): if the user moved the mouse/trackpad >20px away
+                // from where Chief placed it, stop immediately.
+                if let (Some(expected_pt), Some(actual_pt)) = (
+                    last_verified_cursor,
+                    ax::macos_impl::current_cg_cursor_location(),
+                ) {
+                    if gui::moved(expected_pt, actual_pt) {
+                        drop(_cursor_restore);
+                        drop(hud_guard);
+                        drop(_restore);
+                        bail!("You moved the pointer. Chief stopped desktop control.");
+                    }
                 }
                 let step_delta = if page_idx == 1 {
                     first_remainder_delta
@@ -1443,6 +1463,7 @@ pub async fn scan_scroll_ocr(
                     },
                 )
                 .await?;
+                last_verified_cursor = ax::macos_impl::current_cg_cursor_location().or(Some(active_point));
 
                 match step_outcome {
                     Some(ScrollStepOutcome::Moved {
@@ -1749,11 +1770,13 @@ async fn send_scroll_wheel_at_mac(point: (i32, i32), total_wheel_delta: i32) -> 
     use crate::os::desktop::with_input;
     use enigo::{Coordinate, Mouse};
     tokio::task::spawn_blocking(move || {
+        gui::record_programmatic_move_start(point);
         with_input(move |input| {
             input.0.move_mouse(point.0, point.1, Coordinate::Abs)?;
             Ok(())
         })?;
         std::thread::sleep(Duration::from_millis(25));
+        gui::record_programmatic_move_finish(point);
         ax::macos_impl::post_chunked_scroll_wheel(point, total_wheel_delta)
     })
     .await?
@@ -1764,11 +1787,14 @@ async fn send_focus_click_mac(point: (i32, i32)) -> Result<()> {
     use crate::os::desktop::with_input;
     use enigo::{Button, Coordinate, Direction, Mouse};
     tokio::task::spawn_blocking(move || {
-        with_input(move |input| {
+        gui::record_programmatic_move_start(point);
+        let res = with_input(move |input| {
             input.0.move_mouse(point.0, point.1, Coordinate::Abs)?;
             input.0.button(Button::Left, Direction::Click)?;
             Ok(())
-        })
+        });
+        gui::record_programmatic_move_finish(point);
+        res
     })
     .await?
 }

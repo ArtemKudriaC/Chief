@@ -404,7 +404,7 @@ pub fn is_messaging_app(app_name: &str) -> bool {
 }
 
 /// Returns `true` when a logical screen point falls inside the right-hand message history or
-/// composer area of a two-pane messaging app window (`x >= 48%` width and below the top 68px header).
+/// composer area of a two-pane messaging app window (`x >= 45%` width and below the top 68px header).
 ///
 /// Safety invariant: vision-guided clicks MUST NEVER land inside the message history pane
 /// (where hyperlinks and media live) or the message composer.
@@ -414,12 +414,12 @@ pub fn is_in_protected_message_pane(point: (i32, i32), window: ScreenRect) -> bo
     }
     let fx = f64::from(point.0);
     let fy = f64::from(point.1);
-    fx >= window.x + window.width * 0.48 && fy >= window.y + 68.0
+    fx >= window.x + window.width * 0.45 && fy >= window.y + 68.0
 }
 
 /// Returns `true` when a logical screen point is strictly inside the left-hand sidebar
-/// (chat list / search bar / folder rail) of a two-pane messaging app window — strictly outside
-/// the right-hand message history pane and composer.
+/// (`x < 40%` window width: chat list / search bar / folder rail) of a two-pane messaging app
+/// window — strictly outside the right-hand message history pane (`x >= 45%`) and composer.
 pub fn is_safe_sidebar_navigation_point(point: (i32, i32), window: ScreenRect) -> bool {
     if !window.is_valid() {
         return false;
@@ -427,7 +427,7 @@ pub fn is_safe_sidebar_navigation_point(point: (i32, i32), window: ScreenRect) -
     let fx = f64::from(point.0);
     let fy = f64::from(point.1);
     fx >= window.x + 4.0
-        && fx < window.x + window.width * 0.48
+        && fx < window.x + window.width * 0.40
         && fy >= window.y + 12.0
         && fy <= window.bottom() - 8.0
 }
@@ -1536,7 +1536,11 @@ pub mod macos_impl {
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
     const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
     const K_CG_HID_EVENT_TAP: u32 = 0;
+    /// Magic value written to `kCGEventSourceUserData` on Chief's own synthetic CoreGraphics
+    /// mouse/scroll events so pointer-takeover monitors distinguish Chief from hardware input.
+    pub const CHIEF_SYNTHETIC_EVENT_USER_DATA: i64 = 0x4348_4945_465F_5359;
     const K_AX_ERROR_SUCCESS: i32 = 0;
     const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
     const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
@@ -1623,6 +1627,7 @@ pub mod macos_impl {
             wheel3: i32,
         ) -> CFTypeRef;
         fn CGEventSetLocation(event: CFTypeRef, location: CGPoint);
+        fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
         fn CGEventPost(tap: u32, event: CFTypeRef);
     }
 
@@ -2553,7 +2558,9 @@ pub mod macos_impl {
             x: f64::from(point.0),
             y: f64::from(point.1),
         };
+        let mut verified = point;
         for attempt in 0..2 {
+            crate::tools::gui::record_programmatic_move_start(point);
             unsafe {
                 let _ = CGWarpMouseCursorPosition(loc);
                 if let Some(ev) = CfRef::wrap_owned(CGEventCreateMouseEvent(
@@ -2562,23 +2569,33 @@ pub mod macos_impl {
                     loc,
                     0,
                 )) {
+                    CGEventSetIntegerValueField(
+                        ev.as_ptr(),
+                        K_CG_EVENT_SOURCE_USER_DATA,
+                        CHIEF_SYNTHETIC_EVENT_USER_DATA,
+                    );
                     CGEventSetLocation(ev.as_ptr(), loc);
                     CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr());
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
             if let Some(actual) = current_cg_cursor_location() {
+                verified = actual;
                 let dx = (actual.0 - point.0).abs();
                 let dy = (actual.1 - point.1).abs();
                 if dx <= 6 && dy <= 6 {
-                    return Ok(actual);
+                    crate::tools::gui::record_programmatic_move_finish(verified);
+                    return Ok(verified);
                 }
                 if attempt == 1 {
-                    return Ok(actual);
+                    crate::tools::gui::record_programmatic_move_finish(verified);
+                    return Ok(verified);
                 }
             }
         }
-        Ok(current_cg_cursor_location().unwrap_or(point))
+        let final_pos = current_cg_cursor_location().unwrap_or(verified);
+        crate::tools::gui::record_programmatic_move_finish(final_pos);
+        Ok(final_pos)
     }
 
     /// Posts smooth/chunked CoreGraphics vertical scroll-wheel events at exact screen coordinates.
@@ -2604,6 +2621,11 @@ pub mod macos_impl {
                 );
                 let event = CfRef::wrap_owned(raw)
                     .context("Failed to create macOS CGEvent scroll wheel event")?;
+                CGEventSetIntegerValueField(
+                    event.as_ptr(),
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    CHIEF_SYNTHETIC_EVENT_USER_DATA,
+                );
                 CGEventSetLocation(event.as_ptr(), loc);
                 CGEventPost(K_CG_HID_EVENT_TAP, event.as_ptr());
             }
