@@ -115,6 +115,14 @@ impl ax::AppAutomation for macos::MacOs {
     fn active_window_url(&self, pid: i32) -> Option<String> {
         ax::macos_impl::active_window_url(pid)
     }
+
+    fn content_pane_target_for_pid(&self, pid: i32) -> Option<ax::PaneTarget> {
+        ax::macos_impl::content_pane_target_for_pid(pid)
+    }
+
+    fn frontmost_content_pane_target(&self) -> Option<ax::PaneTarget> {
+        ax::macos_impl::frontmost_content_pane_target()
+    }
 }
 
 #[cfg(target_os = "windows")]

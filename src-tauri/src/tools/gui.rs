@@ -9,6 +9,7 @@ use image::{
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::os::{
+    ax::{AppAutomation, PaneTarget},
     desktop::{self, Desktop},
     InputControl, ScreenCapture,
 };
@@ -18,7 +19,7 @@ const HEIGHT: u32 = 800;
 const MAX_STEPS: u8 = 15;
 
 #[derive(Clone, Copy)]
-struct Viewport {
+pub struct Viewport {
     left: u32,
     top: u32,
     width: u32,
@@ -46,7 +47,43 @@ pub enum Action {
     Click { x: u32, y: u32, double: bool },
     Text(String),
     Keys { modifiers: Vec<Key>, key: Key },
-    Scroll { lines: i32 },
+    Scroll {
+        lines: i32,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
+}
+
+/// Resolves target screen coordinates for `desktop_scroll`.
+///
+/// - When explicit `(x, y)` coordinates are supplied: projects them through `frame` if a
+///   1280×800 `see_screen` viewport is active and contains `(x, y)`, otherwise treats them as
+///   logical screen coordinates clamped inside `display`.
+/// - When `(x, y)` are omitted: defaults to the frontmost window's main content pane center
+///   (`frontmost_pane.scroll_point`) rather than wherever the mouse cursor happened to sit.
+pub fn resolve_desktop_scroll_point(
+    explicit: Option<(i32, i32)>,
+    frame: Option<Viewport>,
+    display: (i32, i32),
+    frontmost_pane: Option<PaneTarget>,
+) -> Option<(i32, i32)> {
+    if let Some((x, y)) = explicit {
+        if let Some(vp) = frame {
+            if x >= 0 && y >= 0 {
+                if let Ok(projected) = vp.project(x as u32, y as u32, display) {
+                    return Some(projected);
+                }
+            }
+        }
+        if display.0 > 0 && display.1 > 0 {
+            return Some((
+                x.clamp(0, display.0.saturating_sub(1)),
+                y.clamp(0, display.1.saturating_sub(1)),
+            ));
+        }
+        return Some((x.max(0), y.max(0)));
+    }
+    frontmost_pane.map(|pane| pane.scroll_point)
 }
 
 #[derive(Default)]
@@ -116,6 +153,17 @@ impl Gui {
             self.app_grounded = false;
         }
 
+        let frontmost_pane = match &action {
+            Action::Scroll { x: None, y: None, .. } => {
+                crate::os::current().frontmost_content_pane_target()
+            }
+            _ => None,
+        };
+        let scroll_lines_for_mac = match &action {
+            Action::Scroll { lines, .. } => Some(*lines),
+            _ => None,
+        };
+
         let expected_cursor = self.cursor;
         let result = desktop::with_input(move |input| -> Result<Option<(i32, i32)>> {
             let actual = input.cursor_position()?;
@@ -149,14 +197,41 @@ impl Gui {
                     }
                     run?;
                 }
-                Action::Scroll { lines } => input.0.scroll(lines, Axis::Vertical)?,
+                Action::Scroll { lines, x, y } => {
+                    let display = input.0.main_display().unwrap_or((0, 0));
+                    let explicit = x.zip(y);
+                    let target =
+                        resolve_desktop_scroll_point(explicit, frame, display, frontmost_pane);
+                    if let Some((tx, ty)) = target {
+                        input.0.move_mouse(tx, ty, Coordinate::Abs)?;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            input.0.scroll(lines, Axis::Vertical)?;
+                        }
+                        return Ok(Some((tx, ty)));
+                    }
+                    input.0.scroll(lines, Axis::Vertical)?;
+                }
             }
             Ok(None)
         });
 
         match result {
-            Ok(Some(pos)) => self.cursor = Some(pos),
-            Ok(None) => {}
+            Ok(Some(pos)) => {
+                self.cursor = Some(pos);
+                #[cfg(target_os = "macos")]
+                if let Some(lines) = scroll_lines_for_mac {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    // CoreGraphics wheel1 sign is inverted relative to desktop_scroll `lines`
+                    // (negative `lines` = scroll up / earlier -> positive `wheel1`).
+                    crate::os::ax::macos_impl::post_chunked_scroll_wheel(pos, -lines)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = scroll_lines_for_mac;
+            }
+            Ok(None) => {
+                let _ = scroll_lines_for_mac;
+            }
             Err(err) => {
                 if err.to_string().contains("You moved the pointer") {
                     self.interrupted = true;
@@ -335,5 +410,37 @@ mod tests {
         gui.mark_app_grounded();
         assert!(gui.check_grounding(&ret).is_ok());
         assert!(gui.check_grounding(&click).is_err());
+    }
+
+    #[test]
+    fn desktop_scroll_defaults_to_active_window_content_pane_and_projects_explicit_coords() {
+        let pane = PaneTarget {
+            scroll_point: (980, 440),
+            focus_click_point: (1260, 440),
+            from_ax_scroll_area: true,
+        };
+
+        // Omitting x/y targets the frontmost window's main content pane center.
+        assert_eq!(
+            resolve_desktop_scroll_point(None, None, (1920, 1080), Some(pane)),
+            Some((980, 440))
+        );
+        assert_eq!(
+            resolve_desktop_scroll_point(None, None, (1920, 1080), None),
+            None
+        );
+
+        // Explicit coordinates without a letterboxed frame clamp directly into display bounds.
+        assert_eq!(
+            resolve_desktop_scroll_point(Some((1100, 520)), None, (1920, 1080), Some(pane)),
+            Some((1100, 520))
+        );
+
+        // Explicit coordinates with an active 1280x800 viewport frame project onto the display.
+        let (_, viewport) = jpeg(RgbaImage::new(1920, 1080)).unwrap();
+        assert_eq!(
+            resolve_desktop_scroll_point(Some((640, 400)), Some(viewport), (1920, 1080), Some(pane)),
+            Some((960, 540))
+        );
     }
 }

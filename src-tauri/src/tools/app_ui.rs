@@ -30,6 +30,24 @@ impl Drop for FocusRestoreGuard {
     }
 }
 
+/// RAII cursor-restore guard returning the pointer to its prior position after pane scrolling.
+#[cfg(target_os = "macos")]
+struct CursorRestoreGuard(Option<(i32, i32)>);
+
+#[cfg(target_os = "macos")]
+impl Drop for CursorRestoreGuard {
+    fn drop(&mut self) {
+        if let Some((x, y)) = self.0 {
+            use crate::os::desktop::with_input;
+            use enigo::{Coordinate, Mouse};
+            let _ = with_input(move |input| {
+                let _ = input.0.move_mouse(x, y, Coordinate::Abs);
+                Ok(())
+            });
+        }
+    }
+}
+
 pub async fn list_windows() -> Result<Output> {
     let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
     let text = if windows.is_empty() {
@@ -296,6 +314,45 @@ async fn send_single_key_mac(key: enigo::Key) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+async fn current_cursor_mac() -> Option<(i32, i32)> {
+    use crate::os::desktop::with_input;
+    use crate::os::InputControl;
+    tokio::task::spawn_blocking(|| with_input(|input| input.cursor_position()))
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
+#[cfg(target_os = "macos")]
+async fn send_scroll_wheel_at_mac(point: (i32, i32), total_wheel_delta: i32) -> Result<()> {
+    use crate::os::desktop::with_input;
+    use enigo::{Coordinate, Mouse};
+    tokio::task::spawn_blocking(move || {
+        with_input(move |input| {
+            input.0.move_mouse(point.0, point.1, Coordinate::Abs)?;
+            Ok(())
+        })?;
+        std::thread::sleep(Duration::from_millis(25));
+        ax::macos_impl::post_chunked_scroll_wheel(point, total_wheel_delta)
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+async fn send_focus_click_mac(point: (i32, i32)) -> Result<()> {
+    use crate::os::desktop::with_input;
+    use enigo::{Button, Coordinate, Direction, Mouse};
+    tokio::task::spawn_blocking(move || {
+        with_input(move |input| {
+            input.0.move_mouse(point.0, point.1, Coordinate::Abs)?;
+            input.0.button(Button::Left, Direction::Click)?;
+            Ok(())
+        })
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
 async fn inspect_snapshot_and_title(app_name: &str) -> (String, Option<ax::AxSnapshot>) {
     let name_for_wins = app_name.to_owned();
     let name_for_ax = app_name.to_owned();
@@ -438,11 +495,36 @@ pub async fn borrow_focus_read(
             latest_snap = new_snap;
         }
 
-        // 2. Optional multi-step foreground scrolling with larger increments (2x PageUp/PageDown
-        // per step) and early stopping when consecutive steps produce unchanged UI content.
+        // 2. Optional multi-step foreground scrolling targeted directly at the message history
+        // content pane (right-hand AXScrollArea or 68%/45% window fallback) using smooth chunked
+        // CGEvent scroll-wheel bursts, with a single neutral-padding focus click + PageUp/PageDown
+        // fallback if step 0 leaves the AX tree unchanged, stopping early on unchanged content.
         let mut collected_digest: Vec<String> = Vec::new();
         if let Some(dir) = request.scroll_direction {
             let requested_steps = request.scroll_steps.clamp(1, 8);
+            let pane_target = tokio::task::spawn_blocking(move || {
+                crate::os::current().content_pane_target_for_pid(target_pid)
+            })
+            .await
+            .ok()
+            .flatten();
+            let _cursor_restore = CursorRestoreGuard(if pane_target.is_some() {
+                current_cursor_mac().await
+            } else {
+                None
+            });
+            if let Some(pane) = pane_target {
+                let source = if pane.from_ax_scroll_area {
+                    "AXScrollArea"
+                } else {
+                    "window 68%/45% fallback"
+                };
+                notes.push(format!(
+                    "Targeted message pane at ({}, {}) [{source}].",
+                    pane.scroll_point.0, pane.scroll_point.1
+                ));
+            }
+
             let mut seen_lines: HashSet<String> = HashSet::new();
             let initial_fp = latest_snap
                 .as_ref()
@@ -467,19 +549,68 @@ pub async fn borrow_focus_read(
                 ScrollDirection::Up => Key::PageUp,
                 ScrollDirection::Down => Key::PageDown,
             };
+            // CoreGraphics positive wheel1 = scroll UP (earlier messages), negative = scroll DOWN.
+            let wheel_delta = match dir {
+                ScrollDirection::Up => 30,
+                ScrollDirection::Down => -30,
+            };
+            let mut did_focus_click = false;
 
-            for _ in 0..effective_steps {
+            for step_idx in 0..effective_steps {
                 if cancel.load(Ordering::SeqCst) {
                     bail!("Turn stopped");
                 }
-                // Two PageUp/PageDown presses per step give meaningful history progress instead of
-                // tiny micro-scrolls.
-                send_single_key_mac(page_key).await?;
-                tokio::time::sleep(Duration::from_millis(75)).await;
-                send_single_key_mac(page_key).await?;
+                if let Some(pane) = pane_target {
+                    send_scroll_wheel_at_mac(pane.scroll_point, wheel_delta).await?;
+                    if did_focus_click {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        send_single_key_mac(page_key).await?;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        send_single_key_mac(page_key).await?;
+                    }
+                } else {
+                    send_single_key_mac(page_key).await?;
+                    tokio::time::sleep(Duration::from_millis(75)).await;
+                    send_single_key_mac(page_key).await?;
+                }
                 tokio::time::sleep(Duration::from_millis(320)).await;
 
-                let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
+                let (mut new_title, mut new_snap) =
+                    inspect_snapshot_and_title(&resolved_name).await;
+
+                // If step 0 did not change the AX tree (or no AX nodes are exposed, e.g. Qt),
+                // perform one read-safe focus click on empty neutral padding inside the message
+                // history pane so PageUp/PageDown and subsequent wheel scrolls land in the pane.
+                if step_idx == 0 && !did_focus_click {
+                    let step0_unchanged = match &new_snap {
+                        Some(snap) if !snap.nodes.is_empty() => {
+                            ax::snapshot_content_fingerprint(snap) == initial_fp
+                        }
+                        _ => true,
+                    };
+                    if step0_unchanged {
+                        if let Some(pane) = pane_target {
+                            did_focus_click = true;
+                            send_focus_click_mac(pane.focus_click_point).await?;
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            send_single_key_mac(page_key).await?;
+                            tokio::time::sleep(Duration::from_millis(70)).await;
+                            send_single_key_mac(page_key).await?;
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            send_scroll_wheel_at_mac(pane.scroll_point, wheel_delta).await?;
+                            tokio::time::sleep(Duration::from_millis(320)).await;
+                            let (retry_title, retry_snap) =
+                                inspect_snapshot_and_title(&resolved_name).await;
+                            new_title = retry_title;
+                            new_snap = retry_snap;
+                            notes.push(format!(
+                                "Focused message pane via neutral padding click at ({}, {}) after initial scroll.",
+                                pane.focus_click_point.0, pane.focus_click_point.1
+                            ));
+                        }
+                    }
+                }
+
                 current_title = new_title;
                 if let Some(snap) = new_snap {
                     let has_nodes = !snap.nodes.is_empty();
@@ -499,11 +630,12 @@ pub async fn borrow_focus_read(
                     }
                 }
             }
+            drop(_cursor_restore);
             if ax_exposed {
                 notes.push(tracker.summary(dir.as_str(), requested_steps));
             } else {
                 notes.push(format!(
-                    "Sent {effective_steps} {} page-scroll step(s) to {resolved_name} (no AX nodes exposed; inspect the captured window image).",
+                    "Sent {effective_steps} {} content-pane scroll step(s) to {resolved_name} (no AX nodes exposed; inspect the captured window image).",
                     dir.as_str()
                 ));
             }

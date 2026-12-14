@@ -87,6 +87,150 @@ pub struct AxActionResult {
     pub detail: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ScreenRect {
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 20.0
+            && self.height >= 20.0
+    }
+
+    pub fn right(&self) -> f64 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+
+    pub fn center_x(&self) -> f64 {
+        self.x + self.width * 0.5
+    }
+
+    pub fn center_y(&self) -> f64 {
+        self.y + self.height * 0.5
+    }
+
+    pub fn area(&self) -> f64 {
+        self.width * self.height
+    }
+}
+
+/// Target coordinates inside an app window's main content/message scroll pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneTarget {
+    /// Center of the scrollable message/content pane where scroll-wheel events should land.
+    pub scroll_point: (i32, i32),
+    /// Neutral padding inside the right-hand message pane safe for a single focus click.
+    pub focus_click_point: (i32, i32),
+    /// Whether coordinates came from an Accessibility `AXScrollArea` or window geometry fallback.
+    pub from_ax_scroll_area: bool,
+}
+
+/// Resolves the scroll target and neutral focus-click coordinates inside `window`.
+///
+/// Prefers the largest right-hand `AXScrollArea` (message history pane in two-pane apps like
+/// Telegram, Slack, WhatsApp, Discord), falls back to a full-width single-pane `AXScrollArea`,
+/// and otherwise uses `(window.x + window.width * 0.68, window.y + window.height * 0.45)`.
+pub fn resolve_content_pane_target(window: ScreenRect, scroll_areas: &[ScreenRect]) -> PaneTarget {
+    let min_w = (window.width * 0.25).max(160.0);
+    let min_h = (window.height * 0.25).max(120.0);
+    let right_pane_threshold = window.x + window.width * 0.42;
+
+    let candidates: Vec<&ScreenRect> = scroll_areas
+        .iter()
+        .filter(|r| {
+            r.is_valid()
+                && r.width >= min_w
+                && r.height >= min_h
+                && r.center_x() >= window.x - 10.0
+                && r.center_x() <= window.right() + 10.0
+                && r.center_y() >= window.y - 10.0
+                && r.center_y() <= window.bottom() + 10.0
+        })
+        .collect();
+
+    let best_area = |list: &[&ScreenRect]| -> Option<ScreenRect> {
+        list.iter()
+            .copied()
+            .max_by(|a, b| {
+                a.area()
+                    .total_cmp(&b.area())
+                    .then_with(|| a.x.total_cmp(&b.x))
+            })
+            .copied()
+    };
+
+    let right_candidates: Vec<&ScreenRect> = candidates
+        .iter()
+        .copied()
+        .filter(|r| r.center_x() >= right_pane_threshold)
+        .collect();
+
+    let chosen = best_area(&right_candidates).or_else(|| {
+        let wide_single: Vec<&ScreenRect> = candidates
+            .iter()
+            .copied()
+            .filter(|r| r.width >= window.width * 0.60)
+            .collect();
+        best_area(&wide_single)
+    });
+
+    if let Some(area) = chosen {
+        let scroll_x = (area.x + area.width * 0.5).round() as i32;
+        let scroll_y = (area.y + area.height * 0.48).round() as i32;
+        let pad_x = (area.right() - 22.0)
+            .clamp(area.x + 12.0, (area.right() - 8.0).max(area.x + 12.0))
+            .round() as i32;
+        let pad_y = (area.y + area.height * 0.45).round() as i32;
+        PaneTarget {
+            scroll_point: (scroll_x, scroll_y),
+            focus_click_point: (pad_x, pad_y),
+            from_ax_scroll_area: true,
+        }
+    } else {
+        let scroll_x = (window.x + window.width * 0.68).round() as i32;
+        let scroll_y = (window.y + window.height * 0.45).round() as i32;
+        let pad_x = (window.x + window.width * 0.94)
+            .min(window.right() - 22.0)
+            .max(window.x + window.width * 0.68)
+            .round() as i32;
+        PaneTarget {
+            scroll_point: (scroll_x, scroll_y),
+            focus_click_point: (pad_x, scroll_y),
+            from_ax_scroll_area: false,
+        }
+    }
+}
+
+/// Splits a total vertical CoreGraphics wheel delta (`> 0` up / earlier, `< 0` down / newer)
+/// into smooth chunked increments so Qt/Electron/AppKit scroll panes process every tick cleanly.
+pub fn chunk_scroll_delta(total_wheel_delta: i32, max_chunk: i32) -> Vec<i32> {
+    if total_wheel_delta == 0 {
+        return Vec::new();
+    }
+    let step = max_chunk.abs().max(1);
+    let sign = total_wheel_delta.signum();
+    let mut remaining = total_wheel_delta.abs();
+    let mut chunks = Vec::new();
+    while remaining > 0 {
+        let part = remaining.min(step);
+        chunks.push(sign * part);
+        remaining -= part;
+    }
+    chunks
+}
+
 /// Platform-agnostic background app inspection and interaction trait.
 pub trait AppAutomation {
     fn list_windows(&self) -> Result<Vec<WindowInfo>> {
@@ -128,6 +272,14 @@ pub trait AppAutomation {
     }
 
     fn active_window_url(&self, _pid: i32) -> Option<String> {
+        None
+    }
+
+    fn content_pane_target_for_pid(&self, _pid: i32) -> Option<PaneTarget> {
+        None
+    }
+
+    fn frontmost_content_pane_target(&self) -> Option<PaneTarget> {
         None
     }
 }
@@ -629,7 +781,25 @@ pub mod macos_impl {
     const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
     const K_AX_ERROR_SUCCESS: i32 = 0;
+    const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+    const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
@@ -681,6 +851,16 @@ pub mod macos_impl {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGEventCreateScrollWheelEvent2(
+            source: CFTypeRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CFTypeRef;
+        fn CGEventSetLocation(event: CFTypeRef, location: CGPoint);
+        fn CGEventPost(tap: u32, event: CFTypeRef);
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -703,6 +883,7 @@ pub mod macos_impl {
         fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
         fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFTypeRef) -> i32;
         fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout_in_seconds: f32) -> i32;
+        fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     }
 
     /// Owned CoreFoundation / AXUIElement reference released automatically on drop.
@@ -1045,6 +1226,201 @@ pub mod macos_impl {
             });
         }
         Ok(out)
+    }
+
+    fn cg_window_bounds_for_pid(pid: i32, option: u32) -> Option<ScreenRect> {
+        unsafe {
+            let raw = CGWindowListCopyWindowInfo(option, 0);
+            let arr = CfRef::wrap_owned(raw)?;
+            let count = CFArrayGetCount(arr.as_ptr());
+            let mut best: Option<ScreenRect> = None;
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let layer = cf_to_i32(dict_val(dict, "kCGWindowLayer")).unwrap_or(-1);
+                if layer != 0 {
+                    continue;
+                }
+                if cf_to_i32(dict_val(dict, "kCGWindowOwnerPID")).unwrap_or(0) != pid {
+                    continue;
+                }
+                let bounds = dict_val(dict, "kCGWindowBounds");
+                if bounds.is_null() || CFGetTypeID(bounds) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let rect = ScreenRect {
+                    x: cf_to_f64(dict_val(bounds, "X")).unwrap_or(0.0),
+                    y: cf_to_f64(dict_val(bounds, "Y")).unwrap_or(0.0),
+                    width: cf_to_f64(dict_val(bounds, "Width")).unwrap_or(0.0),
+                    height: cf_to_f64(dict_val(bounds, "Height")).unwrap_or(0.0),
+                };
+                if rect.width < 120.0 || rect.height < 120.0 {
+                    continue;
+                }
+                if best.is_none_or(|b| rect.area() > b.area()) {
+                    best = Some(rect);
+                }
+            }
+            best
+        }
+    }
+
+    unsafe fn ax_element_rect(el: CFTypeRef) -> Option<ScreenRect> {
+        let pos_val = ax_copy_attr(el, "AXPosition")?;
+        let size_val = ax_copy_attr(el, "AXSize")?;
+        let mut pt = CGPoint::default();
+        let mut sz = CGSize::default();
+        let ok_pos = AXValueGetValue(
+            pos_val.as_ptr(),
+            K_AX_VALUE_CGPOINT_TYPE,
+            (&mut pt as *mut CGPoint).cast(),
+        );
+        let ok_size = AXValueGetValue(
+            size_val.as_ptr(),
+            K_AX_VALUE_CGSIZE_TYPE,
+            (&mut sz as *mut CGSize).cast(),
+        );
+        if !ok_pos || !ok_size {
+            return None;
+        }
+        let rect = ScreenRect {
+            x: pt.x,
+            y: pt.y,
+            width: sz.width,
+            height: sz.height,
+        };
+        rect.is_valid().then_some(rect)
+    }
+
+    fn ax_window_and_scroll_areas(pid: i32) -> (Option<ScreenRect>, Vec<ScreenRect>) {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return (None, Vec::new());
+        }
+        unsafe {
+            let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
+                return (None, Vec::new());
+            };
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.4);
+            let manual_key = cf_str("AXManualAccessibility");
+            let _ = AXUIElementSetAttributeValue(
+                app_el.as_ptr(),
+                manual_key.as_ptr(),
+                kCFBooleanTrue,
+            );
+
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            });
+            let Some(win) = win else {
+                return (None, Vec::new());
+            };
+            let win_rect = ax_element_rect(win.as_ptr());
+
+            let ax_type_id = AXUIElementGetTypeID();
+            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+            queue.push_back((win, 0));
+            let mut scroll_areas = Vec::new();
+            let mut visited = 0usize;
+            while let Some((node, depth)) = queue.pop_front() {
+                visited += 1;
+                if visited > 450 {
+                    break;
+                }
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                if role == "AXScrollArea" {
+                    if let Some(rect) = ax_element_rect(node.as_ptr()) {
+                        scroll_areas.push(rect);
+                    }
+                }
+                if depth < 12 {
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(64);
+                            for i in 0..count {
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == ax_type_id {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        queue.push_back((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (win_rect, scroll_areas)
+        }
+    }
+
+    pub fn content_pane_target_for_pid(pid: i32) -> Option<PaneTarget> {
+        let cg_rect = cg_window_bounds_for_pid(
+            pid,
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        )
+        .or_else(|| {
+            cg_window_bounds_for_pid(
+                pid,
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            )
+        });
+        let (ax_rect, scroll_areas) = ax_window_and_scroll_areas(pid);
+        let window_rect = cg_rect.or(ax_rect)?;
+        Some(resolve_content_pane_target(window_rect, &scroll_areas))
+    }
+
+    pub fn frontmost_content_pane_target() -> Option<PaneTarget> {
+        let self_pid = std::process::id() as i32;
+        if let Some((pid, _)) = frontmost_app().filter(|(pid, _)| *pid > 0 && *pid != self_pid) {
+            if let Some(target) = content_pane_target_for_pid(pid) {
+                return Some(target);
+            }
+        }
+        let ordered = on_screen_windows_ordered().ok()?;
+        let top = ordered
+            .iter()
+            .find(|w| w.pid != self_pid && w.has_window && !w.hidden)?;
+        content_pane_target_for_pid(top.pid)
+    }
+
+    /// Posts smooth/chunked CoreGraphics vertical scroll-wheel events at exact screen coordinates.
+    /// `total_wheel_delta > 0` scrolls UP (earlier history); `< 0` scrolls DOWN (newer history).
+    pub fn post_chunked_scroll_wheel(point: (i32, i32), total_wheel_delta: i32) -> Result<()> {
+        let chunks = chunk_scroll_delta(total_wheel_delta, 6);
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let loc = CGPoint {
+            x: f64::from(point.0),
+            y: f64::from(point.1),
+        };
+        for (idx, delta) in chunks.iter().enumerate() {
+            unsafe {
+                let raw = CGEventCreateScrollWheelEvent2(
+                    ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_LINE,
+                    1,
+                    *delta,
+                    0,
+                    0,
+                );
+                let event = CfRef::wrap_owned(raw)
+                    .context("Failed to create macOS CGEvent scroll wheel event")?;
+                CGEventSetLocation(event.as_ptr(), loc);
+                CGEventPost(K_CG_HID_EVENT_TAP, event.as_ptr());
+            }
+            if idx + 1 < chunks.len() {
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+        }
+        Ok(())
     }
 
     /// Best-effort browser URL lookup via Accessibility without triggering Automation dialogs.
@@ -1802,5 +2178,73 @@ mod tests {
         assert!(summary.contains("4/8"));
         assert!(summary.contains("2 loaded new content"));
         assert!(summary.contains("stopped early"));
+    }
+
+    #[test]
+    fn content_pane_resolution_prefers_right_scroll_area_and_falls_back_to_68_45_window_frame() {
+        let telegram_window = ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let sidebar_scroll = ScreenRect {
+            x: 100.0,
+            y: 110.0,
+            width: 340.0,
+            height: 740.0,
+        };
+        let messages_scroll = ScreenRect {
+            x: 440.0,
+            y: 110.0,
+            width: 860.0,
+            height: 670.0,
+        };
+        let tiny_composer = ScreenRect {
+            x: 440.0,
+            y: 785.0,
+            width: 860.0,
+            height: 55.0,
+        };
+
+        // 1. Two-pane layout: picks the right-hand message history AXScrollArea, ignoring sidebar and tiny composer.
+        let target = resolve_content_pane_target(
+            telegram_window,
+            &[sidebar_scroll, messages_scroll, tiny_composer],
+        );
+        assert!(target.from_ax_scroll_area);
+        assert_eq!(target.scroll_point, (870, 432));
+        // Neutral focus-click padding sits inside the right edge of the message pane.
+        assert!(target.focus_click_point.0 > target.scroll_point.0);
+        assert!(target.focus_click_point.0 < 1300);
+
+        // 2. Fallback when no AXScrollArea is exposed (e.g. Qt/Canvas): 68% width / 45% height inside window frame.
+        let fallback = resolve_content_pane_target(telegram_window, &[]);
+        assert!(!fallback.from_ax_scroll_area);
+        assert_eq!(fallback.scroll_point, (916, 410));
+        assert!(fallback.focus_click_point.0 >= fallback.scroll_point.0);
+        assert!(fallback.focus_click_point.0 < 1300);
+        assert_eq!(fallback.focus_click_point.1, 410);
+
+        // 3. Sidebar-only AXScrollArea must NOT hijack the right-hand message pane; falls back to 68%/45%.
+        let sidebar_only = resolve_content_pane_target(telegram_window, &[sidebar_scroll]);
+        assert!(!sidebar_only.from_ax_scroll_area);
+        assert_eq!(sidebar_only.scroll_point, (916, 410));
+
+        // 4. Single-pane full-width AXScrollArea (e.g. narrow window or article view) is still used.
+        let full_pane = ScreenRect {
+            x: 110.0,
+            y: 120.0,
+            width: 1180.0,
+            height: 700.0,
+        };
+        let single = resolve_content_pane_target(telegram_window, &[full_pane]);
+        assert!(single.from_ax_scroll_area);
+        assert_eq!(single.scroll_point, (700, 456));
+
+        // 5. Smooth chunking splits wheel deltas cleanly while preserving sign and total.
+        assert_eq!(chunk_scroll_delta(30, 6), vec![6, 6, 6, 6, 6]);
+        assert_eq!(chunk_scroll_delta(-20, 6), vec![-6, -6, -6, -2]);
+        assert!(chunk_scroll_delta(0, 6).is_empty());
     }
 }

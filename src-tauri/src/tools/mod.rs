@@ -710,6 +710,22 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::DesktopScroll => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Scroll the active window vertically in smooth chunked increments (read/navigation action, no confirmation required). Automatically targets the frontmost window's main content/message pane center when x and y are omitted.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "lines": {"type": "integer", "description": "Positive down, negative up (-150..=150; use larger steps like -60..-100 for reading chat history)"},
+                            "x": {"type": "integer", "description": "Optional target X coordinate (defaults to frontmost window content pane center)"},
+                            "y": {"type": "integer", "description": "Optional target Y coordinate (defaults to frontmost window content pane center)"}
+                        },
+                        "required": ["lines"],
+                        "additionalProperties": false
+                    }
+                });
+            }
             Self::ShowCard => return cards::tool_definition(),
             _ => {}
         }
@@ -775,10 +791,7 @@ impl Tool for Builtin {
                 "Press a desktop keyboard shortcut (read/navigation keys like PageUp, PageDown, Up, Down, Escape, Cmd+K, Cmd+F run immediately; mutating keys like Return or Cmd+W require confirmation)",
                 &[("keys", "string", "For example PageUp, PageDown, Cmd+K, Cmd+F, or Escape")],
             ),
-            Self::DesktopScroll => (
-                "Scroll the active window vertically in large or small increments (read/navigation action, no confirmation required)",
-                &[("lines", "integer", "Positive down, negative up (-150..=150; use larger steps like -60..-100 for reading chat history)")],
-            ),
+            Self::DesktopScroll => unreachable!(),
             Self::LoadPlaybook => (
                 "Load the full markdown steps of a saved playbook from ~/.chief/playbooks/",
                 &[("name", "string", "Exact playbook name from the saved playbooks index")],
@@ -956,7 +969,24 @@ impl Tool for Builtin {
                     .filter(|n| (-150..=150).contains(n) && *n != 0)
                     .context("Scroll must be between 1 and 150 lines in either direction")?
                     as i32;
-                read(Operation::Desktop(gui::Action::Scroll { lines }))
+                let parse_coord = |key: &str| -> Result<Option<i32>> {
+                    match input.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => {
+                            let n = v
+                                .as_i64()
+                                .filter(|n| (0..=16_384).contains(n))
+                                .with_context(|| format!("Invalid scroll coordinate {key}"))?;
+                            Ok(Some(n as i32))
+                        }
+                    }
+                };
+                let x = parse_coord("x")?;
+                let y = parse_coord("y")?;
+                if x.is_some() != y.is_some() {
+                    bail!("Provide both x and y when specifying scroll target coordinates");
+                }
+                read(Operation::Desktop(gui::Action::Scroll { lines, x, y }))
             }
             Self::ProposeMemory => {
                 let edit: MemoryEdit =
@@ -1438,6 +1468,18 @@ mod tests {
             .prepare("desktop_scroll", &json!({"lines": -80}), &mut session)
             .unwrap();
         assert_eq!(big_scroll.action_class(), ActionClass::ReadNavigation);
+
+        let targeted_scroll = registry
+            .prepare(
+                "desktop_scroll",
+                &json!({"lines": -60, "x": 920, "y": 420}),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(targeted_scroll.action_class(), ActionClass::ReadNavigation);
+        assert!(registry
+            .prepare("desktop_scroll", &json!({"lines": -60, "x": 920}), &mut session)
+            .is_err());
 
         for nav_key in ["PageUp", "PageDown", "Up", "Down", "Escape", "Cmd+K", "Cmd+F"] {
             let prep = registry
