@@ -233,9 +233,9 @@ $("#key-remove").addEventListener("click", async () => {
 // ---------------------------------------------------------------- voice output (Qwen3-TTS / Edge Neural / Piper / Off)
 
 const QWEN_SPEAKERS = [
-  ["serena", "Serena (Female · Default)"],
-  ["ryan", "Ryan (Male · Dynamic)"],
+  ["ryan", "Ryan (Male · Default)"],
   ["aiden", "Aiden (Male · Sunny)"],
+  ["serena", "Serena (Female · Warm)"],
   ["vivian", "Vivian (Female · Bright)"],
   ["uncle_fu", "Uncle Fu (Male · Mellow)"],
   ["dylan", "Dylan (Male · Youthful)"],
@@ -282,7 +282,7 @@ let qwenStatus = {
 let qwenInstalling = false;
 let voiceState = {
   provider: "qwen",
-  qwenVoice: "serena",
+  qwenVoice: "ryan",
   idleUnloadSecs: 180,
   voiceRu: "ru-RU-DmitryNeural",
   voiceEn: "en-US-AndrewMultilingualNeural",
@@ -394,7 +394,7 @@ function syncVoiceUI() {
 async function saveVoiceNow() {
   const provider = $("#tts-provider").value;
   if (provider === "qwen") {
-    voiceState.qwenVoice = $("#qwen-voice").value || "serena";
+    voiceState.qwenVoice = $("#qwen-voice").value || "ryan";
   } else if (provider === "edge") {
     voiceState.voiceRu = $("#tts-voice-ru").value;
     voiceState.voiceEn = $("#tts-voice-en").value;
@@ -1004,7 +1004,7 @@ async function refresh(catalogOnly = false) {
   $("#web-search").checked = config.brain.web_search;
 
   voiceState.provider = config.audio.tts_provider || "qwen";
-  voiceState.qwenVoice = config.audio.qwen_voice || "serena";
+  voiceState.qwenVoice = config.audio.qwen_voice || "ryan";
   voiceState.idleUnloadSecs = Number.isFinite(config.audio.tts_idle_unload_secs)
     ? config.audio.tts_idle_unload_secs
     : 180;

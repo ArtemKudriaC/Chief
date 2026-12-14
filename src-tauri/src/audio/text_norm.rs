@@ -389,8 +389,10 @@ fn is_dash(c: char) -> bool {
 fn prev_word(s: &str) -> String {
     let trimmed = s.trim_end_matches(|c: char| !is_word_char(c));
     let start = trimmed
-        .rfind(|c: char| !is_word_char(c))
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !is_word_char(c))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     trimmed[start..].to_lowercase()
 }
@@ -803,6 +805,53 @@ fn try_ru_iso_date(s: &str) -> Option<(String, usize)> {
     ))
 }
 
+fn try_ru_year_month_path(s: &str) -> Option<(String, usize)> {
+    let (p1, l1) = parse_digits_prefix(s)?;
+    let r1 = s[l1..].strip_prefix('/')?;
+    let (p2, l2) = parse_digits_prefix(r1)?;
+    if p1.len() != 4 || p2.len() != 2 {
+        return None;
+    }
+    let year = p1.parse::<u64>().ok()?;
+    let month = p2.parse::<u64>().ok()?;
+    if !(1000..=2999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    // Reject `2025/03/15`? Actually if followed by `/DD`, we only consume `YYYY/MM` or let slash pass.
+    let year_word = ru_cardinal(year, Gender::Masc);
+    let month_word = if month < 10 {
+        format!("ноль {}", ru_cardinal(month, Gender::Masc))
+    } else {
+        ru_cardinal(month, Gender::Masc)
+    };
+    Some((format!("{year_word} {month_word}"), l1 + 1 + l2))
+}
+
+fn try_en_year_month_path(s: &str) -> Option<(String, usize)> {
+    let (p1, l1) = parse_digits_prefix(s)?;
+    let r1 = s[l1..].strip_prefix('/')?;
+    let (p2, l2) = parse_digits_prefix(r1)?;
+    if p1.len() != 4 || p2.len() != 2 {
+        return None;
+    }
+    let year = p1.parse::<u64>().ok()?;
+    let month = p2.parse::<u64>().ok()?;
+    if !(1000..=2999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let year_word = if (1900..=2099).contains(&year) {
+        en_year(year)
+    } else {
+        en_cardinal(year)
+    };
+    let month_word = if month < 10 {
+        format!("oh {}", en_cardinal(month))
+    } else {
+        en_cardinal(month)
+    };
+    Some((format!("{year_word} {month_word}"), l1 + 1 + l2))
+}
+
 fn try_ru_time_or_score(s: &str, prev: &str) -> Option<(String, usize)> {
     let (left_s, l1) = parse_digits_prefix(s)?;
     let after_colon = s[l1..].strip_prefix(':')?;
@@ -948,8 +997,19 @@ fn normalize_ru(text: &str) -> String {
                 continue;
             }
 
-            // 4b. Dotted date (`19.07.2026`) or ISO date (`2026-07-19`)
+            // 4b. Dotted date (`19.07.2026`), ISO date (`2026-07-19`), or `YYYY/MM` folder path (`2025/03`)
             if let Some((spoken, len)) = try_ru_dotted_date(rem).or_else(|| try_ru_iso_date(rem)) {
+                push_spaced(&mut out, &spoken);
+                i += len;
+                continue;
+            }
+            if let Some((spoken, len)) = try_ru_year_month_path(rem) {
+                // Replace a folder separator immediately preceding `YYYY/MM` (`Скриншоты/2025/03`)
+                // with a space so TTS reads the folder name and year-month naturally.
+                if out.ends_with('/') {
+                    out.pop();
+                    out.push(' ');
+                }
                 push_spaced(&mut out, &spoken);
                 i += len;
                 continue;
@@ -1398,8 +1458,17 @@ fn normalize_en(text: &str) -> String {
         if ch.is_ascii_digit() {
             let prev = prev_word(&out);
 
-            // 4a. Semver (`0.18.1`)
+            // 4a. Semver (`0.18.1`) or `YYYY/MM` folder path (`2025/03`)
             if let Some((spoken, len)) = try_semver(rem, &prev, false) {
+                push_spaced(&mut out, &spoken);
+                i += len;
+                continue;
+            }
+            if let Some((spoken, len)) = try_en_year_month_path(rem) {
+                if out.ends_with('/') {
+                    out.pop();
+                    out.push(' ');
+                }
                 push_spaced(&mut out, &spoken);
                 i += len;
                 continue;
@@ -1545,10 +1614,25 @@ mod tests {
         assert_eq!(normalize_for_speech("1000", "ru"), "одна тысяча");
         assert_eq!(normalize_for_speech("2000", "ru"), "две тысячи");
         assert_eq!(normalize_for_speech("5000", "ru"), "пять тысяч");
+        assert_eq!(normalize_for_speech("1000000", "ru"), "один миллион");
+        assert_eq!(normalize_for_speech("2000000", "ru"), "два миллиона");
+        assert_eq!(normalize_for_speech("5000000", "ru"), "пять миллионов");
         assert_eq!(
             normalize_for_speech("1234567", "ru"),
             "один миллион двести тридцать четыре тысячи пятьсот шестьдесят семь"
         );
+    }
+
+    #[test]
+    fn ru_desktop_file_counts_and_year_month_paths() {
+        let desktop = "На рабочем столе 499 файлов, из них 432 скриншота с 2023 года — разложу по папкам «Скриншоты/2025/03» и 2025/11.";
+        let out = normalize_for_speech(desktop, "ru");
+        assert_no_digits(&out);
+        assert!(out.contains("четыреста девяносто девять файлов"), "got {out}");
+        assert!(out.contains("четыреста тридцать два скриншота"), "got {out}");
+        assert!(out.contains("с две тысячи двадцать третьего года"), "got {out}");
+        assert!(out.contains("«Скриншоты две тысячи двадцать пять ноль три»"), "got {out}");
+        assert!(out.contains("две тысячи двадцать пять одиннадцать"), "got {out}");
     }
 
     #[test]

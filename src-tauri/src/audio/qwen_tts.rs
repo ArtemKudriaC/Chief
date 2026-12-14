@@ -29,8 +29,8 @@ use crate::state::CancellationToken;
 
 pub const QWEN_MODEL_ID: &str = "qwen3-tts-0.6b";
 pub const QWEN_SAMPLE_RATE: u32 = 24_000;
-/// Empirically cleanest Russian+mixed speaker from sherpa-onnx round-trip WER (`0.25` raw).
-pub const DEFAULT_QWEN_VOICE: &str = "serena";
+/// Default adult male speaker (matches active `~/.chief/config.toml` preference).
+pub const DEFAULT_QWEN_VOICE: &str = "ryan";
 pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
 pub const QWEN_DOWNLOAD_SIZE_LABEL: &str = "~1.2 GB";
 

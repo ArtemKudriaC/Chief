@@ -232,7 +232,7 @@ mod tests {
         let cfg = Config::parse("").unwrap();
         assert_eq!(cfg, Config::default());
         assert_eq!(cfg.audio.tts_provider, TtsProvider::Qwen);
-        assert_eq!(cfg.audio.qwen_voice, crate::audio::qwen_tts::DEFAULT_QWEN_VOICE);
+        assert_eq!(cfg.audio.qwen_voice, "ryan");
         assert_eq!(cfg.audio.tts_idle_unload_secs, 180);
     }
 
