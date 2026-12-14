@@ -15,8 +15,8 @@ use super::capture::{rms, RATE};
 
 const TARGET_PEAK: f32 = 0.70;
 const QUIET_PEAK_THRESHOLD: f32 = 0.30;
-const MIN_SPEECH_RMS: f32 = 0.0015;
-const MAX_GAIN: f32 = 8.0;
+const MIN_SPEECH_RMS: f32 = 0.0008;
+const MAX_GAIN: f32 = 12.0;
 
 pub struct Whisper(WhisperContext);
 
@@ -217,10 +217,10 @@ mod tests {
         let out_silence = prepare_stt_pcm(&silence);
         assert!((out_silence[0] - 0.0004).abs() < 1e-6);
 
-        // Quiet speech attenuated by VPIO (peak 0.05) gets safely boosted toward 0.70 (max 8x -> 0.40).
+        // Quiet speech (peak 0.05) gets safely boosted toward 0.70 (max 12x -> 0.60).
         let quiet_speech = vec![0.05_f32; 512];
         let out_quiet = prepare_stt_pcm(&quiet_speech);
-        assert!((out_quiet[0] - 0.40).abs() < 1e-3, "got {}", out_quiet[0]);
+        assert!((out_quiet[0] - 0.60).abs() < 1e-3, "got {}", out_quiet[0]);
 
         // Normal speech (peak 0.55) stays unchanged.
         let normal = vec![0.55_f32; 512];

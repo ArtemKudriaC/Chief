@@ -593,7 +593,7 @@ fn capture_loop(
                             } else {
                                 partial_gate.reset_and_abort();
                                 if samples.len() >= capture::RATE as usize / 6
-                                    && capture::rms(&samples) > 0.001
+                                    && capture::rms(&samples) > 0.0005
                                     && !state.cancel.load(Ordering::Acquire)
                                     && state.mic_enabled()
                                 {

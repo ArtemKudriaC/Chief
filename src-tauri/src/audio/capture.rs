@@ -248,7 +248,7 @@ pub struct RmsMeter {
 
 impl Default for RmsMeter {
     fn default() -> Self {
-        Self::new(0.008, 0.22)
+        Self::new(0.003, 0.15)
     }
 }
 
@@ -392,11 +392,11 @@ mod tests {
     fn rms_meter_gates_noise_floor_normalizes_and_decays_to_flat_zero() {
         let mut meter = RmsMeter::default();
         assert_eq!(meter.update_rms(0.0), 0.0);
-        assert_eq!(meter.update_rms(0.005), 0.0);
+        assert_eq!(meter.update_rms(0.002), 0.0);
         assert_eq!(meter.update_rms(f32::NAN), 0.0);
 
-        let mid = meter.update_rms(0.08);
-        assert!(mid > 0.25 && mid < 0.85, "mid speech level was {mid}");
+        let mid = meter.update_rms(0.04);
+        assert!(mid > 0.20 && mid < 0.85, "mid speech level was {mid}");
 
         for _ in 0..10 {
             let loud = meter.update_rms(0.9);

@@ -13,11 +13,12 @@ use crate::models::{model_path, Models, KWS, VAD};
 const KEYWORD: &str = "▁HE Y ▁CHI E F @HEY_CHIEF";
 const PREROLL: usize = RATE as usize * 7 / 10;
 const QUIET_LIMIT: usize = RATE as usize * 4 / 5;
-const WAKE_ENERGY: f32 = 0.004;
+const WAKE_ENERGY: f32 = 0.0025;
 pub const DEFAULT_GRACE_MS: u32 = 2500;
 pub const FOLLOWUP_GRACE_MS: u32 = 7000;
 pub const PRE_SPEECH_MS: u32 = 300;
-const MIN_SPEECH_MS: u32 = 160;
+const MIN_SPEECH_MS: u32 = 120;
+const VAD_THRESHOLD: f32 = 0.35;
 const TRAILING_PAD_MS: u32 = 250;
 const MAX_CAPTURE: usize = RATE as usize * 24;
 
@@ -73,7 +74,7 @@ impl Wake {
         self.recent.drain(..excess.min(self.recent.len()));
         self.recent.extend(frame.iter().copied());
         let energy = rms(frame);
-        let quiet = energy < (self.noise_floor * 2.4).clamp(WAKE_ENERGY, 0.035);
+        let quiet = energy < (self.noise_floor * 2.0).clamp(WAKE_ENERGY, 0.025);
         let adaptation = if energy < self.noise_floor {
             0.08
         } else {
@@ -261,7 +262,7 @@ impl Endpoint {
         let config = VadModelConfig {
             silero_vad: SileroVadModelConfig {
                 model,
-                threshold: 0.5,
+                threshold: VAD_THRESHOLD,
                 min_silence_duration: min_silence_ms as f32 / 1000.0,
                 min_speech_duration: MIN_SPEECH_MS as f32 / 1000.0,
                 window_size: 512,
@@ -313,7 +314,8 @@ impl Endpoint {
     }
 
     pub fn accept(&mut self, frame: &[f32]) -> Utterance {
-        self.vad.accept_waveform(frame);
+        let boosted = boost_quiet_frame_for_vad(frame);
+        self.vad.accept_waveform(&boosted);
         let detected = self.vad.detected();
         let capped = self.tracker.frames + frame.len() >= MAX_CAPTURE;
         if capped {
@@ -336,6 +338,36 @@ impl Endpoint {
         }
         outcome
     }
+}
+
+/// Gently boosts quiet desktop-mic speech frames (up to 3x) strictly on the Silero VAD
+/// input during silent-speaker Listening/FollowUp so normal conversational volume triggers
+/// reliably without amplifying dead room noise or affecting barge-in echo rejection.
+fn boost_quiet_frame_for_vad(frame: &[f32]) -> Vec<f32> {
+    const VAD_BOOST_MIN_RMS: f32 = 0.0008;
+    const VAD_BOOST_PEAK_CEILING: f32 = 0.15;
+    const VAD_BOOST_TARGET_PEAK: f32 = 0.35;
+    const VAD_BOOST_MAX_GAIN: f32 = 3.0;
+
+    let level = rms(frame);
+    let peak = frame
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite())
+        .map(f32::abs)
+        .fold(0.0_f32, f32::max);
+    let gain = if level > VAD_BOOST_MIN_RMS && peak > 1e-4 && peak < VAD_BOOST_PEAK_CEILING {
+        (VAD_BOOST_TARGET_PEAK / peak).min(VAD_BOOST_MAX_GAIN)
+    } else {
+        1.0
+    };
+    if (gain - 1.0).abs() < 1e-3 {
+        return frame.to_vec();
+    }
+    frame
+        .iter()
+        .map(|&s| if s.is_finite() { (s * gain).clamp(-0.95, 0.95) } else { 0.0 })
+        .collect()
 }
 
 #[cfg(test)]
@@ -399,5 +431,18 @@ mod tests {
             assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
         }
         assert_eq!(tracker.push(&quiet, false, false), Utterance::Empty);
+    }
+
+    #[test]
+    fn vad_pre_gain_boosts_soft_voice_without_amplifying_near_silence() {
+        let dead_room = vec![0.0003_f32; 512];
+        assert!((boost_quiet_frame_for_vad(&dead_room)[0] - 0.0003).abs() < 1e-6);
+
+        let soft_voice = vec![0.04_f32; 512];
+        let boosted = boost_quiet_frame_for_vad(&soft_voice);
+        assert!((boosted[0] - 0.12).abs() < 1e-4, "expected 3x boost, got {}", boosted[0]);
+
+        let normal_voice = vec![0.25_f32; 512];
+        assert!((boost_quiet_frame_for_vad(&normal_voice)[0] - 0.25).abs() < 1e-6);
     }
 }
