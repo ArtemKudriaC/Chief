@@ -813,17 +813,17 @@ impl Tool for Builtin {
             Self::BorrowFocusRead => {
                 return json!({
                     "name": self.name(),
-                    "description": "Strictly read-only foreground inspection, verified chat switching, and history scrolling (no confirmation required): brings the app to the foreground, safely switches to `target_chat` via verified sidebar search (Telegram) or verified quick search (Slack/Discord) after confirming AXFocusedUIElement is a search box (never a message composer), verifies the active chat matches `target_chat` before scrolling, optionally scrolls with content-pane wheel bursts while stopping early if content stops changing, captures the window + AX tree, and restores focus (unless keep_focus=true).",
+                    "description": "Strictly read-only foreground inspection, verified chat switching, and right-pane history scrolling (no confirmation required): brings the app to the foreground, opens Telegram handles/t.me links directly via tg://resolve or switches via AX-verified search (never Cmd+K in Telegram, never guessed sidebar pixel clicks), verifies the active chat before scrolling, and scrolls the right-hand message pane via cursor positioning + CGEvent wheel bursts with ZERO clicks inside the message pane.",
                     "input_schema": {
                         "type": "object",
                         "properties": {
                             "app_name": {"type": "string", "description": "Running app name to inspect, e.g. Telegram, Slack, Chrome"},
-                            "target_chat": {"type": "string", "description": "Requested chat, channel, or conversation name; safely focuses verified sidebar/quick search (never Cmd+K in Telegram), aborts if search focus or post-switch chat header cannot be verified"},
+                            "target_chat": {"type": "string", "description": "Requested chat/channel name, @handle, or t.me/ link (for Telegram, passing @handle or t.me/handle opens directly via tg://resolve without blind clicks)"},
                             "shortcut": {"type": "string", "description": "Optional read/search navigation shortcut such as Cmd+K (Slack/Discord only, never Telegram), Cmd+F, PageUp, PageDown"},
-                            "query": {"type": "string", "description": "Optional search query text to type into a verified search box (aborts if search box focus cannot be verified)"},
-                            "press_enter": {"type": "boolean", "description": "Select top search result after typing query (default true; only runs when search box focus is verified)"},
-                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll history in content-pane wheel bursts after verified chat match"},
-                            "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=12, default 4 when scroll_direction is set); captures visual checkpoints automatically when AX text is sparse/empty and stops early if content stops changing"},
+                            "query": {"type": "string", "description": "Optional search query text to type into an AX-verified search box"},
+                            "press_enter": {"type": "boolean", "description": "Select top search result after typing query (default true; only runs when AX search focus is verified)"},
+                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll right-hand message history via CGEvent wheel bursts (zero clicks inside message pane)"},
+                            "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=12, default 3 when scroll_direction is set); stop as soon as posts older than the requested date boundary appear"},
                             "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
                             "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}
                         },
@@ -1369,7 +1369,7 @@ impl Tool for Builtin {
                 let scroll_steps = match input.get("scroll_steps") {
                     None | Some(Value::Null) => {
                         if scroll_direction.is_some() {
-                            4
+                            3
                         } else {
                             0
                         }

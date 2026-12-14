@@ -416,7 +416,6 @@ mod tests {
     fn desktop_scroll_defaults_to_active_window_content_pane_and_projects_explicit_coords() {
         let pane = PaneTarget {
             scroll_point: (980, 440),
-            focus_click_point: (1260, 440),
             from_ax_scroll_area: true,
         };
 

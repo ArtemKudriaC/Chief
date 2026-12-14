@@ -126,26 +126,30 @@ impl ScreenRect {
     }
 }
 
-/// Target coordinates inside an app window's main content/message scroll pane.
+/// Target coordinates inside an app window's right-hand content/message scroll pane.
+///
+/// Safety invariant: scrolling routes to the widget under the cursor via cursor positioning
+/// and `CGEvent` scroll wheel events only — never click inside the message history pane
+/// (where hyperlinks and media live).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneTarget {
-    /// Center of the scrollable message/content pane where scroll-wheel events should land.
+    /// Target point strictly inside the right-hand message/content pane (`x >= window.x + 0.55 * width`).
     pub scroll_point: (i32, i32),
-    /// Neutral padding inside the right-hand message pane safe for a single focus click.
-    pub focus_click_point: (i32, i32),
     /// Whether coordinates came from an Accessibility `AXScrollArea` or window geometry fallback.
     pub from_ax_scroll_area: bool,
 }
 
-/// Resolves the scroll target and neutral focus-click coordinates inside `window`.
+/// Resolves the scroll target point strictly inside the right-hand content/message pane of `window`.
 ///
-/// Prefers the largest right-hand `AXScrollArea` (message history pane in two-pane apps like
-/// Telegram, Slack, WhatsApp, Discord), falls back to a full-width single-pane `AXScrollArea`,
-/// and otherwise uses `(window.x + window.width * 0.68, window.y + window.height * 0.45)`.
+/// Guarantees `scroll_point.0 >= (window.x + window.width * 0.55).round()` so scroll events NEVER
+/// land on a left-hand chat list sidebar or folder rail (even if a custom/Qt app exposes a wide
+/// full-window root `AXScrollArea`). Falls back to `(window.x + window.width * 0.72, window.y + window.height * 0.50)`.
 pub fn resolve_content_pane_target(window: ScreenRect, scroll_areas: &[ScreenRect]) -> PaneTarget {
     let min_w = (window.width * 0.25).max(160.0);
     let min_h = (window.height * 0.25).max(120.0);
-    let right_pane_threshold = window.x + window.width * 0.42;
+    let min_right_x = window.x + window.width * 0.55;
+    let fallback_x = window.x + window.width * 0.72;
+    let fallback_y = window.y + window.height * 0.50;
 
     let candidates: Vec<&ScreenRect> = scroll_areas
         .iter()
@@ -171,43 +175,42 @@ pub fn resolve_content_pane_target(window: ScreenRect, scroll_areas: &[ScreenRec
             .copied()
     };
 
+    // Prefer an AXScrollArea whose horizontal center is strictly in the right-hand message pane
+    // (>= 55% of window width) and not a full-window wrapper covering the left sidebar.
     let right_candidates: Vec<&ScreenRect> = candidates
         .iter()
         .copied()
-        .filter(|r| r.center_x() >= right_pane_threshold)
+        .filter(|r| r.center_x() >= min_right_x && r.x >= window.x + window.width * 0.22)
         .collect();
 
     let chosen = best_area(&right_candidates).or_else(|| {
+        // Accept a full-width single-pane AXScrollArea (e.g. browser/article view), while still
+        // clamping the cursor strictly into the right half (>= 55% of window width) so a wide root
+        // AXScrollArea in a two-pane messaging app never scrolls the left sidebar.
         let wide_single: Vec<&ScreenRect> = candidates
             .iter()
             .copied()
-            .filter(|r| r.width >= window.width * 0.60)
+            .filter(|r| r.width >= window.width * 0.70 && r.right() >= window.x + window.width * 0.80)
             .collect();
         best_area(&wide_single)
     });
 
     if let Some(area) = chosen {
-        let scroll_x = (area.x + area.width * 0.5).round() as i32;
-        let scroll_y = (area.y + area.height * 0.48).round() as i32;
-        let pad_x = (area.right() - 22.0)
-            .clamp(area.x + 12.0, (area.right() - 8.0).max(area.x + 12.0))
-            .round() as i32;
-        let pad_y = (area.y + area.height * 0.45).round() as i32;
+        let raw_x = if area.width >= window.width * 0.85 {
+            fallback_x
+        } else {
+            area.x + area.width * 0.5
+        };
+        let max_safe_x = (area.right() - 24.0).max(min_right_x);
+        let scroll_x = raw_x.max(min_right_x).min(max_safe_x).round() as i32;
+        let scroll_y = (area.y + area.height * 0.50).round() as i32;
         PaneTarget {
             scroll_point: (scroll_x, scroll_y),
-            focus_click_point: (pad_x, pad_y),
             from_ax_scroll_area: true,
         }
     } else {
-        let scroll_x = (window.x + window.width * 0.68).round() as i32;
-        let scroll_y = (window.y + window.height * 0.45).round() as i32;
-        let pad_x = (window.x + window.width * 0.94)
-            .min(window.right() - 22.0)
-            .max(window.x + window.width * 0.68)
-            .round() as i32;
         PaneTarget {
-            scroll_point: (scroll_x, scroll_y),
-            focus_click_point: (pad_x, scroll_y),
+            scroll_point: (fallback_x.round() as i32, fallback_y.round() as i32),
             from_ax_scroll_area: false,
         }
     }
@@ -246,99 +249,76 @@ pub fn is_telegram_app(app_name: &str) -> bool {
     app_name.trim().to_lowercase().contains("telegram")
 }
 
-/// Computes the top-left sidebar search bar click coordinate for two-pane messaging apps
-/// (preferring a discovered AX search field rect, else `(window.x + 110.0, window.y + 46.0)`).
-pub fn sidebar_search_click_point(
+/// Extracts a safe `tg://resolve?domain=<handle>` deep link when `target_chat` contains a
+/// Telegram username (`@handle`), `t.me/<handle>` / `t.me/s/<handle>` URL, or `tg://resolve?domain=`.
+/// Returns `None` for plain display names or any handle containing invalid characters.
+pub fn telegram_resolve_url(target_chat: &str) -> Option<String> {
+    let trimmed = target_chat.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("tg://resolve?domain=") {
+        rest.split(['&', '#', '?', '/']).next().unwrap_or("")
+    } else if let Some(rest) = trimmed
+        .strip_prefix("https://t.me/s/")
+        .or_else(|| trimmed.strip_prefix("http://t.me/s/"))
+        .or_else(|| trimmed.strip_prefix("t.me/s/"))
+        .or_else(|| trimmed.strip_prefix("https://t.me/"))
+        .or_else(|| trimmed.strip_prefix("http://t.me/"))
+        .or_else(|| trimmed.strip_prefix("t.me/"))
+    {
+        let seg = rest.split(['/', '?', '#']).next().unwrap_or("");
+        // Exclude invite links (`+...`, `joinchat`) and numeric private paths (`c`).
+        if seg.starts_with('+') || seg.eq_ignore_ascii_case("joinchat") || seg.eq_ignore_ascii_case("c") {
+            return None;
+        }
+        seg
+    } else {
+        trimmed.strip_prefix('@')?
+    };
+
+    let handle = candidate.trim();
+    let valid_len = (3..=64).contains(&handle.len());
+    let valid_chars = handle
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let starts_valid = handle.bytes().next().is_some_and(|b| b.is_ascii_alphabetic());
+    if valid_len && valid_chars && starts_valid {
+        Some(format!("tg://resolve?domain={handle}"))
+    } else {
+        None
+    }
+}
+
+/// Returns the center of an AX-discovered top-left sidebar search field when available.
+/// Returns `None` when AX does not expose the search field — never falls back to guessed pixels.
+pub fn verified_sidebar_search_point(
     window: ScreenRect,
     ax_search_rect: Option<ScreenRect>,
-) -> (i32, i32) {
-    if let Some(r) = ax_search_rect.filter(ScreenRect::is_valid) {
-        return (r.center_x().round() as i32, r.center_y().round() as i32);
-    }
-    let x = (window.x + 110.0).clamp(window.x + 24.0, (window.right() - 24.0).max(window.x + 24.0));
-    let y = (window.y + 46.0).clamp(window.y + 20.0, (window.bottom() - 20.0).max(window.y + 20.0));
-    (x.round() as i32, y.round() as i32)
+) -> Option<(i32, i32)> {
+    let r = ax_search_rect.filter(ScreenRect::is_valid)?;
+    let in_top_left_sidebar = r.center_x() >= window.x + 8.0
+        && r.center_x() <= window.x + window.width * 0.48
+        && r.center_y() >= window.y + 8.0
+        && r.center_y() <= window.y + 130.0;
+    in_top_left_sidebar.then(|| (r.center_x().round() as i32, r.center_y().round() as i32))
 }
 
-/// Computes the top matching search result row click coordinate in the left sidebar
-/// (preferring an AX-discovered left-sidebar result row, else `(window.x + 145.0, window.y + 118.0)`).
-/// Clicking a left-sidebar result row cannot ever submit a message into the right-hand chat composer.
-pub fn sidebar_result_click_point(
+/// Validates an AX-discovered left-sidebar search result row coordinate.
+/// Returns `None` when AX does not expose a matching result row — NEVER falls back to hardcoded
+/// guessed pixels like `(window.x + 145, window.y + 118)`.
+pub fn verified_sidebar_result_point(
     window: ScreenRect,
     ax_result_pt: Option<(i32, i32)>,
-) -> (i32, i32) {
-    if let Some((rx, ry)) = ax_result_pt {
-        let fx = f64::from(rx);
-        let fy = f64::from(ry);
-        let in_left_sidebar = fx >= window.x + 10.0
-            && fx <= window.x + window.width * 0.48
-            && fy >= window.y + 68.0
-            && fy <= window.bottom() - 20.0;
-        if in_left_sidebar {
-            return (rx, ry);
-        }
-    }
-    let max_sidebar_x = (window.x + window.width * 0.45).max(window.x + 24.0);
-    let x = (window.x + 145.0).clamp(window.x + 24.0, max_sidebar_x);
-    let y = (window.y + 118.0).clamp(window.y + 68.0, (window.bottom() - 24.0).max(window.y + 68.0));
-    (x.round() as i32, y.round() as i32)
-}
-
-/// Result of inspecting `AXFocusedUIElement` immediately after clicking the top-left sidebar
-/// search bar in a two-pane messaging app.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SidebarSearchFocusState {
-    /// AX explicitly verified a top-left sidebar search input.
-    VerifiedAxSearch,
-    /// Custom/Qt UI (e.g. Telegram Desktop) did not expose child AX focus after clicking the
-    /// top-left sidebar search bar, and no message composer or bottom-35% control is focused.
-    /// Safe to type the target chat name ONLY when followed by clicking a left-sidebar result
-    /// row (NEVER blind `Return`).
-    QtUnexposedAfterSidebarClick,
-    /// AX reports a message composer (`AXTextArea`), bottom-35% control, or right-pane input:
-    /// MUST abort immediately without typing or pressing `Return`.
-    UnsafeComposerOrWrongRegion,
-}
-
-/// Classifies `AXFocusedUIElement` right after clicking the top-left sidebar search bar.
-/// Strictly rejects `AXTextArea`, composer cues, bottom 35% of window, and right-pane inputs.
-pub fn classify_sidebar_search_focus(
-    focused: Option<&FocusedElementInfo>,
-    window: ScreenRect,
-) -> SidebarSearchFocusState {
-    let Some(el) = focused else {
-        return SidebarSearchFocusState::QtUnexposedAfterSidebarClick;
-    };
-    if is_verified_search_input(el, window, true) {
-        return SidebarSearchFocusState::VerifiedAxSearch;
-    }
-    if el.role == "AXTextArea" {
-        return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
-    }
-    let label_lower = el.label.to_lowercase();
-    let val_lower = el.value.as_deref().unwrap_or("").to_lowercase();
-    if contains_composer_cue(&label_lower) || contains_composer_cue(&val_lower) {
-        return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
-    }
-    if let Some(rect) = el.rect.filter(ScreenRect::is_valid) {
-        // Strictly reject bottom 35% of window (message composer region) or right-hand chat pane.
-        let in_bottom_35 = rect.center_y() >= window.y + window.height * 0.65;
-        let in_right_pane = rect.center_x() > window.x + window.width * 0.48
-            && rect.width < window.width * 0.85;
-        if in_bottom_35 || in_right_pane {
-            return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
-        }
-    }
-    // Any text/search input role that failed `is_verified_search_input(..., true)` is unsafe.
-    if matches!(
-        el.role.as_str(),
-        "AXTextField" | "AXSearchField" | "AXComboBox"
-    ) || el.subrole == "AXSearchField"
-    {
-        return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
-    }
-    // Generic custom/Qt container (e.g. AXWindow / AXGroup / AXUnknown) after clicking sidebar search.
-    SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+) -> Option<(i32, i32)> {
+    let (rx, ry) = ax_result_pt?;
+    let fx = f64::from(rx);
+    let fy = f64::from(ry);
+    let in_left_sidebar = fx >= window.x + 10.0
+        && fx <= window.x + window.width * 0.48
+        && fy >= window.y + 68.0
+        && fy <= window.bottom() - 20.0;
+    in_left_sidebar.then_some((rx, ry))
 }
 
 fn contains_composer_cue(text_lower: &str) -> bool {
@@ -955,7 +935,14 @@ pub enum ChatSwitchPlan {
     AlreadyOnTarget {
         matched_target: String,
     },
-    /// Safely focus the top-left sidebar search bar (never blind `Cmd+K` in Telegram).
+    /// Open a Telegram channel/chat directly via `tg://resolve?domain=<handle>` (zero typing,
+    /// zero Return, zero guessed sidebar clicks).
+    SwitchViaTelegramLink {
+        url: String,
+        target_chat: String,
+    },
+    /// Safely focus an AX-exposed top-left sidebar search bar (never blind `Cmd+K` or guessed
+    /// pixel coordinates in Telegram).
     SwitchViaSidebarSearch {
         target_chat: String,
     },
@@ -967,8 +954,8 @@ pub enum ChatSwitchPlan {
     },
 }
 
-/// Decides whether we are already viewing `target_chat`, should use verified sidebar search
-/// (mandatory for Telegram where `Cmd+K` is NOT chat search), or verified quick-search shortcut.
+/// Decides whether we are already viewing `target_chat`, can open it directly via `tg://resolve`,
+/// should use AX-verified sidebar search (Telegram), or verified quick-search shortcut.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_chat_switch(
     app_name: &str,
@@ -994,8 +981,13 @@ pub fn plan_chat_switch_with_headers(
             matched_target: cleaned.to_owned(),
         };
     }
-    // Never allow Cmd+K on Telegram (where Cmd+K is hyperlink formatting, not chat search).
     if is_telegram_app(app_name) {
+        if let Some(url) = telegram_resolve_url(cleaned) {
+            return ChatSwitchPlan::SwitchViaTelegramLink {
+                url,
+                target_chat: cleaned.to_owned(),
+            };
+        }
         return ChatSwitchPlan::SwitchViaSidebarSearch {
             target_chat: cleaned.to_owned(),
         };
@@ -3048,57 +3040,56 @@ mod tests {
     }
 
     #[test]
-    fn content_pane_resolution_prefers_right_scroll_area_and_falls_back_to_68_45_window_frame() {
+    fn content_pane_resolution_always_targets_right_pane_ge_55pct_with_zero_clicks() {
         let telegram_window = ScreenRect {
             x: 100.0,
             y: 50.0,
             width: 1200.0,
             height: 800.0,
         };
+        let min_right_x = (telegram_window.x + telegram_window.width * 0.55).round() as i32;
         let sidebar_scroll = ScreenRect {
             x: 100.0,
             y: 110.0,
-            width: 340.0,
+            width: 440.0,
             height: 740.0,
         };
         let messages_scroll = ScreenRect {
-            x: 440.0,
+            x: 540.0,
             y: 110.0,
-            width: 860.0,
+            width: 760.0,
             height: 670.0,
         };
         let tiny_composer = ScreenRect {
-            x: 440.0,
+            x: 540.0,
             y: 785.0,
-            width: 860.0,
+            width: 760.0,
             height: 55.0,
         };
 
-        // 1. Two-pane layout: picks the right-hand message history AXScrollArea, ignoring sidebar and tiny composer.
+        // 1. Two-pane layout: picks the right-hand message history AXScrollArea (>= 55% window width).
         let target = resolve_content_pane_target(
             telegram_window,
             &[sidebar_scroll, messages_scroll, tiny_composer],
         );
         assert!(target.from_ax_scroll_area);
-        assert_eq!(target.scroll_point, (870, 432));
-        // Neutral focus-click padding sits inside the right edge of the message pane.
-        assert!(target.focus_click_point.0 > target.scroll_point.0);
-        assert!(target.focus_click_point.0 < 1300);
+        assert_eq!(target.scroll_point, (920, 445));
+        assert!(target.scroll_point.0 >= min_right_x);
 
-        // 2. Fallback when no AXScrollArea is exposed (e.g. Qt/Canvas): 68% width / 45% height inside window frame.
+        // 2. Fallback when no AXScrollArea is exposed (Qt/Canvas): 72% width / 50% height inside window frame.
         let fallback = resolve_content_pane_target(telegram_window, &[]);
         assert!(!fallback.from_ax_scroll_area);
-        assert_eq!(fallback.scroll_point, (916, 410));
-        assert!(fallback.focus_click_point.0 >= fallback.scroll_point.0);
-        assert!(fallback.focus_click_point.0 < 1300);
-        assert_eq!(fallback.focus_click_point.1, 410);
+        assert_eq!(fallback.scroll_point, (964, 450));
+        assert!(fallback.scroll_point.0 >= min_right_x);
 
-        // 3. Sidebar-only AXScrollArea must NOT hijack the right-hand message pane; falls back to 68%/45%.
+        // 3. Wide sidebar-only AXScrollArea must NOT hijack the right-hand message pane; falls back to 72%/50%.
         let sidebar_only = resolve_content_pane_target(telegram_window, &[sidebar_scroll]);
         assert!(!sidebar_only.from_ax_scroll_area);
-        assert_eq!(sidebar_only.scroll_point, (916, 410));
+        assert_eq!(sidebar_only.scroll_point, (964, 450));
+        assert!(sidebar_only.scroll_point.0 >= min_right_x);
 
-        // 4. Single-pane full-width AXScrollArea (e.g. narrow window or article view) is still used.
+        // 4. Full-window root AXScrollArea (common in Qt/Electron) is clamped into right pane (72% >= 55%)
+        // so scrolling NEVER hits the left chat list sidebar.
         let full_pane = ScreenRect {
             x: 110.0,
             y: 120.0,
@@ -3107,10 +3098,11 @@ mod tests {
         };
         let single = resolve_content_pane_target(telegram_window, &[full_pane]);
         assert!(single.from_ax_scroll_area);
-        assert_eq!(single.scroll_point, (700, 456));
+        assert_eq!(single.scroll_point, (964, 470));
+        assert!(single.scroll_point.0 >= min_right_x);
 
         // 5. Smooth chunking splits wheel deltas cleanly while preserving sign and total.
-        assert_eq!(chunk_scroll_delta(30, 6), vec![6, 6, 6, 6, 6]);
+        assert_eq!(chunk_scroll_delta(24, 6), vec![6, 6, 6, 6]);
         assert_eq!(chunk_scroll_delta(-20, 6), vec![-6, -6, -6, -2]);
         assert!(chunk_scroll_delta(0, 6).is_empty());
     }
@@ -3215,8 +3207,20 @@ mod tests {
             height: 800.0,
         };
 
-        // 1. Top-left sidebar search click point defaults to (window.x + 110, window.y + 46).
-        assert_eq!(sidebar_search_click_point(win, None), (210, 96));
+        // 1. No hardcoded blind sidebar search click when AX does not expose the search field.
+        assert_eq!(verified_sidebar_search_point(win, None), None);
+        assert_eq!(
+            verified_sidebar_search_point(
+                win,
+                Some(ScreenRect {
+                    x: 120.0,
+                    y: 80.0,
+                    width: 240.0,
+                    height: 30.0,
+                })
+            ),
+            Some((240, 95))
+        );
 
         // 2. Genuine top-left sidebar search input passes both general and sidebar verification.
         let sidebar_search = FocusedElementInfo {
@@ -3360,7 +3364,7 @@ mod tests {
     }
 
     #[test]
-    fn qt_generic_title_fallback_and_sidebar_result_click_point() {
+    fn no_hardcoded_blind_sidebar_clicks_and_telegram_deep_link_resolution() {
         let win = ScreenRect {
             x: 100.0,
             y: 50.0,
@@ -3368,66 +3372,40 @@ mod tests {
             height: 800.0,
         };
 
-        // 1. Sidebar result click point defaults to (window.x + 145, window.y + 118).
-        assert_eq!(sidebar_result_click_point(win, None), (245, 168));
-        // Prefers an AX result point strictly inside the left sidebar below the search bar.
-        assert_eq!(sidebar_result_click_point(win, Some((260, 210))), (260, 210));
-        // Ignores an AX point in the right-hand chat pane and falls back to left sidebar.
-        assert_eq!(sidebar_result_click_point(win, Some((920, 210))), (245, 168));
+        // 1. Hardcoded blind sidebar result clicks (e.g. x+145, y+118) are REMOVED:
+        // when AX does not expose a matching sidebar result row, returns None!
+        assert_eq!(verified_sidebar_result_point(win, None), None);
+        // Accepts an AX result point strictly inside the left sidebar below the search bar.
+        assert_eq!(
+            verified_sidebar_result_point(win, Some((260, 210))),
+            Some((260, 210))
+        );
+        // Rejects any AX point in the right-hand chat pane.
+        assert_eq!(verified_sidebar_result_point(win, Some((920, 210))), None);
 
-        // 2. Qt custom UI focus classification after clicking top-left sidebar search bar:
-        // - None or generic AXWindow/AXGroup -> QtUnexposedAfterSidebarClick (allows sidebar result click, never Return)
+        // 2. Direct Telegram tg://resolve?domain=<handle> resolution for handles and t.me links.
         assert_eq!(
-            classify_sidebar_search_focus(None, win),
-            SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+            telegram_resolve_url("@alisa_wishes").as_deref(),
+            Some("tg://resolve?domain=alisa_wishes")
         );
-        let qt_window_container = FocusedElementInfo {
-            role: "AXWindow".into(),
-            subrole: String::new(),
-            label: "Telegram".into(),
-            value: None,
-            rect: Some(win),
-        };
         assert_eq!(
-            classify_sidebar_search_focus(Some(&qt_window_container), win),
-            SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+            telegram_resolve_url("https://t.me/alisa_wishes").as_deref(),
+            Some("tg://resolve?domain=alisa_wishes")
         );
+        assert_eq!(
+            telegram_resolve_url("t.me/s/alisa_wishes").as_deref(),
+            Some("tg://resolve?domain=alisa_wishes")
+        );
+        assert_eq!(
+            telegram_resolve_url("tg://resolve?domain=alisa_wishes").as_deref(),
+            Some("tg://resolve?domain=alisa_wishes")
+        );
+        // Plain names, private invite links, and malformed/injected handles are NOT resolved.
+        assert_eq!(telegram_resolve_url("Wishes"), None);
+        assert_eq!(telegram_resolve_url("https://t.me/+AbCdEf123"), None);
+        assert_eq!(telegram_resolve_url("@bad;rm -rf /"), None);
 
-        // - Bottom 35% control or AXTextArea -> ALWAYS rejected as UnsafeComposerOrWrongRegion!
-        let bottom_35_control = FocusedElementInfo {
-            role: "AXGroup".into(),
-            subrole: String::new(),
-            label: String::new(),
-            value: None,
-            rect: Some(ScreenRect {
-                x: 460.0,
-                y: 720.0,
-                width: 720.0,
-                height: 60.0,
-            }),
-        };
-        assert_eq!(
-            classify_sidebar_search_focus(Some(&bottom_35_control), win),
-            SidebarSearchFocusState::UnsafeComposerOrWrongRegion
-        );
-        let composer_textarea = FocusedElementInfo {
-            role: "AXTextArea".into(),
-            subrole: String::new(),
-            label: String::new(),
-            value: None,
-            rect: Some(ScreenRect {
-                x: 460.0,
-                y: 785.0,
-                width: 720.0,
-                height: 44.0,
-            }),
-        };
-        assert_eq!(
-            classify_sidebar_search_focus(Some(&composer_textarea), win),
-            SidebarSearchFocusState::UnsafeComposerOrWrongRegion
-        );
-
-        // 3. 3-state post-switch verification distinguishes generic Qt title vs. confirmed mismatch:
+        // Planning a Telegram switch with a handle chooses direct SwitchViaTelegramLink!
         let generic_qt_snap = AxSnapshot {
             app_name: "Telegram".into(),
             pid: 200,
@@ -3443,6 +3421,15 @@ mod tests {
             }],
             truncated: false,
         };
+        assert_eq!(
+            plan_chat_switch("Telegram", "Telegram (3)", &generic_qt_snap, "@alisa_wishes", None),
+            ChatSwitchPlan::SwitchViaTelegramLink {
+                url: "tg://resolve?domain=alisa_wishes".into(),
+                target_chat: "@alisa_wishes".into(),
+            }
+        );
+
+        // 3. 3-state post-switch verification distinguishes generic Qt title vs. confirmed mismatch:
         assert_eq!(
             evaluate_post_switch_target("Telegram", "Telegram (3)", &[], &generic_qt_snap, "Wishes"),
             PostSwitchVerification::InconclusiveGenericQt {
