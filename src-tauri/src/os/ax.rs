@@ -260,6 +260,87 @@ pub fn sidebar_search_click_point(
     (x.round() as i32, y.round() as i32)
 }
 
+/// Computes the top matching search result row click coordinate in the left sidebar
+/// (preferring an AX-discovered left-sidebar result row, else `(window.x + 145.0, window.y + 118.0)`).
+/// Clicking a left-sidebar result row cannot ever submit a message into the right-hand chat composer.
+pub fn sidebar_result_click_point(
+    window: ScreenRect,
+    ax_result_pt: Option<(i32, i32)>,
+) -> (i32, i32) {
+    if let Some((rx, ry)) = ax_result_pt {
+        let fx = f64::from(rx);
+        let fy = f64::from(ry);
+        let in_left_sidebar = fx >= window.x + 10.0
+            && fx <= window.x + window.width * 0.48
+            && fy >= window.y + 68.0
+            && fy <= window.bottom() - 20.0;
+        if in_left_sidebar {
+            return (rx, ry);
+        }
+    }
+    let max_sidebar_x = (window.x + window.width * 0.45).max(window.x + 24.0);
+    let x = (window.x + 145.0).clamp(window.x + 24.0, max_sidebar_x);
+    let y = (window.y + 118.0).clamp(window.y + 68.0, (window.bottom() - 24.0).max(window.y + 68.0));
+    (x.round() as i32, y.round() as i32)
+}
+
+/// Result of inspecting `AXFocusedUIElement` immediately after clicking the top-left sidebar
+/// search bar in a two-pane messaging app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarSearchFocusState {
+    /// AX explicitly verified a top-left sidebar search input.
+    VerifiedAxSearch,
+    /// Custom/Qt UI (e.g. Telegram Desktop) did not expose child AX focus after clicking the
+    /// top-left sidebar search bar, and no message composer or bottom-35% control is focused.
+    /// Safe to type the target chat name ONLY when followed by clicking a left-sidebar result
+    /// row (NEVER blind `Return`).
+    QtUnexposedAfterSidebarClick,
+    /// AX reports a message composer (`AXTextArea`), bottom-35% control, or right-pane input:
+    /// MUST abort immediately without typing or pressing `Return`.
+    UnsafeComposerOrWrongRegion,
+}
+
+/// Classifies `AXFocusedUIElement` right after clicking the top-left sidebar search bar.
+/// Strictly rejects `AXTextArea`, composer cues, bottom 35% of window, and right-pane inputs.
+pub fn classify_sidebar_search_focus(
+    focused: Option<&FocusedElementInfo>,
+    window: ScreenRect,
+) -> SidebarSearchFocusState {
+    let Some(el) = focused else {
+        return SidebarSearchFocusState::QtUnexposedAfterSidebarClick;
+    };
+    if is_verified_search_input(el, window, true) {
+        return SidebarSearchFocusState::VerifiedAxSearch;
+    }
+    if el.role == "AXTextArea" {
+        return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
+    }
+    let label_lower = el.label.to_lowercase();
+    let val_lower = el.value.as_deref().unwrap_or("").to_lowercase();
+    if contains_composer_cue(&label_lower) || contains_composer_cue(&val_lower) {
+        return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
+    }
+    if let Some(rect) = el.rect.filter(ScreenRect::is_valid) {
+        // Strictly reject bottom 35% of window (message composer region) or right-hand chat pane.
+        let in_bottom_35 = rect.center_y() >= window.y + window.height * 0.65;
+        let in_right_pane = rect.center_x() > window.x + window.width * 0.48
+            && rect.width < window.width * 0.85;
+        if in_bottom_35 || in_right_pane {
+            return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
+        }
+    }
+    // Any text/search input role that failed `is_verified_search_input(..., true)` is unsafe.
+    if matches!(
+        el.role.as_str(),
+        "AXTextField" | "AXSearchField" | "AXComboBox"
+    ) || el.subrole == "AXSearchField"
+    {
+        return SidebarSearchFocusState::UnsafeComposerOrWrongRegion;
+    }
+    // Generic custom/Qt container (e.g. AXWindow / AXGroup / AXUnknown) after clicking sidebar search.
+    SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+}
+
 fn contains_composer_cue(text_lower: &str) -> bool {
     const COMPOSER_CUES: &[&str] = &[
         "write a message",
@@ -779,8 +860,77 @@ pub fn active_chat_matches_target(
     active_chat_matches_target_with_headers(window_title, &[], snapshot, target_chat)
 }
 
+/// Three-state post-switch verification distinguishing confirmed matches, confirmed wrong chats,
+/// and inconclusive generic-title Qt/custom apps where a visual `front_window` check is needed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostSwitchVerification {
+    VerifiedMatch,
+    ConfirmedMismatch { observed: String },
+    InconclusiveGenericQt { observed: String },
+}
+
+fn collect_non_generic_active_headers(
+    window_title: &str,
+    header_texts: &[String],
+    snapshot: &AxSnapshot,
+) -> Vec<String> {
+    let norm_app = normalize_chat_label(&snapshot.app_name);
+    let mut found = Vec::new();
+    let mut push_if_specific = |raw: &str| {
+        let trimmed = raw.trim();
+        let norm = normalize_chat_label(trimmed);
+        if !trimmed.is_empty()
+            && !is_generic_app_title(&norm, &norm_app)
+            && !found.iter().any(|existing: &String| existing == trimmed)
+        {
+            found.push(trimmed.to_owned());
+        }
+    };
+    push_if_specific(window_title);
+    for h in header_texts {
+        push_if_specific(h);
+    }
+    for node in &snapshot.nodes {
+        if matches!(node.role.as_str(), "AXWindow" | "AXHeading" | "AXWebArea") {
+            push_if_specific(&node.label);
+            if let Some(v) = node.value.as_deref() {
+                push_if_specific(v);
+            }
+        }
+    }
+    found
+}
+
+/// Evaluates whether the active chat after switching matches `target_chat`, is a confirmed
+/// mismatch (different chat name visible in AX/title), or is inconclusive on a Qt/custom app
+/// exposing only a generic app title (e.g. `"Telegram"`).
+pub fn evaluate_post_switch_target(
+    app_name: &str,
+    window_title: &str,
+    header_texts: &[String],
+    snapshot: &AxSnapshot,
+    target_chat: &str,
+) -> PostSwitchVerification {
+    if active_chat_matches_target_with_headers(window_title, header_texts, snapshot, target_chat) {
+        return PostSwitchVerification::VerifiedMatch;
+    }
+    let specific = collect_non_generic_active_headers(window_title, header_texts, snapshot);
+    if !specific.is_empty() {
+        return PostSwitchVerification::ConfirmedMismatch {
+            observed: specific.join(" | "),
+        };
+    }
+    let observed = if !window_title.trim().is_empty() {
+        window_title.trim().to_owned()
+    } else {
+        app_name.trim().to_owned()
+    };
+    PostSwitchVerification::InconclusiveGenericQt { observed }
+}
+
 /// Mandatory post-switch verification gate executed before any scrolling occurs.
 /// Fails closed if the active chat header/window title does not match `target_chat`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn verify_post_switch_target(
     app_name: &str,
     window_title: &str,
@@ -788,20 +938,15 @@ pub fn verify_post_switch_target(
     snapshot: &AxSnapshot,
     target_chat: &str,
 ) -> Result<()> {
-    if active_chat_matches_target_with_headers(window_title, header_texts, snapshot, target_chat) {
-        Ok(())
-    } else {
-        let observed = if !header_texts.is_empty() {
-            header_texts.join(" | ")
-        } else if !window_title.trim().is_empty() {
-            window_title.trim().to_owned()
-        } else {
-            "<unreadable active chat header>".into()
-        };
-        bail!(
-            "Aborted before scrolling: active chat in {app_name} could not be verified as “{}” (observed: “{observed}”). Refusing to scroll an unverified or wrong chat.",
-            target_chat.trim()
-        );
+    match evaluate_post_switch_target(app_name, window_title, header_texts, snapshot, target_chat) {
+        PostSwitchVerification::VerifiedMatch => Ok(()),
+        PostSwitchVerification::ConfirmedMismatch { observed }
+        | PostSwitchVerification::InconclusiveGenericQt { observed } => {
+            bail!(
+                "Aborted before scrolling: active chat in {app_name} could not be verified as “{}” (observed: “{observed}”). Refusing to scroll an unverified or wrong chat.",
+                target_chat.trim()
+            );
+        }
     }
 }
 
@@ -3212,5 +3357,123 @@ mod tests {
             "wishes",
         )
         .is_ok());
+    }
+
+    #[test]
+    fn qt_generic_title_fallback_and_sidebar_result_click_point() {
+        let win = ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+
+        // 1. Sidebar result click point defaults to (window.x + 145, window.y + 118).
+        assert_eq!(sidebar_result_click_point(win, None), (245, 168));
+        // Prefers an AX result point strictly inside the left sidebar below the search bar.
+        assert_eq!(sidebar_result_click_point(win, Some((260, 210))), (260, 210));
+        // Ignores an AX point in the right-hand chat pane and falls back to left sidebar.
+        assert_eq!(sidebar_result_click_point(win, Some((920, 210))), (245, 168));
+
+        // 2. Qt custom UI focus classification after clicking top-left sidebar search bar:
+        // - None or generic AXWindow/AXGroup -> QtUnexposedAfterSidebarClick (allows sidebar result click, never Return)
+        assert_eq!(
+            classify_sidebar_search_focus(None, win),
+            SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+        );
+        let qt_window_container = FocusedElementInfo {
+            role: "AXWindow".into(),
+            subrole: String::new(),
+            label: "Telegram".into(),
+            value: None,
+            rect: Some(win),
+        };
+        assert_eq!(
+            classify_sidebar_search_focus(Some(&qt_window_container), win),
+            SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+        );
+
+        // - Bottom 35% control or AXTextArea -> ALWAYS rejected as UnsafeComposerOrWrongRegion!
+        let bottom_35_control = FocusedElementInfo {
+            role: "AXGroup".into(),
+            subrole: String::new(),
+            label: String::new(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 460.0,
+                y: 720.0,
+                width: 720.0,
+                height: 60.0,
+            }),
+        };
+        assert_eq!(
+            classify_sidebar_search_focus(Some(&bottom_35_control), win),
+            SidebarSearchFocusState::UnsafeComposerOrWrongRegion
+        );
+        let composer_textarea = FocusedElementInfo {
+            role: "AXTextArea".into(),
+            subrole: String::new(),
+            label: String::new(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 460.0,
+                y: 785.0,
+                width: 720.0,
+                height: 44.0,
+            }),
+        };
+        assert_eq!(
+            classify_sidebar_search_focus(Some(&composer_textarea), win),
+            SidebarSearchFocusState::UnsafeComposerOrWrongRegion
+        );
+
+        // 3. 3-state post-switch verification distinguishes generic Qt title vs. confirmed mismatch:
+        let generic_qt_snap = AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![AxNode {
+                id: 1,
+                role: "AXWindow".into(),
+                label: "Telegram (3)".into(),
+                value: None,
+                actions: vec![],
+            }],
+            truncated: false,
+        };
+        assert_eq!(
+            evaluate_post_switch_target("Telegram", "Telegram (3)", &[], &generic_qt_snap, "Wishes"),
+            PostSwitchVerification::InconclusiveGenericQt {
+                observed: "Telegram (3)".into(),
+            }
+        );
+
+        // Confirmed different chat name still hard-aborts (ConfirmedMismatch).
+        assert_eq!(
+            evaluate_post_switch_target(
+                "Telegram",
+                "Telegram",
+                &["Friend Alex".into()],
+                &generic_qt_snap,
+                "Wishes"
+            ),
+            PostSwitchVerification::ConfirmedMismatch {
+                observed: "Friend Alex".into(),
+            }
+        );
+
+        // Matching header confirms switch (VerifiedMatch).
+        assert_eq!(
+            evaluate_post_switch_target(
+                "Telegram",
+                "Telegram",
+                &["Wishes Channel".into()],
+                &generic_qt_snap,
+                "Wishes"
+            ),
+            PostSwitchVerification::VerifiedMatch
+        );
     }
 }

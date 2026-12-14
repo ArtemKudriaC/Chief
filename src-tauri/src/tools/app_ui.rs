@@ -435,7 +435,7 @@ async fn activate_and_verify_search_box(
     target_pid: i32,
     shortcut: Option<&str>,
     require_sidebar: bool,
-) -> Result<ax::ScreenRect> {
+) -> Result<(ax::ScreenRect, ax::SidebarSearchFocusState)> {
     let window_rect = tokio::task::spawn_blocking(move || {
         crate::os::current().window_bounds_for_pid(target_pid)
     })
@@ -451,6 +451,19 @@ async fn activate_and_verify_search_box(
     if let Some(sc) = shortcut {
         send_key_combo_mac(sc.to_owned()).await?;
         tokio::time::sleep(Duration::from_millis(160)).await;
+        let focused = tokio::task::spawn_blocking(move || {
+            crate::os::current().focused_element_for_pid(target_pid)
+        })
+        .await
+        .ok()
+        .flatten();
+        verify_focused_search_for_typing(
+            focused.as_ref(),
+            Some(win_rect),
+            resolved_name,
+            require_sidebar,
+        )?;
+        Ok((win_rect, ax::SidebarSearchFocusState::VerifiedAxSearch))
     } else {
         // Safe sidebar search activation (e.g. Telegram): locate top-left AX search field and
         // focus/click it instead of sending blind Cmd+K.
@@ -463,16 +476,24 @@ async fn activate_and_verify_search_box(
         let click_pt = ax::sidebar_search_click_point(win_rect, ax_search_rect);
         send_focus_click_mac(click_pt).await?;
         tokio::time::sleep(Duration::from_millis(170)).await;
+        let focused = tokio::task::spawn_blocking(move || {
+            crate::os::current().focused_element_for_pid(target_pid)
+        })
+        .await
+        .ok()
+        .flatten();
+        let state = ax::classify_sidebar_search_focus(focused.as_ref(), win_rect);
+        if state == ax::SidebarSearchFocusState::UnsafeComposerOrWrongRegion {
+            let desc = focused
+                .as_ref()
+                .map(|el| format!("[{} {:?}]", el.role, el.label))
+                .unwrap_or_else(|| "<unknown>".into());
+            bail!(
+                "Aborted chat switch in {resolved_name}: focused element {desc} is in a message composer or non-sidebar region (refusing to type or press Return)."
+            );
+        }
+        Ok((win_rect, state))
     }
-
-    let focused = tokio::task::spawn_blocking(move || {
-        crate::os::current().focused_element_for_pid(target_pid)
-    })
-    .await
-    .ok()
-    .flatten();
-    verify_focused_search_for_typing(focused.as_ref(), Some(win_rect), resolved_name, require_sidebar)?;
-    Ok(win_rect)
 }
 
 pub async fn borrow_focus_read(
@@ -525,13 +546,14 @@ pub async fn borrow_focus_read(
         }
 
         let mut notes: Vec<String> = Vec::new();
+        let mut pause_scroll_for_visual_check = false;
         let (mut current_title, mut latest_snap, mut current_headers) =
             inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
 
         // 1. Safe target chat/channel switching with mandatory AX search-focus verification BEFORE
         // typing/Return and mandatory post-switch target verification BEFORE any scrolling.
-        // Never sends Cmd+K in Telegram; never types or presses Return unless AXFocusedUIElement
-        // is verified as a search input (never a bottom message composer).
+        // Never sends Cmd+K in Telegram; never types into a bottom message composer; never presses
+        // Return blindly when AX search focus is unavailable (clicks left-sidebar result row instead).
         if let Some(ref target_chat) = request.target_chat {
             if request.skip_redundant_chat_switch {
                 notes.push(format!(
@@ -566,33 +588,45 @@ pub async fn borrow_focus_read(
                         target_chat: query_text,
                     } => {
                         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
-                        let win_rect = activate_and_verify_search_box(
+                        let (win_rect, focus_state) = activate_and_verify_search_box(
                             &resolved_name,
                             target_pid,
                             None,
                             true,
                         )
                         .await?;
-                        // Clear any prior search text inside the verified search field, then type query.
+                        // Clear any prior search text inside the sidebar search bar, then type query.
                         send_key_combo_mac("Cmd+A".into()).await?;
                         tokio::time::sleep(Duration::from_millis(40)).await;
                         send_text_mac(query_text.clone()).await?;
-                        tokio::time::sleep(Duration::from_millis(340)).await;
+                        tokio::time::sleep(Duration::from_millis(360)).await;
 
-                        // Prefer clicking the matching sidebar result row directly (zero Return).
-                        let result_pt = tokio::task::spawn_blocking({
+                        // Select the top matching search result in the left sidebar.
+                        // When AX focus is unexposed (Qt/Telegram Desktop), NEVER press Return —
+                        // click the left-sidebar search result row directly so a message can never
+                        // be sent into an open composer.
+                        let ax_result_pt = tokio::task::spawn_blocking({
                             let q = query_text.clone();
                             move || crate::os::current().find_sidebar_result_point_for_pid(target_pid, &q)
                         })
                         .await
                         .ok()
                         .flatten();
-                        if let Some(pt) = result_pt {
+                        if let Some(pt) = ax_result_pt {
                             send_focus_click_mac(pt).await?;
                             tokio::time::sleep(Duration::from_millis(360)).await;
+                        } else if focus_state
+                            == ax::SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+                        {
+                            let result_pt = ax::sidebar_result_click_point(win_rect, None);
+                            send_focus_click_mac(result_pt).await?;
+                            tokio::time::sleep(Duration::from_millis(380)).await;
+                            notes.push(format!(
+                                "Clicked left-sidebar top search result at ({}, {}) (Qt custom UI; no Return sent).",
+                                result_pt.0, result_pt.1
+                            ));
                         } else {
-                            // Only press Return if AXFocusedUIElement is STILL verified as the
-                            // top-left sidebar search field (never a message composer!).
+                            // AX explicitly verified sidebar search focus; re-verify before Return.
                             let focused_after = tokio::task::spawn_blocking(move || {
                                 crate::os::current().focused_element_for_pid(target_pid)
                             })
@@ -617,23 +651,37 @@ pub async fn borrow_focus_read(
                         latest_snap = new_snap;
 
                         let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
-                        ax::verify_post_switch_target(
+                        match ax::evaluate_post_switch_target(
                             &resolved_name,
                             &current_title,
                             &current_headers,
                             verify_snap,
                             &query_text,
-                        )?;
-                        notes.push(format!(
-                            "Verified switch to “{query_text}” via sidebar search."
-                        ));
+                        ) {
+                            ax::PostSwitchVerification::VerifiedMatch => {
+                                notes.push(format!(
+                                    "Verified switch to “{query_text}” via sidebar search."
+                                ));
+                            }
+                            ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
+                                bail!(
+                                    "Aborted before scrolling: active chat in {resolved_name} is “{observed}”, which does not match “{query_text}”. Refusing to scroll the wrong chat."
+                                );
+                            }
+                            ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
+                                pause_scroll_for_visual_check = true;
+                                notes.push(format!(
+                                    "Switched toward “{query_text}” via sidebar search. AX exposed only generic title “{observed}” (Qt/custom UI), so scrolling was paused for visual verification: inspect the attached front-window screenshot to confirm the opened chat header matches “{query_text}”, then immediately call borrow_focus_read(app_name: \"{resolved_name}\", scroll_direction: \"up\", scroll_steps: ...) without target_chat to scroll."
+                                ));
+                            }
+                        }
                     }
                     ax::ChatSwitchPlan::SwitchViaQuickSearch {
                         shortcut,
                         target_chat: query_text,
                     } => {
                         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
-                        let win_rect = activate_and_verify_search_box(
+                        let (win_rect, _focus_state) = activate_and_verify_search_box(
                             &resolved_name,
                             target_pid,
                             Some(&shortcut),
@@ -678,16 +726,30 @@ pub async fn borrow_focus_read(
                         latest_snap = new_snap;
 
                         let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
-                        ax::verify_post_switch_target(
+                        match ax::evaluate_post_switch_target(
                             &resolved_name,
                             &current_title,
                             &current_headers,
                             verify_snap,
                             &query_text,
-                        )?;
-                        notes.push(format!(
-                            "Verified switch to “{query_text}” via {shortcut}."
-                        ));
+                        ) {
+                            ax::PostSwitchVerification::VerifiedMatch => {
+                                notes.push(format!(
+                                    "Verified switch to “{query_text}” via {shortcut}."
+                                ));
+                            }
+                            ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
+                                bail!(
+                                    "Aborted before scrolling: active chat in {resolved_name} is “{observed}”, which does not match “{query_text}”. Refusing to scroll the wrong chat."
+                                );
+                            }
+                            ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
+                                pause_scroll_for_visual_check = true;
+                                notes.push(format!(
+                                    "Switched toward “{query_text}” via {shortcut}. AX exposed only generic title “{observed}”, so scrolling was paused for visual verification: check the attached screenshot to verify “{query_text}” is open before scrolling."
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -697,7 +759,7 @@ pub async fn borrow_focus_read(
                 let require_sidebar = ax::is_telegram_app(&resolved_name);
                 let shortcut_to_send =
                     resolve_safe_query_shortcut(&resolved_name, request.shortcut.as_deref());
-                let win_rect = activate_and_verify_search_box(
+                let (win_rect, focus_state) = activate_and_verify_search_box(
                     &resolved_name,
                     target_pid,
                     shortcut_to_send.as_deref(),
@@ -705,7 +767,7 @@ pub async fn borrow_focus_read(
                 )
                 .await?;
                 send_text_mac(q.clone()).await?;
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(320)).await;
                 if request.press_enter {
                     let result_pt = tokio::task::spawn_blocking({
                         let needle = q.clone();
@@ -720,6 +782,12 @@ pub async fn borrow_focus_read(
                     if let Some(pt) = result_pt {
                         send_focus_click_mac(pt).await?;
                         tokio::time::sleep(Duration::from_millis(320)).await;
+                    } else if focus_state
+                        == ax::SidebarSearchFocusState::QtUnexposedAfterSidebarClick
+                    {
+                        let fallback_pt = ax::sidebar_result_click_point(win_rect, None);
+                        send_focus_click_mac(fallback_pt).await?;
+                        tokio::time::sleep(Duration::from_millis(340)).await;
                     } else {
                         let focused_after = tokio::task::spawn_blocking(move || {
                             crate::os::current().focused_element_for_pid(target_pid)
@@ -763,7 +831,7 @@ pub async fn borrow_focus_read(
         // posts/dates are never missed.
         let mut collected_digest: Vec<String> = Vec::new();
         let mut visual_checkpoints: Vec<(String, String, u64)> = Vec::new();
-        if let Some(dir) = request.scroll_direction {
+        if let Some(dir) = request.scroll_direction.filter(|_| !pause_scroll_for_visual_check) {
             let requested_steps = request.scroll_steps.clamp(1, 12);
             let pane_target = tokio::task::spawn_blocking(move || {
                 crate::os::current().content_pane_target_for_pid(target_pid)

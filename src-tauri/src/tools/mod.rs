@@ -328,8 +328,15 @@ impl Registry {
                     .map(|chat| (req.app_name.clone(), chat.clone()));
                 let out = app_ui::borrow_focus_read(req, cancel).await?;
                 session.gui.mark_app_grounded();
-                if let Some((app, chat)) = switched {
-                    session.record_active_chat(&app, &chat);
+                let paused_for_visual_check = out
+                    .content
+                    .first()
+                    .and_then(|block| block["text"].as_str())
+                    .is_some_and(|t| t.contains("scrolling was paused for visual verification"));
+                if !paused_for_visual_check {
+                    if let Some((app, chat)) = switched {
+                        session.record_active_chat(&app, &chat);
+                    }
                 }
                 return Ok(out);
             }
