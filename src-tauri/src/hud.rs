@@ -58,6 +58,8 @@ pub enum ChiefEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+    /// Live Screen Companion mode (`SCStream` adaptive buffer + Speech-Onset Pre-Staging).
+    CompanionMode { active: bool },
     Mic { enabled: bool },
     Spend { today_cents: f64 },
 }

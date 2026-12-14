@@ -20,6 +20,7 @@ const sourcesEl = $("#sources");
 const cardsEl = $("#cards");
 const stopButton = $("#btn-stop");
 const micButton = $("#btn-mic");
+const companionButton = $("#btn-companion");
 const inputButton = $("#btn-input");
 const composer = $("#composer");
 const textInput = $("#text-input");
@@ -585,6 +586,15 @@ const handlers = {
   level(event) {
     pushAudioLevel(event.rms);
   },
+  companion_mode(event) {
+    const active = Boolean(event.active);
+    companionButton.setAttribute("aria-pressed", String(active));
+    companionButton.classList.toggle("is-live", active);
+    companionButton.title = active
+      ? "Live Screen Companion ON (⌥⇧C to stop)"
+      : "Live Screen Companion (⌥⇧C)";
+    hud.toggleAttribute("data-companion", active);
+  },
   mic(event) {
     micEnabled = event.enabled;
     hud.classList.toggle("muted", !micEnabled);
@@ -653,6 +663,7 @@ Promise.all([
 
 stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
 micButton.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
+companionButton.addEventListener("click", () => invoke("companion_toggle").catch(console.error));
 inputButton.addEventListener("click", () => invoke("hud_toggle_input").catch(console.error));
 $("#btn-close").addEventListener("click", () => invoke("hud_hide").catch(console.error));
 $("#btn-region-clear").addEventListener("click", () => invoke("hud_clear_region").catch(console.error));

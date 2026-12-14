@@ -7,6 +7,7 @@ pub mod custom;
 pub mod gui;
 mod images;
 pub mod screen;
+pub mod screen_index;
 pub mod shell;
 mod weather;
 
@@ -89,6 +90,13 @@ pub enum Operation {
         target: screen::ScreenTarget,
     },
     Desktop(gui::Action),
+    DesktopNodeClick {
+        node_id: usize,
+        double: bool,
+    },
+    OverlayHighlight(OverlayHighlightRequest),
+    OverlayCallout(OverlayCalloutRequest),
+    OverlayClear,
     ProposeMemory(WriteProposal),
     LoadPlaybook(String),
     SavePlaybook(WriteProposal),
@@ -125,9 +133,30 @@ pub enum Operation {
     Escalate,
 }
 
+#[derive(Clone, Debug)]
+pub struct OverlayHighlightRequest {
+    pub node_id: Option<usize>,
+    pub text_query: Option<String>,
+    pub rect_norm: Option<crate::os::coords::NormalizedTopLeftRect>,
+    pub label: Option<String>,
+    pub color: Option<String>,
+    pub ttl_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OverlayCalloutRequest {
+    pub node_id: Option<usize>,
+    pub text_query: Option<String>,
+    pub rect_norm: Option<crate::os::coords::NormalizedTopLeftRect>,
+    pub text: String,
+    pub color: Option<String>,
+    pub ttl_ms: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct ToolSession {
     gui: gui::Gui,
+    live_screen_index: Option<screen_index::ScreenIndex>,
     user_requested_file_save: bool,
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
@@ -190,6 +219,51 @@ impl Registry {
                 .context("Unknown Chief tool")?
                 .prepare(input)?
         };
+        if let Operation::DesktopNodeClick { node_id, double } = prepared.operation {
+            let idx = session
+                .live_screen_index
+                .clone()
+                .context("No live ScreenIndex available to resolve node_id; capture screen or enable Companion mode first")?;
+            let node = idx
+                .node_by_id(node_id)
+                .with_context(|| format!("ScreenIndex node #{node_id} not found on current screen"))?
+                .clone();
+            let win_rect = if idx.window_rect.is_valid() {
+                idx.window_rect
+            } else {
+                idx.display.bounds
+            };
+            let img_w = win_rect.width.round().max(1.0) as u32;
+            let img_h = win_rect.height.round().max(1.0) as u32;
+            let center = node.rect.center();
+            let rel_x = ((center.x - win_rect.x).round() as i64)
+                .clamp(0, i64::from(img_w.saturating_sub(1))) as u32;
+            let rel_y = ((center.y - win_rect.y).round() as i64)
+                .clamp(0, i64::from(img_h.saturating_sub(1))) as u32;
+            let meta = gui::WindowFrameMeta {
+                app_name: idx.app_name.clone(),
+                pid: idx.pid,
+                window_rect: win_rect.into(),
+                image_width: img_w,
+                image_height: img_h,
+                protect_message_pane: crate::os::ax::is_messaging_app(&idx.app_name),
+            };
+            session.set_window_frame(meta);
+            let verb = if double { "Double click" } else { "Click" };
+            prepared.operation = Operation::Desktop(gui::Action::Click {
+                x: rel_x,
+                y: rel_y,
+                double,
+            });
+            prepared.approval = Some(Approval {
+                summary: format!(
+                    "{verb} “{}” (#{node_id}) in {}",
+                    node.text, idx.app_name
+                ),
+                detail: None,
+                section: None,
+            });
+        }
         if let Operation::Desktop(ref action) = prepared.operation {
             session.gui.preflight(action)?;
             match action {
@@ -502,9 +576,91 @@ impl Registry {
                     card: Some(*card),
                 });
             }
+            Operation::DesktopNodeClick { .. } => {
+                bail!("DesktopNodeClick must be resolved during prepare()")
+            }
+            Operation::OverlayHighlight(_)
+            | Operation::OverlayCallout(_)
+            | Operation::OverlayClear => {
+                bail!("Overlay actions are executed with the Tauri AppHandle by the router")
+            }
             Operation::Escalate => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
+    }
+
+    pub async fn run_overlay_highlight(
+        &self,
+        req: OverlayHighlightRequest,
+        app: &tauri::AppHandle,
+        session: &mut ToolSession,
+    ) -> Result<Output> {
+        let idx = resolve_index_for_overlay(app, session).await?;
+        let target = idx
+            .resolve_target(req.node_id, req.text_query.as_deref(), req.rect_norm)
+            .with_context(|| {
+                format!(
+                    "Could not resolve highlight target (node_id={:?}, text_query={:?}) on current screen ({} nodes indexed)",
+                    req.node_id,
+                    req.text_query,
+                    idx.nodes.len()
+                )
+            })?;
+        let label = req.label.or_else(|| target.matched_text.clone());
+        let id = crate::os::overlay::show_highlight(
+            app,
+            target.rect,
+            target.display,
+            label.clone(),
+            req.color.as_deref(),
+            req.ttl_ms,
+        )?;
+        Ok(Output::text(format!(
+            "Displayed click-through highlight {id} at ({:.0},{:.0} {:.0}x{:.0}){}",
+            target.rect.x,
+            target.rect.y,
+            target.rect.width,
+            target.rect.height,
+            label
+                .as_deref()
+                .map(|l| format!(" labeled “{l}”"))
+                .unwrap_or_default()
+        )))
+    }
+
+    pub async fn run_overlay_callout(
+        &self,
+        req: OverlayCalloutRequest,
+        app: &tauri::AppHandle,
+        session: &mut ToolSession,
+    ) -> Result<Output> {
+        let idx = resolve_index_for_overlay(app, session).await?;
+        let target = idx
+            .resolve_target(req.node_id, req.text_query.as_deref(), req.rect_norm)
+            .with_context(|| {
+                format!(
+                    "Could not resolve callout target (node_id={:?}, text_query={:?}) on current screen ({} nodes indexed)",
+                    req.node_id,
+                    req.text_query,
+                    idx.nodes.len()
+                )
+            })?;
+        let id = crate::os::overlay::show_callout(
+            app,
+            target.rect,
+            target.display,
+            req.text.clone(),
+            req.color.as_deref(),
+            req.ttl_ms,
+        )?;
+        Ok(Output::text(format!(
+            "Displayed click-through callout {id} at ({:.0},{:.0} {:.0}x{:.0}): “{}”",
+            target.rect.x,
+            target.rect.y,
+            target.rect.width,
+            target.rect.height,
+            req.text
+        )))
     }
 
     pub async fn run_scan_scroll_ocr(
@@ -555,6 +711,10 @@ impl ToolSession {
 
     pub fn note_user_approval(&mut self) {
         self.gui.note_user_approval();
+    }
+
+    pub fn set_live_screen_index(&mut self, index: screen_index::ScreenIndex) {
+        self.live_screen_index = Some(index);
     }
 
     pub fn mark_app_grounded(&mut self) {
@@ -847,11 +1007,14 @@ enum Builtin {
     SaveTextFile,
     GetWeather,
     ShowCard,
+    OverlayHighlight,
+    OverlayCallout,
+    OverlayClear,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 33] = [
+    const ALL: [Self; 36] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -884,6 +1047,9 @@ impl Builtin {
         Self::SaveTextFile,
         Self::GetWeather,
         Self::ShowCard,
+        Self::OverlayHighlight,
+        Self::OverlayCallout,
+        Self::OverlayClear,
         Self::Escalate,
     ];
 
@@ -921,6 +1087,9 @@ impl Builtin {
             "save_text_file",
             "get_weather",
             "show_card",
+            "overlay_highlight",
+            "overlay_callout",
+            "overlay_clear",
             "escalate",
             "web_search",
         ]
@@ -960,6 +1129,9 @@ impl Builtin {
             Self::SaveTextFile => "save_text_file",
             Self::GetWeather => "get_weather",
             Self::ShowCard => "show_card",
+            Self::OverlayHighlight => "overlay_highlight",
+            Self::OverlayCallout => "overlay_callout",
+            Self::OverlayClear => "overlay_clear",
             Self::Escalate => "escalate",
         }
     }
@@ -1170,6 +1342,94 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::OverlayHighlight => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Draw a non-activating, click-through glowing highlight box and optional pill label directly over an on-screen element (never steals keyboard focus; no confirmation required). Prefer node_id from the live ScreenIndex, or fuzzy text_query, or normalized rect_norm fallback.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "node_id": {"type": "integer", "description": "Node #id from the live ScreenIndex"},
+                            "text_query": {"type": "string", "description": "Fuzzy visible text/control label to locate on screen if node_id is omitted"},
+                            "rect_norm": {
+                                "type": "object",
+                                "description": "Fallback normalized [0..1] top-left rectangle relative to active window",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "width": {"type": "number"},
+                                    "height": {"type": "number"}
+                                },
+                                "required": ["x", "y", "width", "height"],
+                                "additionalProperties": false
+                            },
+                            "label": {"type": "string", "description": "Optional short pill label shown next to the highlight"},
+                            "color": {"type": "string", "description": "Accent color: cyan (default), amber, red, green, violet, blue, or #RRGGBB"},
+                            "ttl_ms": {"type": "integer", "description": "Auto-fade duration in milliseconds (1200..30000, default 6000)"}
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::OverlayCallout => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Draw a non-activating, click-through directional callout badge pointing to an on-screen element without covering it (never steals keyboard focus; no confirmation required).",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "node_id": {"type": "integer", "description": "Node #id from the live ScreenIndex"},
+                            "text_query": {"type": "string", "description": "Fuzzy visible text/control label to locate on screen if node_id is omitted"},
+                            "rect_norm": {
+                                "type": "object",
+                                "description": "Fallback normalized [0..1] top-left rectangle relative to active window",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "width": {"type": "number"},
+                                    "height": {"type": "number"}
+                                },
+                                "required": ["x", "y", "width", "height"],
+                                "additionalProperties": false
+                            },
+                            "text": {"type": "string", "description": "Concise callout text to show in the floating pointer badge"},
+                            "color": {"type": "string", "description": "Accent color: cyan (default), amber, red, green, violet, blue, or #RRGGBB"},
+                            "ttl_ms": {"type": "integer", "description": "Auto-fade duration in milliseconds (1200..30000, default 6000)"}
+                        },
+                        "required": ["text"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::OverlayClear => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Immediately clear all active click-through screen highlights and callouts (no confirmation required).",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::DesktopClick => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Click a target either by node_id from the live ScreenIndex OR by explicit (x, y) coordinates from the latest screenshot. In messaging apps, strictly restricted to left-sidebar chat rows / search bar and rejects clicks inside the message history or composer pane.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "node_id": {"type": "integer", "description": "Optional node #id from the live ScreenIndex"},
+                            "x": {"type": "integer", "description": "Explicit screenshot X coordinate (required if node_id is omitted)"},
+                            "y": {"type": "integer", "description": "Explicit screenshot Y coordinate (required if node_id is omitted)"}
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
             Self::GetWeather => {
                 return json!({
                     "name": self.name(),
@@ -1278,10 +1538,7 @@ impl Tool for Builtin {
                 "Capture the primary display for the user's screen request",
                 &[],
             ),
-            Self::DesktopClick => (
-                "Click explicit coordinates from the latest see_screen or front_window/borrow_focus_read screenshot (in messaging apps, strictly restricted to sidebar chat rows / search bar and rejects clicks inside the message history or composer pane; returns a fresh post-click window screenshot for header verification)",
-                &XY,
-            ),
+            Self::DesktopClick => unreachable!(),
             Self::DesktopDoubleClick => (
                 "Double-click a location in the latest screen image after confirmation",
                 &XY,
@@ -1334,6 +1591,9 @@ impl Tool for Builtin {
             | Self::SaveTextFile
             | Self::GetWeather
             | Self::CaptureScreen
+            | Self::OverlayHighlight
+            | Self::OverlayCallout
+            | Self::OverlayClear
             | Self::ShowCard => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
@@ -1441,6 +1701,18 @@ impl Tool for Builtin {
             }
             Self::InspectImages => read(Operation::InspectImages(images::paths(&input["paths"])?)),
             Self::DesktopClick | Self::DesktopDoubleClick => {
+                let double = matches!(self, Self::DesktopDoubleClick);
+                if let Some(node_id) = input.get("node_id").and_then(Value::as_u64) {
+                    let id = usize::try_from(node_id)
+                        .ok()
+                        .filter(|n| *n >= 1 && *n <= screen_index::MAX_INDEX_NODES)
+                        .context("Invalid node_id")?;
+                    let verb = if double { "Double click" } else { "Click" };
+                    return Ok(approved(
+                        Operation::DesktopNodeClick { node_id: id, double },
+                        format!("{verb} node #{id} on the desktop"),
+                    ));
+                }
                 let max_edge = u64::from(screen::MAX_SCREEN_VISION_EDGE);
                 let x = input["x"]
                     .as_u64()
@@ -1457,6 +1729,45 @@ impl Tool for Builtin {
                     format!("{verb} at {x}, {y} on the desktop"),
                 )
             }
+            Self::OverlayHighlight => {
+                let node_id = parse_opt_node_id(input)?;
+                let text_query = parse_opt_short_string(input, "text_query", 200)?;
+                let rect_norm = parse_opt_rect_norm(input)?;
+                if node_id.is_none() && text_query.is_none() && rect_norm.is_none() {
+                    bail!("overlay_highlight requires at least one of node_id, text_query, or rect_norm");
+                }
+                let label = parse_opt_short_string(input, "label", 120)?;
+                let color = parse_opt_short_string(input, "color", 24)?;
+                let ttl_ms = input.get("ttl_ms").and_then(Value::as_u64);
+                read(Operation::OverlayHighlight(OverlayHighlightRequest {
+                    node_id,
+                    text_query,
+                    rect_norm,
+                    label,
+                    color,
+                    ttl_ms,
+                }))
+            }
+            Self::OverlayCallout => {
+                let node_id = parse_opt_node_id(input)?;
+                let text_query = parse_opt_short_string(input, "text_query", 200)?;
+                let rect_norm = parse_opt_rect_norm(input)?;
+                if node_id.is_none() && text_query.is_none() && rect_norm.is_none() {
+                    bail!("overlay_callout requires at least one of node_id, text_query, or rect_norm");
+                }
+                let callout_text = text("text", 240)?;
+                let color = parse_opt_short_string(input, "color", 24)?;
+                let ttl_ms = input.get("ttl_ms").and_then(Value::as_u64);
+                read(Operation::OverlayCallout(OverlayCalloutRequest {
+                    node_id,
+                    text_query,
+                    rect_norm,
+                    text: callout_text,
+                    color,
+                    ttl_ms,
+                }))
+            }
+            Self::OverlayClear => read(Operation::OverlayClear),
             Self::DesktopKeys => {
                 let raw = text("keys", 40)?;
                 let action = gui::key_combo(&raw)?;
@@ -1858,6 +2169,96 @@ impl Tool for Builtin {
             )?))),
             Self::Escalate => read(Operation::Escalate),
         })
+    }
+}
+
+async fn resolve_index_for_overlay(
+    app: &tauri::AppHandle,
+    session: &mut ToolSession,
+) -> Result<screen_index::ScreenIndex> {
+    if let Some(idx) = session.live_screen_index.clone() {
+        return Ok(idx);
+    }
+    if let Ok(idx) = screen_index::get_or_build_live_index(app).await {
+        session.set_live_screen_index(idx.clone());
+        return Ok(idx);
+    }
+    if let Ok(idx) = screen_index::latest_index_snapshot(app) {
+        session.set_live_screen_index(idx.clone());
+        return Ok(idx);
+    }
+    // Fallback empty display-level index so `rect_norm` annotations still work even without Companion mode.
+    let display = crate::os::coords::primary_display();
+    Ok(screen_index::ScreenIndex {
+        captured_at: std::time::Instant::now(),
+        app_name: "Desktop".into(),
+        pid: 0,
+        window_title: String::new(),
+        display,
+        window_rect: display.bounds,
+        frame_fingerprint: 0,
+        nodes: Vec::new(),
+        ax_elapsed_ms: 0,
+        ax_timed_out: false,
+        ocr_elapsed_ms: 0,
+        delta: screen_index::ScreenDelta::default(),
+    })
+}
+
+fn parse_opt_node_id(input: &Value) -> Result<Option<usize>> {
+    match input.get("node_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().context("node_id must be a positive integer")?;
+            let id = usize::try_from(n)
+                .ok()
+                .filter(|id| *id >= 1 && *id <= screen_index::MAX_INDEX_NODES)
+                .context("node_id out of valid range")?;
+            Ok(Some(id))
+        }
+    }
+}
+
+fn parse_opt_short_string(input: &Value, key: &str, max_len: usize) -> Result<Option<String>> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .with_context(|| format!("{key} must be a string"))?
+                .trim();
+            if s.len() > max_len || s.contains('\0') {
+                bail!("{key} is invalid or too long");
+            }
+            Ok((!s.is_empty()).then(|| s.to_owned()))
+        }
+    }
+}
+
+fn parse_opt_rect_norm(input: &Value) -> Result<Option<crate::os::coords::NormalizedTopLeftRect>> {
+    match input.get("rect_norm") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let obj = v.as_object().context("rect_norm must be an object")?;
+            let f = |k: &str| -> Result<f64> {
+                let n = obj
+                    .get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1.0)
+                    .with_context(|| format!("rect_norm.{k} must be in 0.0..=1.0"))?;
+                Ok(n)
+            };
+            let x = f("x")?;
+            let y = f("y")?;
+            let width = f("width")?;
+            let height = f("height")?;
+            if width <= 0.0 || height <= 0.0 {
+                bail!("rect_norm width and height must be > 0");
+            }
+            Ok(Some(crate::os::coords::NormalizedTopLeftRect::new(
+                x, y, width, height,
+            )))
+        }
     }
 }
 
@@ -2596,5 +2997,119 @@ mod tests {
                 &mut session,
             )
             .is_err());
+    }
+
+    #[test]
+    fn overlay_tools_are_read_navigation_and_node_id_click_enforces_messaging_guardrails() {
+        use crate::os::coords::{DisplayGeometry, LogicalRect};
+        use crate::tools::screen_index::{NodeSource, ScreenDelta, ScreenIndex, ScreenNode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        // 1. overlay_highlight, overlay_callout, overlay_clear are all ReadNavigation (no confirm).
+        let hl = registry
+            .prepare(
+                "overlay_highlight",
+                &json!({"node_id": 1, "label": "Run", "color": "cyan", "ttl_ms": 5000}),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(hl.action_class(), ActionClass::ReadNavigation);
+
+        let co = registry
+            .prepare(
+                "overlay_callout",
+                &json!({"text_query": "Error", "text": "Fix missing import"}),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(co.action_class(), ActionClass::ReadNavigation);
+
+        let cl = registry
+            .prepare("overlay_clear", &json!({}), &mut session)
+            .unwrap();
+        assert_eq!(cl.action_class(), ActionClass::ReadNavigation);
+
+        // Missing all target selectors must fail cleanly.
+        assert!(registry
+            .prepare("overlay_highlight", &json!({"label": "Oops"}), &mut session)
+            .is_err());
+
+        // 2. desktop_click(node_id) on a Telegram ScreenIndex preserves messaging-app guardrails:
+        //    - Left sidebar node (< 40%) -> ReadNavigation (no confirmation)
+        //    - Right-hand message history / composer node (>= 45%) -> STRICTLY REJECTED!
+        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0);
+        let tg_index = ScreenIndex {
+            captured_at: std::time::Instant::now(),
+            app_name: "Telegram".into(),
+            pid: 4242,
+            window_title: "Telegram".into(),
+            display,
+            window_rect: LogicalRect::new(100.0, 50.0, 1200.0, 800.0),
+            frame_fingerprint: 99,
+            nodes: vec![
+                ScreenNode {
+                    id: 1,
+                    role: "text".into(),
+                    text: "Wishes".into(),
+                    // Center at global (280, 220) -> rel_x = 180 / 1200 = 15% (< 40% safe sidebar)
+                    rect: LogicalRect::new(220.0, 205.0, 120.0, 30.0),
+                    source: NodeSource::Ocr,
+                },
+                ScreenNode {
+                    id: 2,
+                    role: "link".into(),
+                    text: "https://example.com/item".into(),
+                    // Center at global (900, 420) -> rel_x = 800 / 1200 = 66.7% (>= 45% message pane!)
+                    rect: LogicalRect::new(780.0, 405.0, 240.0, 30.0),
+                    source: NodeSource::Merged,
+                },
+            ],
+            ax_elapsed_ms: 10,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 55,
+            delta: ScreenDelta::default(),
+        };
+        session.set_live_screen_index(tg_index);
+
+        let sidebar_click = registry
+            .prepare("desktop_click", &json!({"node_id": 1}), &mut session)
+            .unwrap();
+        assert_eq!(sidebar_click.action_class(), ActionClass::ReadNavigation);
+
+        let pane_err = registry.prepare("desktop_click", &json!({"node_id": 2}), &mut session);
+        assert!(
+            pane_err.is_err(),
+            "desktop_click(node_id) inside Telegram message history pane MUST be rejected"
+        );
+
+        // 3. desktop_click(node_id) in a non-messaging app stays confirmation-gated.
+        let ide_index = ScreenIndex {
+            captured_at: std::time::Instant::now(),
+            app_name: "Visual Studio Code".into(),
+            pid: 5151,
+            window_title: "main.rs".into(),
+            display,
+            window_rect: LogicalRect::new(0.0, 40.0, 1400.0, 900.0),
+            frame_fingerprint: 100,
+            nodes: vec![ScreenNode {
+                id: 1,
+                role: "button".into(),
+                text: "Run".into(),
+                rect: LogicalRect::new(200.0, 100.0, 60.0, 28.0),
+                source: NodeSource::Merged,
+            }],
+            ax_elapsed_ms: 8,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 48,
+            delta: ScreenDelta::default(),
+        };
+        session.set_live_screen_index(ide_index);
+        let ide_click = registry
+            .prepare("desktop_click", &json!({"node_id": 1}), &mut session)
+            .unwrap();
+        assert_eq!(ide_click.action_class(), ActionClass::MutatingExternal);
     }
 }

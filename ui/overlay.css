@@ -1,0 +1,116 @@
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif;
+}
+
+.overlay-root,
+.overlay-svg,
+.overlay-labels {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.hl-group {
+  animation: chief-fade-in 160ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.hl-group.is-fading,
+.pill.is-fading,
+.callout.is-fading {
+  animation: chief-fade-out 260ms ease-out forwards;
+}
+
+.hl-box {
+  fill-opacity: 0.10;
+  stroke-width: 2.5;
+  filter: drop-shadow(0 0 10px var(--accent, #38BDF8));
+}
+
+.hl-pulse {
+  fill: none;
+  stroke-width: 2;
+  opacity: 0.7;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chief-pulse 1.5s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.callout-anchor {
+  fill-opacity: 0.14;
+  stroke-width: 2;
+  stroke-dasharray: 5 3;
+}
+
+.callout-arrow {
+  fill: none;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.45));
+}
+
+.pill,
+.callout {
+  position: fixed;
+  max-width: 320px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  color: #F8FAFC;
+  border: 1.5px solid var(--accent, #38BDF8);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  animation: chief-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.callout {
+  border-radius: 12px;
+  white-space: normal;
+  padding: 8px 13px;
+  font-size: 13px;
+}
+
+@keyframes chief-fade-in {
+  from { opacity: 0; transform: translateY(3px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes chief-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes chief-pulse {
+  0% { opacity: 0.72; transform: scale(1); }
+  70% { opacity: 0; transform: scale(1.045); }
+  100% { opacity: 0; transform: scale(1.055); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hl-pulse { animation: none; opacity: 0; }
+  .hl-group, .pill, .callout { animation-duration: 1ms; }
+}

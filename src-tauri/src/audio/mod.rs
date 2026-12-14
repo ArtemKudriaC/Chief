@@ -1070,6 +1070,7 @@ fn capture_loop(
                         && matches!(target, Some(Target::Turn(_)))
                         && endpoint.speech_started()
                     {
+                        crate::os::live_capture::trigger_speech_onset_prestage(&app);
                         maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
                     match outcome {
@@ -1269,6 +1270,7 @@ fn capture_loop(
                         && matches!(target, Some(Target::Turn(_)))
                         && endpoint.speech_started()
                     {
+                        crate::os::live_capture::trigger_speech_onset_prestage(&app);
                         maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
                     outcome

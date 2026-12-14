@@ -15,14 +15,32 @@ fn main() {
             println!("cargo:rustc-link-arg={argument}");
         }
 
-        // Compile the lightweight in-process macOS Vision OCR Objective-C bridge.
-        let bridge = manifest_dir.join("src/os/vision_ocr_bridge.m");
-        println!("cargo:rerun-if-changed={}", bridge.display());
+        // Compile the lightweight in-process macOS Vision OCR & ScreenCaptureKit Objective-C bridges.
+        let vision_bridge = manifest_dir.join("src/os/vision_ocr_bridge.m");
+        println!("cargo:rerun-if-changed={}", vision_bridge.display());
         cc::Build::new()
-            .file(&bridge)
+            .file(&vision_bridge)
             .flag("-fobjc-arc")
             .compile("chief_vision_ocr");
-        for framework in ["Vision", "CoreGraphics", "ImageIO", "Foundation", "CoreText"] {
+
+        let sc_bridge = manifest_dir.join("src/os/live_capture_bridge.m");
+        println!("cargo:rerun-if-changed={}", sc_bridge.display());
+        cc::Build::new()
+            .file(&sc_bridge)
+            .flag("-fobjc-arc")
+            .compile("chief_live_capture");
+
+        for framework in [
+            "Vision",
+            "CoreGraphics",
+            "ImageIO",
+            "Foundation",
+            "CoreText",
+            "ScreenCaptureKit",
+            "CoreMedia",
+            "CoreVideo",
+            "IOSurface",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

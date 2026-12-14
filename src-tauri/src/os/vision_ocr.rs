@@ -14,6 +14,8 @@ pub struct OcrLine {
     pub text: String,
     pub y_top: f64,
     pub x_left: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Raw Vision observation prior to line grouping and reading-order sorting.
@@ -22,6 +24,7 @@ pub struct RawOcrBox {
     pub text: String,
     pub y_top: f64,
     pub x_left: f64,
+    pub width: f64,
     pub height: f64,
 }
 
@@ -38,7 +41,8 @@ pub fn sort_and_group_ocr_lines(boxes: Vec<RawOcrBox>) -> Vec<OcrLine> {
                 b.text = trimmed;
                 b.y_top = b.y_top.clamp(0.0, 1.0);
                 b.x_left = b.x_left.clamp(0.0, 1.0);
-                b.height = b.height.clamp(0.005, 1.0);
+                b.width = b.width.clamp(0.005, (1.0 - b.x_left).max(0.005));
+                b.height = b.height.clamp(0.005, (1.0 - b.y_top).max(0.005));
                 Some(b)
             }
         })
@@ -85,6 +89,12 @@ pub fn sort_and_group_ocr_lines(boxes: Vec<RawOcrBox>) -> Vec<OcrLine> {
         .map(|mut row| {
             row.parts.sort_by(|a, b| a.x_left.total_cmp(&b.x_left));
             let x_left = row.parts[0].x_left;
+            let x_right = row
+                .parts
+                .iter()
+                .map(|p| (p.x_left + p.width).min(1.0))
+                .fold(x_left, f64::max);
+            let width = (x_right - x_left).clamp(0.005, (1.0 - x_left).max(0.005));
             let text = row
                 .parts
                 .into_iter()
@@ -95,6 +105,8 @@ pub fn sort_and_group_ocr_lines(boxes: Vec<RawOcrBox>) -> Vec<OcrLine> {
                 text,
                 y_top: row.y_top,
                 x_left,
+                width,
+                height: row.height.clamp(0.005, (1.0 - row.y_top).max(0.005)),
             }
         })
         .collect()
@@ -112,6 +124,7 @@ mod macos_ffi {
         text: *mut c_char,
         y_top: f64,
         x_left: f64,
+        width: f64,
         height: f64,
     }
 
@@ -131,6 +144,16 @@ mod macos_ffi {
             crop_w: u32,
             crop_h: u32,
         ) -> ChiefOcrResult;
+        fn chief_vision_ocr_bgra(
+            bgra_bytes: *const u8,
+            width: u32,
+            height: u32,
+            bytes_per_row: u32,
+            crop_x: u32,
+            crop_y: u32,
+            crop_w: u32,
+            crop_h: u32,
+        ) -> ChiefOcrResult;
         fn chief_vision_ocr_free(result: ChiefOcrResult);
         #[cfg(test)]
         fn chief_render_test_text_png(
@@ -145,15 +168,7 @@ mod macos_ffi {
         fn chief_free_bytes(ptr: *mut u8);
     }
 
-    pub fn recognize_png(png_bytes: &[u8], crop: Option<PixelCropRect>) -> Result<Vec<OcrLine>> {
-        if png_bytes.is_empty() {
-            bail!("Cannot run Vision OCR on empty image buffer");
-        }
-        let (cx, cy, cw, ch) = match crop {
-            Some(r) => (r.x, r.y, r.width, r.height),
-            None => (0, 0, 0, 0),
-        };
-        let raw = unsafe { chief_vision_ocr_png(png_bytes.as_ptr(), png_bytes.len(), cx, cy, cw, ch) };
+    fn unpack_result(raw: ChiefOcrResult) -> Result<Vec<RawOcrBox>> {
         if !raw.error.is_null() {
             let msg = unsafe { CStr::from_ptr(raw.error).to_string_lossy().into_owned() };
             unsafe { chief_vision_ocr_free(raw) };
@@ -171,12 +186,58 @@ mod macos_ffi {
                     text,
                     y_top: obs.y_top,
                     x_left: obs.x_left,
+                    width: obs.width,
                     height: obs.height,
                 });
             }
         }
         unsafe { chief_vision_ocr_free(raw) };
+        Ok(boxes)
+    }
+
+    pub fn recognize_png(png_bytes: &[u8], crop: Option<PixelCropRect>) -> Result<Vec<OcrLine>> {
+        if png_bytes.is_empty() {
+            bail!("Cannot run Vision OCR on empty image buffer");
+        }
+        let (cx, cy, cw, ch) = match crop {
+            Some(r) => (r.x, r.y, r.width, r.height),
+            None => (0, 0, 0, 0),
+        };
+        let raw = unsafe { chief_vision_ocr_png(png_bytes.as_ptr(), png_bytes.len(), cx, cy, cw, ch) };
+        let boxes = unpack_result(raw)?;
         Ok(sort_and_group_ocr_lines(boxes))
+    }
+
+    /// Returns individual raw Vision observations (preserving tight per-element bounding boxes for
+    /// Companion `ScreenIndex` spatial anchoring) directly from a packed BGRA frame.
+    pub fn recognize_bgra_boxes(
+        bgra_bytes: &[u8],
+        width: u32,
+        height: u32,
+        crop: Option<PixelCropRect>,
+    ) -> Result<Vec<RawOcrBox>> {
+        let bytes_per_row = width.saturating_mul(4);
+        let required = (bytes_per_row as usize).saturating_mul(height as usize);
+        if bgra_bytes.len() < required || width == 0 || height == 0 {
+            bail!("Invalid BGRA frame buffer for Vision OCR");
+        }
+        let (cx, cy, cw, ch) = match crop {
+            Some(r) => (r.x, r.y, r.width, r.height),
+            None => (0, 0, 0, 0),
+        };
+        let raw = unsafe {
+            chief_vision_ocr_bgra(
+                bgra_bytes.as_ptr(),
+                width,
+                height,
+                bytes_per_row,
+                cx,
+                cy,
+                cw,
+                ch,
+            )
+        };
+        unpack_result(raw)
     }
 
     #[cfg(test)]
@@ -221,6 +282,25 @@ pub fn ocr_png_bytes(png_bytes: &[u8], crop: Option<PixelCropRect>) -> Result<Ve
     }
 }
 
+/// Runs in-process macOS Vision OCR directly on a packed 32-bit BGRA frame buffer (zero PNG overhead),
+/// returning tight per-element [`RawOcrBox`]es in normalized `[0..1]` top-left coordinates.
+pub fn ocr_bgra_boxes(
+    bgra_bytes: &[u8],
+    width: u32,
+    height: u32,
+    crop: Option<PixelCropRect>,
+) -> Result<Vec<RawOcrBox>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_ffi::recognize_bgra_boxes(bgra_bytes, width, height, crop)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bgra_bytes, width, height, crop);
+        bail!("Native Vision OCR is available on macOS")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,24 +312,28 @@ mod tests {
                 text: "18:45".into(),
                 y_top: 0.402,
                 x_left: 0.82,
+                width: 0.08,
                 height: 0.025,
             },
             RawOcrBox {
                 text: "12 сентября".into(),
                 y_top: 0.12,
                 x_left: 0.42,
+                width: 0.18,
                 height: 0.03,
             },
             RawOcrBox {
                 text: "Dyson Airwrap".into(),
                 y_top: 0.40,
                 x_left: 0.10,
+                width: 0.25,
                 height: 0.028,
             },
             RawOcrBox {
                 text: "Керамическая кружка".into(),
                 y_top: 0.65,
                 x_left: 0.10,
+                width: 0.30,
                 height: 0.028,
             },
         ];

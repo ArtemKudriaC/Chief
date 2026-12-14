@@ -1284,6 +1284,7 @@ pub async fn scan_scroll_ocr(
         })?;
 
         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+        let pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
 
         // Optional fast deterministic reset_to_bottom before scanning upward (zero LLM turns, zero clicks).
         let mut reset_note: Option<String> = None;
@@ -1378,21 +1379,18 @@ pub async fn scan_scroll_ocr(
             )
             .await?;
 
-            let (active_point, mut prev_fp, mut last_verified_cursor) = match probe {
+            let (active_point, mut prev_fp) = match probe {
                 ProbeOutcome::Moved {
                     active_point,
                     moved_fp,
-                } => (
-                    active_point,
-                    moved_fp,
-                    ax::macos_impl::current_cg_cursor_location().or(Some(active_point)),
-                ),
+                } => (active_point, moved_fp),
                 ProbeOutcome::Unscrollable {
                     primary,
                     fallback,
                     cursor_pos,
                     frontmost_app,
                 } => {
+                    drop(pointer_guard);
                     drop(_cursor_restore);
                     drop(hud_guard);
                     drop(_restore);
@@ -1416,19 +1414,13 @@ pub async fn scan_scroll_ocr(
                 if cancel.load(Ordering::SeqCst) {
                     bail!("Turn stopped");
                 }
-                // Check for genuine user pointer takeover between pages (outside Chief's own
-                // programmatic warp window): if the user moved the mouse/trackpad >20px away
-                // from where Chief placed it, stop immediately.
-                if let (Some(expected_pt), Some(actual_pt)) = (
-                    last_verified_cursor,
-                    ax::macos_impl::current_cg_cursor_location(),
-                ) {
-                    if gui::moved(expected_pt, actual_pt) {
-                        drop(_cursor_restore);
-                        drop(hud_guard);
-                        drop(_restore);
-                        bail!("You moved the pointer. Chief stopped desktop control.");
-                    }
+                // Hardware-delta + double-Esc check (zero false positives from CGWarp).
+                if let Err(err) = pointer_guard.check() {
+                    drop(pointer_guard);
+                    drop(_cursor_restore);
+                    drop(hud_guard);
+                    drop(_restore);
+                    return Err(err);
                 }
                 let step_delta = if page_idx == 1 {
                     first_remainder_delta
@@ -1445,6 +1437,7 @@ pub async fn scan_scroll_ocr(
                         if cancel.load(Ordering::SeqCst) {
                             bail!("Turn stopped");
                         }
+                        pointer_guard.check()?;
                         let _ = send_verified_scroll_wheel_mac(
                             target_pid,
                             active_point,
@@ -1463,7 +1456,6 @@ pub async fn scan_scroll_ocr(
                     },
                 )
                 .await?;
-                last_verified_cursor = ax::macos_impl::current_cg_cursor_location().or(Some(active_point));
 
                 match step_outcome {
                     Some(ScrollStepOutcome::Moved {
@@ -1506,6 +1498,7 @@ pub async fn scan_scroll_ocr(
             }
         }
 
+        drop(pointer_guard);
         drop(_cursor_restore);
         drop(hud_guard);
         drop(_restore);
@@ -2027,6 +2020,7 @@ pub async fn borrow_focus_read(
                         target_chat: query_text,
                     } => {
                         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+                        let _pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
                         if let Some(win_rect) = activate_and_verify_search_box(
                             &resolved_name,
                             target_pid,
@@ -2120,6 +2114,7 @@ pub async fn borrow_focus_read(
                         target_chat: query_text,
                     } => {
                         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+                        let _pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
                         if let Some(win_rect) = activate_and_verify_search_box(
                             &resolved_name,
                             target_pid,
@@ -2207,6 +2202,7 @@ pub async fn borrow_focus_read(
         } else if request.shortcut.is_some() || request.query.is_some() {
             if let Some(q) = request.query.clone() {
                 let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+                let _pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
                 let require_sidebar = ax::is_telegram_app(&resolved_name);
                 let shortcut_to_send =
                     resolve_safe_query_shortcut(&resolved_name, request.shortcut.as_deref());

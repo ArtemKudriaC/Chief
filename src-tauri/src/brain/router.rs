@@ -385,12 +385,82 @@ impl Brain {
         let user_save_requested = session_requests_file_save(prompt, &history);
         tools.set_user_requested_file_save(user_save_requested);
 
-        // Fast path: when the user explicitly refers to what is on their screen/page/window
-        // and no manual region capture was attached, capture the active non-Chief window once
-        // before the first Anthropic call so Claude answers in a single round-trip.
+        // Companion mode fast path: when Live Screen Companion is enabled (and no manual region
+        // was attached), reuse the Speech-Onset pre-staged ScreenIndex (text-first) and only attach
+        // a compressed JPEG crop from RAM when visual/non-text cues, sparse OCR, or ring-buffer
+        // recall require raw pixels.
         let mut preattached_image: Option<String> = None;
         let mut preattached_context: Option<String> = None;
-        if image_base64.is_none() && crate::tools::screen::should_preattach_screen(prompt) {
+        let mut companion_active_for_turn = false;
+        let companion_enabled = app
+            .try_state::<crate::os::live_capture::LiveCaptureService>()
+            .is_some_and(|svc| svc.is_enabled());
+
+        if image_base64.is_none() && companion_enabled {
+            match crate::tools::screen_index::get_or_build_live_index(app).await {
+                Ok(idx) => {
+                    companion_active_for_turn = true;
+                    let decision = crate::tools::screen_index::decide_visual_attachment(prompt, &idx);
+                    let mut badge_label = format!("Live · {}", idx.app_name);
+                    match decision {
+                        crate::tools::screen_index::VisualAttachDecision::TextOnly => {}
+                        crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop { .. } => {
+                            if let Some(frame) = app
+                                .state::<crate::os::live_capture::LiveCaptureService>()
+                                .latest_frame()
+                            {
+                                let crop = Some(idx.window_rect);
+                                if let Ok(Ok((b64, _, _))) = tokio::task::spawn_blocking(move || {
+                                    crate::os::live_capture::encode_frame_jpeg(&frame, crop, 1440, 78)
+                                })
+                                .await
+                                {
+                                    preattached_image = Some(b64);
+                                    badge_label = format!("Live+Img · {}", idx.app_name);
+                                }
+                            }
+                        }
+                        crate::tools::screen_index::VisualAttachDecision::AttachRingKeyframe {
+                            secs_ago,
+                        } => {
+                            if let Some(frame) = app
+                                .state::<crate::os::live_capture::LiveCaptureService>()
+                                .keyframe_from_ago(secs_ago)
+                            {
+                                if let Ok(Ok((b64, _, _))) = tokio::task::spawn_blocking(move || {
+                                    crate::os::live_capture::encode_frame_jpeg(&frame, None, 1440, 78)
+                                })
+                                .await
+                                {
+                                    preattached_image = Some(b64);
+                                    badge_label = format!("Ring -{secs_ago}s");
+                                }
+                            }
+                        }
+                    }
+                    preattached_context = Some(idx.to_dense_prompt_text());
+                    tools.set_live_screen_index(idx);
+                    tools.mark_app_grounded();
+                    hud::emit(
+                        app,
+                        ChiefEvent::ScreenCaptured {
+                            active: true,
+                            label: Some(badge_label),
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "Companion ScreenIndex unavailable for turn; falling back");
+                }
+            }
+        }
+
+        // Standard on-demand fast path when Companion mode is off: capture the active non-Chief
+        // window once before the first Anthropic call when the user asks about what's on screen.
+        if image_base64.is_none()
+            && !companion_active_for_turn
+            && crate::tools::screen::should_preattach_screen(prompt)
+        {
             if crate::tools::screen::has_screen_recording_permission() {
                 match crate::tools::screen::capture_screen(
                     crate::tools::screen::ScreenTarget::FrontWindow,
@@ -444,7 +514,7 @@ impl Brain {
             preattached_context.as_deref(),
         ));
 
-        let mut model = config.brain.primary;
+        let mut model = select_initial_model(&config, companion_active_for_turn, prompt);
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
         let execution_hint = turn_execution_hint(prompt, !history.is_empty(), user_save_requested);
@@ -717,10 +787,32 @@ impl Brain {
                             .run_scan_scroll_ocr(req, Some(app), &mut tools, &state.cancel)
                             .await;
                     }
+                    if let Operation::OverlayHighlight(req) = prepared.operation {
+                        return self
+                            .tools
+                            .run_overlay_highlight(req, app, &mut tools)
+                            .await;
+                    }
+                    if let Operation::OverlayCallout(req) = prepared.operation {
+                        return self
+                            .tools
+                            .run_overlay_callout(req, app, &mut tools)
+                            .await;
+                    }
+                    if matches!(prepared.operation, Operation::OverlayClear) {
+                        crate::os::overlay::clear_overlay(app);
+                        return Ok(crate::tools::Output {
+                            content: vec![json!({"type": "text", "text": "Cleared all active screen overlays."})],
+                            card: None,
+                        });
+                    }
                     self.tools.run(prepared.operation, &mut tools, &state.cancel).await
                 }.await;
                 if tools.interrupted() {
-                    bail!("You moved the pointer. Chief stopped desktop control.");
+                    let msg = crate::os::pointer_guard::tripped_reason()
+                        .map(|r| r.message())
+                        .unwrap_or("You moved the pointer. Chief stopped desktop control.");
+                    bail!("{msg}");
                 }
                 match result {
                     Ok(result) => {
@@ -775,6 +867,28 @@ impl Brain {
         hud::emit(app, ChiefEvent::Spend { today_cents });
         crate::tray::refresh(app);
     }
+}
+
+fn select_initial_model(
+    config: &Config,
+    companion_active: bool,
+    prompt: &str,
+) -> super::budget::Model {
+    if companion_active && crate::tools::screen_index::is_fast_interactive_companion_query(prompt) {
+        if let Some(configured) = config.brain.companion_fast {
+            return configured;
+        }
+        if let Ok(raw) = std::env::var("CHIEF_COMPANION_FAST_MODEL") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "haiku" | "claude-haiku-5-5" => return super::budget::Model::Haiku,
+                "sonnet" | "claude-sonnet-5-5" => return super::budget::Model::Sonnet,
+                "opus" | "claude-opus-5-5" => return super::budget::Model::Opus,
+                _ => return config.brain.primary,
+            }
+        }
+        return super::budget::Model::Haiku;
+    }
+    config.brain.primary
 }
 
 async fn encode_attachment(
@@ -2062,5 +2176,35 @@ mod tests {
         )
         .unwrap();
         assert!(read_nudge.contains("borrow_focus_read"));
+    }
+
+    #[test]
+    fn companion_model_routing_uses_fast_tier_for_interactive_turns_and_primary_for_workflows() {
+        let mut cfg = Config::default();
+        cfg.brain.primary = super::super::budget::Model::Sonnet;
+        cfg.brain.escalation = super::super::budget::Model::Opus;
+        cfg.brain.companion_fast = None;
+
+        // Interactive Companion highlight/explain query routes to Haiku fast tier.
+        assert_eq!(
+            select_initial_model(&cfg, true, "Подсвети кнопку Deploy и объясни эту ошибку"),
+            super::super::budget::Model::Haiku
+        );
+
+        // Multi-step scroll/collect/save workflow stays on primary model even in Companion mode.
+        assert_eq!(
+            select_initial_model(
+                &cfg,
+                true,
+                "Собери все виши из канала с сентября и сохрани в файл ~/Desktop/wishes.md"
+            ),
+            super::super::budget::Model::Sonnet
+        );
+
+        // When Companion mode is OFF, always uses primary model.
+        assert_eq!(
+            select_initial_model(&cfg, false, "Подсвети кнопку Deploy"),
+            super::super::budget::Model::Sonnet
+        );
     }
 }

@@ -67,7 +67,11 @@ pub fn cue(_accept: bool) {}
 
 pub mod ax;
 pub mod context;
+pub mod coords;
+pub mod live_capture;
+pub mod overlay;
 pub mod permissions;
+pub mod pointer_guard;
 pub mod vision_ocr;
 
 #[cfg(target_os = "macos")]

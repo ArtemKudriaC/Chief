@@ -10,6 +10,7 @@ typedef struct {
     char *text;
     double y_top;
     double x_left;
+    double width;
     double height;
 } ChiefOcrObservation;
 
@@ -28,6 +29,102 @@ static char *chief_strdup_ns(NSString *str) {
         return NULL;
     }
     return strdup(utf8);
+}
+
+static ChiefOcrResult chief_run_vision_on_cgimage(
+    CGImageRef full_image,
+    uint32_t crop_x,
+    uint32_t crop_y,
+    uint32_t crop_w,
+    uint32_t crop_h
+) {
+    ChiefOcrResult out = { NULL, 0, NULL };
+    CGImageRef target_image = full_image;
+    CGImageRef cropped_image = NULL;
+    if (crop_w > 0 && crop_h > 0) {
+        size_t img_w = CGImageGetWidth(full_image);
+        size_t img_h = CGImageGetHeight(full_image);
+        if (img_w > 0 && img_h > 0) {
+            size_t clamped_x = (size_t)crop_x < img_w ? (size_t)crop_x : img_w - 1;
+            size_t clamped_y = (size_t)crop_y < img_h ? (size_t)crop_y : img_h - 1;
+            size_t max_w = img_w - clamped_x;
+            size_t max_h = img_h - clamped_y;
+            size_t clamped_w = (size_t)crop_w < max_w ? (size_t)crop_w : max_w;
+            size_t clamped_h = (size_t)crop_h < max_h ? (size_t)crop_h : max_h;
+            if (clamped_w > 0 && clamped_h > 0) {
+                CGRect rect = CGRectMake(
+                    (CGFloat)clamped_x,
+                    (CGFloat)clamped_y,
+                    (CGFloat)clamped_w,
+                    (CGFloat)clamped_h
+                );
+                cropped_image = CGImageCreateWithImageInRect(full_image, rect);
+                if (cropped_image) {
+                    target_image = cropped_image;
+                }
+            }
+        }
+    }
+
+    VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection = YES;
+    request.recognitionLanguages = @[ @"ru-RU", @"en-US" ];
+    if (@available(macOS 13.0, *)) {
+        request.automaticallyDetectsLanguage = YES;
+    }
+
+    VNImageRequestHandler *handler =
+        [[VNImageRequestHandler alloc] initWithCGImage:target_image options:@{}];
+    NSError *err = nil;
+    BOOL ok = [handler performRequests:@[ request ] error:&err];
+
+    if (cropped_image) {
+        CGImageRelease(cropped_image);
+    }
+
+    if (!ok) {
+        NSString *msg = err ? err.localizedDescription : @"Vision OCR request failed";
+        out.error = chief_strdup_ns(msg);
+        return out;
+    }
+
+    NSArray<VNRecognizedTextObservation *> *results = request.results;
+    if (!results || results.count == 0) {
+        return out;
+    }
+
+    ChiefOcrObservation *items =
+        (ChiefOcrObservation *)calloc(results.count, sizeof(ChiefOcrObservation));
+    if (!items) {
+        out.error = strdup("Out of memory allocating OCR results");
+        return out;
+    }
+
+    size_t written = 0;
+    for (VNRecognizedTextObservation *obs in results) {
+        NSArray<VNRecognizedText *> *candidates = [obs topCandidates:1];
+        VNRecognizedText *top = candidates.firstObject;
+        if (!top || top.string.length == 0) {
+            continue;
+        }
+        char *copied = chief_strdup_ns(top.string);
+        if (!copied) {
+            continue;
+        }
+        CGRect box = obs.boundingBox;
+        items[written].text = copied;
+        // Convert Vision's normalized bottom-left origin to top-down [0.0..1.0].
+        items[written].y_top = 1.0 - (double)(box.origin.y + box.size.height);
+        items[written].x_left = (double)box.origin.x;
+        items[written].width = (double)box.size.width;
+        items[written].height = (double)box.size.height;
+        written += 1;
+    }
+
+    out.items = items;
+    out.count = written;
+    return out;
 }
 
 ChiefOcrResult chief_vision_ocr_png(
@@ -63,91 +160,65 @@ ChiefOcrResult chief_vision_ocr_png(
             return out;
         }
 
-        CGImageRef target_image = full_image;
-        CGImageRef cropped_image = NULL;
-        if (crop_w > 0 && crop_h > 0) {
-            size_t img_w = CGImageGetWidth(full_image);
-            size_t img_h = CGImageGetHeight(full_image);
-            if (img_w > 0 && img_h > 0) {
-                size_t clamped_x = (size_t)crop_x < img_w ? (size_t)crop_x : img_w - 1;
-                size_t clamped_y = (size_t)crop_y < img_h ? (size_t)crop_y : img_h - 1;
-                size_t max_w = img_w - clamped_x;
-                size_t max_h = img_h - clamped_y;
-                size_t clamped_w = (size_t)crop_w < max_w ? (size_t)crop_w : max_w;
-                size_t clamped_h = (size_t)crop_h < max_h ? (size_t)crop_h : max_h;
-                if (clamped_w > 0 && clamped_h > 0) {
-                    CGRect rect = CGRectMake(
-                        (CGFloat)clamped_x,
-                        (CGFloat)clamped_y,
-                        (CGFloat)clamped_w,
-                        (CGFloat)clamped_h
-                    );
-                    cropped_image = CGImageCreateWithImageInRect(full_image, rect);
-                    if (cropped_image) {
-                        target_image = cropped_image;
-                    }
-                }
-            }
-        }
-
-        VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
-        request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        request.usesLanguageCorrection = YES;
-        request.recognitionLanguages = @[ @"ru-RU", @"en-US" ];
-        if (@available(macOS 13.0, *)) {
-            request.automaticallyDetectsLanguage = YES;
-        }
-
-        VNImageRequestHandler *handler =
-            [[VNImageRequestHandler alloc] initWithCGImage:target_image options:@{}];
-        NSError *err = nil;
-        BOOL ok = [handler performRequests:@[ request ] error:&err];
-
-        if (cropped_image) {
-            CGImageRelease(cropped_image);
-        }
+        out = chief_run_vision_on_cgimage(full_image, crop_x, crop_y, crop_w, crop_h);
         CGImageRelease(full_image);
+        return out;
+    }
+}
 
-        if (!ok) {
-            NSString *msg = err ? err.localizedDescription : @"Vision OCR request failed";
-            out.error = chief_strdup_ns(msg);
+/// Runs in-process Vision OCR directly on a packed 32-bit BGRA frame buffer (zero PNG overhead).
+ChiefOcrResult chief_vision_ocr_bgra(
+    const uint8_t *bgra_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row,
+    uint32_t crop_x,
+    uint32_t crop_y,
+    uint32_t crop_w,
+    uint32_t crop_h
+) {
+    ChiefOcrResult out = { NULL, 0, NULL };
+    if (!bgra_bytes || width == 0 || height == 0 || bytes_per_row < width * 4) {
+        out.error = strdup("Invalid BGRA frame passed to Vision OCR");
+        return out;
+    }
+
+    @autoreleasepool {
+        size_t total_bytes = (size_t)bytes_per_row * (size_t)height;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) {
+            out.error = strdup("Could not allocate RGB colorspace for Vision OCR");
+            return out;
+        }
+        CGDataProviderRef provider =
+            CGDataProviderCreateWithData(NULL, bgra_bytes, total_bytes, NULL);
+        if (!provider) {
+            CGColorSpaceRelease(cs);
+            out.error = strdup("Could not create CGDataProvider for BGRA Vision OCR");
+            return out;
+        }
+        CGImageRef full_image = CGImageCreate(
+            (size_t)width,
+            (size_t)height,
+            8,
+            32,
+            (size_t)bytes_per_row,
+            cs,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+            provider,
+            NULL,
+            false,
+            kCGRenderingIntentDefault
+        );
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(cs);
+        if (!full_image) {
+            out.error = strdup("Could not construct CGImage from BGRA buffer");
             return out;
         }
 
-        NSArray<VNRecognizedTextObservation *> *results = request.results;
-        if (!results || results.count == 0) {
-            return out;
-        }
-
-        ChiefOcrObservation *items =
-            (ChiefOcrObservation *)calloc(results.count, sizeof(ChiefOcrObservation));
-        if (!items) {
-            out.error = strdup("Out of memory allocating OCR results");
-            return out;
-        }
-
-        size_t written = 0;
-        for (VNRecognizedTextObservation *obs in results) {
-            NSArray<VNRecognizedText *> *candidates = [obs topCandidates:1];
-            VNRecognizedText *top = candidates.firstObject;
-            if (!top || top.string.length == 0) {
-                continue;
-            }
-            char *copied = chief_strdup_ns(top.string);
-            if (!copied) {
-                continue;
-            }
-            CGRect box = obs.boundingBox;
-            items[written].text = copied;
-            // Convert Vision's normalized bottom-left origin to top-down [0.0..1.0].
-            items[written].y_top = 1.0 - (double)(box.origin.y + box.size.height);
-            items[written].x_left = (double)box.origin.x;
-            items[written].height = (double)box.size.height;
-            written += 1;
-        }
-
-        out.items = items;
-        out.count = written;
+        out = chief_run_vision_on_cgimage(full_image, crop_x, crop_y, crop_w, crop_h);
+        CGImageRelease(full_image);
         return out;
     }
 }

@@ -1,0 +1,6 @@
+{
+  "identifier": "overlay",
+  "description": "Non-activating click-through screen overlay window for live annotations.",
+  "windows": ["overlay"],
+  "permissions": ["core:default"]
+}

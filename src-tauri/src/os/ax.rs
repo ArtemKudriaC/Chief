@@ -81,6 +81,59 @@ pub enum AxActionKind {
     Confirm,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct InteractiveAxElement {
+    pub role: String,
+    pub label: String,
+    pub rect: ScreenRect,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InteractiveAxQueryResult {
+    pub window_title: Option<String>,
+    pub window_rect: Option<ScreenRect>,
+    pub elements: Vec<InteractiveAxElement>,
+    pub elapsed_ms: u64,
+    pub timed_out: bool,
+}
+
+/// Returns `true` for interactive Accessibility roles collected by the budgeted Companion
+/// `ScreenIndex` enrichment layer.
+pub fn is_companion_interactive_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXTextField"
+            | "AXSearchField"
+            | "AXLink"
+            | "AXTab"
+            | "AXMenuItem"
+            | "AXCheckBox"
+            | "AXPopUpButton"
+            | "AXRadioButton"
+            | "AXComboBox"
+    )
+}
+
+/// Strictly time-budgeted (`<= budget_ms`, default 40ms) shallow (`max_depth <= 5`) AX query
+/// returning interactive UI controls with screen bounds for the frontmost app window.
+pub fn query_interactive_elements_budgeted(
+    pid: i32,
+    budget_ms: u64,
+    max_depth: usize,
+    max_elements: usize,
+) -> InteractiveAxQueryResult {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::query_interactive_elements_budgeted(pid, budget_ms, max_depth, max_elements)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, budget_ms, max_depth, max_elements);
+        InteractiveAxQueryResult::default()
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AxActionResult {
     pub accepted: bool,
@@ -1540,7 +1593,7 @@ pub mod macos_impl {
     const K_CG_HID_EVENT_TAP: u32 = 0;
     /// Magic value written to `kCGEventSourceUserData` on Chief's own synthetic CoreGraphics
     /// mouse/scroll events so pointer-takeover monitors distinguish Chief from hardware input.
-    pub const CHIEF_SYNTHETIC_EVENT_USER_DATA: i64 = 0x4348_4945_465F_5359;
+    pub const CHIEF_SYNTHETIC_EVENT_USER_DATA: i64 = crate::os::pointer_guard::CHIEF_EVENT_TAG;
     const K_AX_ERROR_SUCCESS: i32 = 0;
     const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
     const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
@@ -2035,7 +2088,7 @@ pub mod macos_impl {
         }
     }
 
-    unsafe fn ax_element_rect(el: CFTypeRef) -> Option<ScreenRect> {
+    unsafe fn ax_element_rect_min(el: CFTypeRef, min_dim: f64) -> Option<ScreenRect> {
         let pos_val = ax_copy_attr(el, "AXPosition")?;
         let size_val = ax_copy_attr(el, "AXSize")?;
         let mut pt = CGPoint::default();
@@ -2059,7 +2112,134 @@ pub mod macos_impl {
             width: sz.width,
             height: sz.height,
         };
-        rect.is_valid().then_some(rect)
+        if rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+            && rect.width >= min_dim
+            && rect.height >= min_dim
+        {
+            Some(rect)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn ax_element_rect(el: CFTypeRef) -> Option<ScreenRect> {
+        ax_element_rect_min(el, 20.0)
+    }
+
+    /// Strictly time-budgeted (`<= budget_ms`) shallow (`max_depth`) BFS over `pid`'s focused
+    /// window collecting interactive controls (`AXButton`, `AXTextField`, `AXLink`, `AXTab`,
+    /// `AXMenuItem`, `AXCheckBox`, `AXPopUpButton`, etc.) without ever hanging on heavy Electron/Qt/Chrome trees.
+    pub fn query_interactive_elements_budgeted(
+        pid: i32,
+        budget_ms: u64,
+        max_depth: usize,
+        max_elements: usize,
+    ) -> InteractiveAxQueryResult {
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let budget = Duration::from_millis(budget_ms.clamp(5, 100));
+        let deadline = started + budget;
+
+        let mut out = InteractiveAxQueryResult::default();
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            out.elapsed_ms = started.elapsed().as_millis() as u64;
+            return out;
+        }
+
+        unsafe {
+            let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
+                out.elapsed_ms = started.elapsed().as_millis() as u64;
+                return out;
+            };
+            // Keep per-IPC messaging timeout strictly under the overall budget.
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.025);
+
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            });
+            let Some(win) = win else {
+                out.elapsed_ms = started.elapsed().as_millis() as u64;
+                out.timed_out = Instant::now() >= deadline;
+                return out;
+            };
+
+            out.window_title = ax_string_attr(win.as_ptr(), "AXTitle");
+            out.window_rect = ax_element_rect(win.as_ptr());
+
+            let ax_type_id = AXUIElementGetTypeID();
+            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+            queue.push_back((win, 0));
+            let mut visited = 0usize;
+            let depth_cap = max_depth.min(5);
+            let elem_cap = max_elements.min(120);
+
+            while let Some((node, depth)) = queue.pop_front() {
+                if Instant::now() >= deadline {
+                    out.timed_out = true;
+                    break;
+                }
+                visited += 1;
+                if visited > 260 || out.elements.len() >= elem_cap {
+                    break;
+                }
+
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                if is_companion_interactive_role(&role) {
+                    if let Some(rect) = ax_element_rect_min(node.as_ptr(), 8.0) {
+                        let label = ax_string_attr(node.as_ptr(), "AXTitle")
+                            .or_else(|| ax_string_attr(node.as_ptr(), "AXDescription"))
+                            .or_else(|| ax_string_attr(node.as_ptr(), "AXHelp"))
+                            .or_else(|| ax_string_attr(node.as_ptr(), "AXPlaceholderValue"))
+                            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
+                            });
+                        out.elements.push(InteractiveAxElement { role, label, rect });
+                    }
+                }
+
+                if depth < depth_cap {
+                    if Instant::now() >= deadline {
+                        out.timed_out = true;
+                        break;
+                    }
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(48);
+                            for i in 0..count {
+                                if Instant::now() >= deadline {
+                                    out.timed_out = true;
+                                    break;
+                                }
+                                let child_ptr = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child_ptr.is_null() && CFGetTypeID(child_ptr) == ax_type_id {
+                                    if let Some(child_ref) = CfRef::retain(child_ptr) {
+                                        queue.push_back((child_ref, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out.elapsed_ms = started.elapsed().as_millis() as u64;
+        out
     }
 
     fn ax_window_and_scroll_areas(pid: i32) -> (Option<ScreenRect>, Vec<ScreenRect>) {
