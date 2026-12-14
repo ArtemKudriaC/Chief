@@ -253,6 +253,10 @@ impl Brain {
                 speech.interrupt_now();
             }
             if let Some(m) = &metrics {
+                let reason = state
+                    .take_interrupt_reason()
+                    .unwrap_or_else(|| "kill_switch".into());
+                m.set_interrupt_reason(reason);
                 m.log_playback_summary();
             }
             if turn_saved.load(Ordering::Acquire) {

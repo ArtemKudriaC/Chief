@@ -653,16 +653,16 @@ impl PrewarmedWs {
     }
 }
 
-async fn open_configured_ws(budget: Duration) -> Result<EdgeWsStream> {
+async fn open_ws_connected(budget: Duration) -> Result<EdgeWsStream> {
     let started = Instant::now();
     let mut attempt = 0;
-    let mut ws = loop {
+    loop {
         let remaining = budget
             .checked_sub(started.elapsed())
             .ok_or_else(|| anyhow::anyhow!("Edge TTS timed out connecting"))?;
         let req = build_ws_request()?;
         match connect_ws_fast(req, remaining).await {
-            Ok((stream, _)) => break stream,
+            Ok((stream, _)) => return Ok(stream),
             Err(WsError::Http(resp))
                 if resp.status() == StatusCode::FORBIDDEN && attempt == 0 =>
             {
@@ -692,8 +692,10 @@ async fn open_configured_ws(budget: Duration) -> Result<EdgeWsStream> {
             }
             Err(err) => return Err(err).context("Edge TTS WebSocket handshake failed"),
         }
-    };
+    }
+}
 
+async fn send_config_and_ssml(ws: &mut EdgeWsStream, voice: &str, rate: f32, text: &str) -> Result<()> {
     let ts = js_utc_timestamp();
     let config_msg = format!(
         "X-Timestamp:{ts}\r\n\
@@ -704,13 +706,23 @@ async fn open_configured_ws(budget: Duration) -> Result<EdgeWsStream> {
          \"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}\r\n"
     );
     ws.send(Message::Text(config_msg.into())).await?;
-    Ok(ws)
+
+    let req_id = random_hex_16(false);
+    let ssml_msg = format!(
+        "X-RequestId:{req_id}\r\n\
+         Content-Type:application/ssml+xml\r\n\
+         X-Timestamp:{ts}Z\r\n\
+         Path:ssml\r\n\r\n{}",
+        build_ssml(voice, rate, text)
+    );
+    ws.send(Message::Text(ssml_msg.into())).await?;
+    Ok(())
 }
 
-/// Pre-opens an Edge TTS WebSocket + sends `speech.config` during LLM `Thinking`
-/// so the first sentence dispatches SSML with ~0ms connection overhead.
+/// Pre-opens an Edge TTS TCP+TLS+WebSocket connection during LLM `Thinking`
+/// so the first sentence sends `speech.config` + `ssml` together with ~0ms connect overhead.
 pub async fn prewarm_ws(budget: Duration) -> Result<PrewarmedWs> {
-    let ws = open_configured_ws(budget).await?;
+    let ws = open_ws_connected(budget).await?;
     Ok(PrewarmedWs {
         ws,
         created_at: Instant::now(),
@@ -766,7 +778,7 @@ pub async fn stream_pcm_with_hooks(
             let remaining = ttfb_timeout
                 .checked_sub(started.elapsed())
                 .ok_or_else(|| anyhow::anyhow!("Edge TTS timed out connecting"))?;
-            open_configured_ws(remaining).await?
+            open_ws_connected(remaining).await?
         }
     };
     on_ws_connected();
@@ -776,22 +788,13 @@ pub async fn stream_pcm_with_hooks(
         return Ok(0);
     }
 
-    let ts = js_utc_timestamp();
-    let req_id = random_hex_16(false);
-    let ssml_msg = format!(
-        "X-RequestId:{req_id}\r\n\
-         Content-Type:application/ssml+xml\r\n\
-         X-Timestamp:{ts}Z\r\n\
-         Path:ssml\r\n\r\n{}",
-        build_ssml(voice, rate, text)
-    );
-    if ws.send(Message::Text(ssml_msg.clone().into())).await.is_err() {
+    if send_config_and_ssml(&mut ws, voice, rate, text).await.is_err() {
         // Pre-warmed socket went stale; reconnect cleanly once.
         let remaining = ttfb_timeout
             .checked_sub(started.elapsed())
             .ok_or_else(|| anyhow::anyhow!("Edge TTS timed out reconnecting"))?;
-        ws = open_configured_ws(remaining).await?;
-        ws.send(Message::Text(ssml_msg.into())).await?;
+        ws = open_ws_connected(remaining).await?;
+        send_config_and_ssml(&mut ws, voice, rate, text).await?;
     }
 
     let mut mp3 = StreamingMp3::new()?;

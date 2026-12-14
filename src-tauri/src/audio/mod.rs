@@ -233,9 +233,18 @@ enum Target {
     Confirmation(String),
 }
 
+#[derive(Clone, Copy)]
+struct CaptureMeta {
+    source: &'static str,
+    hw_rate: u32,
+    channels: u32,
+    format_flags: u32,
+}
+
 struct Recording {
     target: Target,
     samples: Vec<f32>,
+    meta: CaptureMeta,
 }
 
 struct PartialRequest {
@@ -384,6 +393,7 @@ fn capture_loop(
     let mut detectors = None;
     let mut cpal_stream = None;
     let mut duplex: Option<VpioUnit> = None;
+    let mut vpio_bypassed = true;
     let mut target = None;
     let mut held = None::<Vec<f32>>;
     let mut push_started_at: Option<Instant> = None;
@@ -477,7 +487,7 @@ fn capture_loop(
                         teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         return;
                     }
-                    Ok(Control::Push(true)) if held.is_none() && state.mic_enabled() => {
+                    Ok(Control::Push(true)) if held.is_none() && state.mic_enabled() && (duplex.is_some() || cpal_stream.is_some()) => {
                         if in_followup {
                             in_followup = false;
                             if let Some(m) = followup_metrics.take() {
@@ -489,14 +499,9 @@ fn capture_loop(
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
-                        ensure_duplex(
-                            &mut duplex,
-                            &mut cpal_stream,
-                            &playback,
-                            &vpio_mic_tx,
-                            &vpio_mic_rx,
-                            &frames_rx,
-                        );
+                        // Do NOT block on cold VpioUnit::open() (~800ms) before capturing Turn 1:
+                        // capture immediately on the warm cpal stream (0ms first-word latency),
+                        // then open VpioUnit in parallel with STT + Anthropic Thinking!
                         while frames_rx.try_recv().is_ok() {}
                         while vpio_mic_rx.try_recv().is_ok() {}
                         last_sequence = None;
@@ -506,8 +511,6 @@ fn capture_loop(
                             push_started_at = Some(Instant::now());
                             rms_meter.reset();
                             level_at = Instant::now() - LEVEL_INTERVAL;
-                        } else {
-                            teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         }
                         if let Some((wake, endpoint)) = &mut detectors {
                             wake.reset();
@@ -540,7 +543,25 @@ fn capture_loop(
                                     && !state.cancel.load(Ordering::Acquire)
                                     && state.mic_enabled()
                                 {
-                                    submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
+                                    let is_turn = matches!(target, Some(Target::Turn(_)));
+                                    let meta = capture_meta(duplex.as_ref());
+                                    submit_recording(&app, &utterances, target.take(), samples, meta, &mut rms_meter);
+                                    barge_in_gate.reset();
+                                    if let Some((wake, endpoint)) = &mut detectors {
+                                        wake.reset();
+                                        endpoint.reset();
+                                    }
+                                    if is_turn {
+                                        ensure_duplex(
+                                            &mut duplex,
+                                            &mut cpal_stream,
+                                            &playback,
+                                            &vpio_mic_tx,
+                                            &vpio_mic_rx,
+                                            &frames_rx,
+                                        );
+                                        vpio_bypassed = true;
+                                    }
                                 } else {
                                     finish_capture(&app, target.take(), &mut rms_meter);
                                     teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
@@ -591,7 +612,7 @@ fn capture_loop(
                             teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         }
                     }
-                    Ok(Control::BargeInListen) if held.is_none() && state.mic_enabled() => {
+                    Ok(Control::BargeInListen) if held.is_none() && state.mic_enabled() && (duplex.is_some() || cpal_stream.is_some()) => {
                         if in_followup {
                             in_followup = false;
                             if let Some(m) = followup_metrics.take() {
@@ -603,14 +624,6 @@ fn capture_loop(
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
-                        ensure_duplex(
-                            &mut duplex,
-                            &mut cpal_stream,
-                            &playback,
-                            &vpio_mic_tx,
-                            &vpio_mic_rx,
-                            &frames_rx,
-                        );
                         while frames_rx.try_recv().is_ok() {}
                         while vpio_mic_rx.try_recv().is_ok() {}
                         last_sequence = None;
@@ -794,8 +807,16 @@ fn capture_loop(
             }
             recv(vpio_mic_rx) -> aec_frame => {
                 let Ok(aec_frame) = aec_frame else { continue };
-                if duplex.is_none() || !state.mic_enabled() {
+                let Some(unit) = duplex.as_ref() else { continue };
+                if !state.mic_enabled() {
                     continue;
+                }
+                // Bypass VoiceProcessing during pure Listening/FollowUp for cleaner STT;
+                // enable hardware AEC only while TTS is actively Speaking.
+                let want_bypass = !playback.is_speaking();
+                if want_bypass != vpio_bypassed {
+                    unit.set_bypass_voice_processing(want_bypass);
+                    vpio_bypassed = want_bypass;
                 }
                 let Some((wake, endpoint)) = &mut detectors else { continue };
 
@@ -837,7 +858,8 @@ fn capture_loop(
                     }
                     if samples.len() >= capture::RATE as usize * 24 {
                         partial_gate.reset_and_abort();
-                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), &mut rms_meter);
+                        let meta = capture_meta(duplex.as_ref());
+                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), meta, &mut rms_meter);
                         held = None;
                     }
                     continue;
@@ -894,16 +916,20 @@ fn capture_loop(
                                 hud::emit(&app, ChiefEvent::FollowUp { active: false });
                             }
                             partial_gate.reset_and_abort();
-                            submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
+                            let meta = capture_meta(duplex.as_ref());
+                            submit_recording(&app, &utterances, target.take(), samples, meta, &mut rms_meter);
+                            barge_in_gate.reset();
                             wake.reset();
+                            endpoint.reset();
                         }
                     }
                     continue;
                 }
 
-                // 3. Hands-free voice barge-in while Chief is actively Speaking (AEC-cleaned).
+                // 3. Hands-free voice barge-in ONLY while TTS audio is actively playing out
+                // of the speaker past the 350ms AEC convergence window.
                 if config.voice_barge_in
-                    && playback.is_speaking()
+                    && playback.is_actively_playing()
                     && app.state::<Confirmations>().latest_id().is_none()
                 {
                     let vad_detected = endpoint.detect_barge_in(&aec_frame);
@@ -982,7 +1008,8 @@ fn capture_loop(
                     }
                     if samples.len() >= capture::RATE as usize * 24 {
                         partial_gate.reset_and_abort();
-                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), &mut rms_meter);
+                        let meta = capture_meta(duplex.as_ref());
+                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), meta, &mut rms_meter);
                         held = None;
                     }
                     continue;
@@ -1015,17 +1042,10 @@ fn capture_loop(
                 } else if let Some(tail) = wake.accept(&frame.samples) {
                     tracing::debug!("Chief wake word detected");
                     partial_gate.reset_and_abort();
-                    ensure_duplex(
-                        &mut duplex,
-                        &mut cpal_stream,
-                        &playback,
-                        &vpio_mic_tx,
-                        &vpio_mic_rx,
-                        &frames_rx,
-                    );
+                    // Keep capturing on the already-open cpal stream for 0ms first-word latency;
+                    // VpioUnit opens seamlessly in parallel with STT + Anthropic once speech ends.
                     target = begin_capture(&app, "wake_word");
                     if target.is_none() {
-                        teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         continue;
                     }
                     rms_meter.reset();
@@ -1058,9 +1078,26 @@ fn capture_loop(
                             }
                             hud::emit(&app, ChiefEvent::FollowUp { active: false });
                         }
+                        let is_turn = matches!(target, Some(Target::Turn(_)));
                         partial_gate.reset_and_abort();
-                        submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
+                        let meta = capture_meta(None);
+                        submit_recording(&app, &utterances, target.take(), samples, meta, &mut rms_meter);
+                        barge_in_gate.reset();
                         wake.reset();
+                        endpoint.reset();
+                        if is_turn {
+                            // Open session-scoped VoiceProcessingIO NOW while Whisper + Anthropic
+                            // run (~700-900ms overlap) so Speaking and FollowUp have 0ms open lag!
+                            ensure_duplex(
+                                &mut duplex,
+                                &mut cpal_stream,
+                                &playback,
+                                &vpio_mic_tx,
+                                &vpio_mic_rx,
+                                &frames_rx,
+                            );
+                            vpio_bypassed = true;
+                        }
                     }
                 }
             }
@@ -1108,11 +1145,31 @@ fn should_abort_confirm_target(target: Option<&Target>, id: &str) -> bool {
     matches!(target, Some(Target::Confirmation(current)) if current == id)
 }
 
+fn capture_meta(duplex: Option<&VpioUnit>) -> CaptureMeta {
+    if let Some(unit) = duplex {
+        let (hw_rate, channels, format_flags) = unit.input_format_info();
+        CaptureMeta {
+            source: "vpio",
+            hw_rate,
+            channels,
+            format_flags,
+        }
+    } else {
+        CaptureMeta {
+            source: "cpal",
+            hw_rate: 48_000,
+            channels: 1,
+            format_flags: 0x9,
+        }
+    }
+}
+
 fn submit_recording(
     app: &AppHandle,
     utterances: &Sender<Recording>,
     target: Option<Target>,
     samples: Vec<f32>,
+    meta: CaptureMeta,
     rms_meter: &mut RmsMeter,
 ) {
     if let Some(target) = target {
@@ -1130,7 +1187,11 @@ fn submit_recording(
             );
         }
         if let Err(TrySendError::Full(recording) | TrySendError::Disconnected(recording)) =
-            utterances.try_send(Recording { target, samples })
+            utterances.try_send(Recording {
+                target,
+                samples,
+                meta,
+            })
         {
             finish_capture(app, Some(recording.target), rms_meter);
         }
@@ -1310,12 +1371,22 @@ fn transcribe(
                 } else {
                     &prompt
                 };
+                let prepared_samples = stt::prepare_stt_pcm(&recording.samples);
+                let wav_dumped = stt::maybe_dump_stt_wav(&prepared_samples);
+                metrics::log_stt_capture_stats(
+                    recording.meta.source,
+                    recording.meta.hw_rate,
+                    recording.meta.channels,
+                    recording.meta.format_flags,
+                    &prepared_samples,
+                    wav_dumped,
+                );
                 let mut run = || -> Result<String> {
                     if whisper.is_none() {
                         whisper = Some(stt::Whisper::open(&models.file(WHISPER)?)?);
                     }
                     let whisper = whisper.as_ref().expect("Whisper initialized");
-                    whisper.transcribe(&recording.samples, decode_prompt, state.cancel.clone())
+                    whisper.transcribe_prepared(&prepared_samples, decode_prompt, state.cancel.clone())
                 };
                 let text = match run() {
                     Ok(text) if !state.cancel.load(Ordering::Acquire) && state.mic_enabled() => {

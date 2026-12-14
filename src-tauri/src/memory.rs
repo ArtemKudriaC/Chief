@@ -90,6 +90,42 @@ pub struct PlaybookEntry {
     pub content: String,
 }
 
+pub fn saved_location() -> Option<String> {
+    let path = Config::chief_dir().join("memory.md");
+    let content = read(&path).ok()??;
+    extract_location_from_markdown(&content)
+}
+
+/// Extracts a saved home city / location from `memory.md` entries such as
+/// `- Home city: Wrocław`, `- Location: Warsaw`, `- Город: Вроцлав`, etc.
+pub fn extract_location_from_markdown(markdown: &str) -> Option<String> {
+    const LOCATION_KEYS: &[&str] = &[
+        "location",
+        "home city",
+        "city",
+        "home location",
+        "default location",
+        "город",
+        "домашний город",
+        "локация",
+        "местоположение",
+    ];
+    for raw in markdown.lines() {
+        let trimmed = raw.trim().trim_start_matches(['-', '*', '•']).trim();
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let norm_key = key.trim().trim_matches(['*', '`', '_']).to_lowercase();
+        if LOCATION_KEYS.iter().any(|k| norm_key == *k) {
+            let val = value.trim().trim_matches(['"', '\'', '`']).trim();
+            if !val.is_empty() && val.len() <= 120 {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
 pub fn propose_memory(edit: MemoryEdit) -> Result<WriteProposal> {
     let path = Config::chief_dir().join("memory.md");
     let before = read(&path)?;

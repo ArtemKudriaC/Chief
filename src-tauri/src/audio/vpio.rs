@@ -119,7 +119,45 @@ impl DuplexBus {
         self.played_samples.load(Ordering::Acquire)
     }
 
-    #[cfg(target_os = "macos")]
+    /// Renders queued speaker PCM into `out` (Bus 0 output buffer), updating `played_samples`,
+    /// `playback_started_ms`, and `output_cb_rms_peak`.
+    pub fn render_into(&self, out: &mut [f32], cur_gain: &mut f32) -> (u64, f32) {
+        let stopped = self.stopped.load(Ordering::Acquire);
+        let target_gain = if stopped {
+            0.0
+        } else {
+            f32::from_bits(self.target_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+        };
+        let mut queue = self.samples.try_lock().ok();
+        let mut energy = 0.0_f32;
+        let mut played = 0u64;
+
+        for slot in out.iter_mut() {
+            *cur_gain += (target_gain - *cur_gain) * 0.004;
+            let raw = if stopped {
+                0.0
+            } else if let Some(s) = queue.as_mut().and_then(|q| q.pop_front()) {
+                played += 1;
+                s
+            } else {
+                0.0
+            };
+            let sample = raw * *cur_gain;
+            energy += sample * sample;
+            *slot = sample;
+        }
+        if played > 0 {
+            self.played_samples.fetch_add(played, Ordering::Relaxed);
+            self.notify_first_sample();
+        }
+        let rms = (energy / out.len().max(1) as f32).sqrt();
+        self.level.store(rms.to_bits(), Ordering::Relaxed);
+        if played > 0 {
+            self.observe_output_cb_rms(rms, played);
+        }
+        (played, rms)
+    }
+
     fn notify_first_sample(&self) {
         if self
             .first_sample_played
@@ -130,6 +168,14 @@ impl DuplexBus {
                 if let Some(m) = guard.as_ref() {
                     m.mark_playback_started();
                 }
+            }
+        }
+    }
+
+    fn observe_output_cb_rms(&self, rms: f32, frames: u64) {
+        if let Ok(guard) = self.active_metrics.try_lock() {
+            if let Some(m) = guard.as_ref() {
+                m.observe_output_cb_rms(rms, frames);
             }
         }
     }
@@ -149,12 +195,14 @@ impl VpioUnit {
         anyhow::bail!("VoiceProcessingIO is only available on macOS")
     }
 
-    pub fn sample_rate(&self) -> u32 {
-        VPIO_OUTPUT_RATE
+    pub fn set_bypass_voice_processing(&self, _bypass: bool) {}
+
+    pub fn input_format_info(&self) -> (u32, u32, u32) {
+        (crate::audio::capture::RATE, 1, 0)
     }
 
-    pub fn bus(&self) -> &Arc<DuplexBus> {
-        &self.bus
+    pub fn sample_rate(&self) -> u32 {
+        VPIO_OUTPUT_RATE
     }
 }
 
@@ -186,6 +234,8 @@ mod macos_impl {
     const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
     const K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO: u32 = 2003;
     const K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK: u32 = 2005;
+    const K_AU_VOICE_IO_PROPERTY_BYPASS_VP: u32 = 2100;
+    const K_AU_VOICE_IO_PROPERTY_ENABLE_AGC: u32 = 2101;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -284,6 +334,7 @@ mod macos_impl {
         unit: AudioUnit,
         bus: Arc<DuplexBus>,
         cur_gain: f32,
+        mic_channels: usize,
         mic_scratch: Vec<f32>,
         mic_resampler: Resampler,
         mic_block: [f32; FRAME],
@@ -334,37 +385,7 @@ mod macos_impl {
         }
         let frames = (in_number_frames as usize).min(buf.data_byte_size as usize / 4);
         let out = unsafe { std::slice::from_raw_parts_mut(buf.data.cast::<f32>(), frames) };
-
-        let stopped = ctx.bus.stopped.load(Ordering::Acquire);
-        let target_gain = if stopped {
-            0.0
-        } else {
-            f32::from_bits(ctx.bus.target_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0)
-        };
-        let mut queue = ctx.bus.samples.try_lock().ok();
-        let mut energy = 0.0f32;
-        let mut played = 0u64;
-
-        for slot in out.iter_mut() {
-            ctx.cur_gain += (target_gain - ctx.cur_gain) * 0.004;
-            let raw = if stopped {
-                0.0
-            } else if let Some(s) = queue.as_mut().and_then(|q| q.pop_front()) {
-                played += 1;
-                s
-            } else {
-                0.0
-            };
-            let sample = raw * ctx.cur_gain;
-            energy += sample * sample;
-            *slot = sample;
-        }
-        if played > 0 {
-            ctx.bus.played_samples.fetch_add(played, Ordering::Relaxed);
-            ctx.bus.notify_first_sample();
-        }
-        let rms = (energy / frames.max(1) as f32).sqrt();
-        ctx.bus.level.store(rms.to_bits(), Ordering::Relaxed);
+        let _ = ctx.bus.render_into(out, &mut ctx.cur_gain);
         NO_ERR
     }
 
@@ -381,14 +402,16 @@ mod macos_impl {
         }
         let ctx = unsafe { &mut *in_ref_con.cast::<VpioContext>() };
         let frames = in_number_frames as usize;
-        if frames == 0 || frames > ctx.mic_scratch.len() {
+        let channels = ctx.mic_channels.max(1);
+        let needed = frames.saturating_mul(channels);
+        if frames == 0 || needed > ctx.mic_scratch.len() {
             return NO_ERR;
         }
         let mut list = AudioBufferList {
             number_buffers: 1,
             buffers: [AudioBuffer {
-                number_channels: 1,
-                data_byte_size: (frames * 4) as u32,
+                number_channels: channels as u32,
+                data_byte_size: (needed * 4) as u32,
                 data: ctx.mic_scratch.as_mut_ptr().cast::<c_void>(),
             }],
         };
@@ -406,11 +429,21 @@ mod macos_impl {
             ctx.bus.mic_render_err.store(status, Ordering::Relaxed);
             return status;
         }
-        let rendered = (list.buffers[0].data_byte_size as usize / 4).min(frames);
+        let rendered_samples = (list.buffers[0].data_byte_size as usize / 4).min(needed);
+        let rendered_frames = rendered_samples / channels;
         let tx = &ctx.bus.mic_tx;
         let emitted = &ctx.bus.mic_frames_emitted;
-        for i in 0..rendered {
-            let sample = ctx.mic_scratch[i];
+        for f in 0..rendered_frames {
+            let sample = if channels == 1 {
+                ctx.mic_scratch[f]
+            } else {
+                let base = f * channels;
+                let mut sum = 0.0_f32;
+                for c in 0..channels {
+                    sum += ctx.mic_scratch[base + c];
+                }
+                sum / channels as f32
+            };
             ctx.mic_resampler.push(sample, |s16k| {
                 ctx.mic_block[ctx.mic_used] = s16k;
                 ctx.mic_used += 1;
@@ -429,6 +462,9 @@ mod macos_impl {
         ctx_ptr: *mut VpioContext,
         initialized: bool,
         started: bool,
+        actual_in_rate: u32,
+        actual_in_channels: u32,
+        actual_in_flags: u32,
     }
 
     unsafe impl Send for VpioUnit {}
@@ -503,22 +539,21 @@ mod macos_impl {
                 VPIO_OUTPUT_RATE
             };
 
-            let ctx = Box::new(VpioContext {
-                unit,
-                bus: bus.clone(),
-                cur_gain: 1.0,
-                mic_scratch: vec![0.0; 8192],
-                mic_resampler: Resampler::new(hw_rate, RATE),
-                mic_block: [0.0; FRAME],
-                mic_used: 0,
-            });
-            let ctx_ptr = Box::into_raw(ctx);
-            let mut guard = Self {
-                unit,
-                ctx_ptr,
-                initialized: false,
-                started: false,
+            // Disable macOS VoiceProcessingIO AGC so quiet speech is not crushed before STT.
+            let disable_agc: u32 = 0;
+            let agc_status = unsafe {
+                AudioUnitSetProperty(
+                    unit,
+                    K_AU_VOICE_IO_PROPERTY_ENABLE_AGC,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    1,
+                    (&disable_agc as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
             };
+            if agc_status != NO_ERR {
+                tracing::debug!(status = agc_status, "VoiceProcessingIO AGC disable skipped");
+            }
 
             let out_fmt = mono_f32_asbd(VPIO_OUTPUT_RATE);
             check(
@@ -549,6 +584,50 @@ mod macos_impl {
                 },
                 "set AEC mic stream format",
             )?;
+
+            // Read back the actual negotiated Bus 1 Output Scope format (rate, channels, flags)
+            // so macOS built-in 48 kHz and Bluetooth 16/24 kHz devices resample accurately.
+            let mut actual_in_fmt = in_fmt;
+            let mut actual_in_size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+            let _ = unsafe {
+                AudioUnitGetProperty(
+                    unit,
+                    K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                    K_AUDIO_UNIT_SCOPE_OUTPUT,
+                    1,
+                    (&mut actual_in_fmt as *mut AudioStreamBasicDescription).cast::<c_void>(),
+                    &mut actual_in_size,
+                )
+            };
+            let actual_in_rate = if actual_in_fmt.sample_rate >= 8_000.0
+                && actual_in_fmt.sample_rate <= 192_000.0
+            {
+                actual_in_fmt.sample_rate.round() as u32
+            } else {
+                hw_rate
+            };
+            let actual_in_channels = (actual_in_fmt.channels_per_frame as usize).clamp(1, 4);
+
+            let ctx = Box::new(VpioContext {
+                unit,
+                bus,
+                cur_gain: 1.0,
+                mic_channels: actual_in_channels,
+                mic_scratch: vec![0.0; 8192 * actual_in_channels],
+                mic_resampler: Resampler::new(actual_in_rate, RATE),
+                mic_block: [0.0; FRAME],
+                mic_used: 0,
+            });
+            let ctx_ptr = Box::into_raw(ctx);
+            let mut guard = Self {
+                unit,
+                ctx_ptr,
+                initialized: false,
+                started: false,
+                actual_in_rate,
+                actual_in_channels: actual_in_channels as u32,
+                actual_in_flags: actual_in_fmt.format_flags,
+            };
 
             let render_cb = AURenderCallbackStruct {
                 input_proc: Some(output_render_cb),
@@ -592,12 +671,46 @@ mod macos_impl {
             check(unsafe { AudioOutputUnitStart(unit) }, "AudioOutputUnitStart")
                 .context("Could not start VoiceProcessingIO")?;
             guard.started = true;
+            // Start with VoiceProcessing bypassed while speaker is silent; capture_loop
+            // enables AEC (bypass = false) only while TTS is actively Speaking.
+            guard.set_bypass_voice_processing(true);
             tracing::info!(
                 hw_input_rate = hw_rate,
+                actual_in_rate,
+                actual_in_channels,
+                actual_in_flags = actual_in_fmt.format_flags,
                 output_rate = VPIO_OUTPUT_RATE,
                 "VoiceProcessingIO session-scoped full-duplex AEC active"
             );
             Ok(guard)
+        }
+
+        /// Toggles `kAUVoiceIOProperty_BypassVoiceProcessing` live without stopping/restarting
+        /// the AudioUnit (0ms HAL stall): `true` during pure Listening/FollowUp for cleaner STT,
+        /// `false` during Speaking so hardware AEC suppresses speaker echo for barge-in.
+        pub fn set_bypass_voice_processing(&self, bypass: bool) {
+            let val: u32 = u32::from(bypass);
+            let status = unsafe {
+                AudioUnitSetProperty(
+                    self.unit,
+                    K_AU_VOICE_IO_PROPERTY_BYPASS_VP,
+                    K_AUDIO_UNIT_SCOPE_GLOBAL,
+                    1,
+                    (&val as *const u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            if status != NO_ERR {
+                tracing::debug!(status, bypass, "BypassVoiceProcessing toggle ignored");
+            }
+        }
+
+        pub fn input_format_info(&self) -> (u32, u32, u32) {
+            (
+                self.actual_in_rate,
+                self.actual_in_channels,
+                self.actual_in_flags,
+            )
         }
 
         #[cfg_attr(not(test), allow(dead_code))]
@@ -651,6 +764,32 @@ mod tests {
     }
 
     #[test]
+    fn bus_zero_render_writes_nonzero_pcm_samples_and_tracks_metrics() {
+        let (tx, _rx) = crossbeam_channel::bounded(8);
+        let bus = DuplexBus::new(tx);
+        let metrics = Arc::new(VoiceTurnMetrics::start());
+        bus.begin_turn(Some(metrics.clone()));
+
+        // Push a 440 Hz tone at 48 kHz into the Bus 0 speaker queue.
+        let tone: Vec<f32> = (0..1024)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        bus.extend_samples(&tone);
+
+        let mut render_buf = vec![0.0_f32; 512];
+        let mut cur_gain = 1.0_f32;
+        let (played, rms) = bus.render_into(&mut render_buf, &mut cur_gain);
+        assert_eq!(played, 512);
+        assert!(rms > 0.25, "expected strong audible RMS in Bus 0 buffer, got {rms}");
+        assert!(render_buf.iter().any(|&s| s.abs() > 0.4));
+
+        let snap = metrics.snapshot();
+        assert!(snap.playback_started_ms >= 0);
+        assert!(snap.output_cb_rms_peak > 0.25);
+        assert_eq!(snap.output_cb_frames, 512);
+    }
+
+    #[test]
     #[ignore = "live macOS CoreAudio check: cargo test live_vpio_delivers_16khz_mic_frames -- --ignored --nocapture"]
     fn live_vpio_delivers_16khz_mic_frames() {
         let (tx, rx) = crossbeam_channel::bounded(64);
@@ -658,6 +797,11 @@ mod tests {
         let t0 = std::time::Instant::now();
         let vpio = VpioUnit::open(bus.clone()).expect("VpioUnit::open");
         let open_ms = t0.elapsed().as_millis();
+        let t_toggle = std::time::Instant::now();
+        vpio.set_bypass_voice_processing(false);
+        vpio.set_bypass_voice_processing(true);
+        let toggle_us = t_toggle.elapsed().as_micros();
+        let (in_rate, in_ch, in_flags) = vpio.input_format_info();
         std::thread::sleep(std::time::Duration::from_millis(450));
         let mut count = 0usize;
         let mut peak = 0.0f32;
@@ -671,10 +815,11 @@ mod tests {
         let err = bus.mic_render_err.load(Ordering::Relaxed);
         let emitted = bus.mic_frames_emitted.load(Ordering::Relaxed);
         eprintln!(
-            "VPIO live check: open_ms={open_ms} emitted={emitted} recv={count} peak_rms={peak:.5} render_err={err}"
+            "VPIO live check: open_ms={open_ms} bypass_toggle_us={toggle_us} in_fmt={in_rate}Hz/{in_ch}ch/0x{in_flags:x} emitted={emitted} recv={count} peak_rms={peak:.5} render_err={err}"
         );
         drop(vpio);
         assert_eq!(err, 0, "AudioUnitRender failed with OSStatus {err}");
+        assert!(toggle_us < 150_000, "BypassVoiceProcessing toggle stalled: {toggle_us}us");
         assert!(count >= 5, "Expected >=5 16kHz frames in 450ms, got {count}");
     }
 }

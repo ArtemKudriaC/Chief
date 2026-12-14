@@ -92,7 +92,7 @@ pub enum Operation {
     },
     CaptureWindow(String),
     BorrowFocusRead(app_ui::BorrowFocusRequest),
-    GetWeather(String),
+    GetWeather(Option<String>),
     ShowCard(Box<Card>),
     Escalate,
 }
@@ -632,6 +632,23 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::GetWeather => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Fetch live current, 24-hour hourly, and 7-day daily weather via Open-Meteo and display an interactive weather card in the HUD. Omit location (or pass empty) to automatically use the user's configured, remembered, or current IP city.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "location": {
+                                "type": "string",
+                                "description": "Optional city or place name (e.g. Wrocław, Warsaw, San Francisco). Omit when the user did not name a city."
+                            }
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
             Self::ShowCard => return cards::tool_definition(),
             _ => {}
         }
@@ -728,10 +745,6 @@ impl Tool for Builtin {
                 "Capture only a target app's window silently in the background (even if behind other windows) and return it as an image",
                 &[("app_name", "string", "Running app name from list_windows")],
             ),
-            Self::GetWeather => (
-                "Fetch live current, 24-hour hourly, and 7-day daily weather for a city via Open-Meteo and display an interactive weather card in the HUD",
-                &[("location", "string", "City or place name, e.g. Wrocław, Warsaw, San Francisco")],
-            ),
             Self::ProposeMemory
             | Self::SavePlaybook
             | Self::RunScript
@@ -740,6 +753,7 @@ impl Tool for Builtin {
             | Self::InspectAppUi
             | Self::AxAction
             | Self::BorrowFocusRead
+            | Self::GetWeather
             | Self::ShowCard => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
@@ -1069,7 +1083,19 @@ impl Tool for Builtin {
                     approval,
                 }
             }
-            Self::GetWeather => read(Operation::GetWeather(text("location", 120)?)),
+            Self::GetWeather => {
+                let location = match input.get("location") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v.as_str().context("location must be a string")?.trim();
+                        if s.len() > 120 || s.contains(['\n', '\r', '\0']) {
+                            bail!("Invalid weather location");
+                        }
+                        (!s.is_empty()).then(|| s.to_owned())
+                    }
+                };
+                read(Operation::GetWeather(location))
+            }
             Self::ShowCard => read(Operation::ShowCard(Box::new(cards::parse_and_validate(
                 input,
             )?))),

@@ -3,10 +3,24 @@ use chrono::NaiveDate;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use crate::config::Config;
 use crate::hud::{new_card_id, Card, CardBody, CardSource, WeatherCard, WeatherDay, WeatherHour};
 use crate::tools::Output;
+
+const IP_GEO_CACHE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const IP_GEO_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedGeo {
+    pub display_name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+static IP_GEO_CACHE: OnceLock<Mutex<Option<(Instant, ResolvedGeo)>>> = OnceLock::new();
 
 #[derive(Deserialize)]
 struct GeoResponse {
@@ -21,6 +35,30 @@ struct GeoResult {
     country: Option<String>,
     latitude: f64,
     longitude: f64,
+}
+
+#[derive(Deserialize)]
+struct IpWhoResponse {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    city: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct IpInfoResponse {
+    #[serde(default)]
+    city: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    loc: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,26 +104,75 @@ struct DailyBlock {
     precipitation_probability_max: Vec<Option<u8>>,
 }
 
-pub async fn get_weather(location: String) -> Result<Output> {
-    let query = location.trim();
-    if query.is_empty() || query.len() > 120 {
-        bail!("Provide a valid city or location name");
+/// Deterministic location fallback order:
+/// 1. Explicit city in user's request
+/// 2. `general.default_location` in `~/.chief/config.toml`
+/// 3. Saved home city/location in `~/.chief/memory.md`
+/// 4. Cached / live IP geolocation fallback
+pub fn select_location_source(
+    explicit: Option<&str>,
+    config_default: Option<&str>,
+    memory_saved: Option<&str>,
+    ip_fallback: Option<&str>,
+) -> Option<(String, &'static str)> {
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 120)
+            .map(ToOwned::to_owned)
+    };
+    if let Some(loc) = clean(explicit) {
+        return Some((loc, "explicit"));
     }
+    if let Some(loc) = clean(config_default) {
+        return Some((loc, "config"));
+    }
+    if let Some(loc) = clean(memory_saved) {
+        return Some((loc, "memory"));
+    }
+    if let Some(loc) = clean(ip_fallback) {
+        return Some((loc, "ip_geo"));
+    }
+    None
+}
+
+pub async fn get_weather(location: Option<String>) -> Result<Output> {
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build()?;
 
-    let lang = if has_cyrillic(query) { "ru" } else { "en" };
-    let geo = geocode(&client, query, lang).await?;
-    let display_location = match geo.country.as_deref().filter(|c| !c.is_empty()) {
-        Some(country) => format!("{}, {country}", geo.name),
-        None => geo.name.clone(),
-    };
+    let cfg_default = Config::load().general.default_location;
+    let mem_saved = crate::memory::saved_location();
+
+    let (display_location, latitude, longitude, resolved_via) =
+        if let Some((query, source)) = select_location_source(
+            location.as_deref(),
+            cfg_default.as_deref(),
+            mem_saved.as_deref(),
+            None,
+        ) {
+            let lang = if has_cyrillic(&query) { "ru" } else { "en" };
+            let geo = geocode(&client, &query, lang).await?;
+            let display = match geo.country.as_deref().filter(|c| !c.is_empty()) {
+                Some(country) => format!("{}, {country}", geo.name),
+                None => geo.name,
+            };
+            (display, geo.latitude, geo.longitude, source)
+        } else {
+            let ip_geo = resolve_ip_geo().await.context(
+                "No city specified and automatic IP location lookup failed; please specify a city.",
+            )?;
+            (
+                ip_geo.display_name,
+                ip_geo.latitude,
+                ip_geo.longitude,
+                "ip_geo",
+            )
+        };
 
     let forecast_url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=temperature_2m,apparent_temperature,relative_humidity_2m,is_day,weather_code,wind_speed_10m&hourly=temperature_2m,precipitation_probability,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=7&timezone=auto",
-        geo.latitude, geo.longitude
+        latitude, longitude
     );
     let resp = client
         .get(&forecast_url)
@@ -103,6 +190,7 @@ pub async fn get_weather(location: String) -> Result<Output> {
     let card_data = build_weather_card(&display_location, &forecast)?;
     let summary = json!({
         "location": card_data.location,
+        "location_source": resolved_via,
         "condition": card_data.condition,
         "temp_c": round1(card_data.temp_c),
         "feels_like_c": round1(card_data.feels_like_c),
@@ -126,6 +214,103 @@ pub async fn get_weather(location: String) -> Result<Output> {
             refresh_prompt: Some(format!("Check the weather in {display_location}")),
             body: CardBody::Weather(Box::new(card_data)),
         }),
+    })
+}
+
+/// Resolves current approximate city + coordinates via HTTPS IP geolocation (`ipwho.is`
+/// with fallback to `ipinfo.io`), cached in memory for 2 hours, with zero macOS Location
+/// Services popups.
+pub async fn resolve_ip_geo() -> Result<ResolvedGeo> {
+    let cache = IP_GEO_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((fetched_at, ref geo)) = *guard {
+            if fetched_at.elapsed() < IP_GEO_CACHE_TTL {
+                return Ok(geo.clone());
+            }
+        }
+    }
+
+    let client = Client::builder()
+        .connect_timeout(IP_GEO_TIMEOUT)
+        .timeout(IP_GEO_TIMEOUT)
+        .build()?;
+
+    let resolved = match fetch_ipwho(&client).await {
+        Ok(geo) => geo,
+        Err(first_err) => {
+            tracing::debug!(error = %format!("{first_err:#}"), "ipwho.is lookup failed; trying ipinfo.io");
+            fetch_ipinfo(&client).await?
+        }
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), resolved.clone()));
+    Ok(resolved)
+}
+
+async fn fetch_ipwho(client: &Client) -> Result<ResolvedGeo> {
+    let resp = client
+        .get("https://ipwho.is/")
+        .send()
+        .await
+        .context("ipwho.is request failed")?;
+    if !resp.status().is_success() {
+        bail!("ipwho.is returned HTTP {}", resp.status());
+    }
+    let data: IpWhoResponse = resp.json().await.context("Invalid ipwho.is JSON")?;
+    if !data.success {
+        bail!("ipwho.is reported unsuccessful lookup");
+    }
+    let city = data
+        .city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("ipwho.is returned no city")?;
+    let lat = data.latitude.context("ipwho.is missing latitude")?;
+    let lon = data.longitude.context("ipwho.is missing longitude")?;
+    let display_name = match data.country.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(country) => format!("{city}, {country}"),
+        None => city.to_owned(),
+    };
+    Ok(ResolvedGeo {
+        display_name,
+        latitude: lat,
+        longitude: lon,
+    })
+}
+
+async fn fetch_ipinfo(client: &Client) -> Result<ResolvedGeo> {
+    let resp = client
+        .get("https://ipinfo.io/json")
+        .send()
+        .await
+        .context("ipinfo.io request failed")?;
+    if !resp.status().is_success() {
+        bail!("ipinfo.io returned HTTP {}", resp.status());
+    }
+    let data: IpInfoResponse = resp.json().await.context("Invalid ipinfo.io JSON")?;
+    let city = data
+        .city
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("ipinfo.io returned no city")?;
+    let loc = data.loc.as_deref().context("ipinfo.io missing coordinates")?;
+    let (lat_s, lon_s) = loc
+        .split_once(',')
+        .context("ipinfo.io returned malformed coordinates")?;
+    let lat: f64 = lat_s.trim().parse().context("Invalid ipinfo.io latitude")?;
+    let lon: f64 = lon_s.trim().parse().context("Invalid ipinfo.io longitude")?;
+    let display_name = match data.country.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(country) => format!("{city}, {country}"),
+        None => city.to_owned(),
+    };
+    Ok(ResolvedGeo {
+        display_name,
+        latitude: lat,
+        longitude: lon,
     })
 }
 
@@ -159,7 +344,6 @@ fn build_weather_card(location: &str, f: &ForecastResponse) -> Result<WeatherCar
     let is_day = f.current.is_day != 0;
     let (condition, sky) = wmo_condition(f.current.weather_code, is_day);
 
-    // Slice up to 24 upcoming hours starting at or after current local hour.
     let current_hour_prefix = f.current.time.get(..13).unwrap_or(&f.current.time);
     let start_idx = f
         .hourly
@@ -314,6 +498,51 @@ mod tests {
     }
 
     #[test]
+    fn resolves_location_in_strict_order_explicit_config_memory_ip_geo() {
+        assert_eq!(
+            select_location_source(
+                Some("Warsaw"),
+                Some("Wrocław"),
+                Some("Kraków"),
+                Some("Berlin"),
+            ),
+            Some(("Warsaw".into(), "explicit"))
+        );
+        assert_eq!(
+            select_location_source(
+                Some("   "),
+                Some("Wrocław"),
+                Some("Kraków"),
+                Some("Berlin"),
+            ),
+            Some(("Wrocław".into(), "config"))
+        );
+        assert_eq!(
+            select_location_source(None, None, Some("Kraków"), Some("Berlin")),
+            Some(("Kraków".into(), "memory"))
+        );
+        assert_eq!(
+            select_location_source(None, None, None, Some("Berlin")),
+            Some(("Berlin".into(), "ip_geo"))
+        );
+        assert_eq!(select_location_source(None, None, None, None), None);
+    }
+
+    #[test]
+    fn extracts_saved_city_from_memory_markdown_in_english_and_russian() {
+        let md_en = "# Chief memory\n\n## Preferences\n- Home city: Wrocław\n";
+        assert_eq!(
+            crate::memory::extract_location_from_markdown(md_en).as_deref(),
+            Some("Wrocław")
+        );
+        let md_ru = "# Chief memory\n\n## Preferences\n- Город: Варшава\n";
+        assert_eq!(
+            crate::memory::extract_location_from_markdown(md_ru).as_deref(),
+            Some("Варшава")
+        );
+    }
+
+    #[test]
     fn parses_open_meteo_forecast_into_hourly_and_daily_weather_card() {
         let sample = json!({
             "current": {
@@ -353,12 +582,22 @@ mod tests {
         assert_eq!(card.high_c, 8.2);
         assert_eq!(card.low_c, 2.1);
         assert_eq!(card.humidity_pct, Some(78));
-        assert_eq!(card.hourly.len(), 3); // starts at 10:00 ("Now"), skipping 09:00
+        assert_eq!(card.hourly.len(), 3);
         assert_eq!(card.hourly[0].label, "Now");
         assert_eq!(card.hourly[1].label, "11:00");
         assert_eq!(card.hourly[1].precip_pct, 80);
         assert_eq!(card.daily.len(), 2);
         assert_eq!(card.daily[0].label, "Today");
         assert_eq!(card.daily[1].label, "Tue");
+    }
+
+    #[tokio::test]
+    #[ignore = "live IP geo + Open-Meteo check: cargo test live_weather_auto_location -- --ignored --nocapture"]
+    async fn live_weather_auto_location_resolves_current_city() {
+        let out = get_weather(None).await.expect("auto-location weather");
+        let text = out.content[0]["text"].as_str().unwrap_or("");
+        eprintln!("Live auto-location weather: {text}");
+        assert!(out.card.is_some());
+        assert!(text.contains("\"card_rendered\":true"));
     }
 }

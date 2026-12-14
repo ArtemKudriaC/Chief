@@ -542,6 +542,21 @@ impl Playback {
         self.speaking.load(Ordering::Acquire)
     }
 
+    /// Returns `true` ONLY when TTS audio is actively playing out of the speaker and has
+    /// passed an initial 350ms AEC convergence guard, preventing false barge-in cancels
+    /// while Edge TTS is connecting/synthesizing or on the very first speaker frame.
+    pub fn is_actively_playing(&self) -> bool {
+        if !self.speaking.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.duplex_bus.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = guard.as_ref() else {
+            return false;
+        };
+        const AEC_CONVERGE_SAMPLES: u64 = (VPIO_OUTPUT_RATE as u64) * 350 / 1000;
+        bus.played_samples() >= AEC_CONVERGE_SAMPLES && bus.queued_len() > 0
+    }
+
     /// Smoothly ducks TTS playback to ~20% during tentative barge-in speech, or restores 100%.
     pub fn set_duck(&self, ducked: bool) {
         let gain = if ducked { 0.20_f32 } else { 1.0_f32 };
@@ -816,6 +831,9 @@ where
             }
             let rms = (energy / (output.len() / channels).max(1) as f32).sqrt();
             callback.level.store(rms.to_bits(), Ordering::Relaxed);
+            if played > 0 {
+                callback.ticket.metrics.observe_output_cb_rms(rms, played);
+            }
         },
         move |error| {
             failed.store(true, Ordering::Release);
@@ -964,6 +982,9 @@ impl TurnOutput {
             return;
         }
         let count = converted.len() as u64;
+        self.ticket
+            .metrics
+            .observe_tts_pcm_rms(super::capture::rms(&converted));
         self.ticket
             .queued_samples
             .fetch_add(count, Ordering::Relaxed);
@@ -1412,6 +1433,9 @@ async fn stream_sentence_live(
             }
             let count = converted.len() as u64;
             pushed_samples += count;
+            ticket
+                .metrics
+                .observe_tts_pcm_rms(super::capture::rms(&converted));
             ticket.queued_samples.fetch_add(count, Ordering::Relaxed);
             writer.push_resampled(&converted);
             true
@@ -1463,8 +1487,10 @@ async fn drain_completed(
                 match res {
                     Ok(Ok(_)) => {}
                     Ok(Err(edge_err)) => {
+                        let err_msg = format!("{edge_err:#}");
+                        ticket.metrics.set_edge_error(err_msg.clone());
                         tracing::warn!(
-                            error = %format!("{edge_err:#}"),
+                            error = %err_msg,
                             "Live Edge TTS stream failed; trying Piper offline fallback"
                         );
                         if let Ok(Some(pcm)) = run_piper_fallback(
@@ -1518,8 +1544,10 @@ async fn drain_completed(
                         }
                     }
                     Ok(Err(edge_err)) => {
+                        let err_msg = format!("{edge_err:#}");
+                        ticket.metrics.set_edge_error(err_msg.clone());
                         tracing::warn!(
-                            error = %format!("{edge_err:#}"),
+                            error = %err_msg,
                             "Pipelined Edge TTS sentence failed; trying Piper offline fallback"
                         );
                         if let Ok(Some(pcm)) = run_piper_fallback(
@@ -1763,7 +1791,7 @@ mod tests {
         let whisper = Whisper::open(&models.file(WHISPER).unwrap()).unwrap();
         let mut wake = Wake::open(&models).unwrap();
         let mut endpoint = Endpoint::open(&models, 1100).unwrap();
-        let silence = vec![0.0; RATE as usize];
+        let silence = vec![0.0; RATE as usize * 3 / 2];
         let keyword = samples(&english, "Hey Chief!");
         let noise = samples(&english, "Please open the editor.");
         assert!(noise
@@ -2003,6 +2031,7 @@ mod tests {
         let m_first = metrics.clone();
         let bus_push = bus.clone();
 
+        let m_pcm = metrics.clone();
         stream_pcm_with_hooks(
             "Привет! Чем могу помочь?",
             "en-US-AndrewMultilingualNeural",
@@ -2017,6 +2046,7 @@ mod tests {
                 for &s in pcm_24k {
                     resampler.push(s, |v| out.push(v));
                 }
+                m_pcm.observe_tts_pcm_rms(crate::audio::capture::rms(&out));
                 bus_push.extend_samples(&out);
                 true
             },
@@ -2048,7 +2078,7 @@ mod tests {
         let enqueue_to_playback = snap.playback_started_ms - snap.first_sentence_enqueued_ms;
         let render_err = bus.mic_render_err.load(Ordering::Relaxed);
         eprintln!(
-            "LIVE TURBO-CASCADE BREAKDOWN:\n  provider={} vpio_reused={}\n  first_sentence_enqueued_ms={}\n  tts_ws_connect_ms={}\n  tts_first_audio_chunk_ms={}\n  audio_unit_ready_ms={}\n  playback_started_ms={}\n  enqueue_to_playback_ms={}\n  playback_drained_ms={}\n  followup_armed_ms={}\n  followup_frames={} followup_rms_peak={:.5} mic_render_err={}",
+            "LIVE TURBO-CASCADE BREAKDOWN:\n  provider={} vpio_reused={}\n  first_sentence_enqueued_ms={}\n  tts_ws_connect_ms={}\n  tts_first_audio_chunk_ms={}\n  audio_unit_ready_ms={}\n  playback_started_ms={}\n  enqueue_to_playback_ms={}\n  playback_drained_ms={}\n  tts_pcm_rms_peak={:.4} output_cb_rms_peak={:.4} output_cb_frames={}\n  followup_armed_ms={}\n  followup_frames={} followup_rms_peak={:.5} mic_render_err={}",
             snap.provider,
             snap.vpio_reused,
             snap.first_sentence_enqueued_ms,
@@ -2058,6 +2088,9 @@ mod tests {
             snap.playback_started_ms,
             enqueue_to_playback,
             snap.playback_drained_ms,
+            snap.tts_pcm_rms_peak,
+            snap.output_cb_rms_peak,
+            snap.output_cb_frames,
             snap.followup_armed_ms,
             snap.followup_frames,
             snap.followup_rms_peak,
@@ -2066,6 +2099,9 @@ mod tests {
 
         drop(vpio);
         assert_eq!(render_err, 0, "AudioUnitRender failed with OSStatus {render_err}");
+        assert!(snap.tts_pcm_rms_peak > 0.01, "TTS PCM must be non-silent (got {})", snap.tts_pcm_rms_peak);
+        assert!(snap.output_cb_rms_peak > 0.01, "Bus 0 output render buffer must receive non-zero audio (got {})", snap.output_cb_rms_peak);
+        assert!(snap.output_cb_frames > 24_000, "Expected rendered speaker frames");
         assert!(snap.playback_started_ms >= 0, "playback must actually start");
         assert!(
             enqueue_to_playback < 1200,

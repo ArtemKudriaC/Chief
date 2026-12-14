@@ -32,8 +32,13 @@ pub struct VoiceTurnMetrics {
     followup_end_ms: AtomicI64,
     provider: Mutex<&'static str>,
     vpio_reused: AtomicBool,
+    tts_pcm_rms_peak_bits: AtomicU32,
+    output_cb_rms_peak_bits: AtomicU32,
+    output_cb_frames: AtomicU64,
     followup_rms_peak_bits: AtomicU32,
     followup_frames: AtomicU64,
+    interrupt_reason: Mutex<Option<String>>,
+    edge_error: Mutex<Option<String>>,
     playback_logged: AtomicBool,
     followup_logged: AtomicBool,
 }
@@ -53,8 +58,13 @@ pub struct VoiceTurnSnapshot {
     pub followup_end_ms: i64,
     pub provider: &'static str,
     pub vpio_reused: bool,
+    pub tts_pcm_rms_peak: f32,
+    pub output_cb_rms_peak: f32,
+    pub output_cb_frames: u64,
     pub followup_rms_peak: f32,
     pub followup_frames: u64,
+    pub interrupt_reason: Option<String>,
+    pub edge_error: Option<String>,
 }
 
 impl VoiceTurnMetrics {
@@ -73,8 +83,13 @@ impl VoiceTurnMetrics {
             followup_end_ms: AtomicI64::new(-1),
             provider: Mutex::new("none"),
             vpio_reused: AtomicBool::new(false),
+            tts_pcm_rms_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            output_cb_rms_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            output_cb_frames: AtomicU64::new(0),
             followup_rms_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             followup_frames: AtomicU64::new(0),
+            interrupt_reason: Mutex::new(None),
+            edge_error: Mutex::new(None),
             playback_logged: AtomicBool::new(false),
             followup_logged: AtomicBool::new(false),
         }
@@ -133,14 +148,25 @@ impl VoiceTurnMetrics {
         *self.provider.lock().unwrap_or_else(|e| e.into_inner()) = provider;
     }
 
-    pub fn observe_followup_rms(&self, rms: f32) {
-        self.followup_frames.fetch_add(1, Ordering::Relaxed);
+    pub fn set_edge_error(&self, err: impl Into<String>) {
+        *self.edge_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err.into());
+    }
+
+    pub fn set_interrupt_reason(&self, reason: impl Into<String>) {
+        *self
+            .interrupt_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reason.into());
+    }
+
+    #[inline]
+    fn update_peak(slot: &AtomicU32, rms: f32) {
         if !rms.is_finite() || rms <= 0.0 {
             return;
         }
-        let mut cur = self.followup_rms_peak_bits.load(Ordering::Relaxed);
+        let mut cur = slot.load(Ordering::Relaxed);
         while rms > f32::from_bits(cur) {
-            match self.followup_rms_peak_bits.compare_exchange_weak(
+            match slot.compare_exchange_weak(
                 cur,
                 rms.to_bits(),
                 Ordering::AcqRel,
@@ -150,6 +176,20 @@ impl VoiceTurnMetrics {
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    pub fn observe_tts_pcm_rms(&self, rms: f32) {
+        Self::update_peak(&self.tts_pcm_rms_peak_bits, rms);
+    }
+
+    pub fn observe_output_cb_rms(&self, rms: f32, frames: u64) {
+        self.output_cb_frames.fetch_add(frames, Ordering::Relaxed);
+        Self::update_peak(&self.output_cb_rms_peak_bits, rms);
+    }
+
+    pub fn observe_followup_rms(&self, rms: f32) {
+        self.followup_frames.fetch_add(1, Ordering::Relaxed);
+        Self::update_peak(&self.followup_rms_peak_bits, rms);
     }
 
     pub fn snapshot(&self) -> VoiceTurnSnapshot {
@@ -167,8 +207,21 @@ impl VoiceTurnMetrics {
             followup_end_ms: self.followup_end_ms.load(Ordering::Acquire),
             provider: *self.provider.lock().unwrap_or_else(|e| e.into_inner()),
             vpio_reused: self.vpio_reused.load(Ordering::Acquire),
+            tts_pcm_rms_peak: f32::from_bits(self.tts_pcm_rms_peak_bits.load(Ordering::Acquire)),
+            output_cb_rms_peak: f32::from_bits(self.output_cb_rms_peak_bits.load(Ordering::Acquire)),
+            output_cb_frames: self.output_cb_frames.load(Ordering::Acquire),
             followup_rms_peak: f32::from_bits(self.followup_rms_peak_bits.load(Ordering::Acquire)),
             followup_frames: self.followup_frames.load(Ordering::Acquire),
+            interrupt_reason: self
+                .interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            edge_error: self
+                .edge_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -183,6 +236,8 @@ impl VoiceTurnMetrics {
             } else {
                 -1
             };
+        let err_str = s.edge_error.as_deref().unwrap_or("none");
+        let int_str = s.interrupt_reason.as_deref().unwrap_or("none");
         tracing::info!(
             turn_id = s.turn_id,
             provider = s.provider,
@@ -196,10 +251,15 @@ impl VoiceTurnMetrics {
             playback_started_ms = s.playback_started_ms,
             enqueue_to_playback_ms,
             playback_drained_ms = s.playback_drained_ms,
+            tts_pcm_rms_peak = format!("{:.4}", s.tts_pcm_rms_peak),
+            output_cb_rms_peak = format!("{:.4}", s.output_cb_rms_peak),
+            output_cb_frames = s.output_cb_frames,
+            edge_error = err_str,
+            interrupt_reason = int_str,
             "voice_turn_playback_timing"
         );
         let line = format!(
-            "turn={} phase=playback provider={} vpio_reused={} stt_done_ms={} llm_first_token_ms={} first_sentence_enqueued_ms={} tts_ws_connect_ms={} tts_first_audio_chunk_ms={} audio_unit_ready_ms={} playback_started_ms={} enqueue_to_playback_ms={} playback_drained_ms={}",
+            "turn={} phase=playback provider={} vpio_reused={} stt_done_ms={} llm_first_token_ms={} first_sentence_enqueued_ms={} tts_ws_connect_ms={} tts_first_audio_chunk_ms={} audio_unit_ready_ms={} playback_started_ms={} enqueue_to_playback_ms={} playback_drained_ms={} tts_pcm_rms_peak={:.4} output_cb_rms_peak={:.4} output_cb_frames={} edge_error={:?} interrupt_reason={:?}",
             s.turn_id,
             s.provider,
             s.vpio_reused,
@@ -212,6 +272,11 @@ impl VoiceTurnMetrics {
             s.playback_started_ms,
             enqueue_to_playback_ms,
             s.playback_drained_ms,
+            s.tts_pcm_rms_peak,
+            s.output_cb_rms_peak,
+            s.output_cb_frames,
+            err_str,
+            int_str,
         );
         append_log_line(&line);
     }
@@ -247,6 +312,62 @@ impl VoiceTurnMetrics {
         );
         append_log_line(&line);
     }
+}
+
+pub fn log_stt_capture_stats(
+    source: &str,
+    hw_rate: u32,
+    channels: u32,
+    format_flags: u32,
+    samples: &[f32],
+    wav_dumped: bool,
+) {
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f32;
+    let mut clipped = 0usize;
+    let mut zero_frames = 0usize;
+    for chunk in samples.chunks(512) {
+        let mut frame_peak = 0.0_f32;
+        for &s in chunk {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            if a > frame_peak {
+                frame_peak = a;
+            }
+            if a >= 0.975 {
+                clipped += 1;
+            }
+            sum_sq += f64::from(s) * f64::from(s);
+        }
+        if frame_peak < 1e-6 {
+            zero_frames += 1;
+        }
+    }
+    let rms_avg = if samples.is_empty() {
+        0.0
+    } else {
+        (sum_sq / samples.len() as f64).sqrt() as f32
+    };
+    tracing::info!(
+        source,
+        hw_rate,
+        channels,
+        format_flags,
+        samples = samples.len(),
+        rms_avg = format!("{rms_avg:.4}"),
+        rms_peak = format!("{peak:.4}"),
+        clipped,
+        zero_frames,
+        wav_dumped,
+        "stt_capture_diagnostics"
+    );
+    let line = format!(
+        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} rms_avg={rms_avg:.4} rms_peak={peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped}",
+        samples.len()
+    );
+    append_log_line(&line);
 }
 
 fn append_log_line(line: &str) {

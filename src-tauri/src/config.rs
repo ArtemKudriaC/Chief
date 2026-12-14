@@ -101,6 +101,9 @@ pub struct GeneralConfig {
     /// Saved 1-based onboarding step to resume after an in-wizard app relaunch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub onboarding_step: Option<u8>,
+    /// Optional default city/location used for weather and local queries when none is named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_location: Option<String>,
 }
 
 impl Default for HudConfig {

@@ -90,6 +90,7 @@ pub struct AppState {
     phase: Mutex<Phase>,
     pub turn: Arc<tokio::sync::Mutex<()>>,
     active_turn_token: Mutex<Option<CancellationToken>>,
+    last_interrupt_reason: Mutex<Option<String>>,
     stop_generation: AtomicU64,
     stopped: Notify,
     /// Shared kill-switch: Stop button, wake word, TTS thread and GUI loop all observe it.
@@ -106,6 +107,7 @@ impl AppState {
             phase: Mutex::new(Phase::Idle),
             turn: Arc::new(tokio::sync::Mutex::new(())),
             active_turn_token: Mutex::new(None),
+            last_interrupt_reason: Mutex::new(None),
             stop_generation: AtomicU64::new(0),
             stopped: Notify::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -137,6 +139,10 @@ impl AppState {
     /// Cancels the active per-turn token and global cancel flag immediately.
     pub fn interrupt_turn(&self, reason: &str) -> u64 {
         tracing::info!(reason, "Interrupting active Chief turn");
+        *self
+            .last_interrupt_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reason.to_owned());
         if let Some(token) = self
             .active_turn_token
             .lock()
@@ -146,6 +152,13 @@ impl AppState {
             token.cancel();
         }
         self.cancel_all()
+    }
+
+    pub fn take_interrupt_reason(&self) -> Option<String> {
+        self.last_interrupt_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn phase(&self) -> Phase {
