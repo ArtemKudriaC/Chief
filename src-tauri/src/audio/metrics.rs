@@ -314,6 +314,7 @@ impl VoiceTurnMetrics {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn log_stt_capture_stats(
     source: &str,
     hw_rate: u32,
@@ -321,6 +322,8 @@ pub fn log_stt_capture_stats(
     format_flags: u32,
     samples: &[f32],
     wav_dumped: bool,
+    whisper_mode: bool,
+    ptt_active_rms: f32,
 ) {
     let mut sum_sq = 0.0_f64;
     let mut peak = 0.0_f32;
@@ -361,10 +364,12 @@ pub fn log_stt_capture_stats(
         clipped,
         zero_frames,
         wav_dumped,
+        whisper_mode,
+        ptt_active_rms = format!("{ptt_active_rms:.4}"),
         "stt_capture_diagnostics"
     );
     let line = format!(
-        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} rms_avg={rms_avg:.4} rms_peak={peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped}",
+        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} rms_avg={rms_avg:.4} rms_peak={peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped} whisper_mode={whisper_mode} ptt_active_rms={ptt_active_rms:.4}",
         samples.len()
     );
     append_log_line(&line);

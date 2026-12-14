@@ -50,6 +50,8 @@ pub enum ChiefEvent {
     VoiceCapture { active: bool },
     /// Subtle breathing mic indicator during the post-answer conversational follow-up window.
     FollowUp { active: bool },
+    /// Subtle indicator when a hold-to-talk whisper turn triggers silent HUD-only replies.
+    WhisperMode { active: bool },
     Mic { enabled: bool },
     Spend { today_cents: f64 },
 }

@@ -68,6 +68,7 @@ pub struct AudioConfig {
     pub russian_voice: String,
     pub english_voice: String,
     pub min_silence_duration_ms: u32,
+    pub whisper_mode_rms_threshold: f32,
     pub inactive_models: Vec<String>,
 }
 
@@ -144,6 +145,7 @@ impl Default for AudioConfig {
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
             min_silence_duration_ms: 1100,
+            whisper_mode_rms_threshold: crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD,
             inactive_models: Vec::new(),
         }
     }
@@ -191,6 +193,11 @@ impl Config {
         };
         cfg.audio.voice_followup_secs = cfg.audio.voice_followup_secs.min(30);
         cfg.audio.tts_idle_unload_secs = cfg.audio.tts_idle_unload_secs.min(3600);
+        cfg.audio.whisper_mode_rms_threshold = if cfg.audio.whisper_mode_rms_threshold.is_finite() {
+            cfg.audio.whisper_mode_rms_threshold.clamp(0.0, 0.1)
+        } else {
+            crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD
+        };
         Ok(cfg)
     }
 }
@@ -234,6 +241,10 @@ mod tests {
         assert_eq!(cfg.audio.tts_provider, TtsProvider::Qwen);
         assert_eq!(cfg.audio.qwen_voice, "ryan");
         assert_eq!(cfg.audio.tts_idle_unload_secs, 180);
+        assert!((cfg.audio.whisper_mode_rms_threshold - 0.0045).abs() < 1e-6);
+
+        let disabled = Config::parse("[audio]\nwhisper_mode_rms_threshold = 0.0\n").unwrap();
+        assert_eq!(disabled.audio.whisper_mode_rms_threshold, 0.0);
     }
 
     #[test]

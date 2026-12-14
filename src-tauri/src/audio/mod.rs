@@ -36,6 +36,9 @@ use metrics::VoiceTurnMetrics;
 use tts::Playback;
 
 const SHORT_TAP_MAX: Duration = Duration::from_millis(450);
+pub const MIN_PTT_RMS: f32 = 0.0005;
+pub const DEFAULT_WHISPER_MODE_RMS_THRESHOLD: f32 = 0.0045;
+const WHISPER_FRAME_SAMPLES: usize = (capture::RATE as usize) * 20 / 1000; // 20ms at 16 kHz = 320 samples
 
 const LEVEL_INTERVAL: Duration = Duration::from_millis(36); // ~28 Hz while active
 const PARTIAL_MIN_SAMPLES: usize = capture::RATE as usize * 6 / 10; // > 0.6s speech
@@ -279,6 +282,49 @@ struct Recording {
     target: Target,
     samples: Vec<f32>,
     meta: CaptureMeta,
+    whisper_mode: bool,
+    ptt_active_rms: f32,
+}
+
+/// Computes active-speech RMS over the top 50% loudest 20ms frames in a raw capture buffer,
+/// ignoring leading/trailing silence so pauses before or after a whisper never skew RMS downward.
+pub(crate) fn ptt_active_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    if samples.len() < WHISPER_FRAME_SAMPLES {
+        return capture::rms(samples);
+    }
+    let mut frame_energies: Vec<f32> = samples
+        .chunks(WHISPER_FRAME_SAMPLES)
+        .filter(|chunk| chunk.len() >= WHISPER_FRAME_SAMPLES / 2)
+        .map(|chunk| {
+            let sum_sq: f32 = chunk.iter().map(|&s| s * s).sum();
+            sum_sq / chunk.len() as f32
+        })
+        .collect();
+    if frame_energies.is_empty() {
+        return capture::rms(samples);
+    }
+    frame_energies.sort_by(|a, b| b.total_cmp(a));
+    let top_n = frame_energies.len().div_ceil(2).max(1);
+    let mean_sq: f32 = frame_energies[..top_n].iter().sum::<f32>() / top_n as f32;
+    mean_sq.sqrt()
+}
+
+/// Evaluates whether a hold-to-talk (PTT) capture should switch to silent whisper mode.
+/// Non-PTT turns (short-tap VAD, "Hey Chief", hands-free follow-up) always return `false`.
+pub(crate) fn detect_ptt_whisper_mode(
+    raw_samples: &[f32],
+    is_ptt_hold: bool,
+    threshold: f32,
+) -> (bool, f32) {
+    let active_rms = ptt_active_rms(raw_samples);
+    if !is_ptt_hold || !threshold.is_finite() || threshold <= 0.0 {
+        return (false, active_rms);
+    }
+    let is_whisper = active_rms >= MIN_PTT_RMS && active_rms < threshold;
+    (is_whisper, active_rms)
 }
 
 struct PartialRequest {
@@ -558,9 +604,8 @@ fn capture_loop(
                         last_sequence = None;
                         target = begin_capture(&app, "hotkey_barge_in");
                         if target.is_some() {
-                            // Pre-spawn local Qwen3-TTS worker asynchronously while user speaks
-                            // so model load overlaps completely with speech + Whisper + Claude.
-                            playback.prewarm_sidecar();
+                            // Defer Qwen3-TTS prewarm until short-tap VAD or non-whisper PTT
+                            // release so whispered PTT turns never spawn the TTS sidecar.
                             held = Some(Vec::new());
                             push_started_at = Some(Instant::now());
                             rms_meter.reset();
@@ -582,7 +627,8 @@ fn capture_loop(
                                 && state.mic_enabled()
                             {
                                 // Short tap on Option+Space: stay in hands-free VAD listening mode
-                                // (no walkie-talkie hold required) and feed any lead-in samples.
+                                // (no walkie-talkie hold required) and prewarm TTS sidecar now.
+                                playback.prewarm_sidecar();
                                 if let Some((wake, endpoint)) = &mut detectors {
                                     wake.reset();
                                     endpoint.reset_with_grace(DEFAULT_GRACE_MS);
@@ -592,20 +638,37 @@ fn capture_loop(
                                 }
                             } else {
                                 partial_gate.reset_and_abort();
+                                let (whisper_mode, active_rms) = detect_ptt_whisper_mode(
+                                    &samples,
+                                    true,
+                                    config.whisper_mode_rms_threshold,
+                                );
                                 if samples.len() >= capture::RATE as usize / 6
-                                    && capture::rms(&samples) > 0.0005
+                                    && active_rms >= MIN_PTT_RMS
                                     && !state.cancel.load(Ordering::Acquire)
                                     && state.mic_enabled()
                                 {
                                     let is_turn = matches!(target, Some(Target::Turn(_)));
                                     let meta = capture_meta(duplex.as_ref());
-                                    submit_recording(&app, &utterances, target.take(), samples, meta, &mut rms_meter);
+                                    if is_turn && !whisper_mode {
+                                        playback.prewarm_sidecar();
+                                    }
+                                    submit_recording(
+                                        &app,
+                                        &utterances,
+                                        target.take(),
+                                        samples,
+                                        meta,
+                                        whisper_mode,
+                                        active_rms,
+                                        &mut rms_meter,
+                                    );
                                     barge_in_gate.reset();
                                     if let Some((wake, endpoint)) = &mut detectors {
                                         wake.reset();
                                         endpoint.reset();
                                     }
-                                    if is_turn {
+                                    if is_turn && !whisper_mode {
                                         ensure_duplex(
                                             &mut duplex,
                                             &mut cpal_stream,
@@ -961,7 +1024,25 @@ fn capture_loop(
                     if samples.len() >= capture::RATE as usize * 24 {
                         partial_gate.reset_and_abort();
                         let meta = capture_meta(duplex.as_ref());
-                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), meta, &mut rms_meter);
+                        let taken = std::mem::take(samples);
+                        let (whisper_mode, active_rms) = detect_ptt_whisper_mode(
+                            &taken,
+                            true,
+                            config.whisper_mode_rms_threshold,
+                        );
+                        if !whisper_mode {
+                            playback.prewarm_sidecar();
+                        }
+                        submit_recording(
+                            &app,
+                            &utterances,
+                            target.take(),
+                            taken,
+                            meta,
+                            whisper_mode,
+                            active_rms,
+                            &mut rms_meter,
+                        );
                         held = None;
                     }
                     continue;
@@ -1019,7 +1100,18 @@ fn capture_loop(
                             }
                             partial_gate.reset_and_abort();
                             let meta = capture_meta(duplex.as_ref());
-                            submit_recording(&app, &utterances, target.take(), samples, meta, &mut rms_meter);
+                            let active_rms = ptt_active_rms(&samples);
+                            playback.prewarm_sidecar();
+                            submit_recording(
+                                &app,
+                                &utterances,
+                                target.take(),
+                                samples,
+                                meta,
+                                false,
+                                active_rms,
+                                &mut rms_meter,
+                            );
                             barge_in_gate.reset();
                             wake.reset();
                             endpoint.reset();
@@ -1132,7 +1224,25 @@ fn capture_loop(
                     if samples.len() >= capture::RATE as usize * 24 {
                         partial_gate.reset_and_abort();
                         let meta = capture_meta(duplex.as_ref());
-                        submit_recording(&app, &utterances, target.take(), std::mem::take(samples), meta, &mut rms_meter);
+                        let taken = std::mem::take(samples);
+                        let (whisper_mode, active_rms) = detect_ptt_whisper_mode(
+                            &taken,
+                            true,
+                            config.whisper_mode_rms_threshold,
+                        );
+                        if !whisper_mode {
+                            playback.prewarm_sidecar();
+                        }
+                        submit_recording(
+                            &app,
+                            &utterances,
+                            target.take(),
+                            taken,
+                            meta,
+                            whisper_mode,
+                            active_rms,
+                            &mut rms_meter,
+                        );
                         held = None;
                     }
                     continue;
@@ -1204,7 +1314,20 @@ fn capture_loop(
                         let is_turn = matches!(target, Some(Target::Turn(_)));
                         partial_gate.reset_and_abort();
                         let meta = capture_meta(None);
-                        submit_recording(&app, &utterances, target.take(), samples, meta, &mut rms_meter);
+                        let active_rms = ptt_active_rms(&samples);
+                        if is_turn {
+                            playback.prewarm_sidecar();
+                        }
+                        submit_recording(
+                            &app,
+                            &utterances,
+                            target.take(),
+                            samples,
+                            meta,
+                            false,
+                            active_rms,
+                            &mut rms_meter,
+                        );
                         barge_in_gate.reset();
                         wake.reset();
                         endpoint.reset();
@@ -1287,12 +1410,15 @@ fn capture_meta(duplex: Option<&VpioUnit>) -> CaptureMeta {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_recording(
     app: &AppHandle,
     utterances: &Sender<Recording>,
     target: Option<Target>,
     samples: Vec<f32>,
     meta: CaptureMeta,
+    whisper_mode: bool,
+    ptt_active_rms: f32,
     rms_meter: &mut RmsMeter,
 ) {
     if let Some(target) = target {
@@ -1314,6 +1440,8 @@ fn submit_recording(
                 target,
                 samples,
                 meta,
+                whisper_mode,
+                ptt_active_rms,
             })
         {
             finish_capture(app, Some(recording.target), rms_meter);
@@ -1506,6 +1634,8 @@ fn transcribe(
                     recording.meta.format_flags,
                     &prepared_samples,
                     wav_dumped,
+                    recording.whisper_mode,
+                    recording.ptt_active_rms,
                 );
                 let mut run = || -> Result<String> {
                     if whisper.is_none() {
@@ -1551,15 +1681,20 @@ fn transcribe(
                         Brain::resolve_voice(&app, &id, text);
                     }
                     Target::Turn(guard) => {
-                        crate::os::cue(true);
-                        let metrics = Arc::new(VoiceTurnMetrics::start());
-                        let voice = playback.turn(app.clone(), state.cancel.clone(), metrics);
+                        let whisper_mode = recording.whisper_mode;
+                        let voice = if whisper_mode {
+                            None
+                        } else {
+                            crate::os::cue(true);
+                            let metrics = Arc::new(VoiceTurnMetrics::start());
+                            Some(playback.turn(app.clone(), state.cancel.clone(), metrics))
+                        };
                         let app = app.clone();
                         let text = text.to_owned();
                         tauri::async_runtime::spawn(async move {
                             if let Err(error) = app
                                 .state::<Brain>()
-                                .submit_voice(&app, text, guard, voice)
+                                .submit_voice(&app, text, guard, voice, whisper_mode)
                                 .await
                             {
                                 tracing::debug!(%error, "Chief voice turn finished with an error");
@@ -1745,5 +1880,73 @@ mod tests {
             crate::brain::confirm::route_voice_confirmation(&confirmations, "confirm-42", "нет"),
             crate::brain::confirm::VoiceConfirmOutcome::NotPending
         );
+    }
+
+    #[test]
+    fn active_frame_rms_ignores_leading_and_trailing_silence_for_whisper_vs_normal() {
+        // 400ms leading silence + 800ms whisper (~0.0015 RMS) + 400ms trailing silence
+        let mut whisper_buf = vec![0.0_f32; 16_000 * 4 / 10];
+        whisper_buf.extend(std::iter::repeat_n(0.0015_f32, 16_000 * 8 / 10));
+        whisper_buf.extend(std::iter::repeat_n(0.0_f32, 16_000 * 4 / 10));
+        let whisper_rms = ptt_active_rms(&whisper_buf);
+        assert!(
+            (whisper_rms - 0.0015).abs() < 1e-4,
+            "whisper active RMS should stay ~0.0015 despite 50% silence, got {whisper_rms}"
+        );
+
+        // 400ms leading silence + 800ms normal voice (~0.025 RMS) + 400ms trailing silence
+        let mut normal_buf = vec![0.0_f32; 16_000 * 4 / 10];
+        normal_buf.extend(std::iter::repeat_n(0.025_f32, 16_000 * 8 / 10));
+        normal_buf.extend(std::iter::repeat_n(0.0_f32, 16_000 * 4 / 10));
+        let normal_rms = ptt_active_rms(&normal_buf);
+        assert!(
+            (normal_rms - 0.025).abs() < 1e-3,
+            "normal active RMS should stay ~0.025 despite 50% silence, got {normal_rms}"
+        );
+    }
+
+    #[test]
+    fn whisper_mode_applies_strictly_to_ptt_hold_and_respects_threshold_and_per_turn_reset() {
+        let mut whisper_buf = vec![0.0_f32; 3200];
+        whisper_buf.extend(std::iter::repeat_n(0.0015_f32, 9600));
+        whisper_buf.extend(std::iter::repeat_n(0.0_f32, 3200));
+
+        let mut normal_buf = vec![0.0_f32; 3200];
+        normal_buf.extend(std::iter::repeat_n(0.025_f32, 9600));
+        normal_buf.extend(std::iter::repeat_n(0.0_f32, 3200));
+
+        let dead_silence = vec![0.0002_f32; 16_000];
+
+        // Hold-to-talk whisper triggers whisper_mode = true
+        let (is_w, rms_w) =
+            detect_ptt_whisper_mode(&whisper_buf, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
+        assert!(is_w, "PTT whisper must activate whisper_mode (rms={rms_w})");
+        assert_eq!(
+            crate::brain::turn_audio_policy_for(true, is_w),
+            (false, false)
+        );
+
+        // Next normal-volume PTT turn automatically returns to normal spoken TTS
+        let (is_n, rms_n) =
+            detect_ptt_whisper_mode(&normal_buf, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
+        assert!(!is_n, "Normal PTT must stay spoken (rms={rms_n})");
+        assert_eq!(
+            crate::brain::turn_audio_policy_for(true, is_n),
+            (true, true)
+        );
+
+        // Non-PTT (short-tap / Hey Chief / follow-up) NEVER triggers whisper_mode
+        let (non_ptt, _) =
+            detect_ptt_whisper_mode(&whisper_buf, false, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
+        assert!(!non_ptt, "Non-PTT turns must never be muted by whisper detection");
+
+        // Threshold 0.0 disables auto-detection cleanly
+        let (disabled, _) = detect_ptt_whisper_mode(&whisper_buf, true, 0.0);
+        assert!(!disabled, "Threshold 0.0 must disable whisper auto-detection");
+
+        // Sub-floor dead silence (< MIN_PTT_RMS) is never flagged as whisper
+        let (too_quiet, _) =
+            detect_ptt_whisper_mode(&dead_silence, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
+        assert!(!too_quiet);
     }
 }

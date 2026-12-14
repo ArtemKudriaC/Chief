@@ -9,6 +9,7 @@ const hud = $("#hud");
 const hudContent = $("#hud-content");
 const content = $("#content");
 const stateEl = $("#state");
+const whisperBadge = $("#whisper-badge");
 const turn = $("#turn");
 const userEl = $("#user");
 const assistantEl = $("#assistant");
@@ -87,6 +88,7 @@ let compact = false;
 let micEnabled = true;
 let voiceCapture = false;
 let followUpActive = false;
+let whisperMode = false;
 let assistantRaw = "";
 let summaryExpanded = false;
 let sourceUrls = [];
@@ -141,6 +143,9 @@ function setPhase(next, label) {
   if (next !== phase) {
     compact = next === "listening" || next === "acting";
     if (next === "listening") {
+      whisperMode = false;
+      whisperBadge.hidden = true;
+      hud.removeAttribute("data-whisper");
       userEl.textContent = "";
       userEl.classList.remove("partial");
       assistantRaw = "";
@@ -557,6 +562,12 @@ const handlers = {
     }
     syncWave();
     syncContent();
+  },
+  whisper_mode(event) {
+    whisperMode = Boolean(event.active);
+    whisperBadge.hidden = !whisperMode;
+    hud.toggleAttribute("data-whisper", whisperMode);
+    queueResize();
   },
   level(event) {
     pushAudioLevel(event.rms);

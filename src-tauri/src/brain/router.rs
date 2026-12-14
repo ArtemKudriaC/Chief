@@ -75,7 +75,7 @@ impl Brain {
 
     /// Silent CLI turn (`chief send`): suppresses TTS playback.
     pub async fn submit(&self, app: &AppHandle, input: String) -> Result<String> {
-        self.route(app, input, None, None, None).await
+        self.route(app, input, None, None, None, false).await
     }
 
     /// Silent HUD typed turn (optionally with an attached screen region): suppresses TTS playback.
@@ -86,7 +86,7 @@ impl Brain {
         region: Option<RegionCapture>,
     ) -> Result<String> {
         let (image_b64, _region_guard) = encode_attachment(region).await?;
-        self.route(app, input, None, None, image_b64).await
+        self.route(app, input, None, None, image_b64, false).await
     }
 
     pub async fn submit_voice(
@@ -94,7 +94,8 @@ impl Brain {
         app: &AppHandle,
         input: String,
         guard: OwnedMutexGuard<()>,
-        speech: SpeechTurn,
+        speech: Option<SpeechTurn>,
+        whisper_mode: bool,
     ) -> Result<String> {
         if matches!(
             normalized_command(&input).as_str(),
@@ -108,7 +109,7 @@ impl Brain {
             hud::emit_region(app, None);
         }
         let (image_b64, _region_guard) = encode_attachment(region).await?;
-        self.route(app, input, Some(guard), Some(speech), image_b64)
+        self.route(app, input, Some(guard), speech, image_b64, whisper_mode)
             .await
     }
 
@@ -144,6 +145,7 @@ impl Brain {
         guard: Option<OwnedMutexGuard<()>>,
         speech: Option<SpeechTurn>,
         image_base64: Option<String>,
+        whisper_mode: bool,
     ) -> Result<String> {
         let prompt = input.trim();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
@@ -170,8 +172,14 @@ impl Brain {
 
         let state = app.state::<AppState>();
         let voice = guard.is_some();
-        let (enable_tts, enable_followup) = turn_audio_policy(voice);
+        let (enable_tts, enable_followup) = turn_audio_policy_for(voice, whisper_mode);
         let speech = if enable_tts { speech } else { None };
+        hud::emit(
+            app,
+            ChiefEvent::WhisperMode {
+                active: voice && whisper_mode,
+            },
+        );
         let _turn = match guard {
             Some(guard) => guard,
             None => state
@@ -693,9 +701,19 @@ fn replace_last_assistant_in_history(history: &mut VecDeque<TurnRecord>, replace
 }
 
 /// Returns `(enable_tts, enable_followup)` for a turn.
-/// Typed HUD turns and `chief send` are silent; voice turns speak and auto-listen on follow-up.
+/// Typed HUD turns and `chief send` are silent; normal voice turns speak and auto-listen on follow-up;
+/// hold-to-talk whisper turns reply silently in the HUD without TTS playback.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn turn_audio_policy(is_voice: bool) -> (bool, bool) {
-    (is_voice, is_voice)
+    turn_audio_policy_for(is_voice, false)
+}
+
+pub fn turn_audio_policy_for(is_voice: bool, whisper_mode: bool) -> (bool, bool) {
+    if is_voice && !whisper_mode {
+        (true, true)
+    } else {
+        (false, false)
+    }
 }
 
 pub fn build_user_message(prompt: &str, image_base64: Option<&str>) -> Value {
