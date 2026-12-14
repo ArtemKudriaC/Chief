@@ -16,7 +16,7 @@ use super::{
     },
 };
 use crate::{
-    audio::tts::SpeechTurn,
+    audio::{sentence_stream::IncrementalSentenceSplitter, tts::SpeechTurn},
     config::Config,
     hud::{
         self, Action, ActionStyle, Card, CardBody, ChiefEvent, Confirmations, CONFIRM_NO,
@@ -243,13 +243,18 @@ impl Brain {
         state.clear_turn_token(&turn_token);
 
         if interrupted || turn_token.is_cancelled() || state.cancel.load(Ordering::SeqCst) {
+            let exact_spoken = speech.as_ref().and_then(|s| s.spoken_text_at_interrupt());
             let ratio = speech.as_ref().map(|s| s.spoken_ratio()).unwrap_or(1.0);
             if let Some(speech) = &speech {
                 speech.interrupt_now();
             }
             if turn_saved.load(Ordering::Acquire) {
                 let mut history = self.history.lock().await;
-                truncate_last_assistant_in_history(&mut history, ratio);
+                if let Some(spoken) = exact_spoken {
+                    replace_last_assistant_in_history(&mut history, spoken);
+                } else {
+                    truncate_last_assistant_in_history(&mut history, ratio);
+                }
             }
         }
         drop(speech);
@@ -316,11 +321,7 @@ impl Brain {
         image_base64: Option<&str>,
         turn_saved: &AtomicBool,
     ) -> Result<String> {
-        let mut on_sentence = |sentence: &str| {
-            if let Some(speech) = speech {
-                speech.sentence(sentence);
-            }
-        };
+        let voice_mode = speech.is_some();
         let key = self.api.key().await?;
         let config = app.state::<crate::config::LiveConfig>().get();
         let mut history = self.history.lock().await.clone();
@@ -344,8 +345,13 @@ impl Brain {
                 String::new()
             });
             let (request, input_tokens) = loop {
-                let request =
-                    anthropic::request_body(model, &messages, definitions.clone(), &memory_context);
+                let request = anthropic::request_body(
+                    model,
+                    &messages,
+                    definitions.clone(),
+                    &memory_context,
+                    voice_mode,
+                );
                 let tokens = self.api.count(&key, &request).await?;
                 if tokens <= CONTEXT_CEILING {
                     break (request, tokens);
@@ -365,10 +371,13 @@ impl Brain {
             };
             self.sync_spend(app).await;
 
-            // Stream each round fresh into the HUD without concatenating prior tool-round
-            // preambles, and hold TTS until we confirm this round is the final answer.
+            // Stream each round fresh into the HUD and pipeline completed sentences straight
+            // into TTS on voice turns for ~0.9-1.2s TTFA; if the round ends in `tool_use`,
+            // cancel any premature speech immediately.
             let mut round_text = String::new();
             let mut first_text = true;
+            let mut stream_sentences = IncrementalSentenceSplitter::new();
+            let mut streamed_any_sentence = false;
             let result = self
                 .api
                 .stream(&key, &request, |delta| {
@@ -378,6 +387,12 @@ impl Brain {
                         set_phase(app, Phase::Speaking);
                     }
                     round_text.push_str(delta);
+                    if let Some(speech) = speech {
+                        stream_sentences.push(delta, |sentence| {
+                            streamed_any_sentence = true;
+                            speech.sentence(&sentence);
+                        });
+                    }
                     hud::emit(
                         app,
                         ChiefEvent::Assistant {
@@ -430,10 +445,10 @@ impl Brain {
                     if final_output.is_empty() {
                         bail!("Claude did not return any reply text");
                     }
-                    // Speak ONLY the final turn response (never intermediate tool-round narration).
-                    let mut sentences = Sentences::default();
-                    sentences.push(&final_output, &mut on_sentence);
-                    sentences.flush(&mut on_sentence);
+                    // Flush any trailing partial sentence into pipelined TTS.
+                    if let Some(speech) = speech {
+                        stream_sentences.flush(|sentence| speech.sentence(&sentence));
+                    }
 
                     // Persist the full turn (including tool_use/tool_result blocks) into history,
                     // compacting older turns to <=1KB and stripping old base64 images.
@@ -455,6 +470,12 @@ impl Brain {
                     return Ok(final_output);
                 }
                 "tool_use" => {
+                    stream_sentences.reset();
+                    if streamed_any_sentence {
+                        if let Some(speech) = speech {
+                            speech.stop_playback();
+                        }
+                    }
                     // Move any pre-tool narration to the ephemeral HUD header status and clear
                     // the HUD body so intermediate preambles never accumulate above the final reply.
                     let status = ephemeral_status_snippet(&round_text);
@@ -614,6 +635,18 @@ fn truncate_last_assistant_in_history(history: &mut VecDeque<TurnRecord>, spoken
     }
     if let Some(text) = last_msg["content"].as_str() {
         last_msg["content"] = json!(truncate_interrupted_reply(text, spoken_ratio));
+    }
+}
+
+fn replace_last_assistant_in_history(history: &mut VecDeque<TurnRecord>, replacement: String) {
+    let Some(last_turn) = history.back_mut() else {
+        return;
+    };
+    let Some(last_msg) = last_turn.messages.last_mut() else {
+        return;
+    };
+    if last_msg["role"] == "assistant" {
+        last_msg["content"] = json!(replacement);
     }
 }
 
@@ -961,9 +994,11 @@ fn trim_images(messages: &mut [Value]) {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Sentences(String);
 
+#[cfg(test)]
 impl Sentences {
     fn push(&mut self, text: &str, sink: &mut impl FnMut(&str)) {
         self.0.push_str(text);

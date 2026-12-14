@@ -235,17 +235,16 @@
 
             <div class="setting-row">
               <div class="row-info">
-                <label class="row-label" for="voice-followup-secs">Follow-up listening</label>
+                <label class="row-label" for="voice-followup-secs">Follow-up window</label>
                 <span class="row-desc">Keep listening briefly after voice replies without pressing ⌥Space</span>
               </div>
               <div class="row-control">
                 <div class="select-wrap select-compact">
                   <select id="voice-followup-secs">
                     <option value="0">Off</option>
-                    <option value="3">3s</option>
                     <option value="5">5s</option>
-                    <option value="8">8s</option>
-                    <option value="12">12s</option>
+                    <option value="7">7s</option>
+                    <option value="10">10s</option>
                   </select>
                   <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
                 </div>
@@ -254,11 +253,11 @@
 
             <div class="setting-row" id="row-piper-cleanup" hidden>
               <div class="row-info">
-                <span class="row-label">Unused offline Piper voices</span>
+                <span class="row-label">Offline Piper weights</span>
                 <span class="row-desc" id="piper-cleanup-desc">Stored locally in ~/.chief/models</span>
               </div>
               <div class="row-control">
-                <button type="button" class="btn-danger" id="btn-delete-piper">Delete Piper voices</button>
+                <button type="button" class="btn-danger" id="btn-delete-piper">Delete weights</button>
               </div>
             </div>
           </div>

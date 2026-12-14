@@ -235,9 +235,9 @@ $("#key-remove").addEventListener("click", async () => {
 const VOICE_PRESETS = {
   edge: {
     ru: [
-      ["en-US-AndrewMultilingualNeural", "Andrew Multilingual (RU + EN)"],
       ["ru-RU-DmitryNeural", "Dmitry (Russian)"],
       ["ru-RU-SvetlanaNeural", "Svetlana (Russian)"],
+      ["en-US-AndrewMultilingualNeural", "Andrew Multilingual (RU + EN)"],
       ["en-US-AvaMultilingualNeural", "Ava Multilingual (RU + EN)"],
     ],
     en: [
@@ -255,7 +255,7 @@ const VOICE_PRESETS = {
 let cachedModels = [];
 let voiceState = {
   provider: "edge",
-  voiceRu: "en-US-AndrewMultilingualNeural",
+  voiceRu: "ru-RU-DmitryNeural",
   voiceEn: "en-US-AndrewMultilingualNeural",
   rate: 1.1,
 };
@@ -305,14 +305,14 @@ function syncVoiceUI() {
     $("#tts-rate").value = closestRateOption(voiceState.rate);
   }
 
-  // Show unused Piper cleanup row only when not using Piper and Piper files exist on disk.
+  // Show Piper delete-weights row only when Piper (Offline) is selected and weights exist on disk.
   const installedPiper = cachedModels.filter(
     (m) => (m.role === "english_tts" || m.role === "russian_tts") && m.status !== "not_installed",
   );
   const cleanupRow = $("#row-piper-cleanup");
-  if (!isPiper && installedPiper.length > 0) {
+  if (isPiper && installedPiper.length > 0) {
     const bytes = installedPiper.reduce((sum, m) => sum + (m.size_bytes || 0), 0);
-    $("#piper-cleanup-desc").textContent = `${installedPiper.length} voice${installedPiper.length > 1 ? "s" : ""} on disk (${formatSize(bytes)})`;
+    $("#piper-cleanup-desc").textContent = `${installedPiper.length} voice${installedPiper.length > 1 ? "s" : ""} installed (${formatSize(bytes)})`;
     cleanupRow.hidden = false;
   } else {
     cleanupRow.hidden = true;
@@ -895,14 +895,14 @@ async function refresh(catalogOnly = false) {
   $("#web-search").checked = config.brain.web_search;
 
   voiceState.provider = config.audio.tts_provider || "edge";
-  voiceState.voiceRu = config.audio.tts_voice_ru || "en-US-AndrewMultilingualNeural";
+  voiceState.voiceRu = config.audio.tts_voice_ru || "ru-RU-DmitryNeural";
   voiceState.voiceEn = config.audio.tts_voice_en || "en-US-AndrewMultilingualNeural";
   voiceState.rate = Number.isFinite(config.audio.tts_rate) ? config.audio.tts_rate : 1.1;
   $("#tts-provider").value = voiceState.provider;
   $("#voice-barge-in").checked = config.audio.voice_barge_in !== false;
-  const fSecs = Number.isFinite(config.audio.voice_followup_secs) ? config.audio.voice_followup_secs : 5;
-  const validFollowup = ["0", "3", "5", "8", "12"];
-  $("#voice-followup-secs").value = validFollowup.includes(String(fSecs)) ? String(fSecs) : "5";
+  const fSecs = Number.isFinite(config.audio.voice_followup_secs) ? config.audio.voice_followup_secs : 7;
+  const validFollowup = ["0", "5", "7", "10"];
+  $("#voice-followup-secs").value = validFollowup.includes(String(fSecs)) ? String(fSecs) : "7";
   syncVoiceUI();
 
   shortcuts.ptt = config.shortcuts.push_to_talk || "";

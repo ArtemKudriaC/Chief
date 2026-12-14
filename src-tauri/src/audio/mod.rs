@@ -1,7 +1,9 @@
 mod barge_in;
 mod capture;
+pub mod duplex;
 pub mod edge_tts;
 mod kws_vad;
+pub mod sentence_stream;
 mod stt;
 pub mod tts;
 mod vpio;
@@ -24,10 +26,12 @@ use crate::{
     state::{AppState, Phase},
 };
 
-use barge_in::{BargeInAction, BargeInGate};
 use capture::{RmsMeter, FRAME};
+use duplex::{BargeInAction, BargeInGate};
 use kws_vad::{Endpoint, Utterance, Wake, DEFAULT_GRACE_MS, FOLLOWUP_GRACE_MS};
 use tts::Playback;
+
+const SHORT_TAP_MAX: Duration = Duration::from_millis(450);
 
 const LEVEL_INTERVAL: Duration = Duration::from_millis(36); // ~28 Hz while active
 const PARTIAL_MIN_SAMPLES: usize = capture::RATE as usize * 6 / 10; // > 0.6s speech
@@ -303,6 +307,7 @@ fn capture_loop(
     let mut stream = None;
     let mut target = None;
     let mut held = None::<Vec<f32>>;
+    let mut push_started_at: Option<Instant> = None;
     let mut in_followup = false;
     let mut last_sequence: Option<u64> = None;
     let mut level_at = Instant::now() - LEVEL_INTERVAL;
@@ -358,6 +363,7 @@ fn capture_loop(
                         target = begin_capture(&app, "hotkey_barge_in");
                         if target.is_some() {
                             held = Some(Vec::new());
+                            push_started_at = Some(Instant::now());
                             rms_meter.reset();
                             level_at = Instant::now() - LEVEL_INTERVAL;
                         }
@@ -367,14 +373,35 @@ fn capture_loop(
                         }
                     }
                     Ok(Control::Push(false)) => {
+                        let was_short_tap = push_started_at
+                            .take()
+                            .is_some_and(|t| t.elapsed() < SHORT_TAP_MAX);
                         if let Some(samples) = held.take() {
-                            partial_gate.reset_and_abort();
-                            if samples.len() >= capture::RATE as usize / 6 && capture::rms(&samples) > 0.001
-                                && !state.cancel.load(Ordering::Acquire) && state.mic_enabled()
+                            if was_short_tap
+                                && target.is_some()
+                                && !state.cancel.load(Ordering::Acquire)
+                                && state.mic_enabled()
                             {
-                                submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
+                                // Short tap on Option+Space: stay in hands-free VAD listening mode
+                                // (no walkie-talkie hold required) and feed any lead-in samples.
+                                if let Some((wake, endpoint)) = &mut detectors {
+                                    wake.reset();
+                                    endpoint.reset_with_grace(DEFAULT_GRACE_MS);
+                                    for chunk in samples.chunks(FRAME) {
+                                        let _ = endpoint.accept(chunk);
+                                    }
+                                }
                             } else {
-                                finish_capture(&app, target.take(), &mut rms_meter);
+                                partial_gate.reset_and_abort();
+                                if samples.len() >= capture::RATE as usize / 6
+                                    && capture::rms(&samples) > 0.001
+                                    && !state.cancel.load(Ordering::Acquire)
+                                    && state.mic_enabled()
+                                {
+                                    submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
+                                } else {
+                                    finish_capture(&app, target.take(), &mut rms_meter);
+                                }
                             }
                         }
                     }

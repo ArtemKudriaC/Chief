@@ -129,11 +129,14 @@ impl From<anyhow::Error> for StreamError {
     }
 }
 
+const VOICE_STYLE_DIRECTIVE: &str = "Voice mode: the user is speaking aloud. Reply in 1–3 crisp, natural spoken sentences strictly in the user's language (RU or EN). Avoid bullet lists, Markdown symbols, headings, or verbose preambles — sound like a sharp live partner.";
+
 pub fn request_body(
     model: Model,
     messages: &[Value],
     mut tools: Vec<Value>,
     memory_context: &str,
+    voice_mode: bool,
 ) -> Value {
     // A breakpoint on the final tool covers the definitions above it.
     if let Some(last) = tools.last_mut() {
@@ -152,6 +155,13 @@ pub fn request_body(
     }
     if let Some(last) = system.last_mut() {
         last["cache_control"] = json!({"type": "ephemeral"});
+    }
+    if voice_mode {
+        // Placed after the cached system block so prompt caching stays shared across voice & text turns.
+        system.push(json!({
+            "type": "text",
+            "text": VOICE_STYLE_DIRECTIVE,
+        }));
     }
     let mut body = json!({
         "model": model.id(),
@@ -366,15 +376,25 @@ mod tests {
     #[test]
     fn uses_model_specific_thinking_and_caching() {
         let tools = vec![json!({"name":"example"})];
-        let haiku = request_body(Model::Haiku, &[], tools.clone(), "");
+        let haiku = request_body(Model::Haiku, &[], tools.clone(), "", false);
         assert_eq!(haiku["thinking"]["type"], "disabled");
         assert!(haiku.get("output_config").is_none());
         assert_eq!(haiku["tools"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(haiku["system"][0]["cache_control"]["type"], "ephemeral");
-        let sonnet = request_body(Model::Sonnet, &[], tools, "Personal memory:\n- Boss: Maria");
+        let sonnet = request_body(
+            Model::Sonnet,
+            &[],
+            tools,
+            "Personal memory:\n- Boss: Maria",
+            true,
+        );
         assert_eq!(sonnet["thinking"]["type"], "adaptive");
         assert_eq!(sonnet["output_config"]["effort"], "low");
-        assert_eq!(sonnet["system"].as_array().unwrap().len(), 2);
+        assert_eq!(sonnet["system"].as_array().unwrap().len(), 3);
         assert_eq!(sonnet["system"][1]["cache_control"]["type"], "ephemeral");
+        assert!(sonnet["system"][2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Voice mode:"));
     }
 }

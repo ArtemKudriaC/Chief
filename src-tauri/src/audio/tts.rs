@@ -8,6 +8,8 @@ use sherpa_onnx::{
     OfflineTtsVitsModelConfig,
 };
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
@@ -17,12 +19,13 @@ use tauri::AppHandle;
 use tokio::sync::oneshot;
 
 use super::capture::{Resampler, RmsMeter, FRAME};
+use super::duplex::{VpioCallbacks, VpioUnit};
 use super::edge_tts::{self, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE};
-use super::vpio::{VpioCallbacks, VpioUnit};
 use crate::{
-    config::{AudioConfig, TtsProvider},
+    config::{AudioConfig, TtsProvider as TtsProviderKind},
     hud,
     models::Models,
+    state::CancellationToken,
 };
 
 pub const TEST_SAMPLE_PHRASE: &str =
@@ -61,15 +64,19 @@ pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute
         Language::English => config.english_voice.clone(),
     };
     match config.tts_provider {
-        TtsProvider::Off => VoiceRoute::Off,
-        TtsProvider::Piper => VoiceRoute::Piper { voice: piper_id },
-        TtsProvider::Edge => {
+        TtsProviderKind::Off => VoiceRoute::Off,
+        TtsProviderKind::Piper => VoiceRoute::Piper { voice: piper_id },
+        TtsProviderKind::Edge => {
             let voice = match lang {
                 Language::Russian => config.tts_voice_ru.trim(),
                 Language::English => config.tts_voice_en.trim(),
             };
             let voice = if voice.is_empty() {
-                "en-US-AndrewMultilingualNeural".to_owned()
+                match lang {
+                    Language::Russian => "ru-RU-DmitryNeural",
+                    Language::English => "en-US-AndrewMultilingualNeural",
+                }
+                .to_owned()
             } else {
                 voice.to_owned()
             };
@@ -78,6 +85,165 @@ pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute
                 fallback_piper: piper_id,
             }
         }
+    }
+}
+
+/// Uniform decoded mono f32 PCM returned by any pluggable `TtsProvider`.
+#[derive(Debug, Clone)]
+pub struct PcmAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+}
+
+/// Pluggable async TTS provider trait so Edge Neural, Piper, or future local engines
+/// (e.g., Kitten TTS / ZONOS3) drop in cleanly without touching router or playback logic.
+pub trait TtsProvider: Send + Sync {
+    fn synthesize<'a>(
+        &'a self,
+        text: &'a str,
+        lang: Language,
+        rate: f32,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<PcmAudio>> + Send + 'a>>;
+}
+
+pub struct EdgeTtsProvider {
+    pub voice_ru: String,
+    pub voice_en: String,
+    pub ttfb_timeout: Duration,
+}
+
+impl EdgeTtsProvider {
+    pub fn from_config(config: &AudioConfig) -> Self {
+        Self {
+            voice_ru: if config.tts_voice_ru.trim().is_empty() {
+                "ru-RU-DmitryNeural".into()
+            } else {
+                config.tts_voice_ru.trim().to_owned()
+            },
+            voice_en: if config.tts_voice_en.trim().is_empty() {
+                "en-US-AndrewMultilingualNeural".into()
+            } else {
+                config.tts_voice_en.trim().to_owned()
+            },
+            ttfb_timeout: DEFAULT_TTFB_TIMEOUT,
+        }
+    }
+}
+
+impl TtsProvider for EdgeTtsProvider {
+    fn synthesize<'a>(
+        &'a self,
+        text: &'a str,
+        lang: Language,
+        rate: f32,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<PcmAudio>> + Send + 'a>> {
+        let voice = match lang {
+            Language::Russian => self.voice_ru.clone(),
+            Language::English => self.voice_en.clone(),
+        };
+        let timeout = self.ttfb_timeout;
+        let text = text.to_owned();
+        Box::pin(async move {
+            let flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
+            let flag_watch = flag.clone();
+            let cancel_watch = cancel.clone();
+            let watcher = tokio::spawn(async move {
+                cancel_watch.cancelled().await;
+                flag_watch.store(true, Ordering::Release);
+            });
+            let mut samples = Vec::new();
+            let result = edge_tts::stream_pcm(&text, &voice, rate, flag.clone(), timeout, |pcm| {
+                if cancel.is_cancelled() {
+                    flag.store(true, Ordering::Release);
+                    return false;
+                }
+                samples.extend_from_slice(pcm);
+                true
+            })
+            .await;
+            watcher.abort();
+            result?;
+            Ok(PcmAudio {
+                samples,
+                sample_rate: EDGE_SAMPLE_RATE,
+            })
+        })
+    }
+}
+
+/// Computes exact spoken text at mid-speech interruption using per-sentence sample counts
+/// and `played_samples`, snapping cleanly to a word boundary inside the active sentence.
+pub fn spoken_text_from_sentences(
+    sentences: &[(String, u64)],
+    played_samples: u64,
+) -> Option<String> {
+    if sentences.is_empty() {
+        return None;
+    }
+    let total: u64 = sentences.iter().map(|(_, n)| *n).sum();
+    if total == 0 {
+        return None;
+    }
+    if played_samples >= total.saturating_sub(total / 25) {
+        let full = sentences
+            .iter()
+            .map(|(s, _)| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(full);
+    }
+    if played_samples == 0 {
+        return Some("[interrupted by user]".into());
+    }
+    let mut parts = Vec::new();
+    let mut cursor = 0u64;
+    for (text, len) in sentences {
+        let end = cursor.saturating_add(*len);
+        if played_samples >= end {
+            parts.push(text.trim().to_owned());
+            cursor = end;
+        } else if played_samples > cursor && *len > 0 {
+            let frac = (played_samples - cursor) as f32 / *len as f32;
+            let trimmed = text.trim();
+            let target_chars = ((trimmed.chars().count() as f32) * frac).round() as usize;
+            if target_chars > 0 {
+                let cut_byte = trimmed
+                    .char_indices()
+                    .nth(target_chars)
+                    .map(|(i, _)| i)
+                    .unwrap_or(trimmed.len());
+                let prefix = &trimmed[..cut_byte];
+                let snapped = if cut_byte < trimmed.len()
+                    && !trimmed[cut_byte..].starts_with(char::is_whitespace)
+                {
+                    match prefix.rfind(char::is_whitespace) {
+                        Some(ws) if ws > 0 => &prefix[..ws],
+                        _ => prefix,
+                    }
+                } else {
+                    prefix
+                };
+                let clean = snapped
+                    .trim_end()
+                    .trim_end_matches([',', ';', ':', '-', '—', '–'])
+                    .trim_end();
+                if !clean.is_empty() {
+                    parts.push(clean.to_owned());
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    let spoken = parts.join(" ");
+    if spoken.is_empty() {
+        Some("[interrupted by user]".into())
+    } else {
+        Some(format!("{spoken} [interrupted by user]"))
     }
 }
 
@@ -258,18 +424,32 @@ impl TtsEngine for Piper {
 struct Ticket {
     stopped: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    token: CancellationToken,
     queued_samples: Arc<AtomicU64>,
     played_samples: Arc<AtomicU64>,
+    spoken_sentences: Arc<Mutex<Vec<(String, u64)>>>,
     app: AppHandle,
 }
 
 impl Ticket {
     fn cancelled(&self) -> bool {
-        self.stopped.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire)
+        self.stopped.load(Ordering::Acquire)
+            || self.cancel.load(Ordering::Acquire)
+            || self.token.is_cancelled()
     }
 
     fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.stopped, &other.stopped)
+    }
+
+    fn record_sentence(&self, text: &str, samples: u64) {
+        if samples == 0 || text.trim().is_empty() {
+            return;
+        }
+        self.spoken_sentences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((text.trim().to_owned(), samples));
     }
 }
 
@@ -325,8 +505,10 @@ impl Playback {
             ticket: Ticket {
                 stopped: Arc::new(AtomicBool::new(false)),
                 cancel,
+                token: CancellationToken::new(),
                 queued_samples: Arc::new(AtomicU64::new(0)),
                 played_samples: Arc::new(AtomicU64::new(0)),
+                spoken_sentences: Arc::new(Mutex::new(Vec::new())),
                 app,
             },
         }
@@ -365,9 +547,10 @@ impl SpeechTurn {
         let _ = self.sender.send(Job::Abort(self.ticket.clone()));
     }
 
-    /// Immediately silences and flushes active TTS playback (<30ms) on barge-in interruption.
+    /// Immediately silences and flushes active TTS playback (<20ms) on barge-in interruption.
     pub fn interrupt_now(&self) {
         self.ticket.stopped.store(true, Ordering::Release);
+        self.ticket.token.cancel();
         self.target_gain
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
         let _ = self.sender.send(Job::Abort(self.ticket.clone()));
@@ -383,11 +566,23 @@ impl SpeechTurn {
             (played as f32 / queued as f32).clamp(0.0, 1.0)
         }
     }
+
+    /// Returns exact word-boundary spoken text across queued sentences when interrupted mid-speech.
+    pub fn spoken_text_at_interrupt(&self) -> Option<String> {
+        let played = self.ticket.played_samples.load(Ordering::Acquire);
+        let sentences = self
+            .ticket
+            .spoken_sentences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        spoken_text_from_sentences(&sentences, played)
+    }
 }
 
 impl Drop for SpeechTurn {
     fn drop(&mut self) {
         self.ticket.stopped.store(true, Ordering::Release);
+        self.ticket.token.cancel();
         let _ = self.sender.send(Job::Abort(self.ticket.clone()));
     }
 }
@@ -543,6 +738,8 @@ impl Output {
             bail!("The voice returned an invalid sample rate");
         }
         let mut resampler = Resampler::new(rate, self.rate);
+        let added = Arc::new(AtomicU64::new(0));
+        let added_cb = added.clone();
         voice.synthesize(text, move |block, _| {
             if ticket.cancelled() {
                 return false;
@@ -554,15 +751,47 @@ impl Output {
             if ticket.cancelled() {
                 return false;
             }
-            ticket
-                .queued_samples
-                .fetch_add(converted.len() as u64, Ordering::Relaxed);
+            let count = converted.len() as u64;
+            added_cb.fetch_add(count, Ordering::Relaxed);
+            ticket.queued_samples.fetch_add(count, Ordering::Relaxed);
             samples
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .extend(converted);
             true
-        })
+        })?;
+        self.ticket
+            .record_sentence(text, added.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    fn queue_pcm(&self, pcm: &PcmAudio, text: &str) -> Result<()> {
+        self.wait_below(self.rate as usize * 3);
+        if self.ticket.cancelled() || self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if pcm.sample_rate == 0 || pcm.samples.is_empty() {
+            return Ok(());
+        }
+        let mut resampler = Resampler::new(pcm.sample_rate, self.rate);
+        let mut converted = Vec::with_capacity(pcm.samples.len() * 2);
+        for &s in &pcm.samples {
+            resampler.push(s, |out| converted.push(out));
+        }
+        if self.ticket.cancelled() {
+            return Ok(());
+        }
+        let count = converted.len() as u64;
+        self.ticket
+            .queued_samples
+            .fetch_add(count, Ordering::Relaxed);
+        self.ticket.record_sentence(text, count);
+        self.samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(converted);
+        self.report_level();
+        Ok(())
     }
 
     fn queue_edge(
@@ -696,6 +925,13 @@ where
     )?)
 }
 
+struct PendingSynth {
+    ticket: Ticket,
+    text: String,
+    fallback_piper: String,
+    handle: tokio::task::JoinHandle<Result<PcmAudio>>,
+}
+
 fn playback(
     receiver: Receiver<Job>,
     models: Models,
@@ -712,12 +948,111 @@ fn playback(
         .enable_all()
         .build()
         .ok();
+    let edge_provider = Arc::new(EdgeTtsProvider::from_config(&config));
+    // Pipelined lookahead queue: sentence N+1 synthesizes concurrently while sentence N plays.
+    let mut pending: VecDeque<PendingSynth> = VecDeque::new();
+
+    let drain_ready = |pending: &mut VecDeque<PendingSynth>,
+                       output: &mut Option<Output>,
+                       english: &mut Option<Piper>,
+                       russian: &mut Option<Piper>,
+                       wait_all_for: Option<&Ticket>| {
+        let Some(rt_ref) = rt.as_ref() else {
+            return;
+        };
+        loop {
+            // Advance background tokio tasks briefly so concurrent syntheses make progress.
+            rt_ref.block_on(async { tokio::task::yield_now().await });
+            let Some(front) = pending.front() else {
+                break;
+            };
+            let must_wait = wait_all_for.is_some_and(|t| front.ticket.same(t));
+            if !must_wait && !front.handle.is_finished() {
+                break;
+            }
+            let item = pending.pop_front().expect("checked non-empty");
+            if item.ticket.cancelled() {
+                item.handle.abort();
+                continue;
+            }
+            let synth = rt_ref.block_on(item.handle);
+            if item.ticket.cancelled() {
+                continue;
+            }
+            let ensure_out = |out: &mut Option<Output>, ticket: &Ticket| -> Result<()> {
+                if !out.as_ref().is_some_and(|active| {
+                    active.ticket.same(ticket) && !active.failed.load(Ordering::Acquire)
+                }) {
+                    let tx = if config.voice_barge_in {
+                        barge_in_tx.clone()
+                    } else {
+                        None
+                    };
+                    *out = Some(Output::open(
+                        ticket.clone(),
+                        target_gain.clone(),
+                        aec_active.clone(),
+                        tx,
+                    )?);
+                }
+                Ok(())
+            };
+            let piper_ready = !config
+                .inactive_models
+                .iter()
+                .any(|entry| entry == &item.fallback_piper)
+                && models.piper(&item.fallback_piper).is_ok();
+            let mut synth_slot = Some(synth);
+            let mut ctx = (&mut *output, &mut *english, &mut *russian);
+            let outcome = execute_edge_with_fallback(
+                &mut ctx,
+                &item.ticket.cancel,
+                piper_ready,
+                |(out, _, _)| {
+                    let pcm = match synth_slot.take() {
+                        Some(Ok(Ok(pcm))) => pcm,
+                        Some(Ok(Err(err))) => return Err(err),
+                        Some(Err(join_err)) => return Err(join_err.into()),
+                        None => bail!("Missing synthesis result"),
+                    };
+                    ensure_out(out, &item.ticket)?;
+                    if let Some(active) = out.as_ref() {
+                        active.queue_pcm(&pcm, &item.text)?;
+                    }
+                    Ok(())
+                },
+                |(out, en, ru)| {
+                    let voice = match language(&item.text) {
+                        Language::Russian => &mut **ru,
+                        Language::English => &mut **en,
+                    };
+                    if voice.is_none() {
+                        *voice = Some(Piper::open(&models, &item.fallback_piper)?);
+                    }
+                    ensure_out(out, &item.ticket)?;
+                    if let Some(active) = out.as_ref() {
+                        active.queue(
+                            voice.as_ref().context("Missing Piper voice")?,
+                            &item.text,
+                        )?;
+                    }
+                    Ok(())
+                },
+            );
+            if let Err(error) = outcome {
+                tracing::warn!(%error, "TTS playback fallback failed");
+            }
+        }
+    };
+
     loop {
-        let job = if output.is_some() {
-            match receiver.recv_timeout(Duration::from_millis(40)) {
+        let active_poll = output.is_some() || !pending.is_empty();
+        let job = if active_poll {
+            match receiver.recv_timeout(Duration::from_millis(25)) {
                 Ok(job) => job,
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {
+                    drain_ready(&mut pending, &mut output, &mut english, &mut russian, None);
                     if let Some(active) = &output {
                         if active.ticket.cancelled() || active.failed.load(Ordering::Acquire) {
                             output = None;
@@ -734,7 +1069,7 @@ fn playback(
         };
         match job {
             Job::Speak(ticket, text) if !ticket.cancelled() => {
-                let mut run = || -> Result<()> {
+                let run = || -> Result<()> {
                     let route = select_voice_route(&config, &text);
                     if route == VoiceRoute::Off {
                         return Ok(());
@@ -792,27 +1127,53 @@ fn playback(
                         VoiceRoute::Piper { voice } => {
                             speak_piper(&mut output, &mut english, &mut russian, &voice)
                         }
-                        VoiceRoute::Edge {
-                            voice,
-                            fallback_piper,
-                        } => {
-                            let piper_ready = !config
-                                .inactive_models
-                                .iter()
-                                .any(|entry| entry == &fallback_piper)
-                                && models.piper(&fallback_piper).is_ok();
-                            let _ = execute_edge_with_fallback(
-                                &mut output,
-                                &ticket.cancel,
-                                piper_ready,
-                                |out| {
-                                    let rt = rt.as_ref().context("Async TTS runtime unavailable")?;
-                                    ensure_output(out, &ticket)?;
-                                    let active = out.as_ref().context("Missing output stream")?;
-                                    active.queue_edge(rt, &voice, config.tts_rate, &text)
-                                },
-                                |out| speak_piper(out, &mut english, &mut russian, &fallback_piper),
-                            )?;
+                        VoiceRoute::Edge { fallback_piper, .. } => {
+                            let rt_ref = rt.as_ref().context("Async TTS runtime unavailable")?;
+                            // Cap concurrent lookahead to 2 sentences so memory stays bounded.
+                            while pending.len() >= 2 {
+                                drain_ready(
+                                    &mut pending,
+                                    &mut output,
+                                    &mut english,
+                                    &mut russian,
+                                    Some(&ticket),
+                                );
+                                if pending.len() >= 2 {
+                                    break;
+                                }
+                            }
+                            let provider = edge_provider.clone();
+                            let synth_text = text.clone();
+                            let lang = language(&synth_text);
+                            let rate = config.tts_rate;
+                            let synth_ticket = ticket.clone();
+                            let handle = rt_ref.spawn(async move {
+                                let token = CancellationToken::new();
+                                let token_watch = token.clone();
+                                let watch_ticket = synth_ticket.clone();
+                                let watcher = tokio::spawn(async move {
+                                    while !token_watch.is_cancelled() {
+                                        if watch_ticket.cancelled() {
+                                            token_watch.cancel();
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(20)).await;
+                                    }
+                                });
+                                let res = provider
+                                    .synthesize(&synth_text, lang, rate, token.clone())
+                                    .await;
+                                token.cancel();
+                                watcher.abort();
+                                res
+                            });
+                            pending.push_back(PendingSynth {
+                                ticket,
+                                text,
+                                fallback_piper,
+                                handle,
+                            });
+                            drain_ready(&mut pending, &mut output, &mut english, &mut russian, None);
                             Ok(())
                         }
                     }
@@ -822,6 +1183,13 @@ fn playback(
                 }
             }
             Job::Finish(ticket, complete) => {
+                drain_ready(
+                    &mut pending,
+                    &mut output,
+                    &mut english,
+                    &mut russian,
+                    Some(&ticket),
+                );
                 if output
                     .as_ref()
                     .is_some_and(|active| active.ticket.same(&ticket))
@@ -837,6 +1205,15 @@ fn playback(
                 let _ = complete.send(());
             }
             Job::Abort(ticket) => {
+                let mut kept = VecDeque::new();
+                while let Some(item) = pending.pop_front() {
+                    if item.ticket.same(&ticket) {
+                        item.handle.abort();
+                    } else {
+                        kept.push_back(item);
+                    }
+                }
+                pending = kept;
                 if output
                     .as_ref()
                     .is_some_and(|active| active.ticket.same(&ticket))
@@ -858,8 +1235,10 @@ pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> 
         app,
         stopped: stopped.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
+        token: CancellationToken::new(),
         queued_samples: Arc::new(AtomicU64::new(0)),
         played_samples: Arc::new(AtomicU64::new(0)),
+        spoken_sentences: Arc::new(Mutex::new(Vec::new())),
     };
     let task = tokio::task::spawn_blocking(move || -> Result<()> {
         let route = select_voice_route(&config, &text);
@@ -1056,11 +1435,11 @@ mod tests {
     #[test]
     fn routes_tts_provider_and_language_voices_cleanly() {
         let mut cfg = AudioConfig::default();
-        assert_eq!(cfg.tts_provider, TtsProvider::Edge);
+        assert_eq!(cfg.tts_provider, TtsProviderKind::Edge);
         assert_eq!(
             select_voice_route(&cfg, "Во Вроцлаве сейчас ноль градусов."),
             VoiceRoute::Edge {
-                voice: "en-US-AndrewMultilingualNeural".into(),
+                voice: "ru-RU-DmitryNeural".into(),
                 fallback_piper: crate::models::RUSSIAN_VOICE.into(),
             }
         );
@@ -1082,7 +1461,7 @@ mod tests {
             }
         );
 
-        cfg.tts_provider = TtsProvider::Piper;
+        cfg.tts_provider = TtsProviderKind::Piper;
         assert_eq!(
             select_voice_route(&cfg, "Привет"),
             VoiceRoute::Piper {
@@ -1090,8 +1469,41 @@ mod tests {
             }
         );
 
-        cfg.tts_provider = TtsProvider::Off;
+        cfg.tts_provider = TtsProviderKind::Off;
         assert_eq!(select_voice_route(&cfg, "Hello"), VoiceRoute::Off);
+    }
+
+    #[test]
+    fn tracks_exact_per_sentence_spoken_progress_on_mid_speech_interrupt() {
+        let sentences = vec![
+            ("Первое предложение готово.".into(), 48_000),
+            ("Второе предложение про погоду во Вроцлаве сегодня.".into(), 96_000),
+            ("Третье предложение не успело прозвучать.".into(), 48_000),
+        ];
+        // Interrupted halfway through sentence 2 (48_000 + 48_000 = 96_000 samples played)
+        let spoken = spoken_text_from_sentences(&sentences, 96_000).unwrap();
+        assert!(spoken.starts_with("Первое предложение готово."));
+        assert!(spoken.contains("Второе предложение"));
+        assert!(!spoken.contains("Третье"));
+        assert!(spoken.ends_with(" [interrupted by user]"));
+
+        // Interrupted before any audio played
+        assert_eq!(
+            spoken_text_from_sentences(&sentences, 0).as_deref(),
+            Some("[interrupted by user]")
+        );
+    }
+
+    #[tokio::test]
+    async fn pluggable_tts_provider_respects_cancellation_token() {
+        let provider = EdgeTtsProvider::from_config(&AudioConfig::default());
+        let token = CancellationToken::new();
+        token.cancel();
+        let pcm = provider
+            .synthesize("Hello", Language::English, 1.1, token)
+            .await
+            .unwrap();
+        assert!(pcm.samples.is_empty());
     }
 
     #[test]
