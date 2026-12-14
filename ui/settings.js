@@ -329,6 +329,8 @@ async function saveVoiceNow() {
     voiceState.voiceEn = $("#tts-voice-en").value;
   }
   const rate = Number($("#tts-rate").value) || 1.1;
+  const voiceBargeIn = $("#voice-barge-in").checked;
+  const voiceFollowupSecs = Number($("#voice-followup-secs").value) || 0;
   voiceState.rate = rate;
   try {
     await invoke("settings_save_voice", {
@@ -336,6 +338,8 @@ async function saveVoiceNow() {
       voiceRu: voiceState.voiceRu,
       voiceEn: voiceState.voiceEn,
       rate,
+      voiceBargeIn,
+      voiceFollowupSecs,
     });
     announce("Saved");
   } catch (error) {
@@ -360,6 +364,8 @@ $("#tts-voice-en").addEventListener("change", () => {
   }
 });
 $("#tts-rate").addEventListener("change", saveVoiceNow);
+$("#voice-barge-in").addEventListener("change", saveVoiceNow);
+$("#voice-followup-secs").addEventListener("change", saveVoiceNow);
 
 $("#btn-test-voice").addEventListener("click", async () => {
   const btn = $("#btn-test-voice");
@@ -893,6 +899,10 @@ async function refresh(catalogOnly = false) {
   voiceState.voiceEn = config.audio.tts_voice_en || "en-US-AndrewMultilingualNeural";
   voiceState.rate = Number.isFinite(config.audio.tts_rate) ? config.audio.tts_rate : 1.1;
   $("#tts-provider").value = voiceState.provider;
+  $("#voice-barge-in").checked = config.audio.voice_barge_in !== false;
+  const fSecs = Number.isFinite(config.audio.voice_followup_secs) ? config.audio.voice_followup_secs : 5;
+  const validFollowup = ["0", "3", "5", "8", "12"];
+  $("#voice-followup-secs").value = validFollowup.includes(String(fSecs)) ? String(fSecs) : "5";
   syncVoiceUI();
 
   shortcuts.ptt = config.shortcuts.push_to_talk || "";

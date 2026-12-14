@@ -220,6 +220,38 @@
               </div>
             </div>
 
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="voice-barge-in">Hands-free barge-in</label>
+                <span class="row-desc">Interrupt Chief mid-sentence by speaking naturally (macOS AEC)</span>
+              </div>
+              <div class="row-control">
+                <label class="switch">
+                  <input id="voice-barge-in" type="checkbox">
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="row-info">
+                <label class="row-label" for="voice-followup-secs">Follow-up listening</label>
+                <span class="row-desc">Keep listening briefly after voice replies without pressing ⌥Space</span>
+              </div>
+              <div class="row-control">
+                <div class="select-wrap select-compact">
+                  <select id="voice-followup-secs">
+                    <option value="0">Off</option>
+                    <option value="3">3s</option>
+                    <option value="5">5s</option>
+                    <option value="8">8s</option>
+                    <option value="12">12s</option>
+                  </select>
+                  <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
+                </div>
+              </div>
+            </div>
+
             <div class="setting-row" id="row-piper-cleanup" hidden>
               <div class="row-info">
                 <span class="row-label">Unused offline Piper voices</span>

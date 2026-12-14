@@ -54,9 +54,42 @@ impl Phase {
     }
 }
 
+/// Lightweight per-turn cancellation token shared across LLM streaming, tool waits, and TTS.
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<(AtomicBool, Notify)>);
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self(Arc::new((AtomicBool::new(false), Notify::new())))
+    }
+
+    pub fn cancel(&self) {
+        self.0 .0.store(true, Ordering::SeqCst);
+        self.0 .1.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0 .0.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.0 .1.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_cancelled() {
+            notified.await;
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub struct AppState {
     phase: Mutex<Phase>,
     pub turn: Arc<tokio::sync::Mutex<()>>,
+    active_turn_token: Mutex<Option<CancellationToken>>,
     stop_generation: AtomicU64,
     stopped: Notify,
     /// Shared kill-switch: Stop button, wake word, TTS thread and GUI loop all observe it.
@@ -72,6 +105,7 @@ impl AppState {
         Self {
             phase: Mutex::new(Phase::Idle),
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            active_turn_token: Mutex::new(None),
             stop_generation: AtomicU64::new(0),
             stopped: Notify::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -79,6 +113,39 @@ impl AppState {
             spend_today_centi_cents: AtomicU64::new(0),
             config,
         }
+    }
+
+    pub fn install_turn_token(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self
+            .active_turn_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+        token
+    }
+
+    pub fn clear_turn_token(&self, token: &CancellationToken) {
+        let mut slot = self
+            .active_turn_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|cur| cur.same(token)) {
+            *slot = None;
+        }
+    }
+
+    /// Cancels the active per-turn token and global cancel flag immediately.
+    pub fn interrupt_turn(&self, reason: &str) -> u64 {
+        tracing::info!(reason, "Interrupting active Chief turn");
+        if let Some(token) = self
+            .active_turn_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
+        self.cancel_all()
     }
 
     pub fn phase(&self) -> Phase {
@@ -112,6 +179,14 @@ impl AppState {
     pub fn cancel_all(&self) -> u64 {
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         self.cancel.store(true, Ordering::SeqCst);
+        if let Some(token) = self
+            .active_turn_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            token.cancel();
+        }
         *phase = Phase::Idle;
         let generation = self.stop_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.stopped.notify_waiters();

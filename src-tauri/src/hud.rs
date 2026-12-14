@@ -48,6 +48,8 @@ pub enum ChiefEvent {
     #[allow(dead_code)]
     Level { rms: f32 },
     VoiceCapture { active: bool },
+    /// Subtle breathing mic indicator during the post-answer conversational follow-up window.
+    FollowUp { active: bool },
     Mic { enabled: bool },
     Spend { today_cents: f64 },
 }

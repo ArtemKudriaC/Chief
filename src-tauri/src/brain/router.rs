@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
@@ -213,12 +214,23 @@ impl Brain {
         hud::emit(app, ChiefEvent::ClearStaleCards);
         self.sync_spend(app).await;
 
+        let turn_token = state.install_turn_token();
+        let turn_saved = Arc::new(AtomicBool::new(false));
+        let mut interrupted = false;
+
         let result = tokio::select! {
             biased;
-            () = state.wait_for_stop() => Err(anyhow::anyhow!("Turn stopped")),
+            () = turn_token.cancelled() => {
+                interrupted = true;
+                Err(anyhow::anyhow!("Turn interrupted"))
+            }
+            () = state.wait_for_stop() => {
+                interrupted = true;
+                Err(anyhow::anyhow!("Turn stopped"))
+            }
             result = tokio::time::timeout(Duration::from_secs(350), async {
                 let response = self
-                    .run(app, prompt, speech.as_ref(), image_base64.as_deref())
+                    .run(app, prompt, speech.as_ref(), image_base64.as_deref(), &turn_saved)
                     .await?;
                 if let Some(speech) = &speech {
                     speech.finish().await;
@@ -228,12 +240,24 @@ impl Brain {
                 result.unwrap_or_else(|_| Err(anyhow::anyhow!("This Chief turn timed out")))
             }
         };
+        state.clear_turn_token(&turn_token);
+
+        if interrupted || turn_token.is_cancelled() || state.cancel.load(Ordering::SeqCst) {
+            let ratio = speech.as_ref().map(|s| s.spoken_ratio()).unwrap_or(1.0);
+            if let Some(speech) = &speech {
+                speech.interrupt_now();
+            }
+            if turn_saved.load(Ordering::Acquire) {
+                let mut history = self.history.lock().await;
+                truncate_last_assistant_in_history(&mut history, ratio);
+            }
+        }
         drop(speech);
         for id in confirmations.reject_all() {
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
         if let Err(error) = &result {
-            if !state.cancel.load(Ordering::SeqCst) {
+            if !interrupted && !state.cancel.load(Ordering::SeqCst) {
                 hud::emit(
                     app,
                     ChiefEvent::Assistant {
@@ -246,16 +270,27 @@ impl Brain {
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
         self.sync_spend(app).await;
+
+        let followup_secs = app
+            .state::<crate::config::LiveConfig>()
+            .get()
+            .audio
+            .voice_followup_secs;
         let should_followup = enable_followup
+            && followup_secs > 0
             && state.mic_enabled()
+            && !interrupted
             && !state.cancel.load(Ordering::SeqCst)
-            && result
-                .as_ref()
-                .is_ok_and(|reply| expects_followup(reply, false));
+            && result.is_ok();
+        let effective_followup_secs = match &result {
+            Ok(reply) if expects_followup(reply, false) => followup_secs.max(7),
+            _ => followup_secs,
+        };
         drop(_turn);
         if should_followup {
             let app_handle = app.clone();
             let gen = state.stop_generation();
+            let grace_ms = (effective_followup_secs.clamp(1, 30) * 1000) as u32;
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 let state = app_handle.state::<AppState>();
@@ -266,7 +301,7 @@ impl Brain {
                     return;
                 }
                 if let Some(audio) = app_handle.try_state::<crate::audio::RuntimeAudio>() {
-                    audio.follow_up();
+                    audio.follow_up_with_grace(grace_ms);
                 }
             });
         }
@@ -279,6 +314,7 @@ impl Brain {
         prompt: &str,
         speech: Option<&SpeechTurn>,
         image_base64: Option<&str>,
+        turn_saved: &AtomicBool,
     ) -> Result<String> {
         let mut on_sentence = |sentence: &str| {
             if let Some(speech) = speech {
@@ -405,6 +441,7 @@ impl Brain {
                     turn_messages.push(json!({"role": "assistant", "content": final_output}));
                     push_turn_history(&mut history, TurnRecord { messages: turn_messages });
                     *self.history.lock().await = history;
+                    turn_saved.store(true, Ordering::Release);
 
                     if !citations.is_empty() {
                         hud::emit(
@@ -512,6 +549,72 @@ async fn encode_attachment(
     let encoded = tokio::task::spawn_blocking(move || crate::region::encode_for_vision(&path))
         .await??;
     Ok((Some(encoded), Some(capture)))
+}
+
+/// Truncates an interrupted assistant reply to roughly `spoken_ratio` on a clean word boundary
+/// and appends ` [interrupted by user]` so follow-up turns know what the user actually heard.
+pub fn truncate_interrupted_reply(full_text: &str, spoken_ratio: f32) -> String {
+    let trimmed = full_text.trim();
+    if trimmed.is_empty() {
+        return "[interrupted by user]".into();
+    }
+    let ratio = if spoken_ratio.is_finite() {
+        spoken_ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if ratio >= 0.96 {
+        return trimmed.to_owned();
+    }
+    if ratio <= 0.02 {
+        return "[interrupted by user]".into();
+    }
+    let total_chars = trimmed.chars().count();
+    let target_chars = ((total_chars as f32) * ratio).round() as usize;
+    if target_chars == 0 {
+        return "[interrupted by user]".into();
+    }
+    let cut_byte = trimmed
+        .char_indices()
+        .nth(target_chars)
+        .map(|(idx, _)| idx)
+        .unwrap_or(trimmed.len());
+    // Snap backward to a word boundary so we never slice a word in half.
+    let prefix = &trimmed[..cut_byte];
+    let snapped = if cut_byte < trimmed.len()
+        && !trimmed[cut_byte..].starts_with(char::is_whitespace)
+    {
+        match prefix.rfind(char::is_whitespace) {
+            Some(ws) if ws > 0 => &prefix[..ws],
+            _ => prefix,
+        }
+    } else {
+        prefix
+    };
+    let clean = snapped
+        .trim_end()
+        .trim_end_matches([',', ';', ':', '-', '—', '–'])
+        .trim_end();
+    if clean.is_empty() {
+        "[interrupted by user]".into()
+    } else {
+        format!("{clean} [interrupted by user]")
+    }
+}
+
+fn truncate_last_assistant_in_history(history: &mut VecDeque<TurnRecord>, spoken_ratio: f32) {
+    let Some(last_turn) = history.back_mut() else {
+        return;
+    };
+    let Some(last_msg) = last_turn.messages.last_mut() else {
+        return;
+    };
+    if last_msg["role"] != "assistant" {
+        return;
+    }
+    if let Some(text) = last_msg["content"].as_str() {
+        last_msg["content"] = json!(truncate_interrupted_reply(text, spoken_ratio));
+    }
 }
 
 /// Returns `(enable_tts, enable_followup)` for a turn.
@@ -1037,5 +1140,34 @@ mod tests {
         assert_eq!(final_body, "Алиса написала, что встреча в 19:00.");
         assert!(!final_body.contains("попробую"));
         assert!(!final_body.contains("Пробую"));
+    }
+
+    #[test]
+    fn interrupted_reply_truncates_on_word_boundary_with_marker() {
+        let text = "Сегодня во Вроцлаве солнечно, около нуля градусов и слабый ветер с запада.";
+        let mid = truncate_interrupted_reply(text, 0.45);
+        assert!(mid.ends_with(" [interrupted by user]"));
+        assert!(mid.starts_with("Сегодня во Вроцлаве"));
+        assert!(!mid.contains("запада"));
+
+        assert_eq!(truncate_interrupted_reply(text, 0.0), "[interrupted by user]");
+        assert_eq!(truncate_interrupted_reply(text, 0.99), text);
+
+        // Also verifies in-place history truncation on the latest assistant message.
+        let mut history = VecDeque::new();
+        push_turn_history(
+            &mut history,
+            TurnRecord {
+                messages: vec![
+                    json!({"role": "user", "content": "Какая погода?"}),
+                    json!({"role": "assistant", "content": text}),
+                ],
+            },
+        );
+        truncate_last_assistant_in_history(&mut history, 0.45);
+        let stored = history.back().unwrap().messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(stored.ends_with(" [interrupted by user]"));
     }
 }

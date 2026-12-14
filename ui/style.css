@@ -228,6 +228,15 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
 .hud.muted .mic .off { display: block; }
 .mic[aria-pressed="true"], .keyboard[aria-pressed="true"] { color: var(--ink-1); }
 .keyboard[aria-pressed="true"] { background-color: var(--surface-2); }
+.hud[data-followup]:not(.muted) .mic {
+  color: var(--accent-ember);
+  background-color: var(--accent-ember-glow);
+  animation: followup-breathe 1.6s ease-in-out infinite;
+}
+@keyframes followup-breathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.6; transform: scale(0.94); }
+}
 
 .composer {
   display: grid;

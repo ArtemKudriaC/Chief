@@ -139,6 +139,8 @@ pub fn settings_save_voice(
     voice_ru: String,
     voice_en: String,
     rate: f32,
+    voice_barge_in: bool,
+    voice_followup_secs: u64,
 ) -> Result<(), String> {
     require_settings(&window).map_err(ui_error)?;
     let clamped_rate = if rate.is_finite() {
@@ -156,6 +158,8 @@ pub fn settings_save_voice(
             config.audio.tts_voice_en = voice_en.trim().to_owned();
         }
         config.audio.tts_rate = clamped_rate;
+        config.audio.voice_barge_in = voice_barge_in;
+        config.audio.voice_followup_secs = voice_followup_secs.min(30);
     })
     .map_err(ui_error)?;
     let audio_cfg = live.get().audio;

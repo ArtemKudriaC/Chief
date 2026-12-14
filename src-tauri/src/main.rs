@@ -89,7 +89,24 @@ fn mic_toggle(app: AppHandle) {
         }
         return;
     }
+    let phase = app.state::<AppState>().phase();
+    if matches!(phase, Phase::Thinking | Phase::Acting | Phase::Speaking) {
+        if !app.state::<AppState>().mic_enabled() {
+            toggle_mic(&app);
+        }
+        if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+            audio.barge_in_listen();
+        }
+        return;
+    }
     toggle_mic(&app);
+}
+
+#[tauri::command]
+fn hud_cancel_followup(app: AppHandle) {
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.cancel_followup();
+    }
 }
 
 #[tauri::command]
@@ -221,6 +238,20 @@ fn hud_ready(app: AppHandle) {
 
 // ---------------------------------------------------------------- actions (shared by ui / tray / shortcuts)
 
+pub fn interrupt_turn(app: &AppHandle, reason: &str) -> u64 {
+    let generation = app.state::<AppState>().interrupt_turn(reason);
+    for id in app.state::<Confirmations>().reject_all() {
+        if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+            audio.stop_confirm_listen(id.clone());
+        }
+        hud::emit(app, ChiefEvent::DismissCard { id });
+    }
+    hud::emit(app, ChiefEvent::FollowUp { active: false });
+    hud::emit_state(app, Phase::Idle);
+    tray::refresh(app);
+    generation
+}
+
 pub fn kill_switch(app: &AppHandle) -> u64 {
     let generation = app.state::<AppState>().cancel_all();
     for id in app.state::<Confirmations>().reject_all() {
@@ -233,6 +264,7 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
         store.clear();
         hud::emit_region(app, None);
     }
+    hud::emit(app, ChiefEvent::FollowUp { active: false });
     hud::emit_state(app, Phase::Idle);
     tray::refresh(app);
     generation
@@ -493,6 +525,7 @@ fn main() {
             hud_open_url,
             hud_card_prompt,
             hud_confirm_voice,
+            hud_cancel_followup,
             hud_start_voice_input,
             hud_submit_text,
             debug_push_samples,

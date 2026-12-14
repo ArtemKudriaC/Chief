@@ -86,6 +86,7 @@ let phaseLabel = "Idle";
 let compact = false;
 let micEnabled = true;
 let voiceCapture = false;
+let followUpActive = false;
 let assistantRaw = "";
 let summaryExpanded = false;
 let sourceUrls = [];
@@ -164,9 +165,14 @@ function syncContent() {
   turn.hidden = !userEl.textContent && !assistantRaw.trim() && !sourceUrls.length;
   content.hidden = compact || (turn.hidden && !cardsEl.childElementCount);
   const hasConfirm = Boolean($(".card[data-kind='confirm']:not(.leaving)", cardsEl));
-  stopButton.disabled = phase === "idle" && !hasConfirm;
+  stopButton.disabled = phase === "idle" && !hasConfirm && !followUpActive;
+  const activeTurn = phase === "thinking" || phase === "acting" || phase === "speaking";
   micButton.title = hasConfirm
     ? "Speak to confirm (“Yes” / “Да”)"
+    : activeTurn
+    ? "Interrupt and speak (⌥Space)"
+    : followUpActive
+    ? "Listening for follow-up…"
     : (micEnabled ? "Mute mic" : "Unmute mic");
   syncScrollEdges();
 }
@@ -541,6 +547,17 @@ const handlers = {
     hud.toggleAttribute("data-voice-capture", voiceCapture);
     syncWave();
   },
+  follow_up(event) {
+    followUpActive = Boolean(event.active);
+    hud.toggleAttribute("data-followup", followUpActive);
+    if (followUpActive) {
+      stateEl.textContent = "Listening…";
+    } else if (phase === "idle") {
+      stateEl.textContent = phaseLabel;
+    }
+    syncWave();
+    syncContent();
+  },
   level(event) {
     pushAudioLevel(event.rms);
   },
@@ -633,6 +650,13 @@ textInput.addEventListener("keydown", (event) => {
     event.preventDefault();
     textInput.value = "";
     invoke("hud_close_input").catch(console.error);
+  }
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && followUpActive && composer.hidden) {
+    event.preventDefault();
+    invoke("hud_cancel_followup").catch(console.error);
   }
 });
 

@@ -177,6 +177,18 @@ impl SpeechTracker {
         self.grace_samples = ms_to_samples(grace_ms);
     }
 
+    /// Seeds the speech buffer with a barge-in pre-roll (~500ms) so the first syllable
+    /// of an interruption is never clipped when continuing live capture.
+    pub fn seed_preroll(&mut self, preroll: &[f32]) {
+        self.pre_roll.clear();
+        self.speech_buf.clear();
+        self.speech_buf.extend_from_slice(preroll);
+        self.frames = preroll.len();
+        self.speech_started = true;
+        self.silence_after_speech = 0;
+        self.grace_samples = ms_to_samples(DEFAULT_GRACE_MS);
+    }
+
     pub fn speech_started(&self) -> bool {
         self.speech_started
     }
@@ -275,6 +287,21 @@ impl Endpoint {
     pub fn reset_with_grace(&mut self, grace_ms: u32) {
         self.vad.reset();
         self.tracker.reset_with_grace(grace_ms);
+    }
+
+    pub fn seed_preroll(&mut self, preroll: &[f32]) {
+        self.vad.reset();
+        self.tracker.seed_preroll(preroll);
+    }
+
+    /// Lightweight VAD-only check used on AEC-cleaned mic frames during active TTS playback.
+    pub fn detect_barge_in(&mut self, frame: &[f32]) -> bool {
+        self.vad.accept_waveform(frame);
+        let detected = self.vad.detected();
+        while self.vad.front().is_some() {
+            self.vad.pop();
+        }
+        detected
     }
 
     pub fn speech_started(&self) -> bool {

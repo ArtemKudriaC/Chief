@@ -9,15 +9,16 @@ use sherpa_onnx::{
 };
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::sync::oneshot;
 
-use super::capture::{Resampler, RmsMeter};
+use super::capture::{Resampler, RmsMeter, FRAME};
 use super::edge_tts::{self, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE};
+use super::vpio::{VpioCallbacks, VpioUnit};
 use crate::{
     config::{AudioConfig, TtsProvider},
     hud,
@@ -257,6 +258,8 @@ impl TtsEngine for Piper {
 struct Ticket {
     stopped: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    queued_samples: Arc<AtomicU64>,
+    played_samples: Arc<AtomicU64>,
     app: AppHandle,
 }
 
@@ -277,23 +280,53 @@ enum Job {
 }
 
 #[derive(Clone)]
-pub struct Playback(Sender<Job>);
+pub struct Playback {
+    sender: Sender<Job>,
+    target_gain: Arc<AtomicU32>,
+    aec_active: Arc<AtomicBool>,
+}
 
 impl Playback {
-    pub fn spawn(models: Models, config: AudioConfig) -> Result<Self> {
+    pub fn spawn(
+        models: Models,
+        config: AudioConfig,
+        barge_in_tx: Option<Sender<[f32; FRAME]>>,
+    ) -> Result<Self> {
         let (sender, receiver) = crossbeam_channel::unbounded();
+        let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let aec_active = Arc::new(AtomicBool::new(false));
+        let gain_bg = target_gain.clone();
+        let aec_bg = aec_active.clone();
         std::thread::Builder::new()
             .name("chief-tts".into())
-            .spawn(move || playback(receiver, models, config))?;
-        Ok(Self(sender))
+            .spawn(move || playback(receiver, models, config, gain_bg, aec_bg, barge_in_tx))?;
+        Ok(Self {
+            sender,
+            target_gain,
+            aec_active,
+        })
+    }
+
+    /// Smoothly ducks TTS playback to ~20% during tentative barge-in speech, or restores 100%.
+    pub fn set_duck(&self, ducked: bool) {
+        let gain = if ducked { 0.20_f32 } else { 1.0_f32 };
+        self.target_gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn is_aec_active(&self) -> bool {
+        self.aec_active.load(Ordering::Acquire)
     }
 
     pub fn turn(&self, app: AppHandle, cancel: Arc<AtomicBool>) -> SpeechTurn {
+        self.set_duck(false);
         SpeechTurn {
-            sender: self.0.clone(),
+            sender: self.sender.clone(),
+            target_gain: self.target_gain.clone(),
             ticket: Ticket {
                 stopped: Arc::new(AtomicBool::new(false)),
                 cancel,
+                queued_samples: Arc::new(AtomicU64::new(0)),
+                played_samples: Arc::new(AtomicU64::new(0)),
                 app,
             },
         }
@@ -302,6 +335,7 @@ impl Playback {
 
 pub struct SpeechTurn {
     sender: Sender<Job>,
+    target_gain: Arc<AtomicU32>,
     ticket: Ticket,
 }
 
@@ -330,6 +364,25 @@ impl SpeechTurn {
     pub fn stop_playback(&self) {
         let _ = self.sender.send(Job::Abort(self.ticket.clone()));
     }
+
+    /// Immediately silences and flushes active TTS playback (<30ms) on barge-in interruption.
+    pub fn interrupt_now(&self) {
+        self.ticket.stopped.store(true, Ordering::Release);
+        self.target_gain
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        let _ = self.sender.send(Job::Abort(self.ticket.clone()));
+    }
+
+    /// Returns the fraction of queued TTS audio that actually played out to speakers (`0.0..=1.0`).
+    pub fn spoken_ratio(&self) -> f32 {
+        let queued = self.ticket.queued_samples.load(Ordering::Acquire);
+        let played = self.ticket.played_samples.load(Ordering::Acquire);
+        if queued == 0 {
+            0.0
+        } else {
+            (played as f32 / queued as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 impl Drop for SpeechTurn {
@@ -341,24 +394,76 @@ impl Drop for SpeechTurn {
 
 type Samples = Arc<Mutex<VecDeque<f32>>>;
 
+#[allow(dead_code)] // Holds active RAII audio output stream until Output drops.
+enum OutputStream {
+    Vpio(VpioUnit),
+    Cpal(Stream),
+}
+
 struct Output {
-    _stream: Stream,
+    _stream: OutputStream,
     ticket: Ticket,
     samples: Samples,
     level: Arc<AtomicU32>,
     meter: Mutex<RmsMeter>,
     failed: Arc<AtomicBool>,
     rate: u32,
+    aec_active: Arc<AtomicBool>,
+    target_gain: Arc<AtomicU32>,
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
+        self.aec_active.store(false, Ordering::Release);
+        self.target_gain
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
         hud::emit_audio_level(&self.ticket.app, 0.0);
     }
 }
 
 impl Output {
-    fn open(ticket: Ticket) -> Result<Self> {
+    fn open(
+        ticket: Ticket,
+        target_gain: Arc<AtomicU32>,
+        aec_active: Arc<AtomicBool>,
+        barge_in_tx: Option<Sender<[f32; FRAME]>>,
+    ) -> Result<Self> {
+        let samples = Samples::default();
+        let level = Arc::new(AtomicU32::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        target_gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
+
+        if let Some(tx) = barge_in_tx {
+            match VpioUnit::open(VpioCallbacks {
+                samples: samples.clone(),
+                stopped: ticket.stopped.clone(),
+                cancel: ticket.cancel.clone(),
+                target_gain: target_gain.clone(),
+                level: level.clone(),
+                played_samples: ticket.played_samples.clone(),
+                barge_in_tx: Some(tx),
+            }) {
+                Ok(vpio) => {
+                    let rate = vpio.sample_rate();
+                    aec_active.store(true, Ordering::Release);
+                    return Ok(Self {
+                        _stream: OutputStream::Vpio(vpio),
+                        ticket,
+                        samples,
+                        level,
+                        meter: Mutex::new(RmsMeter::default()),
+                        failed,
+                        rate,
+                        aec_active,
+                        target_gain,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "VoiceProcessingIO unavailable; falling back to standard output");
+                }
+            }
+        }
+
         let device = cpal::default_host()
             .default_output_device()
             .context("No playback device")?;
@@ -369,27 +474,30 @@ impl Output {
         }
         let params = OutputCallback {
             ticket: ticket.clone(),
-            samples: Samples::default(),
-            level: Arc::new(AtomicU32::new(0)),
-            failed: Arc::new(AtomicBool::new(false)),
+            samples: samples.clone(),
+            level: level.clone(),
+            target_gain: target_gain.clone(),
+            failed: failed.clone(),
         };
         let stream = match supported.sample_format() {
-            SampleFormat::F32 => output_stream::<f32>(&device, config, params.clone())?,
-            SampleFormat::F64 => output_stream::<f64>(&device, config, params.clone())?,
-            SampleFormat::I16 => output_stream::<i16>(&device, config, params.clone())?,
-            SampleFormat::I32 => output_stream::<i32>(&device, config, params.clone())?,
-            SampleFormat::U16 => output_stream::<u16>(&device, config, params.clone())?,
+            SampleFormat::F32 => output_stream::<f32>(&device, config, params)?,
+            SampleFormat::F64 => output_stream::<f64>(&device, config, params)?,
+            SampleFormat::I16 => output_stream::<i16>(&device, config, params)?,
+            SampleFormat::I32 => output_stream::<i32>(&device, config, params)?,
+            SampleFormat::U16 => output_stream::<u16>(&device, config, params)?,
             format => bail!("Unsupported output sample format {format}"),
         };
         stream.play()?;
         Ok(Self {
-            _stream: stream,
+            _stream: OutputStream::Cpal(stream),
             ticket,
-            samples: params.samples,
-            level: params.level,
+            samples,
+            level,
             meter: Mutex::new(RmsMeter::default()),
-            failed: params.failed,
+            failed,
             rate: config.sample_rate,
+            aec_active,
+            target_gain,
         })
     }
 
@@ -446,6 +554,9 @@ impl Output {
             if ticket.cancelled() {
                 return false;
             }
+            ticket
+                .queued_samples
+                .fetch_add(converted.len() as u64, Ordering::Relaxed);
             samples
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -481,7 +592,7 @@ impl Output {
                         cancel_watch.store(true, Ordering::Release);
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             });
             let res = edge_tts::stream_pcm(
@@ -503,6 +614,9 @@ impl Output {
                         cancel.store(true, Ordering::Release);
                         return false;
                     }
+                    ticket
+                        .queued_samples
+                        .fetch_add(converted.len() as u64, Ordering::Relaxed);
                     samples
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -524,6 +638,7 @@ struct OutputCallback {
     ticket: Ticket,
     samples: Samples,
     level: Arc<AtomicU32>,
+    target_gain: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
 }
 
@@ -537,23 +652,38 @@ where
 {
     let channels = usize::from(config.channels);
     let failed = callback.failed.clone();
+    let mut cur_gain = 1.0f32;
     Ok(device.build_output_stream(
         config,
         move |output: &mut [T], _| {
             let mut energy = 0.0;
             let mut samples = callback.samples.try_lock().ok();
             let stopped = callback.ticket.cancelled();
+            let target_gain = if stopped {
+                0.0
+            } else {
+                f32::from_bits(callback.target_gain.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+            };
+            let mut played = 0u64;
             for frame in output.chunks_mut(channels) {
-                let sample = if stopped {
+                cur_gain += (target_gain - cur_gain) * 0.004;
+                let raw = if stopped {
                     0.0
+                } else if let Some(s) = samples.as_mut().and_then(|q| q.pop_front()) {
+                    played += 1;
+                    s
                 } else {
-                    samples
-                        .as_mut()
-                        .and_then(|samples| samples.pop_front())
-                        .unwrap_or_default()
+                    0.0
                 };
+                let sample = raw * cur_gain;
                 energy += sample * sample;
                 frame.fill(T::from_sample(sample));
+            }
+            if played > 0 {
+                callback
+                    .ticket
+                    .played_samples
+                    .fetch_add(played, Ordering::Relaxed);
             }
             let rms = (energy / (output.len() / channels).max(1) as f32).sqrt();
             callback.level.store(rms.to_bits(), Ordering::Relaxed);
@@ -566,7 +696,14 @@ where
     )?)
 }
 
-fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
+fn playback(
+    receiver: Receiver<Job>,
+    models: Models,
+    config: AudioConfig,
+    target_gain: Arc<AtomicU32>,
+    aec_active: Arc<AtomicBool>,
+    barge_in_tx: Option<Sender<[f32; FRAME]>>,
+) {
     let mut output: Option<Output> = None;
     let mut english: Option<Piper> = None;
     let mut russian: Option<Piper> = None;
@@ -607,7 +744,17 @@ fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
                         if !out.as_ref().is_some_and(|active| {
                             active.ticket.same(ticket) && !active.failed.load(Ordering::Acquire)
                         }) {
-                            *out = Some(Output::open(ticket.clone())?);
+                            let tx = if config.voice_barge_in {
+                                barge_in_tx.clone()
+                            } else {
+                                None
+                            };
+                            *out = Some(Output::open(
+                                ticket.clone(),
+                                target_gain.clone(),
+                                aec_active.clone(),
+                                tx,
+                            )?);
                         }
                         Ok(())
                     };
@@ -705,10 +852,14 @@ fn playback(receiver: Receiver<Job>, models: Models, config: AudioConfig) {
 pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> Result<()> {
     let text = text.to_owned();
     let stopped = Arc::new(AtomicBool::new(false));
+    let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+    let aec_active = Arc::new(AtomicBool::new(false));
     let ticket = Ticket {
         app,
         stopped: stopped.clone(),
         cancel: Arc::new(AtomicBool::new(false)),
+        queued_samples: Arc::new(AtomicU64::new(0)),
+        played_samples: Arc::new(AtomicU64::new(0)),
     };
     let task = tokio::task::spawn_blocking(move || -> Result<()> {
         let route = select_voice_route(&config, &text);
@@ -716,7 +867,7 @@ pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> 
             VoiceRoute::Off => bail!("Voice output is turned off"),
             VoiceRoute::Piper { voice } => {
                 let piper = Piper::open(&Models::from_config(), &voice)?;
-                let output = Output::open(ticket)?;
+                let output = Output::open(ticket, target_gain, aec_active, None)?;
                 output.queue(&piper, &text)?;
                 output.wait_below(0);
                 if output.failed.load(Ordering::Acquire) {
@@ -732,7 +883,7 @@ pub(super) async fn preview(app: AppHandle, config: AudioConfig, text: &str) -> 
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let output = Output::open(ticket)?;
+                let output = Output::open(ticket, target_gain, aec_active, None)?;
                 match output.queue_edge(&rt, &voice, config.tts_rate, &text) {
                     Ok(()) => {
                         output.wait_below(0);

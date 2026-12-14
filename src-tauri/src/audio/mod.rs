@@ -1,8 +1,10 @@
+mod barge_in;
 mod capture;
 pub mod edge_tts;
 mod kws_vad;
 mod stt;
 pub mod tts;
+mod vpio;
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -22,7 +24,8 @@ use crate::{
     state::{AppState, Phase},
 };
 
-use capture::RmsMeter;
+use barge_in::{BargeInAction, BargeInGate};
+use capture::{RmsMeter, FRAME};
 use kws_vad::{Endpoint, Utterance, Wake, DEFAULT_GRACE_MS, FOLLOWUP_GRACE_MS};
 use tts::Playback;
 
@@ -36,7 +39,9 @@ const CONFIRM_WHISPER_PROMPT: &str =
 enum Control {
     Mic,
     Push(bool),
-    FollowUp,
+    FollowUp(u32),
+    BargeInListen,
+    CancelFollowUp,
     ConfirmListen { id: String, grace_ms: u32 },
     ToggleConfirmListen { id: String, grace_ms: u32 },
     StopConfirmListen(String),
@@ -98,8 +103,27 @@ impl RuntimeAudio {
 
     /// Triggers an automatic follow-up listening window without requiring the wake word.
     pub fn follow_up(&self) {
+        self.follow_up_with_grace(FOLLOWUP_GRACE_MS);
+    }
+
+    /// Triggers a bounded follow-up listening window of `grace_ms` milliseconds.
+    pub fn follow_up_with_grace(&self, grace_ms: u32) {
         if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
-            let _ = audio.mic.send(Control::FollowUp);
+            let _ = audio.mic.send(Control::FollowUp(grace_ms));
+        }
+    }
+
+    /// Interrupts any active turn/TTS and immediately enters VAD listening mode.
+    pub fn barge_in_listen(&self) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::BargeInListen);
+        }
+    }
+
+    /// Cancels an active post-answer follow-up window (e.g. on Escape) and returns to Idle.
+    pub fn cancel_followup(&self) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::CancelFollowUp);
         }
     }
 
@@ -132,7 +156,8 @@ pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &str) -> Resu
 impl Audio {
     pub fn start(app: AppHandle, config: AudioConfig) -> Result<Self> {
         let models = Models::from_config();
-        let playback = Playback::spawn(models.clone(), config.clone())?;
+        let (barge_in_tx, barge_in_rx) = crossbeam_channel::bounded(24);
+        let playback = Playback::spawn(models.clone(), config.clone(), Some(barge_in_tx))?;
         let (mic, settings) = crossbeam_channel::unbounded();
         let (utterances, speech) = crossbeam_channel::bounded(1);
         let (partials_tx, partials_rx) = crossbeam_channel::bounded(1);
@@ -143,6 +168,7 @@ impl Audio {
         let prompt = config.initial_prompt.clone();
         let worker_in_flight = partial_in_flight.clone();
         let worker_generation = partial_generation.clone();
+        let capture_playback = playback.clone();
         std::thread::Builder::new()
             .name("chief-stt".into())
             .spawn(move || {
@@ -169,6 +195,8 @@ impl Audio {
                     partials_tx,
                     partial_in_flight,
                     partial_generation,
+                    barge_in_rx,
+                    capture_playback,
                 )
             })?;
         Ok(Self { mic })
@@ -264,6 +292,8 @@ fn capture_loop(
     partials: Sender<PartialRequest>,
     partial_in_flight: Arc<AtomicBool>,
     partial_generation: Arc<AtomicU64>,
+    barge_in_rx: Receiver<[f32; FRAME]>,
+    playback: Playback,
 ) {
     let state = app.state::<AppState>();
     let (frames_tx, frames_rx) = crossbeam_channel::bounded(24);
@@ -273,10 +303,12 @@ fn capture_loop(
     let mut stream = None;
     let mut target = None;
     let mut held = None::<Vec<f32>>;
+    let mut in_followup = false;
     let mut last_sequence: Option<u64> = None;
     let mut level_at = Instant::now() - LEVEL_INTERVAL;
     let mut rms_meter = RmsMeter::default();
     let mut partial_gate = PartialGate::new(partial_in_flight, partial_generation);
+    let mut barge_in_gate = BargeInGate::default();
 
     loop {
         if stream.is_none() && state.mic_enabled() {
@@ -312,11 +344,18 @@ fn capture_loop(
                         return;
                     }
                     Ok(Control::Push(true)) if stream.is_some() && held.is_none() && state.mic_enabled() => {
+                        if in_followup {
+                            in_followup = false;
+                            hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        }
+                        barge_in_gate.reset();
+                        playback.set_duck(false);
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
                         while frames_rx.try_recv().is_ok() {}
+                        while barge_in_rx.try_recv().is_ok() {}
                         last_sequence = None;
-                        target = begin_capture(&app);
+                        target = begin_capture(&app, "hotkey_barge_in");
                         if target.is_some() {
                             held = Some(Vec::new());
                             rms_meter.reset();
@@ -339,18 +378,54 @@ fn capture_loop(
                             }
                         }
                     }
-                    Ok(Control::FollowUp) if stream.is_some() && held.is_none() && target.is_none() && state.mic_enabled() => {
+                    Ok(Control::FollowUp(grace_ms)) if stream.is_some() && held.is_none() && target.is_none() && state.mic_enabled() => {
                         while frames_rx.try_recv().is_ok() {}
+                        while barge_in_rx.try_recv().is_ok() {}
                         last_sequence = None;
+                        barge_in_gate.reset();
                         partial_gate.reset_and_abort();
-                        target = begin_capture(&app);
+                        target = begin_capture(&app, "follow_up");
+                        if target.is_some() {
+                            in_followup = true;
+                            hud::emit(&app, ChiefEvent::FollowUp { active: true });
+                            rms_meter.reset();
+                            level_at = Instant::now() - LEVEL_INTERVAL;
+                            if let Some((wake, endpoint)) = &mut detectors {
+                                wake.reset();
+                                endpoint.reset_with_grace(grace_ms);
+                            }
+                        }
+                    }
+                    Ok(Control::BargeInListen) if stream.is_some() && held.is_none() && state.mic_enabled() => {
+                        if in_followup {
+                            in_followup = false;
+                            hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        }
+                        barge_in_gate.reset();
+                        playback.set_duck(false);
+                        partial_gate.reset_and_abort();
+                        finish_capture(&app, target.take(), &mut rms_meter);
+                        while frames_rx.try_recv().is_ok() {}
+                        while barge_in_rx.try_recv().is_ok() {}
+                        last_sequence = None;
+                        target = begin_capture(&app, "hud_mic_barge_in");
                         if target.is_some() {
                             rms_meter.reset();
                             level_at = Instant::now() - LEVEL_INTERVAL;
                             if let Some((wake, endpoint)) = &mut detectors {
                                 wake.reset();
-                                endpoint.reset_with_grace(FOLLOWUP_GRACE_MS);
+                                endpoint.reset_with_grace(DEFAULT_GRACE_MS);
                             }
+                        }
+                    }
+                    Ok(Control::CancelFollowUp) if in_followup => {
+                        in_followup = false;
+                        hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        partial_gate.reset_and_abort();
+                        finish_capture(&app, target.take(), &mut rms_meter);
+                        if let Some((wake, endpoint)) = &mut detectors {
+                            wake.reset();
+                            endpoint.reset();
                         }
                     }
                     Ok(Control::ConfirmListen { id, grace_ms })
@@ -461,10 +536,53 @@ fn capture_loop(
                     publish_mic(&app, false);
                 }
             }
+            recv(barge_in_rx) -> aec_frame => {
+                let Ok(aec_frame) = aec_frame else { continue };
+                if !config.voice_barge_in
+                    || !playback.is_aec_active()
+                    || !state.mic_enabled()
+                    || target.is_some()
+                    || held.is_some()
+                    || app.state::<Confirmations>().latest_id().is_some()
+                {
+                    barge_in_gate.reset();
+                    continue;
+                }
+                let Some((wake, endpoint)) = &mut detectors else { continue };
+                let vad_detected = endpoint.detect_barge_in(&aec_frame);
+                match barge_in_gate.push(&aec_frame, vad_detected) {
+                    BargeInAction::None => {}
+                    BargeInAction::Duck => {
+                        playback.set_duck(true);
+                    }
+                    BargeInAction::Restore => {
+                        playback.set_duck(false);
+                    }
+                    BargeInAction::Trigger(preroll) => {
+                        tracing::info!(preroll_samples = preroll.len(), "Hands-free voice barge-in triggered");
+                        playback.set_duck(false);
+                        partial_gate.reset_and_abort();
+                        while frames_rx.try_recv().is_ok() {}
+                        while barge_in_rx.try_recv().is_ok() {}
+                        last_sequence = None;
+                        target = begin_capture(&app, "voice_barge_in");
+                        if target.is_some() {
+                            rms_meter.reset();
+                            level_at = Instant::now() - LEVEL_INTERVAL;
+                            wake.reset();
+                            endpoint.seed_preroll(&preroll);
+                        }
+                    }
+                }
+            }
             recv(frames_rx) -> frame => {
                 let Ok(frame) = frame else { return };
                 if !state.mic_enabled() || stream.is_none() { continue; }
                 let Some((wake, endpoint)) = &mut detectors else { continue };
+                if !playback.is_aec_active() && barge_in_gate.is_ducked() {
+                    barge_in_gate.reset();
+                    playback.set_duck(false);
+                }
                 tracing::trace!(target: "chief::audio::capture", rms = capture::rms(&frame.samples), "Microphone frame");
                 if last_sequence.is_some_and(|last| last.wrapping_add(1) != frame.sequence) {
                     partial_gate.reset_and_abort();
@@ -512,6 +630,12 @@ fn capture_loop(
                 let event = if target.is_some() {
                     emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
                     let outcome = endpoint.accept(&frame.samples);
+                    if in_followup && endpoint.speech_started() {
+                        in_followup = false;
+                        hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        hud::emit_state(&app, Phase::Listening);
+                        crate::os::cue(false);
+                    }
                     if matches!(outcome, Utterance::Waiting)
                         && matches!(target, Some(Target::Turn(_)))
                         && endpoint.speech_started()
@@ -519,10 +643,14 @@ fn capture_loop(
                         maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
                     outcome
+                } else if playback.is_aec_active() {
+                    // During active TTS playback with hardware AEC, barge_in_rx handles speech
+                    // detection so speaker output cannot false-trigger the wake-word detector.
+                    continue;
                 } else if let Some(tail) = wake.accept(&frame.samples) {
                     tracing::debug!("Chief wake word detected");
                     partial_gate.reset_and_abort();
-                    target = begin_capture(&app);
+                    target = begin_capture(&app, "wake_word");
                     if target.is_none() { continue; }
                     rms_meter.reset();
                     level_at = Instant::now() - LEVEL_INTERVAL;
@@ -535,11 +663,19 @@ fn capture_loop(
                 match event {
                     Utterance::Waiting => {}
                     Utterance::Empty => {
+                        if in_followup {
+                            in_followup = false;
+                            hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        }
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
                         wake.reset();
                     }
                     Utterance::Speech(samples) => {
+                        if in_followup {
+                            in_followup = false;
+                            hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        }
                         partial_gate.reset_and_abort();
                         submit_recording(&app, &utterances, target.take(), samples, &mut rms_meter);
                         wake.reset();
@@ -619,7 +755,7 @@ fn submit_recording(
     }
 }
 
-fn begin_capture(app: &AppHandle) -> Option<Target> {
+fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
     let state = app.state::<AppState>();
     if !state.mic_enabled() {
         return None;
@@ -639,7 +775,7 @@ fn begin_capture(app: &AppHandle) -> Option<Target> {
         let (guard, generation) = match state.turn.clone().try_lock_owned() {
             Ok(guard) => (guard, generation),
             Err(_) => {
-                let generation = crate::kill_switch(app);
+                let generation = crate::interrupt_turn(app, reason);
                 (state.turn.clone().blocking_lock_owned(), generation)
             }
         };
@@ -647,11 +783,15 @@ fn begin_capture(app: &AppHandle) -> Option<Target> {
             return None;
         }
         crate::show_hud(app);
-        hud::emit_state(app, Phase::Listening);
+        if reason != "follow_up" {
+            hud::emit_state(app, Phase::Listening);
+        }
         Target::Turn(guard)
     };
     hud::emit(app, ChiefEvent::VoiceCapture { active: true });
-    crate::os::cue(false);
+    if reason != "follow_up" {
+        crate::os::cue(false);
+    }
     Some(target)
 }
 

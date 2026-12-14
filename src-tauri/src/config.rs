@@ -60,6 +60,8 @@ pub struct AudioConfig {
     pub tts_voice_ru: String,
     pub tts_voice_en: String,
     pub tts_rate: f32,
+    pub voice_barge_in: bool,
+    pub voice_followup_secs: u64,
     pub russian_voice: String,
     pub english_voice: String,
     pub min_silence_duration_ms: u32,
@@ -129,6 +131,8 @@ impl Default for AudioConfig {
             tts_voice_ru: "en-US-AndrewMultilingualNeural".into(),
             tts_voice_en: "en-US-AndrewMultilingualNeural".into(),
             tts_rate: 1.1,
+            voice_barge_in: true,
+            voice_followup_secs: 5,
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
             min_silence_duration_ms: 1100,
@@ -177,6 +181,7 @@ impl Config {
         } else {
             1.1
         };
+        cfg.audio.voice_followup_secs = cfg.audio.voice_followup_secs.min(30);
         Ok(cfg)
     }
 }
