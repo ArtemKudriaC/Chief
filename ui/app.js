@@ -10,6 +10,8 @@ const hudContent = $("#hud-content");
 const content = $("#content");
 const stateEl = $("#state");
 const whisperBadge = $("#whisper-badge");
+const visionBadge = $("#vision-badge");
+const visionBadgeLabel = $("#vision-badge-label");
 const turn = $("#turn");
 const userEl = $("#user");
 const assistantEl = $("#assistant");
@@ -146,6 +148,8 @@ function setPhase(next, label) {
       whisperMode = false;
       whisperBadge.hidden = true;
       hud.removeAttribute("data-whisper");
+      visionBadge.hidden = true;
+      hud.removeAttribute("data-vision");
       userEl.textContent = "";
       userEl.classList.remove("partial");
       assistantRaw = "";
@@ -567,6 +571,15 @@ const handlers = {
     whisperMode = Boolean(event.active);
     whisperBadge.hidden = !whisperMode;
     hud.toggleAttribute("data-whisper", whisperMode);
+    queueResize();
+  },
+  screen_captured(event) {
+    const active = Boolean(event.active);
+    const label = (typeof event.label === "string" && event.label.trim()) ? event.label.trim() : "Screen";
+    visionBadgeLabel.textContent = label;
+    visionBadge.title = `Chief saw ${label} for this turn`;
+    visionBadge.hidden = !active;
+    hud.toggleAttribute("data-vision", active);
     queueResize();
   },
   level(event) {

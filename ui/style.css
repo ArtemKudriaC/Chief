@@ -244,6 +244,35 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
   opacity: 0.8;
 }
 
+.vision-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-inline-size: 120px;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.2;
+  color: var(--ink-1);
+  background: var(--accent-blue-soft);
+  border: 1px solid rgba(91, 116, 255, 0.28);
+  flex: none;
+}
+
+.vision-badge svg {
+  inline-size: 11px;
+  block-size: 11px;
+  color: var(--accent-blue);
+  flex: none;
+}
+
+.vision-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .bar-controls { display: flex; flex: none; gap: 2px; margin-inline-start: auto; }
 .icon { display: grid; place-items: center; padding: 0; color: var(--ink-2); }
 .mic .off, .hud.muted .mic .on { display: none; }

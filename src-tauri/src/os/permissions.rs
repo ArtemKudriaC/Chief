@@ -56,6 +56,15 @@ pub fn request_permission(kind: &str) -> Result<PermissionsSnapshot> {
     }
 }
 
+/// Triggers the native macOS Screen Recording registration prompt at most once per app session
+/// (without forcibly opening System Settings).
+pub fn prompt_screen_recording_once() {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::prompt_screen_recording_once();
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::*;
@@ -168,6 +177,16 @@ mod macos_impl {
             let _ = CGRequestScreenCaptureAccess();
         }
         let _ = open::that_detached(PRIVACY_SCREEN_CAPTURE_URL);
+    }
+
+    pub fn prompt_screen_recording_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PROMPTED: AtomicBool = AtomicBool::new(false);
+        if !PROMPTED.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let _ = CGRequestScreenCaptureAccess();
+            }
+        }
     }
 
     pub fn check_permissions() -> PermissionsSnapshot {

@@ -52,6 +52,12 @@ pub enum ChiefEvent {
     FollowUp { active: bool },
     /// Subtle indicator when a hold-to-talk whisper turn triggers silent HUD-only replies.
     WhisperMode { active: bool },
+    /// Subtle indicator when Chief captured the active window or screen for the current turn.
+    ScreenCaptured {
+        active: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
     Mic { enabled: bool },
     Spend { today_cents: f64 },
 }
@@ -682,6 +688,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cs, json!({"type": "confirm_status", "id": "confirm-1", "listening": true}));
+        let sc = serde_json::to_value(ChiefEvent::ScreenCaptured {
+            active: true,
+            label: Some("Chrome".into()),
+        })
+        .unwrap();
+        assert_eq!(sc, json!({"type": "screen_captured", "active": true, "label": "Chrome"}));
     }
 
     #[test]

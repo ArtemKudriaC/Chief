@@ -6,6 +6,7 @@ pub mod code;
 pub mod custom;
 mod gui;
 mod images;
+pub mod screen;
 pub mod shell;
 mod weather;
 
@@ -66,6 +67,9 @@ pub enum Operation {
     },
     InspectImages(Vec<std::path::PathBuf>),
     SeeScreen,
+    CaptureScreen {
+        target: screen::ScreenTarget,
+    },
     Desktop(gui::Action),
     ProposeMemory(WriteProposal),
     LoadPlaybook(String),
@@ -229,6 +233,11 @@ impl Registry {
                     card: None,
                 });
             }
+            Operation::CaptureScreen { target } => {
+                let (out, _) = screen::run_capture_screen_tool(target, None).await?;
+                session.gui.mark_app_grounded();
+                return Ok(out);
+            }
             Operation::Desktop(action) => session.gui.act(action, cancel)?,
             Operation::ProposeMemory(proposal) => {
                 tokio::task::spawn_blocking(move || proposal.commit()).await??
@@ -311,6 +320,10 @@ impl ToolSession {
     pub fn interrupted(&self) -> bool {
         self.gui.interrupted
     }
+
+    pub fn mark_app_grounded(&mut self) {
+        self.gui.mark_app_grounded();
+    }
 }
 
 fn build_tool_map(custom_dir: &Path) -> BTreeMap<String, Box<dyn Tool>> {
@@ -343,6 +356,7 @@ enum Builtin {
     BrowserInspect,
     BrowserClick,
     SeeScreen,
+    CaptureScreen,
     InspectImages,
     DesktopClick,
     DesktopDoubleClick,
@@ -367,7 +381,7 @@ enum Builtin {
 }
 
 impl Builtin {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -377,6 +391,7 @@ impl Builtin {
         Self::BrowserInspect,
         Self::BrowserClick,
         Self::SeeScreen,
+        Self::CaptureScreen,
         Self::InspectImages,
         Self::DesktopClick,
         Self::DesktopDoubleClick,
@@ -411,6 +426,7 @@ impl Builtin {
             "browser_inspect",
             "browser_click",
             "see_screen",
+            "capture_screen",
             "inspect_images",
             "desktop_click",
             "desktop_double_click",
@@ -447,6 +463,7 @@ impl Builtin {
             Self::BrowserInspect => "browser_inspect",
             Self::BrowserClick => "browser_click",
             Self::SeeScreen => "see_screen",
+            Self::CaptureScreen => "capture_screen",
             Self::InspectImages => "inspect_images",
             Self::DesktopClick => "desktop_click",
             Self::DesktopDoubleClick => "desktop_double_click",
@@ -649,6 +666,28 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::CaptureScreen => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Capture the user's active application window (default 'front_window') or the full main display ('full_screen'), excluding Chief's own HUD, and return the screenshot alongside active app/window/URL context. Use this whenever the user asks an implicitly visual question about what they are currently looking at (e.g. 'is this price fair?', 'where should I click?', 'what does this error mean?') and no screenshot is already attached.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "target": {
+                                "type": "string",
+                                "enum": ["front_window", "full_screen"],
+                                "description": "Capture only the frontmost non-Chief window (default 'front_window') or the full primary screen ('full_screen')"
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Optional brief reason for capturing the screen"
+                            }
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
             Self::ShowCard => return cards::tool_definition(),
             _ => {}
         }
@@ -754,6 +793,7 @@ impl Tool for Builtin {
             | Self::AxAction
             | Self::BorrowFocusRead
             | Self::GetWeather
+            | Self::CaptureScreen
             | Self::ShowCard => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
@@ -850,6 +890,19 @@ impl Tool for Builtin {
                 )
             }
             Self::SeeScreen => read(Operation::SeeScreen),
+            Self::CaptureScreen => {
+                let target_raw = match input.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().context("target must be a string")?),
+                };
+                if let Some(reason) = input.get("reason").and_then(Value::as_str) {
+                    if reason.len() > 240 || reason.contains('\0') {
+                        bail!("reason must be a short string");
+                    }
+                }
+                let target = screen::ScreenTarget::parse(target_raw)?;
+                read(Operation::CaptureScreen { target })
+            }
             Self::InspectImages => read(Operation::InspectImages(images::paths(&input["paths"])?)),
             Self::DesktopClick | Self::DesktopDoubleClick => {
                 let x = input["x"]
@@ -1197,6 +1250,22 @@ mod tests {
             .prepare("get_reminders", &json!({}), &mut session)
             .unwrap();
         assert!(rem.approval.is_none());
+
+        let cap_default = registry
+            .prepare("capture_screen", &json!({}), &mut session)
+            .unwrap();
+        assert!(cap_default.approval.is_none());
+        let cap_full = registry
+            .prepare(
+                "capture_screen",
+                &json!({"target": "full_screen", "reason": "user asked about desktop"}),
+                &mut session,
+            )
+            .unwrap();
+        assert!(cap_full.approval.is_none());
+        assert!(registry
+            .prepare("capture_screen", &json!({"target": "invalid"}), &mut session)
+            .is_err());
 
         // Background open_app runs silently without confirmation; foreground asks confirmation
         let bg_open = registry

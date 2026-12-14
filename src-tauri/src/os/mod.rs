@@ -107,6 +107,14 @@ impl ax::AppAutomation for macos::MacOs {
     fn activate_pid(&self, pid: i32) -> anyhow::Result<()> {
         ax::macos_impl::activate_pid(pid)
     }
+
+    fn on_screen_windows_ordered(&self) -> anyhow::Result<Vec<ax::WindowInfo>> {
+        ax::macos_impl::on_screen_windows_ordered()
+    }
+
+    fn active_window_url(&self, pid: i32) -> Option<String> {
+        ax::macos_impl::active_window_url(pid)
+    }
 }
 
 #[cfg(target_os = "windows")]

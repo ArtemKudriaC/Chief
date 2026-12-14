@@ -180,6 +180,13 @@ impl Brain {
                 active: voice && whisper_mode,
             },
         );
+        hud::emit(
+            app,
+            ChiefEvent::ScreenCaptured {
+                active: image_base64.is_some(),
+                label: image_base64.as_ref().map(|_| "Region".into()),
+            },
+        );
         let _turn = match guard {
             Some(guard) => guard,
             None => state
@@ -374,12 +381,66 @@ impl Brain {
         let mut history = self.history.lock().await.clone();
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
-        messages.push(build_user_message(prompt, image_base64));
+        let mut tools = ToolSession::default();
+
+        // Fast path: when the user explicitly refers to what is on their screen/page/window
+        // and no manual region capture was attached, capture the active non-Chief window once
+        // before the first Anthropic call so Claude answers in a single round-trip.
+        let mut preattached_image: Option<String> = None;
+        let mut preattached_context: Option<String> = None;
+        if image_base64.is_none() && crate::tools::screen::should_preattach_screen(prompt) {
+            if crate::tools::screen::has_screen_recording_permission() {
+                match crate::tools::screen::capture_screen(
+                    crate::tools::screen::ScreenTarget::FrontWindow,
+                    Some(app),
+                )
+                .await
+                {
+                    Ok(captured) => {
+                        hud::emit(
+                            app,
+                            ChiefEvent::ScreenCaptured {
+                                active: true,
+                                label: Some(captured.hud_label),
+                            },
+                        );
+                        preattached_image = Some(captured.image_base64);
+                        preattached_context = Some(captured.context_line);
+                        tools.mark_app_grounded();
+                    }
+                    Err(error) => {
+                        if error.is::<crate::tools::screen::ScreenPermissionDenied>() {
+                            hud::emit(
+                                app,
+                                ChiefEvent::Card {
+                                    card: Box::new(crate::tools::screen::screen_permission_card()),
+                                },
+                            );
+                        } else {
+                            tracing::warn!(%error, "Pre-attach screen capture failed");
+                        }
+                    }
+                }
+            } else {
+                crate::os::permissions::prompt_screen_recording_once();
+                hud::emit(
+                    app,
+                    ChiefEvent::Card {
+                        card: Box::new(crate::tools::screen::screen_permission_card()),
+                    },
+                );
+            }
+        }
+        let effective_image = image_base64.or(preattached_image.as_deref());
+        messages.push(build_user_message_with_context(
+            prompt,
+            effective_image,
+            preattached_context.as_deref(),
+        ));
 
         let mut model = config.brain.primary;
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
-        let mut tools = ToolSession::default();
 
         for _ in 0..MAX_ROUNDS {
             let mut definitions = self.tools.definitions(!escalated);
@@ -570,6 +631,22 @@ impl Brain {
                     }
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }
+                    if let Operation::CaptureScreen { target } = prepared.operation {
+                        let (out, hud_label) =
+                            crate::tools::screen::run_capture_screen_tool(target, Some(app))
+                                .await?;
+                        if let Some(label) = hud_label {
+                            tools.mark_app_grounded();
+                            hud::emit(
+                                app,
+                                ChiefEvent::ScreenCaptured {
+                                    active: true,
+                                    label: Some(label),
+                                },
+                            );
+                        }
+                        return Ok(out);
+                    }
                     self.tools.run(prepared.operation, &mut tools, &state.cancel).await
                 }.await;
                 if tools.interrupted() {
@@ -716,18 +793,34 @@ pub fn turn_audio_policy_for(is_voice: bool, whisper_mode: bool) -> (bool, bool)
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_user_message(prompt: &str, image_base64: Option<&str>) -> Value {
+    build_user_message_with_context(prompt, image_base64, None)
+}
+
+pub fn build_user_message_with_context(
+    prompt: &str,
+    image_base64: Option<&str>,
+    screen_context: Option<&str>,
+) -> Value {
     match image_base64 {
-        Some(data) => json!({
-            "role": "user",
-            "content": [
-                {
-                    "type": "image",
-                    "source": {"type": "base64", "media_type": "image/jpeg", "data": data}
-                },
-                {"type": "text", "text": prompt}
-            ]
-        }),
+        Some(data) => {
+            let mut blocks = vec![json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": data}
+            })];
+            if let Some(ctx) = screen_context.map(str::trim).filter(|c| !c.is_empty()) {
+                blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[Screen context] {ctx}")
+                }));
+            }
+            blocks.push(json!({"type": "text", "text": prompt}));
+            json!({
+                "role": "user",
+                "content": blocks
+            })
+        }
         None => json!({"role": "user", "content": prompt}),
     }
 }
@@ -1159,6 +1252,65 @@ mod tests {
         assert_eq!(vision["content"][0]["source"]["data"], "BASE64JPEG");
         assert_eq!(vision["content"][1]["type"], "text");
         assert_eq!(vision["content"][1]["text"], "what error is this?");
+
+        let with_ctx = build_user_message_with_context(
+            "что тут?",
+            Some("BASE64WIN"),
+            Some("Active window screenshot — App: Safari, URL: https://example.com"),
+        );
+        assert_eq!(with_ctx["content"].as_array().unwrap().len(), 3);
+        assert_eq!(with_ctx["content"][0]["type"], "image");
+        assert!(with_ctx["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Safari"));
+        assert_eq!(with_ctx["content"][2]["text"], "что тут?");
+    }
+
+    #[test]
+    fn ephemeral_screen_images_are_stripped_from_prior_turns_in_history() {
+        let mut history = VecDeque::new();
+        let turn1 = TurnRecord {
+            messages: vec![
+                build_user_message_with_context(
+                    "Что на экране?",
+                    Some("PREATTACHED_BASE64_DATA"),
+                    Some("Active window screenshot — App: Google Chrome, Window: \"Pricing\""),
+                ),
+                json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call_cap_1",
+                        "name": "capture_screen",
+                        "input": {"target": "full_screen"}
+                    }]
+                }),
+                json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_cap_1",
+                        "content": [
+                            {"type": "text", "text": "Full screen capture — App: Google Chrome"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "TOOL_BASE64_DATA"}}
+                        ]
+                    }]
+                }),
+                json!({"role": "assistant", "content": "На экране страница с тарифами за $20 в месяц."}),
+            ],
+        };
+        push_turn_history(&mut history, turn1);
+
+        // Next turn only carries text history — zero base64 image blocks remain from prior turn.
+        let flattened = flatten_history(&history);
+        let serialized = serde_json::to_string(&flattened).unwrap();
+        assert!(!serialized.contains("PREATTACHED_BASE64_DATA"));
+        assert!(!serialized.contains("TOOL_BASE64_DATA"));
+        assert!(!serialized.contains("\"type\":\"image\""));
+        // Lightweight text context and prompt remain intact for follow-up continuity.
+        assert!(serialized.contains("Google Chrome"));
+        assert!(serialized.contains("Что на экране?"));
     }
 
     #[test]

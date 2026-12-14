@@ -122,6 +122,14 @@ pub trait AppAutomation {
     fn activate_pid(&self, _pid: i32) -> Result<()> {
         bail!("App activation is available on macOS")
     }
+
+    fn on_screen_windows_ordered(&self) -> Result<Vec<WindowInfo>> {
+        bail!("Window inspection is available on macOS")
+    }
+
+    fn active_window_url(&self, _pid: i32) -> Option<String> {
+        None
+    }
 }
 
 /// Merges `NSWorkspace.runningApplications` (regular apps) with `CGWindowList(OptionAll)`
@@ -384,6 +392,8 @@ pub mod macos_impl {
         fn CFRelease(cf: CFTypeRef);
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLGetString(an_url: CFTypeRef) -> CFStringRef;
         fn CFArrayGetTypeID() -> usize;
         fn CFNumberGetTypeID() -> usize;
         fn CFDictionaryGetTypeID() -> usize;
@@ -756,6 +766,148 @@ pub mod macos_impl {
         Ok(merge_running_apps_and_windows(
             &running, &all, &on_screen, front_pid,
         ))
+    }
+
+    /// Returns on-screen layer-0 windows in macOS front-to-back z-order (excluding Chief's PID).
+    pub fn on_screen_windows_ordered() -> Result<Vec<WindowInfo>> {
+        let front_pid = frontmost_app().map(|(pid, _)| pid).unwrap_or(-1);
+        let running = running_apps_with_policy(true);
+        let app_by_pid: HashMap<i32, &RunningAppRecord> =
+            running.iter().map(|a| (a.pid, a)).collect();
+        let on_screen = cg_windows(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        );
+        let mut out = Vec::with_capacity(on_screen.len());
+        for win in on_screen {
+            let app = app_by_pid.get(&win.pid).copied();
+            let app_name = app
+                .map(|a| a.app_name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(win.app_name);
+            let hidden = app.is_some_and(|a| a.hidden);
+            out.push(WindowInfo {
+                app_name,
+                pid: win.pid,
+                window_id: win.window_id,
+                title: win.title,
+                is_frontmost: win.pid == front_pid,
+                on_current_space: !hidden,
+                hidden,
+                has_window: true,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Best-effort browser URL lookup via Accessibility without triggering Automation dialogs.
+    /// Returns `None` immediately if Accessibility is not trusted or no HTTP(S) URL is exposed.
+    pub fn active_window_url(pid: i32) -> Option<String> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.25);
+
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            })?;
+
+            // Check direct AXDocument / AXURL on the window first.
+            for attr in ["AXDocument", "AXURL"] {
+                if let Some(raw) = ax_url_or_string_attr(win.as_ptr(), attr) {
+                    if let Some(url) = extract_http_url(&raw) {
+                        return Some(url);
+                    }
+                }
+            }
+
+            // Shallow BFS (<= 60 nodes) for AXWebArea AXURL or an address bar AXTextField.
+            let mut queue = VecDeque::new();
+            queue.push_back((win, 0usize));
+            let mut visited = 0usize;
+            while let Some((node, depth)) = queue.pop_front() {
+                visited += 1;
+                if visited > 60 {
+                    break;
+                }
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                if role == "AXWebArea" {
+                    if let Some(raw) = ax_url_or_string_attr(node.as_ptr(), "AXURL") {
+                        if let Some(url) = extract_http_url(&raw) {
+                            return Some(url);
+                        }
+                    }
+                } else if matches!(role.as_str(), "AXTextField" | "AXComboBox") {
+                    let desc = ax_string_attr(node.as_ptr(), "AXDescription")
+                        .or_else(|| ax_string_attr(node.as_ptr(), "AXTitle"))
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if desc.contains("address")
+                        || desc.contains("location")
+                        || desc.contains("url")
+                        || desc.contains("адрес")
+                    {
+                        if let Some(val) = ax_string_attr(node.as_ptr(), "AXValue") {
+                            if let Some(url) = extract_http_url(&val) {
+                                return Some(url);
+                            }
+                        }
+                    }
+                }
+                if depth < 6 {
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(24);
+                            for i in 0..count {
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID() {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        queue.push_back((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    unsafe fn ax_url_or_string_attr(el: CFTypeRef, attr: &str) -> Option<String> {
+        let val = ax_copy_attr(el, attr)?;
+        if let Some(s) = cf_to_string(val.as_ptr()) {
+            return Some(s);
+        }
+        if CFGetTypeID(val.as_ptr()) == CFURLGetTypeID() {
+            let url_str = CFURLGetString(val.as_ptr());
+            return cf_to_string(url_str);
+        }
+        None
+    }
+
+    fn extract_http_url(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            Some(trimmed.chars().take(320).collect())
+        } else if !trimmed.is_empty()
+            && !trimmed.contains(char::is_whitespace)
+            && trimmed.contains('.')
+            && !trimmed.starts_with('/')
+            && !trimmed.contains("://")
+        {
+            // Browsers like Chrome/Dia sometimes omit the scheme in the address bar AXValue.
+            Some(format!("https://{}", trimmed.chars().take(300).collect::<String>()))
+        } else {
+            None
+        }
     }
 
     pub fn find_app_pid(app_name: &str) -> Result<(i32, String)> {
