@@ -806,16 +806,16 @@ impl Tool for Builtin {
             Self::BorrowFocusRead => {
                 return json!({
                     "name": self.name(),
-                    "description": "Read/navigation helper for foreground inspection, chat switching, and history scrolling (no confirmation required): brings the app to the foreground, switches to `target_chat` via quick search (Cmd+K / Cmd+F -> type -> Return) if the active chat does not already match, optionally scrolls multiple PageUp/PageDown steps while stopping early if UI content stops changing, captures the window + AX tree, and restores focus (unless keep_focus=true).",
+                    "description": "Strictly read-only foreground inspection, verified chat switching, and history scrolling (no confirmation required): brings the app to the foreground, safely switches to `target_chat` via verified sidebar search (Telegram) or verified quick search (Slack/Discord) after confirming AXFocusedUIElement is a search box (never a message composer), verifies the active chat matches `target_chat` before scrolling, optionally scrolls with content-pane wheel bursts while stopping early if content stops changing, captures the window + AX tree, and restores focus (unless keep_focus=true).",
                     "input_schema": {
                         "type": "object",
                         "properties": {
                             "app_name": {"type": "string", "description": "Running app name to inspect, e.g. Telegram, Slack, Chrome"},
-                            "target_chat": {"type": "string", "description": "Requested chat, channel, or conversation name; automatically switches via Cmd+K/Cmd+F + Return if the active chat does not already match"},
-                            "shortcut": {"type": "string", "description": "Optional read/search navigation shortcut such as Cmd+K, Cmd+F, PageUp, PageDown"},
-                            "query": {"type": "string", "description": "Optional search query text to type into quick search (always preceded by Cmd+K/Cmd+F for safety)"},
-                            "press_enter": {"type": "boolean", "description": "Press Return after typing query (default true)"},
-                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll history in large PageUp/PageDown increments after focusing/switching"},
+                            "target_chat": {"type": "string", "description": "Requested chat, channel, or conversation name; safely focuses verified sidebar/quick search (never Cmd+K in Telegram), aborts if search focus or post-switch chat header cannot be verified"},
+                            "shortcut": {"type": "string", "description": "Optional read/search navigation shortcut such as Cmd+K (Slack/Discord only, never Telegram), Cmd+F, PageUp, PageDown"},
+                            "query": {"type": "string", "description": "Optional search query text to type into a verified search box (aborts if search box focus cannot be verified)"},
+                            "press_enter": {"type": "boolean", "description": "Select top search result after typing query (default true; only runs when search box focus is verified)"},
+                            "scroll_direction": {"type": "string", "enum": ["up", "down"], "description": "Optional direction to scroll history in content-pane wheel bursts after verified chat match"},
                             "scroll_steps": {"type": "integer", "description": "Number of scroll steps to attempt (1..=12, default 4 when scroll_direction is set); captures visual checkpoints automatically when AX text is sparse/empty and stops early if content stops changing"},
                             "keep_focus": {"type": "boolean", "description": "Keep the app focused after reading instead of restoring focus to the previous app (default false)"},
                             "user_requested_app": {"type": "boolean", "description": "Optional legacy hint (no longer blocks read/navigation tasks)"}

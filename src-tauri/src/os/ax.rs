@@ -231,6 +231,126 @@ pub fn chunk_scroll_delta(total_wheel_delta: i32, max_chunk: i32) -> Vec<i32> {
     chunks
 }
 
+/// Accessibility metadata for the currently focused UI element (`AXFocusedUIElement`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusedElementInfo {
+    pub role: String,
+    pub subrole: String,
+    pub label: String,
+    pub value: Option<String>,
+    pub rect: Option<ScreenRect>,
+}
+
+/// Returns `true` when `app_name` refers to Telegram Desktop / Telegram Lite on macOS.
+pub fn is_telegram_app(app_name: &str) -> bool {
+    app_name.trim().to_lowercase().contains("telegram")
+}
+
+/// Computes the top-left sidebar search bar click coordinate for two-pane messaging apps
+/// (preferring a discovered AX search field rect, else `(window.x + 110.0, window.y + 46.0)`).
+pub fn sidebar_search_click_point(
+    window: ScreenRect,
+    ax_search_rect: Option<ScreenRect>,
+) -> (i32, i32) {
+    if let Some(r) = ax_search_rect.filter(ScreenRect::is_valid) {
+        return (r.center_x().round() as i32, r.center_y().round() as i32);
+    }
+    let x = (window.x + 110.0).clamp(window.x + 24.0, (window.right() - 24.0).max(window.x + 24.0));
+    let y = (window.y + 46.0).clamp(window.y + 20.0, (window.bottom() - 20.0).max(window.y + 20.0));
+    (x.round() as i32, y.round() as i32)
+}
+
+fn contains_composer_cue(text_lower: &str) -> bool {
+    const COMPOSER_CUES: &[&str] = &[
+        "write a message",
+        "type a message",
+        "message",
+        "broadcast",
+        "reply",
+        "comment",
+        "caption",
+        "написать сообщение",
+        "напишите сообщение",
+        "сообщение",
+        "комментарий",
+        "подпись",
+        "ответить",
+    ];
+    COMPOSER_CUES.iter().any(|cue| text_lower.contains(cue))
+}
+
+fn contains_search_cue(text_lower: &str) -> bool {
+    const SEARCH_CUES: &[&str] = &[
+        "search",
+        "find",
+        "jump",
+        "quick",
+        "switch",
+        "filter",
+        "go to",
+        "поиск",
+        "найти",
+        "перейти",
+        "фильтр",
+    ];
+    SEARCH_CUES.iter().any(|cue| text_lower.contains(cue))
+}
+
+/// Verifies that `focused` (`AXFocusedUIElement`) is genuinely a chat/sidebar search input
+/// and NOT a message composer near the bottom of the window.
+///
+/// Safety invariant (fail closed):
+/// - Rejects `AXTextArea` and any non-search/non-text-field role.
+/// - Rejects any input whose label/value looks like a message composer ("Write a message", etc.).
+/// - Rejects any input positioned in the lower half / composer area of `window`.
+/// - When `require_sidebar` is `true` (Telegram), requires the search input to be in the upper-left
+///   sidebar region (`center_x <= window.x + window.width * 0.48`), rejecting right-pane inputs.
+pub fn is_verified_search_input(
+    focused: &FocusedElementInfo,
+    window: ScreenRect,
+    require_sidebar: bool,
+) -> bool {
+    let is_search_role = focused.role == "AXSearchField" || focused.subrole == "AXSearchField";
+    let is_single_line_input = matches!(focused.role.as_str(), "AXTextField" | "AXComboBox");
+    if !is_search_role && !is_single_line_input {
+        return false;
+    }
+
+    let label_lower = focused.label.to_lowercase();
+    let val_lower = focused.value.as_deref().unwrap_or("").to_lowercase();
+    if contains_composer_cue(&label_lower) || contains_composer_cue(&val_lower) {
+        return false;
+    }
+
+    let has_search_cue = contains_search_cue(&label_lower);
+    if let Some(rect) = focused.rect.filter(ScreenRect::is_valid) {
+        // Hard rejection of bottom message composer zone.
+        let max_y = if is_search_role {
+            window.y + window.height * 0.45
+        } else {
+            window.y + window.height * 0.38
+        };
+        if rect.center_y() > max_y {
+            return false;
+        }
+        if require_sidebar && rect.center_x() > window.x + window.width * 0.48 {
+            return false;
+        }
+        if is_search_role || has_search_cue {
+            return true;
+        }
+        // Unlabeled single-line AXTextField is accepted ONLY when strictly inside the top-left
+        // sidebar search bar region (e.g. Telegram Desktop Qt top-left search input).
+        let in_top_left_sidebar = rect.center_x() <= window.x + window.width * 0.45
+            && rect.center_y() <= window.y + 120.0;
+        return in_top_left_sidebar;
+    }
+
+    // Without geometry, accept ONLY explicit AXSearchField or search-labeled single-line inputs
+    // (never unlabeled AXTextField that could be a message composer).
+    is_search_role || has_search_cue
+}
+
 /// Platform-agnostic background app inspection and interaction trait.
 pub trait AppAutomation {
     fn list_windows(&self) -> Result<Vec<WindowInfo>> {
@@ -281,6 +401,26 @@ pub trait AppAutomation {
 
     fn frontmost_content_pane_target(&self) -> Option<PaneTarget> {
         None
+    }
+
+    fn window_bounds_for_pid(&self, _pid: i32) -> Option<ScreenRect> {
+        None
+    }
+
+    fn focused_element_for_pid(&self, _pid: i32) -> Option<FocusedElementInfo> {
+        None
+    }
+
+    fn focus_sidebar_search_field_for_pid(&self, _pid: i32) -> Option<ScreenRect> {
+        None
+    }
+
+    fn find_sidebar_result_point_for_pid(&self, _pid: i32, _target_chat: &str) -> Option<(i32, i32)> {
+        None
+    }
+
+    fn active_chat_header_texts_for_pid(&self, _pid: i32) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -537,16 +677,23 @@ pub fn normalize_chat_label(raw: &str) -> String {
 }
 
 /// Returns the preferred read-only quick-search shortcut to jump to a chat or channel in `app_name`.
-pub fn default_chat_search_shortcut(app_name: &str) -> &'static str {
+///
+/// Returns `None` for Telegram Desktop/Lite because `Cmd+K` in Telegram is hyperlink formatting
+/// (NOT chat search) and `Cmd+F` searches inside the currently open chat — Telegram MUST use
+/// verified sidebar search activation instead of a blind shortcut.
+pub fn default_chat_search_shortcut(app_name: &str) -> Option<&'static str> {
+    if is_telegram_app(app_name) {
+        return None;
+    }
     let lower = app_name.trim().to_lowercase();
     if lower.contains("whatsapp")
         || lower == "messages"
         || lower == "mail"
         || lower == "notes"
     {
-        "Cmd+F"
+        Some("Cmd+F")
     } else {
-        "Cmd+K"
+        Some("Cmd+K")
     }
 }
 
@@ -578,16 +725,21 @@ fn label_matches_target(candidate_raw: &str, norm_app: &str, norm_target: &str) 
     if cand == norm_target {
         return true;
     }
+    if norm_target.chars().count() >= 3 && cand.contains(norm_target) {
+        return true;
+    }
     let padded_cand = format!(" {cand} ");
     let padded_target = format!(" {norm_target} ");
     padded_cand.contains(&padded_target)
 }
 
-/// Returns `true` when the active window title or active pane heading clearly matches `target_chat`.
+/// Returns `true` when the active window title, right-pane header texts, or active pane heading
+/// clearly matches `target_chat` (case-insensitive substring match).
 /// Intentionally ignores sidebar list rows (`AXRow`, `AXOutlineRow`, `AXCell`) so merely having a
-/// chat visible in the sidebar does not suppress switching into it.
-pub fn active_chat_matches_target(
+/// chat visible in the sidebar does not count as being inside that chat.
+pub fn active_chat_matches_target_with_headers(
     window_title: &str,
+    header_texts: &[String],
     snapshot: &AxSnapshot,
     target_chat: &str,
 ) -> bool {
@@ -597,6 +749,12 @@ pub fn active_chat_matches_target(
     }
     let norm_app = normalize_chat_label(&snapshot.app_name);
     if label_matches_target(window_title, &norm_app, &norm_target) {
+        return true;
+    }
+    if header_texts
+        .iter()
+        .any(|h| label_matches_target(h, &norm_app, &norm_target))
+    {
         return true;
     }
     snapshot.nodes.iter().any(|node| {
@@ -609,19 +767,64 @@ pub fn active_chat_matches_target(
     })
 }
 
+/// Returns `true` when the active window title or active pane heading clearly matches `target_chat`.
+/// Intentionally ignores sidebar list rows (`AXRow`, `AXOutlineRow`, `AXCell`) so merely having a
+/// chat visible in the sidebar does not suppress switching into it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn active_chat_matches_target(
+    window_title: &str,
+    snapshot: &AxSnapshot,
+    target_chat: &str,
+) -> bool {
+    active_chat_matches_target_with_headers(window_title, &[], snapshot, target_chat)
+}
+
+/// Mandatory post-switch verification gate executed before any scrolling occurs.
+/// Fails closed if the active chat header/window title does not match `target_chat`.
+pub fn verify_post_switch_target(
+    app_name: &str,
+    window_title: &str,
+    header_texts: &[String],
+    snapshot: &AxSnapshot,
+    target_chat: &str,
+) -> Result<()> {
+    if active_chat_matches_target_with_headers(window_title, header_texts, snapshot, target_chat) {
+        Ok(())
+    } else {
+        let observed = if !header_texts.is_empty() {
+            header_texts.join(" | ")
+        } else if !window_title.trim().is_empty() {
+            window_title.trim().to_owned()
+        } else {
+            "<unreadable active chat header>".into()
+        };
+        bail!(
+            "Aborted before scrolling: active chat in {app_name} could not be verified as “{}” (observed: “{observed}”). Refusing to scroll an unverified or wrong chat.",
+            target_chat.trim()
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatSwitchPlan {
     AlreadyOnTarget {
         matched_target: String,
     },
+    /// Safely focus the top-left sidebar search bar (never blind `Cmd+K` in Telegram).
+    SwitchViaSidebarSearch {
+        target_chat: String,
+    },
+    /// Focus quick switcher via safe shortcut (`Cmd+K` for Slack/Discord, `Cmd+F` for WhatsApp/Messages),
+    /// always followed by mandatory `AXFocusedUIElement` verification before typing or `Return`.
     SwitchViaQuickSearch {
         shortcut: String,
         target_chat: String,
     },
 }
 
-/// Decides whether we are already viewing `target_chat` or should switch via quick search
-/// (`Cmd+K` / `Cmd+F` -> type target -> `Return`).
+/// Decides whether we are already viewing `target_chat`, should use verified sidebar search
+/// (mandatory for Telegram where `Cmd+K` is NOT chat search), or verified quick-search shortcut.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_chat_switch(
     app_name: &str,
     window_title: &str,
@@ -629,21 +832,40 @@ pub fn plan_chat_switch(
     target_chat: &str,
     shortcut_override: Option<&str>,
 ) -> ChatSwitchPlan {
+    plan_chat_switch_with_headers(app_name, window_title, &[], snapshot, target_chat, shortcut_override)
+}
+
+pub fn plan_chat_switch_with_headers(
+    app_name: &str,
+    window_title: &str,
+    header_texts: &[String],
+    snapshot: &AxSnapshot,
+    target_chat: &str,
+    shortcut_override: Option<&str>,
+) -> ChatSwitchPlan {
     let cleaned = target_chat.trim();
-    if active_chat_matches_target(window_title, snapshot, cleaned) {
-        ChatSwitchPlan::AlreadyOnTarget {
+    if active_chat_matches_target_with_headers(window_title, header_texts, snapshot, cleaned) {
+        return ChatSwitchPlan::AlreadyOnTarget {
             matched_target: cleaned.to_owned(),
-        }
-    } else {
-        let shortcut = shortcut_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_chat_search_shortcut(app_name))
-            .to_owned();
-        ChatSwitchPlan::SwitchViaQuickSearch {
-            shortcut,
+        };
+    }
+    // Never allow Cmd+K on Telegram (where Cmd+K is hyperlink formatting, not chat search).
+    if is_telegram_app(app_name) {
+        return ChatSwitchPlan::SwitchViaSidebarSearch {
             target_chat: cleaned.to_owned(),
-        }
+        };
+    }
+    let override_clean = shortcut_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match override_clean.or_else(|| default_chat_search_shortcut(app_name)) {
+        Some(shortcut) => ChatSwitchPlan::SwitchViaQuickSearch {
+            shortcut: shortcut.to_owned(),
+            target_chat: cleaned.to_owned(),
+        },
+        None => ChatSwitchPlan::SwitchViaSidebarSearch {
+            target_chat: cleaned.to_owned(),
+        },
     }
 }
 
@@ -1506,6 +1728,323 @@ pub mod macos_impl {
         }
     }
 
+    pub fn window_bounds_for_pid(pid: i32) -> Option<ScreenRect> {
+        let cg_rect = cg_window_bounds_for_pid(
+            pid,
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+        )
+        .or_else(|| {
+            cg_window_bounds_for_pid(
+                pid,
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            )
+        });
+        if cg_rect.is_some() {
+            return cg_rect;
+        }
+        ax_window_and_scroll_areas(pid).0
+    }
+
+    pub fn focused_element_for_pid(pid: i32) -> Option<FocusedElementInfo> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.4);
+            let manual_key = cf_str("AXManualAccessibility");
+            let _ = AXUIElementSetAttributeValue(
+                app_el.as_ptr(),
+                manual_key.as_ptr(),
+                kCFBooleanTrue,
+            );
+            let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            if CFGetTypeID(focused.as_ptr()) != AXUIElementGetTypeID() {
+                return None;
+            }
+            let role = ax_string_attr(focused.as_ptr(), "AXRole").unwrap_or_default();
+            let subrole = ax_string_attr(focused.as_ptr(), "AXSubrole").unwrap_or_default();
+            let title = ax_string_attr(focused.as_ptr(), "AXTitle");
+            let desc = ax_string_attr(focused.as_ptr(), "AXDescription");
+            let help = ax_string_attr(focused.as_ptr(), "AXHelp");
+            let placeholder = ax_string_attr(focused.as_ptr(), "AXPlaceholderValue");
+            let value = ax_string_attr(focused.as_ptr(), "AXValue");
+            let label = combine_ax_label_parts(
+                title.as_deref(),
+                desc.as_deref(),
+                help.as_deref(),
+                placeholder.as_deref(),
+            );
+            let rect = ax_element_rect(focused.as_ptr());
+            Some(FocusedElementInfo {
+                role,
+                subrole,
+                label,
+                value,
+                rect,
+            })
+        }
+    }
+
+    /// Locates the upper-left sidebar search field in `pid` via AX, attempts to focus it
+    /// (`AXFocused = true`), and returns its screen bounding rect if found.
+    pub fn focus_sidebar_search_field_for_pid(pid: i32) -> Option<ScreenRect> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let window_rect = window_bounds_for_pid(pid)?;
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.5);
+            let manual_key = cf_str("AXManualAccessibility");
+            let _ = AXUIElementSetAttributeValue(
+                app_el.as_ptr(),
+                manual_key.as_ptr(),
+                kCFBooleanTrue,
+            );
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            })?;
+
+            let ax_type_id = AXUIElementGetTypeID();
+            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+            queue.push_back((win, 0));
+            let mut visited = 0usize;
+            while let Some((node, depth)) = queue.pop_front() {
+                visited += 1;
+                if visited > 600 {
+                    break;
+                }
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                let subrole = ax_string_attr(node.as_ptr(), "AXSubrole").unwrap_or_default();
+                if matches!(role.as_str(), "AXSearchField" | "AXTextField" | "AXComboBox")
+                    || subrole == "AXSearchField"
+                {
+                    let title = ax_string_attr(node.as_ptr(), "AXTitle");
+                    let desc = ax_string_attr(node.as_ptr(), "AXDescription");
+                    let help = ax_string_attr(node.as_ptr(), "AXHelp");
+                    let placeholder = ax_string_attr(node.as_ptr(), "AXPlaceholderValue");
+                    let value = ax_string_attr(node.as_ptr(), "AXValue");
+                    let label = combine_ax_label_parts(
+                        title.as_deref(),
+                        desc.as_deref(),
+                        help.as_deref(),
+                        placeholder.as_deref(),
+                    );
+                    let rect = ax_element_rect(node.as_ptr());
+                    let info = FocusedElementInfo {
+                        role,
+                        subrole,
+                        label,
+                        value,
+                        rect,
+                    };
+                    if is_verified_search_input(&info, window_rect, true) {
+                        let attr = cf_str("AXFocused");
+                        let _ = AXUIElementSetAttributeValue(
+                            node.as_ptr(),
+                            attr.as_ptr(),
+                            kCFBooleanTrue,
+                        );
+                        return rect;
+                    }
+                }
+                if depth < 14 {
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(80);
+                            for i in 0..count {
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == ax_type_id {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        queue.push_back((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// Finds a clickable search result row/cell/button in the left sidebar matching `target_chat`.
+    pub fn find_sidebar_result_point_for_pid(pid: i32, target_chat: &str) -> Option<(i32, i32)> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let norm_target = normalize_chat_label(target_chat);
+        if norm_target.is_empty() {
+            return None;
+        }
+        let window_rect = window_bounds_for_pid(pid)?;
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.5);
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            })?;
+
+            let ax_type_id = AXUIElementGetTypeID();
+            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+            queue.push_back((win, 0));
+            let mut visited = 0usize;
+            while let Some((node, depth)) = queue.pop_front() {
+                visited += 1;
+                if visited > 900 {
+                    break;
+                }
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                if matches!(
+                    role.as_str(),
+                    "AXRow" | "AXOutlineRow" | "AXCell" | "AXButton" | "AXStaticText" | "AXGroup"
+                ) {
+                    if let Some(rect) = ax_element_rect(node.as_ptr()) {
+                        let in_sidebar_results = rect.center_x() <= window_rect.x + window_rect.width * 0.45
+                            && rect.center_y() >= window_rect.y + 72.0
+                            && rect.center_y() <= window_rect.bottom() - 20.0
+                            && rect.height <= 140.0;
+                        if in_sidebar_results {
+                            let title = ax_string_attr(node.as_ptr(), "AXTitle");
+                            let desc = ax_string_attr(node.as_ptr(), "AXDescription");
+                            let val = ax_string_attr(node.as_ptr(), "AXValue");
+                            let combined = combine_ax_label_parts(
+                                title.as_deref(),
+                                desc.as_deref(),
+                                val.as_deref(),
+                                None,
+                            );
+                            let norm = normalize_chat_label(&combined);
+                            if !norm.is_empty()
+                                && (norm == norm_target
+                                    || (norm_target.chars().count() >= 3
+                                        && norm.contains(&norm_target)))
+                            {
+                                return Some((
+                                    rect.center_x().round() as i32,
+                                    rect.center_y().round() as i32,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if depth < 16 {
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(80);
+                            for i in 0..count {
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == ax_type_id {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        queue.push_back((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    /// Reads visible header labels strictly in the top header bar of the right-hand chat pane
+    /// (excluding left sidebar list rows and search inputs) to verify the currently open chat.
+    pub fn active_chat_header_texts_for_pid(pid: i32) -> Vec<String> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return Vec::new();
+        }
+        let Some(window_rect) = window_bounds_for_pid(pid) else {
+            return Vec::new();
+        };
+        unsafe {
+            let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
+                return Vec::new();
+            };
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.4);
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            });
+            let Some(win) = win else {
+                return Vec::new();
+            };
+
+            let ax_type_id = AXUIElementGetTypeID();
+            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+            queue.push_back((win, 0));
+            let mut headers = Vec::new();
+            let mut visited = 0usize;
+            while let Some((node, depth)) = queue.pop_front() {
+                visited += 1;
+                if visited > 700 || headers.len() >= 12 {
+                    break;
+                }
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                if matches!(
+                    role.as_str(),
+                    "AXStaticText" | "AXHeading" | "AXButton" | "AXGroup"
+                ) {
+                    if let Some(rect) = ax_element_rect(node.as_ptr()) {
+                        let in_right_chat_header =
+                            rect.center_x() >= window_rect.x + window_rect.width * 0.28
+                                && rect.center_y() >= window_rect.y
+                                && rect.center_y() <= window_rect.y + 100.0
+                                && rect.height <= 75.0;
+                        if in_right_chat_header {
+                            let title = ax_string_attr(node.as_ptr(), "AXTitle");
+                            let desc = ax_string_attr(node.as_ptr(), "AXDescription");
+                            let val = ax_string_attr(node.as_ptr(), "AXValue");
+                            let combined = combine_ax_label_parts(
+                                title.as_deref(),
+                                desc.as_deref(),
+                                val.as_deref(),
+                                None,
+                            );
+                            if !combined.is_empty() && !headers.contains(&combined) {
+                                headers.push(combined);
+                            }
+                        }
+                    }
+                }
+                if depth < 14 {
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(80);
+                            for i in 0..count {
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == ax_type_id {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        queue.push_back((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            headers
+        }
+    }
+
     pub fn content_pane_target_for_pid(pid: i32) -> Option<PaneTarget> {
         let cg_rect = cg_window_bounds_for_pid(
             pid,
@@ -2239,17 +2778,37 @@ mod tests {
             &telegram_with_wrong_chat,
             "AI News Channel"
         ));
+        // Telegram MUST NOT use Cmd+K (hyperlink shortcut); it always plans safe sidebar search,
+        // even if Cmd+K is explicitly passed as an override.
+        assert_eq!(default_chat_search_shortcut("Telegram"), None);
+        assert_eq!(default_chat_search_shortcut("Telegram Desktop"), None);
+        assert_eq!(default_chat_search_shortcut("Telegram Lite"), None);
+        assert_eq!(default_chat_search_shortcut("Slack"), Some("Cmd+K"));
         assert_eq!(
             plan_chat_switch(
                 "Telegram",
                 "Saved Messages — Telegram",
                 &telegram_with_wrong_chat,
                 "AI News Channel",
+                Some("Cmd+K")
+            ),
+            ChatSwitchPlan::SwitchViaSidebarSearch {
+                target_chat: "AI News Channel".into(),
+            }
+        );
+
+        // Slack still uses verified Cmd+K quick switcher when active chat mismatches.
+        assert_eq!(
+            plan_chat_switch(
+                "Slack",
+                "Slack - general",
+                &telegram_with_wrong_chat,
+                "ops-alerts",
                 None
             ),
             ChatSwitchPlan::SwitchViaQuickSearch {
                 shortcut: "Cmd+K".into(),
-                target_chat: "AI News Channel".into(),
+                target_chat: "ops-alerts".into(),
             }
         );
 
@@ -2500,5 +3059,158 @@ mod tests {
         assert_eq!(select_visual_checkpoint_steps(6, 3), vec![0, 2, 5]);
         assert_eq!(select_visual_checkpoint_steps(8, 3), vec![0, 3, 7]);
         assert_eq!(select_visual_checkpoint_steps(1, 3), vec![0]);
+    }
+
+    #[test]
+    fn rejects_bottom_message_composer_and_verifies_sidebar_search_and_post_switch_target() {
+        let win = ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+
+        // 1. Top-left sidebar search click point defaults to (window.x + 110, window.y + 46).
+        assert_eq!(sidebar_search_click_point(win, None), (210, 96));
+
+        // 2. Genuine top-left sidebar search input passes both general and sidebar verification.
+        let sidebar_search = FocusedElementInfo {
+            role: "AXTextField".into(),
+            subrole: String::new(),
+            label: "Search".into(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 120.0,
+                y: 80.0,
+                width: 240.0,
+                height: 30.0,
+            }),
+        };
+        assert!(is_verified_search_input(&sidebar_search, win, true));
+        assert!(is_verified_search_input(&sidebar_search, win, false));
+
+        // Unlabeled Qt top-left sidebar search box inside top-left zone is also accepted.
+        let qt_sidebar_search = FocusedElementInfo {
+            role: "AXTextField".into(),
+            subrole: String::new(),
+            label: String::new(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 118.0,
+                y: 78.0,
+                width: 220.0,
+                height: 28.0,
+            }),
+        };
+        assert!(is_verified_search_input(&qt_sidebar_search, win, true));
+
+        // 3. Bottom message composer MUST BE REJECTED regardless of role or empty/composer label!
+        let bottom_composer_textarea = FocusedElementInfo {
+            role: "AXTextArea".into(),
+            subrole: String::new(),
+            label: "Write a message...".into(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 460.0,
+                y: 790.0,
+                width: 780.0,
+                height: 44.0,
+            }),
+        };
+        assert!(!is_verified_search_input(&bottom_composer_textarea, win, true));
+        assert!(!is_verified_search_input(&bottom_composer_textarea, win, false));
+
+        let bottom_composer_textfield = FocusedElementInfo {
+            role: "AXTextField".into(),
+            subrole: String::new(),
+            label: String::new(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 460.0,
+                y: 785.0,
+                width: 760.0,
+                height: 40.0,
+            }),
+        };
+        assert!(!is_verified_search_input(&bottom_composer_textfield, win, true));
+        assert!(!is_verified_search_input(&bottom_composer_textfield, win, false));
+
+        let ru_composer = FocusedElementInfo {
+            role: "AXTextField".into(),
+            subrole: String::new(),
+            label: "Написать сообщение".into(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 150.0,
+                y: 90.0,
+                width: 220.0,
+                height: 30.0,
+            }),
+        };
+        assert!(!is_verified_search_input(&ru_composer, win, true));
+        assert!(!is_verified_search_input(&ru_composer, win, false));
+
+        // Right-pane in-chat search box is rejected when sidebar global search is required (Telegram).
+        let in_chat_find = FocusedElementInfo {
+            role: "AXSearchField".into(),
+            subrole: "AXSearchField".into(),
+            label: "Search in chat".into(),
+            value: None,
+            rect: Some(ScreenRect {
+                x: 820.0,
+                y: 80.0,
+                width: 300.0,
+                height: 28.0,
+            }),
+        };
+        assert!(!is_verified_search_input(&in_chat_find, win, true));
+        assert!(is_verified_search_input(&in_chat_find, win, false));
+
+        // 4. Mandatory post-switch verification hard-aborts before scrolling if wrong chat is open.
+        let wrong_chat_snap = AxSnapshot {
+            app_name: "Telegram".into(),
+            pid: 200,
+            hidden: false,
+            has_window: true,
+            on_current_space: true,
+            nodes: vec![
+                AxNode {
+                    id: 1,
+                    role: "AXHeading".into(),
+                    label: "Friend Alex".into(),
+                    value: None,
+                    actions: vec![],
+                },
+                // Even if "Wishes" appears in sidebar AXRow, active chat is STILL "Friend Alex".
+                AxNode {
+                    id: 2,
+                    role: "AXRow".into(),
+                    label: "Wishes".into(),
+                    value: None,
+                    actions: vec!["AXPress".into()],
+                },
+            ],
+            truncated: false,
+        };
+        let err = verify_post_switch_target(
+            "Telegram",
+            "Telegram",
+            &["Friend Alex".into()],
+            &wrong_chat_snap,
+            "Wishes",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Aborted before scrolling"));
+        assert!(err.to_string().contains("Wishes"));
+
+        // Once the right-hand chat header matches target_chat (case-insensitive substring), gate passes.
+        assert!(verify_post_switch_target(
+            "Telegram",
+            "Telegram",
+            &["Alisa Wishes".into()],
+            &wrong_chat_snap,
+            "wishes",
+        )
+        .is_ok());
     }
 }

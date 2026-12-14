@@ -246,6 +246,7 @@ pub struct BorrowFocusRequest {
 }
 
 /// Validates that any shortcut used during `borrow_focus_read` is strictly read-only navigation.
+/// Deliberately excludes `Return`/`Enter` so standalone shortcuts cannot submit a chat composer.
 pub fn validate_read_shortcut(raw: &str) -> Result<String> {
     let normalized = raw
         .split('+')
@@ -264,26 +265,60 @@ pub fn validate_read_shortcut(raw: &str) -> Result<String> {
         "pagedown",
         "home",
         "end",
-        "return",
-        "enter",
     ];
     if !ALLOWED.contains(&normalized.as_str()) {
-        bail!("Only safe read/search navigation shortcuts (Cmd+K, Cmd+F, Cmd+L, PageUp, PageDown, Home, End, Up, Down, Escape, Return, Tab) are allowed during focus borrow");
+        bail!("Only safe read/search navigation shortcuts (Cmd+K, Cmd+F, Cmd+L, PageUp, PageDown, Home, End, Up, Down, Escape, Tab) are allowed during focus borrow");
     }
     Ok(raw.trim().to_owned())
 }
 
 /// Resolves the safe search shortcut to execute before typing a `query` in `borrow_focus_read`.
-/// Guarantees that typing a query NEVER lands directly in an open message compose box without
-/// first invoking a read-only quick-search / find shortcut (`Cmd+K` or `Cmd+F`).
-pub fn resolve_safe_query_shortcut(app_name: &str, explicit_shortcut: Option<&str>) -> String {
+/// Returns `None` for Telegram (where `Cmd+K` is hyperlink formatting and MUST NEVER be sent),
+/// routing Telegram to verified top-left sidebar search activation instead.
+pub fn resolve_safe_query_shortcut(app_name: &str, explicit_shortcut: Option<&str>) -> Option<String> {
+    if ax::is_telegram_app(app_name) {
+        return None;
+    }
     if let Some(sc) = explicit_shortcut.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = sc.to_ascii_lowercase();
         if matches!(lower.as_str(), "cmd+k" | "cmd+f" | "cmd+l") {
-            return sc.to_owned();
+            return Some(sc.to_owned());
         }
     }
-    ax::default_chat_search_shortcut(app_name).to_owned()
+    ax::default_chat_search_shortcut(app_name).map(str::to_owned)
+}
+
+/// Strict fail-closed gate verifying `AXFocusedUIElement` is a chat/sidebar search field
+/// (and NOT a message composer) before typing any query or pressing `Return`.
+pub fn verify_focused_search_for_typing(
+    focused: Option<&ax::FocusedElementInfo>,
+    window: Option<ax::ScreenRect>,
+    app_name: &str,
+    require_sidebar: bool,
+) -> Result<()> {
+    let Some(win) = window.filter(ax::ScreenRect::is_valid) else {
+        bail!(
+            "Aborted chat search in {app_name}: could not resolve window bounds to verify search focus (refusing to type or press Return)."
+        );
+    };
+    let Some(el) = focused else {
+        bail!(
+            "Aborted chat search in {app_name}: could not verify focused AX search input (refusing to type or press Return to avoid sending a message into an open chat)."
+        );
+    };
+    if !ax::is_verified_search_input(el, win, require_sidebar) {
+        let region = if require_sidebar {
+            "sidebar search"
+        } else {
+            "search"
+        };
+        bail!(
+            "Aborted chat search in {app_name}: focused element [{} {:?}] is not a verified {region} input (refusing to type or press Return to avoid sending a message into an open chat).",
+            el.role,
+            el.label
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -374,7 +409,10 @@ async fn send_focus_click_mac(point: (i32, i32)) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-async fn inspect_snapshot_and_title(app_name: &str) -> (String, Option<ax::AxSnapshot>) {
+async fn inspect_snapshot_title_and_headers(
+    app_name: &str,
+    pid: i32,
+) -> (String, Option<ax::AxSnapshot>, Vec<String>) {
     let name_for_wins = app_name.to_owned();
     let name_for_ax = app_name.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -384,10 +422,57 @@ async fn inspect_snapshot_and_title(app_name: &str) -> (String, Option<ax::AxSna
             .and_then(|wins| select_window_for_app(&wins, &name_for_wins).map(|w| w.title.clone()))
             .unwrap_or_default();
         let snap = crate::os::current().inspect_app_ui(&name_for_ax, 260).ok();
-        (title, snap)
+        let headers = crate::os::current().active_chat_header_texts_for_pid(pid);
+        (title, snap, headers)
     })
     .await
-    .unwrap_or_else(|_| (String::new(), None))
+    .unwrap_or_else(|_| (String::new(), None, Vec::new()))
+}
+
+#[cfg(target_os = "macos")]
+async fn activate_and_verify_search_box(
+    resolved_name: &str,
+    target_pid: i32,
+    shortcut: Option<&str>,
+    require_sidebar: bool,
+) -> Result<ax::ScreenRect> {
+    let window_rect = tokio::task::spawn_blocking(move || {
+        crate::os::current().window_bounds_for_pid(target_pid)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(win_rect) = window_rect.filter(ax::ScreenRect::is_valid) else {
+        bail!(
+            "Aborted chat switch in {resolved_name}: could not resolve window bounds to verify search focus (refusing to type or press Return)."
+        );
+    };
+
+    if let Some(sc) = shortcut {
+        send_key_combo_mac(sc.to_owned()).await?;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+    } else {
+        // Safe sidebar search activation (e.g. Telegram): locate top-left AX search field and
+        // focus/click it instead of sending blind Cmd+K.
+        let ax_search_rect = tokio::task::spawn_blocking(move || {
+            crate::os::current().focus_sidebar_search_field_for_pid(target_pid)
+        })
+        .await
+        .ok()
+        .flatten();
+        let click_pt = ax::sidebar_search_click_point(win_rect, ax_search_rect);
+        send_focus_click_mac(click_pt).await?;
+        tokio::time::sleep(Duration::from_millis(170)).await;
+    }
+
+    let focused = tokio::task::spawn_blocking(move || {
+        crate::os::current().focused_element_for_pid(target_pid)
+    })
+    .await
+    .ok()
+    .flatten();
+    verify_focused_search_for_typing(focused.as_ref(), Some(win_rect), resolved_name, require_sidebar)?;
+    Ok(win_rect)
 }
 
 pub async fn borrow_focus_read(
@@ -440,12 +525,13 @@ pub async fn borrow_focus_read(
         }
 
         let mut notes: Vec<String> = Vec::new();
-        let (mut current_title, mut latest_snap) = inspect_snapshot_and_title(&resolved_name).await;
+        let (mut current_title, mut latest_snap, mut current_headers) =
+            inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
 
-        // 1. Reliable target chat/channel switching: if the active chat does not already match
-        // `target_chat`, jump via quick search (Cmd+K / Cmd+F -> type target -> Return).
-        // When continuing multi-batch scrolling in the same chat within this turn, skip repeating
-        // the switcher so the chat does not jump back to the bottom and lose scroll progress.
+        // 1. Safe target chat/channel switching with mandatory AX search-focus verification BEFORE
+        // typing/Return and mandatory post-switch target verification BEFORE any scrolling.
+        // Never sends Cmd+K in Telegram; never types or presses Return unless AXFocusedUIElement
+        // is verified as a search input (never a bottom message composer).
         if let Some(ref target_chat) = request.target_chat {
             if request.skip_redundant_chat_switch {
                 notes.push(format!(
@@ -463,9 +549,10 @@ pub async fn borrow_focus_read(
                     truncated: false,
                 };
                 let snap_ref = latest_snap.as_ref().unwrap_or(&empty_snap);
-                match ax::plan_chat_switch(
+                match ax::plan_chat_switch_with_headers(
                     &resolved_name,
                     &current_title,
+                    &current_headers,
                     snap_ref,
                     target_chat,
                     request.shortcut.as_deref(),
@@ -475,55 +562,198 @@ pub async fn borrow_focus_read(
                             "Active chat already matches “{matched_target}” (no switcher needed)."
                         ));
                     }
+                    ax::ChatSwitchPlan::SwitchViaSidebarSearch {
+                        target_chat: query_text,
+                    } => {
+                        let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+                        let win_rect = activate_and_verify_search_box(
+                            &resolved_name,
+                            target_pid,
+                            None,
+                            true,
+                        )
+                        .await?;
+                        // Clear any prior search text inside the verified search field, then type query.
+                        send_key_combo_mac("Cmd+A".into()).await?;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        send_text_mac(query_text.clone()).await?;
+                        tokio::time::sleep(Duration::from_millis(340)).await;
+
+                        // Prefer clicking the matching sidebar result row directly (zero Return).
+                        let result_pt = tokio::task::spawn_blocking({
+                            let q = query_text.clone();
+                            move || crate::os::current().find_sidebar_result_point_for_pid(target_pid, &q)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(pt) = result_pt {
+                            send_focus_click_mac(pt).await?;
+                            tokio::time::sleep(Duration::from_millis(360)).await;
+                        } else {
+                            // Only press Return if AXFocusedUIElement is STILL verified as the
+                            // top-left sidebar search field (never a message composer!).
+                            let focused_after = tokio::task::spawn_blocking(move || {
+                                crate::os::current().focused_element_for_pid(target_pid)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            verify_focused_search_for_typing(
+                                focused_after.as_ref(),
+                                Some(win_rect),
+                                &resolved_name,
+                                true,
+                            )?;
+                            send_single_key_mac(Key::Return).await?;
+                            tokio::time::sleep(Duration::from_millis(360)).await;
+                        }
+                        drop(_cursor_restore);
+
+                        let (new_title, new_snap, new_headers) =
+                            inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
+                        current_title = new_title;
+                        current_headers = new_headers;
+                        latest_snap = new_snap;
+
+                        let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
+                        ax::verify_post_switch_target(
+                            &resolved_name,
+                            &current_title,
+                            &current_headers,
+                            verify_snap,
+                            &query_text,
+                        )?;
+                        notes.push(format!(
+                            "Verified switch to “{query_text}” via sidebar search."
+                        ));
+                    }
                     ax::ChatSwitchPlan::SwitchViaQuickSearch {
                         shortcut,
                         target_chat: query_text,
                     } => {
-                        send_key_combo_mac(shortcut.clone()).await?;
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+                        let win_rect = activate_and_verify_search_box(
+                            &resolved_name,
+                            target_pid,
+                            Some(&shortcut),
+                            false,
+                        )
+                        .await?;
                         send_text_mac(query_text.clone()).await?;
-                        tokio::time::sleep(Duration::from_millis(280)).await;
-                        send_single_key_mac(Key::Return).await?;
                         tokio::time::sleep(Duration::from_millis(320)).await;
-                        let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
-                        current_title = new_title;
-                        latest_snap = new_snap;
-                        if !current_title.trim().is_empty() {
-                            notes.push(format!(
-                                "Switched toward “{query_text}” via {shortcut} (active window: “{}”).",
-                                current_title.trim()
-                            ));
+
+                        let result_pt = tokio::task::spawn_blocking({
+                            let q = query_text.clone();
+                            move || crate::os::current().find_sidebar_result_point_for_pid(target_pid, &q)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(pt) = result_pt {
+                            send_focus_click_mac(pt).await?;
+                            tokio::time::sleep(Duration::from_millis(360)).await;
                         } else {
-                            notes.push(format!("Switched toward “{query_text}” via {shortcut}."));
+                            let focused_after = tokio::task::spawn_blocking(move || {
+                                crate::os::current().focused_element_for_pid(target_pid)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            verify_focused_search_for_typing(
+                                focused_after.as_ref(),
+                                Some(win_rect),
+                                &resolved_name,
+                                false,
+                            )?;
+                            send_single_key_mac(Key::Return).await?;
+                            tokio::time::sleep(Duration::from_millis(360)).await;
                         }
+                        drop(_cursor_restore);
+
+                        let (new_title, new_snap, new_headers) =
+                            inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
+                        current_title = new_title;
+                        current_headers = new_headers;
+                        latest_snap = new_snap;
+
+                        let verify_snap = latest_snap.as_ref().unwrap_or(&empty_snap);
+                        ax::verify_post_switch_target(
+                            &resolved_name,
+                            &current_title,
+                            &current_headers,
+                            verify_snap,
+                            &query_text,
+                        )?;
+                        notes.push(format!(
+                            "Verified switch to “{query_text}” via {shortcut}."
+                        ));
                     }
                 }
             }
         } else if request.shortcut.is_some() || request.query.is_some() {
-            let shortcut_to_send = if request.query.is_some() {
-                Some(resolve_safe_query_shortcut(
+            if let Some(q) = request.query.clone() {
+                let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
+                let require_sidebar = ax::is_telegram_app(&resolved_name);
+                let shortcut_to_send =
+                    resolve_safe_query_shortcut(&resolved_name, request.shortcut.as_deref());
+                let win_rect = activate_and_verify_search_box(
                     &resolved_name,
-                    request.shortcut.as_deref(),
-                ))
-            } else {
-                request.shortcut.clone()
-            };
-            if let Some(sc) = shortcut_to_send {
+                    target_pid,
+                    shortcut_to_send.as_deref(),
+                    require_sidebar,
+                )
+                .await?;
+                send_text_mac(q.clone()).await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if request.press_enter {
+                    let result_pt = tokio::task::spawn_blocking({
+                        let needle = q.clone();
+                        move || {
+                            crate::os::current()
+                                .find_sidebar_result_point_for_pid(target_pid, &needle)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(pt) = result_pt {
+                        send_focus_click_mac(pt).await?;
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                    } else {
+                        let focused_after = tokio::task::spawn_blocking(move || {
+                            crate::os::current().focused_element_for_pid(target_pid)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        verify_focused_search_for_typing(
+                            focused_after.as_ref(),
+                            Some(win_rect),
+                            &resolved_name,
+                            require_sidebar,
+                        )?;
+                        send_single_key_mac(Key::Return).await?;
+                        tokio::time::sleep(Duration::from_millis(320)).await;
+                    }
+                }
+                drop(_cursor_restore);
+            } else if let Some(sc) = request.shortcut.clone() {
+                if ax::is_telegram_app(&resolved_name) && sc.eq_ignore_ascii_case("cmd+k") {
+                    bail!(
+                        "Refused to send Cmd+K in Telegram (Cmd+K formats links instead of opening chat search; use target_chat for safe sidebar search)."
+                    );
+                }
                 send_key_combo_mac(sc).await?;
                 tokio::time::sleep(Duration::from_millis(140)).await;
             }
-            if let Some(q) = request.query.clone() {
-                send_text_mac(q).await?;
-                tokio::time::sleep(Duration::from_millis(240)).await;
-                if request.press_enter {
-                    send_single_key_mac(Key::Return).await?;
-                    tokio::time::sleep(Duration::from_millis(280)).await;
-                }
-            }
-            let (new_title, new_snap) = inspect_snapshot_and_title(&resolved_name).await;
+            let (new_title, new_snap, new_headers) =
+                inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
             current_title = new_title;
+            current_headers = new_headers;
             latest_snap = new_snap;
         }
+        let _ = &current_headers;
 
         // 2. Optional multi-step foreground scrolling targeted directly at the message history
         // content pane (right-hand AXScrollArea or 68%/45% window fallback) using smooth chunked
@@ -618,8 +848,8 @@ pub async fn borrow_focus_read(
                 }
                 tokio::time::sleep(Duration::from_millis(320)).await;
 
-                let (mut new_title, mut new_snap) =
-                    inspect_snapshot_and_title(&resolved_name).await;
+                let (mut new_title, mut new_snap, _) =
+                    inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
                 let mut step_img: Option<(String, u64)> = if visual_fallback {
                     capture_window_jpeg_for_app(&resolved_name)
                         .await
@@ -656,8 +886,8 @@ pub async fn borrow_focus_read(
                             tokio::time::sleep(Duration::from_millis(60)).await;
                             send_scroll_wheel_at_mac(pane.scroll_point, wheel_delta).await?;
                             tokio::time::sleep(Duration::from_millis(320)).await;
-                            let (retry_title, retry_snap) =
-                                inspect_snapshot_and_title(&resolved_name).await;
+                            let (retry_title, retry_snap, _) =
+                                inspect_snapshot_title_and_headers(&resolved_name, target_pid).await;
                             new_title = retry_title;
                             new_snap = retry_snap;
                             if visual_fallback {
@@ -946,6 +1176,9 @@ mod tests {
         assert!(validate_read_shortcut("Home").is_ok());
         assert!(validate_read_shortcut("End").is_ok());
         assert!(validate_read_shortcut("Escape").is_ok());
+        // Standalone Return/Enter must be rejected so borrow_focus_read cannot submit a composer.
+        assert!(validate_read_shortcut("Return").is_err());
+        assert!(validate_read_shortcut("Enter").is_err());
         assert!(validate_read_shortcut("Cmd+Q").is_err());
         assert!(validate_read_shortcut("Cmd+W").is_err());
         assert!(validate_read_shortcut("Cmd+Enter").is_err());
@@ -953,13 +1186,68 @@ mod tests {
     }
 
     #[test]
-    fn safe_query_shortcut_always_uses_search_and_scroll_direction_validates() {
-        assert_eq!(resolve_safe_query_shortcut("Telegram", None), "Cmd+K");
-        assert_eq!(resolve_safe_query_shortcut("Slack", Some("PageUp")), "Cmd+K");
-        assert_eq!(resolve_safe_query_shortcut("Telegram", Some("Cmd+F")), "Cmd+F");
-        assert_eq!(resolve_safe_query_shortcut("WhatsApp", None), "Cmd+F");
+    fn telegram_never_uses_cmd_k_and_search_focus_verification_fails_closed() {
+        // Telegram MUST NOT use Cmd+K (routes to verified sidebar search -> None shortcut).
+        assert_eq!(resolve_safe_query_shortcut("Telegram", None), None);
+        assert_eq!(resolve_safe_query_shortcut("Telegram Desktop", Some("Cmd+K")), None);
+        assert_eq!(resolve_safe_query_shortcut("Telegram", Some("Cmd+F")), None);
+
+        // Non-Telegram apps still resolve their safe search shortcuts.
+        assert_eq!(
+            resolve_safe_query_shortcut("Slack", Some("PageUp")),
+            Some("Cmd+K".into())
+        );
+        assert_eq!(
+            resolve_safe_query_shortcut("WhatsApp", None),
+            Some("Cmd+F".into())
+        );
         assert_eq!(ScrollDirection::parse("up").unwrap(), ScrollDirection::Up);
         assert_eq!(ScrollDirection::parse("DOWN").unwrap(), ScrollDirection::Down);
         assert!(ScrollDirection::parse("left").is_err());
+
+        let win = ax::ScreenRect {
+            x: 100.0,
+            y: 50.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let composer = ax::FocusedElementInfo {
+            role: "AXTextArea".into(),
+            subrole: String::new(),
+            label: "Write a message".into(),
+            value: None,
+            rect: Some(ax::ScreenRect {
+                x: 460.0,
+                y: 785.0,
+                width: 760.0,
+                height: 44.0,
+            }),
+        };
+        let sidebar_search = ax::FocusedElementInfo {
+            role: "AXSearchField".into(),
+            subrole: "AXSearchField".into(),
+            label: "Search".into(),
+            value: None,
+            rect: Some(ax::ScreenRect {
+                x: 120.0,
+                y: 80.0,
+                width: 240.0,
+                height: 30.0,
+            }),
+        };
+
+        // Fail closed when AXFocusedUIElement is missing or is a message composer.
+        assert!(verify_focused_search_for_typing(None, Some(win), "Telegram", true).is_err());
+        assert!(
+            verify_focused_search_for_typing(Some(&composer), Some(win), "Telegram", true).is_err()
+        );
+        assert!(
+            verify_focused_search_for_typing(Some(&sidebar_search), None, "Telegram", true).is_err()
+        );
+        // Succeeds only when focused element is verified as a sidebar search input.
+        assert!(
+            verify_focused_search_for_typing(Some(&sidebar_search), Some(win), "Telegram", true)
+                .is_ok()
+        );
     }
 }

@@ -123,6 +123,26 @@ impl ax::AppAutomation for macos::MacOs {
     fn frontmost_content_pane_target(&self) -> Option<ax::PaneTarget> {
         ax::macos_impl::frontmost_content_pane_target()
     }
+
+    fn window_bounds_for_pid(&self, pid: i32) -> Option<ax::ScreenRect> {
+        ax::macos_impl::window_bounds_for_pid(pid)
+    }
+
+    fn focused_element_for_pid(&self, pid: i32) -> Option<ax::FocusedElementInfo> {
+        ax::macos_impl::focused_element_for_pid(pid)
+    }
+
+    fn focus_sidebar_search_field_for_pid(&self, pid: i32) -> Option<ax::ScreenRect> {
+        ax::macos_impl::focus_sidebar_search_field_for_pid(pid)
+    }
+
+    fn find_sidebar_result_point_for_pid(&self, pid: i32, target_chat: &str) -> Option<(i32, i32)> {
+        ax::macos_impl::find_sidebar_result_point_for_pid(pid, target_chat)
+    }
+
+    fn active_chat_header_texts_for_pid(&self, pid: i32) -> Vec<String> {
+        ax::macos_impl::active_chat_header_texts_for_pid(pid)
+    }
 }
 
 #[cfg(target_os = "windows")]
