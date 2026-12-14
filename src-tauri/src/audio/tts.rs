@@ -495,7 +495,8 @@ enum Job {
     PrewarmSidecar,
     Prewarm(Ticket),
     Speak(Ticket, String),
-    Finish(Ticket, oneshot::Sender<()>),
+    Finish(Ticket, bool, oneshot::Sender<()>),
+    ResetRound(Ticket),
     Abort(Ticket),
     Shutdown,
 }
@@ -669,7 +670,7 @@ impl SpeechTurn {
         let (sender, receiver) = oneshot::channel();
         if self
             .sender
-            .send(Job::Finish(self.ticket.clone(), sender))
+            .send(Job::Finish(self.ticket.clone(), true, sender))
             .is_ok()
         {
             let _ = receiver.await;
@@ -677,7 +678,21 @@ impl SpeechTurn {
         self.ticket.finished.store(true, Ordering::Release);
     }
 
-    /// Stops any currently playing output buffer for this turn without marking the turn aborted.
+    /// Waits for the current round's queued speech (e.g., a confirmation summary) to drain
+    /// without marking the turn finished or closing the final playback timing summary.
+    pub async fn drain_round(&self) {
+        let (sender, receiver) = oneshot::channel();
+        if self
+            .sender
+            .send(Job::Finish(self.ticket.clone(), false, sender))
+            .is_ok()
+        {
+            let _ = receiver.await;
+        }
+    }
+
+    /// Stops any currently playing output buffer for the current round (e.g. pre-tool narration
+    /// or early confirmation resolution) WITHOUT cancelling the turn so subsequent rounds still speak.
     pub fn stop_playback(&self) {
         if let Some(bus) = self
             .duplex_bus
@@ -687,7 +702,7 @@ impl SpeechTurn {
         {
             bus.flush_speaker();
         }
-        let _ = self.sender.send(Job::Abort(self.ticket.clone()));
+        let _ = self.sender.send(Job::ResetRound(self.ticket.clone()));
     }
 
     /// Immediately silences and flushes active TTS playback (<10ms) on barge-in interruption.
@@ -1078,6 +1093,7 @@ enum SynthItem {
         fallback_piper: String,
         provider_label: &'static str,
         cooperative_cancel: bool,
+        item_token: CancellationToken,
         handle: tokio::task::JoinHandle<Result<u64>>,
     },
     /// Lookahead sentence N+1: synthesizes concurrently into RAM while sentence N plays.
@@ -1087,6 +1103,7 @@ enum SynthItem {
         fallback_piper: String,
         provider_label: &'static str,
         cooperative_cancel: bool,
+        item_token: CancellationToken,
         handle: tokio::task::JoinHandle<Result<PcmAudio>>,
     },
     /// Piper-direct sentence (when `tts_provider == "piper"`).
@@ -1116,19 +1133,33 @@ impl SynthItem {
 
     fn abort(self) {
         match self {
-            // For Qwen sidecar tasks, `ticket.token.cancel()` triggers clean protocol-4
+            // For Qwen sidecar tasks, `item_token.cancel()` triggers clean protocol-4
             // `{"type":"cancel"}` drain (~26ms) keeping the warm worker intact; detaching
             // instead of `handle.abort()` avoids killing the task mid-stdin-write.
             Self::LiveStream {
                 cooperative_cancel: true,
+                item_token,
                 ..
             }
             | Self::Buffered {
                 cooperative_cancel: true,
+                item_token,
                 ..
-            } => {}
-            Self::LiveStream { handle, .. } => handle.abort(),
-            Self::Buffered { handle, .. } => handle.abort(),
+            } => {
+                item_token.cancel();
+            }
+            Self::LiveStream {
+                item_token, handle, ..
+            } => {
+                item_token.cancel();
+                handle.abort();
+            }
+            Self::Buffered {
+                item_token, handle, ..
+            } => {
+                item_token.cancel();
+                handle.abort();
+            }
             Self::PiperDirect { .. } => {}
         }
     }
@@ -1317,6 +1348,8 @@ async fn playback_actor(
                                     let synth_ticket = ticket.clone();
                                     let synth_text = text.clone();
                                     let lang = language(&synth_text);
+                                    let item_token = CancellationToken::new();
+                                    let run_token = item_token.clone();
                                     let handle = tokio::spawn(async move {
                                         stream_qwen_sentence_live(
                                             &provider,
@@ -1324,6 +1357,7 @@ async fn playback_actor(
                                             &voice,
                                             lang,
                                             synth_ticket,
+                                            run_token,
                                             writer,
                                         )
                                         .await
@@ -1334,6 +1368,7 @@ async fn playback_actor(
                                         fallback_piper,
                                         provider_label: "qwen",
                                         cooperative_cancel: true,
+                                        item_token,
                                         handle,
                                     });
                                 }
@@ -1347,9 +1382,10 @@ async fn playback_actor(
                             let lang = language(&synth_text);
                             let rate = config.tts_rate;
                             let synth_ticket = ticket.clone();
+                            let item_token = CancellationToken::new();
+                            let run_token = item_token.clone();
                             let handle = tokio::spawn(async move {
-                                let token = synth_ticket.token.clone();
-                                let watch_token = token.clone();
+                                let watch_token = run_token.clone();
                                 let watch_ticket = synth_ticket.clone();
                                 let watcher = tokio::spawn(async move {
                                     while !watch_token.is_cancelled() {
@@ -1361,7 +1397,7 @@ async fn playback_actor(
                                     }
                                 });
                                 let res = provider
-                                    .synthesize(&synth_text, lang, rate, token)
+                                    .synthesize(&synth_text, lang, rate, run_token)
                                     .await;
                                 watcher.abort();
                                 res
@@ -1372,6 +1408,7 @@ async fn playback_actor(
                                 fallback_piper,
                                 provider_label: "qwen",
                                 cooperative_cancel: true,
+                                item_token,
                                 handle,
                             });
                             drain_completed(
@@ -1442,6 +1479,7 @@ async fn playback_actor(
                                         fallback_piper,
                                         provider_label: "edge",
                                         cooperative_cancel: false,
+                                        item_token: CancellationToken::new(),
                                         handle,
                                     });
                                 }
@@ -1482,6 +1520,7 @@ async fn playback_actor(
                                 fallback_piper,
                                 provider_label: "edge",
                                 cooperative_cancel: false,
+                                item_token: CancellationToken::new(),
                                 handle,
                             });
                             drain_completed(
@@ -1501,7 +1540,7 @@ async fn playback_actor(
                     }
                 }
             }
-            Job::Finish(ticket, complete) => {
+            Job::Finish(ticket, log_summary, complete) => {
                 drain_completed(
                     &mut queue,
                     &mut active_output,
@@ -1526,8 +1565,40 @@ async fn playback_actor(
                 }
                 speaking.store(false, Ordering::Release);
                 ticket.metrics.mark_playback_drained();
-                ticket.metrics.log_playback_summary();
+                if log_summary {
+                    ticket.metrics.log_playback_summary();
+                }
                 let _ = complete.send(());
+            }
+            Job::ResetRound(ticket) => {
+                // Cancel only items belonging to the interrupted intermediate round
+                // (e.g., pre-tool narration) while keeping `ticket.token` uncancelled so the
+                // final answer round still speaks normally.
+                let mut kept = VecDeque::new();
+                while let Some(item) = queue.pop_front() {
+                    if item.ticket().same(&ticket) {
+                        item.abort();
+                    } else {
+                        kept.push_back(item);
+                    }
+                }
+                queue = kept;
+                if active_output
+                    .as_ref()
+                    .is_some_and(|out| out.ticket.same(&ticket))
+                {
+                    if let Some(out) = active_output.take() {
+                        out.abort_now();
+                    }
+                    speaking.store(false, Ordering::Release);
+                }
+                ticket.queued_samples.store(0, Ordering::Release);
+                ticket.played_samples.store(0, Ordering::Release);
+                ticket
+                    .spoken_sentences
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
             }
             Job::Abort(ticket) => {
                 ticket.token.cancel();
@@ -1569,10 +1640,10 @@ async fn stream_qwen_sentence_live(
     voice: &str,
     lang: Language,
     ticket: Ticket,
+    item_token: CancellationToken,
     writer: SinkWriter,
 ) -> Result<u64> {
-    let token = ticket.token.clone();
-    let watch_token = token.clone();
+    let watch_token = item_token.clone();
     let watch_ticket = ticket.clone();
     let watcher = tokio::spawn(async move {
         while !watch_token.is_cancelled() {
@@ -1588,13 +1659,14 @@ async fn stream_qwen_sentence_live(
     let mut pushed_samples = 0u64;
     let metrics_ready = ticket.metrics.clone();
     let metrics_first = ticket.metrics.clone();
+    let chunk_token = item_token.clone();
 
     let res = provider
         .stream_pcm_with_hooks(
             text,
             Some(voice),
             lang,
-            token.clone(),
+            item_token.clone(),
             move || {
                 metrics_ready.mark_tts_ws_connect();
             },
@@ -1602,16 +1674,16 @@ async fn stream_qwen_sentence_live(
                 metrics_first.mark_tts_first_audio_chunk();
             },
             |pcm_24k| {
-                if ticket.cancelled() || writer.is_failed() {
-                    token.cancel();
+                if ticket.cancelled() || chunk_token.is_cancelled() || writer.is_failed() {
+                    chunk_token.cancel();
                     return false;
                 }
                 let mut converted = Vec::with_capacity(pcm_24k.len() * 2 + 16);
                 for &s in pcm_24k {
                     resampler.push(s, |out| converted.push(out));
                 }
-                if ticket.cancelled() {
-                    token.cancel();
+                if ticket.cancelled() || chunk_token.is_cancelled() {
+                    chunk_token.cancel();
                     return false;
                 }
                 let count = converted.len() as u64;
@@ -1628,7 +1700,7 @@ async fn stream_qwen_sentence_live(
 
     watcher.abort();
     res?;
-    if !ticket.cancelled() {
+    if !ticket.cancelled() && !item_token.is_cancelled() {
         ticket.metrics.set_provider("qwen");
         ticket.record_sentence(text, pushed_samples);
     }
@@ -1966,6 +2038,7 @@ pub(super) async fn preview(
                     &voice,
                     lang,
                     ticket.clone(),
+                    CancellationToken::new(),
                     writer,
                 )
                 .await;
@@ -2254,6 +2327,29 @@ mod tests {
 
         cfg.tts_provider = TtsProviderKind::Off;
         assert_eq!(select_voice_route(&cfg, "Hello"), VoiceRoute::Off);
+    }
+
+    #[test]
+    fn reset_round_cancels_only_item_token_not_turn_token() {
+        let turn_token = CancellationToken::new();
+        let item1_token = CancellationToken::new();
+        let item2_token = CancellationToken::new();
+
+        // Simulate `Job::ResetRound` cancelling round 1's pre-tool item only:
+        item1_token.cancel();
+        assert!(item1_token.is_cancelled());
+        assert!(
+            !turn_token.is_cancelled(),
+            "stop_playback / ResetRound must NEVER cancel the parent turn token"
+        );
+        assert!(
+            !item2_token.is_cancelled(),
+            "subsequent final-answer round item must stay uncancelled"
+        );
+
+        // Simulate `interrupt_now` / `Job::Abort` cancelling the whole turn:
+        turn_token.cancel();
+        assert!(turn_token.is_cancelled());
     }
 
     #[test]

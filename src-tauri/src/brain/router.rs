@@ -895,7 +895,7 @@ async fn confirm(
                 early_answer = Some(res);
             }
             () = async {
-                speech.finish().await;
+                speech.drain_round().await;
                 tokio::time::sleep(Duration::from_millis(250)).await;
             } => {}
         }
