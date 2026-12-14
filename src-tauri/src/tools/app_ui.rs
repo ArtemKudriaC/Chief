@@ -274,10 +274,11 @@ pub async fn capture_post_click_window_check(
     pid: i32,
     clicked_image_pt: (u32, u32),
     pending_target_chat: Option<&str>,
+    clicked_top_left_search: bool,
 ) -> PostClickWindowCheck {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, pending_target_chat);
+        let _ = (pid, pending_target_chat, clicked_top_left_search);
         return PostClickWindowCheck {
             output: Output::text(format!(
                 "Clicked ({}, {}) in {app_name}. Capture a fresh screenshot to verify the result.",
@@ -332,14 +333,26 @@ pub async fn capture_post_click_window_check(
                     ));
                 }
                 ax::PostSwitchVerification::ConfirmedMismatch { observed } => {
-                    status.push_str(&format!(
-                        "\nPost-click check: active chat is still “{observed}” (does NOT match “{target}”). Do NOT scroll yet — inspect the attached screenshot to click the matching chat/search bar in the left sidebar, or ask the user to focus “{target}” / provide its @handle."
-                    ));
+                    if clicked_top_left_search {
+                        status.push_str(&format!(
+                            "\nTop-left search bar clicked in {app_name} (active chat is still “{observed}”). Immediately call desktop_type_text(text: \"{target}\") to filter the sidebar (do NOT press Return), then inspect the updated screenshot and click the matching “{target}” row."
+                        ));
+                    } else {
+                        status.push_str(&format!(
+                            "\nPost-click check: active chat is still “{observed}” (does NOT match “{target}”). Do NOT scroll yet — inspect the attached screenshot to click the matching chat/search bar in the left sidebar, or ask the user to focus “{target}” / provide its @handle."
+                        ));
+                    }
                 }
                 ax::PostSwitchVerification::InconclusiveGenericQt { observed } => {
-                    status.push_str(&format!(
-                        "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scrolling. If it now shows “{target}”, immediately call borrow_focus_read(app_name: \"{app_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat to start scrolling. If a different chat is still open, do NOT scroll it — click the visible matching chat row / search result in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
-                    ));
+                    if clicked_top_left_search {
+                        status.push_str(&format!(
+                            "\nTop-left search bar clicked in {app_name} (AX title: “{observed}”). If the top-left Search input is focused in the attached screenshot, immediately call desktop_type_text(text: \"{target}\") to filter the sidebar (do NOT press Return), then inspect the updated screenshot and click the matching “{target}” chat row before scrolling."
+                        ));
+                    } else {
+                        status.push_str(&format!(
+                            "\nPost-click header check (AX exposed only generic title “{observed}”): inspect the right-pane chat header in the attached screenshot BEFORE scrolling. If it now shows “{target}”, immediately call borrow_focus_read(app_name: \"{app_name}\", scroll_direction: \"up\", scroll_steps: 3) without target_chat to start scrolling. If a different chat is still open, do NOT scroll it — click the visible matching chat row or top-left Search bar in the left sidebar using desktop_click(x, y), or ask the user to focus “{target}” / share its @handle."
+                        ));
+                    }
                 }
             }
         } else {
@@ -363,6 +376,65 @@ pub async fn capture_post_click_window_check(
             window_frame,
             verified_target_chat,
         }
+    }
+}
+
+/// Captures an updated `front_window` screenshot right after typing `target_chat` into an armed
+/// top-left sidebar search bar so the model can see the filtered sidebar results and click the
+/// matching chat row (never pressing Return automatically).
+pub async fn capture_post_type_window_check(
+    app_name: &str,
+    typed_text: &str,
+    target_chat: &str,
+) -> (Output, Option<gui::WindowFrameMeta>) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_chat;
+        return (
+            Output::text(format!(
+                "Typed “{typed_text}” in {app_name}. Capture a fresh screenshot to inspect search results."
+            )),
+            None,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        tokio::time::sleep(Duration::from_millis(380)).await;
+        let captured = capture_window_jpeg_for_app(app_name).await;
+        let (img_b64, img_dims, window_frame) = if let Some((b64, w, h, cap_pid)) = captured {
+            let meta = build_window_frame_meta(app_name, cap_pid, w, h).await;
+            (Some(b64), Some((w, h)), meta)
+        } else {
+            (None, None, None)
+        };
+
+        let mut status = format!(
+            "Typed “{typed_text}” into the top-left search bar of {app_name} (did NOT press Return)."
+        );
+        if let Some((w, h)) = img_dims {
+            status.push_str(&format!(
+                " Attached updated front_window screenshot ({w}x{h} px)."
+            ));
+        }
+        status.push_str(&format!(
+            "\nInspect the filtered left sidebar results in the attached screenshot: click the matching “{target_chat}” chat row via desktop_click(x, y) (strictly inside the left sidebar — never click the right-hand message history pane, and do NOT press Return), then verify the opened right-pane chat header before starting scroll batches. If no matching chat appears, ask the user concisely to focus “{target_chat}” or share its @handle."
+        ));
+
+        let mut content = vec![json!({"type": "text", "text": status})];
+        if let Some(b64) = img_b64 {
+            content.push(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}
+            }));
+        }
+        (
+            Output {
+                content,
+                card: None,
+            },
+            window_frame,
+        )
     }
 }
 

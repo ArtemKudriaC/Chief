@@ -294,8 +294,19 @@ pub fn is_safe_sidebar_navigation_point(point: (i32, i32), window: ScreenRect) -
     let fy = f64::from(point.1);
     fx >= window.x + 4.0
         && fx < window.x + window.width * 0.48
-        && fy >= window.y + 24.0
+        && fy >= window.y + 12.0
         && fy <= window.bottom() - 8.0
+}
+
+/// Returns `true` when a logical screen point falls strictly inside the top-left search bar
+/// region of a two-pane messaging app window (`rel_x < window.width * 0.45` and `rel_y < 90.0`).
+pub fn is_top_left_search_bar_point(point: (i32, i32), window: ScreenRect) -> bool {
+    if !window.is_valid() {
+        return false;
+    }
+    let rel_x = f64::from(point.0) - window.x;
+    let rel_y = f64::from(point.1) - window.y;
+    rel_x >= 4.0 && rel_x < window.width * 0.45 && (4.0..90.0).contains(&rel_y)
 }
 
 /// Extracts a safe `tg://resolve?domain=<handle>` deep link when `target_chat` contains a

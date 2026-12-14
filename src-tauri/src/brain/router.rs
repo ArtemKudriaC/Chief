@@ -683,6 +683,7 @@ impl Brain {
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }
                     if let Operation::CaptureScreen { target } = prepared.operation {
+                        tools.clear_armed_sidebar_search();
                         let (out, hud_label, window_frame) =
                             crate::tools::screen::run_capture_screen_tool(target, Some(app))
                                 .await?;

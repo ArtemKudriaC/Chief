@@ -130,6 +130,8 @@ pub struct ToolSession {
     user_requested_file_save: bool,
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
+    armed_sidebar_search_for: Option<String>,
+    armed_sidebar_search_app: Option<String>,
     last_borrow_scrolled: bool,
 }
 
@@ -188,15 +190,18 @@ impl Registry {
         };
         if let Operation::Desktop(ref action) = prepared.operation {
             session.gui.preflight(action)?;
-            if let gui::Action::Click {
-                x,
-                y,
-                double: false,
-            } = action
-            {
-                if session.is_read_safe_sidebar_click(*x, *y) {
+            match action {
+                gui::Action::Click {
+                    x,
+                    y,
+                    double: false,
+                } if session.is_read_safe_sidebar_click(*x, *y) => {
                     prepared.approval = None;
                 }
+                gui::Action::Text(text) if session.is_armed_sidebar_search_text(text) => {
+                    prepared.approval = None;
+                }
+                _ => {}
             }
         }
         if let Operation::BorrowFocusRead(ref mut req) = prepared.operation {
@@ -223,8 +228,14 @@ impl Registry {
         cancel: &AtomicBool,
     ) -> Result<Output> {
         let reply = match op {
-            Operation::OpenUrl(url) => shell::open_url(url)?,
-            Operation::OpenApp { name, background } => shell::open_app(name, background).await?,
+            Operation::OpenUrl(url) => {
+                session.clear_armed_sidebar_search();
+                shell::open_url(url)?
+            }
+            Operation::OpenApp { name, background } => {
+                session.clear_armed_sidebar_search();
+                shell::open_app(name, background).await?
+            }
             Operation::ReadClipboard => self.clipboard(|clipboard| {
                 clipboard
                     .get_text()
@@ -275,6 +286,7 @@ impl Registry {
             } => self.chrome.click(&tab, &page, &selector, &label).await?,
             Operation::InspectImages(paths) => return images::inspect(paths).await,
             Operation::SeeScreen => {
+                session.clear_armed_sidebar_search();
                 let data = session.gui.capture().await?;
                 return Ok(Output {
                     content: vec![json!({
@@ -285,6 +297,7 @@ impl Registry {
                 });
             }
             Operation::CaptureScreen { target } => {
+                session.clear_armed_sidebar_search();
                 let (out, _, window_frame) = screen::run_capture_screen_tool(target, None).await?;
                 if let Some(frame) = window_frame {
                     session.set_window_frame(frame);
@@ -295,13 +308,33 @@ impl Registry {
             }
             Operation::Desktop(action) => {
                 let clicked_window = match &action {
-                    gui::Action::Click { x, y, .. } => {
-                        session.gui.window_frame().cloned().map(|meta| (meta, *x, *y))
-                    }
+                    gui::Action::Click { x, y, double } => session
+                        .gui
+                        .window_frame()
+                        .cloned()
+                        .map(|meta| (meta, *x, *y, *double)),
                     _ => None,
                 };
+                let is_click_action = matches!(&action, gui::Action::Click { .. });
+                let armed_text_match = match &action {
+                    gui::Action::Text(text) if session.is_armed_sidebar_search_text(text) => Some((
+                        session.armed_sidebar_search_app.clone().unwrap_or_default(),
+                        text.trim().to_owned(),
+                        session.armed_sidebar_search_for.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                };
+                if !is_click_action {
+                    session.clear_armed_sidebar_search();
+                }
                 let reply = session.gui.act(action, cancel)?;
-                if let Some((meta, cx, cy)) = clicked_window {
+                if let Some((meta, cx, cy, double)) = clicked_window {
+                    let armed_now = if !double {
+                        session.arm_sidebar_search_if_eligible(&meta, cx, cy)
+                    } else {
+                        session.clear_armed_sidebar_search();
+                        false
+                    };
                     let pending = session
                         .pending_target_chat_for(&meta.app_name)
                         .map(str::to_owned);
@@ -310,6 +343,7 @@ impl Registry {
                         meta.pid,
                         (cx, cy),
                         pending.as_deref(),
+                        armed_now,
                     )
                     .await;
                     if let Some(new_frame) = check.window_frame {
@@ -321,6 +355,19 @@ impl Registry {
                         session.record_active_chat(&app, &chat);
                     }
                     return Ok(check.output);
+                } else if is_click_action {
+                    session.clear_armed_sidebar_search();
+                }
+                if let Some((app_name, typed_text, target_chat)) = armed_text_match {
+                    let (out, new_frame) =
+                        app_ui::capture_post_type_window_check(&app_name, &typed_text, &target_chat)
+                            .await;
+                    if let Some(frame) = new_frame {
+                        session.set_window_frame(frame);
+                    } else {
+                        session.gui.mark_app_grounded();
+                    }
+                    return Ok(out);
                 }
                 reply
             }
@@ -363,6 +410,7 @@ impl Registry {
                 value,
             } => return app_ui::ax_action(app_name, element_id, action, value).await,
             Operation::CaptureWindow(app_name) => {
+                session.clear_armed_sidebar_search();
                 let (out, window_frame) = app_ui::capture_window(app_name).await?;
                 if let Some(frame) = window_frame {
                     session.set_window_frame(frame);
@@ -372,6 +420,7 @@ impl Registry {
                 return Ok(out);
             }
             Operation::BorrowFocusRead(req) => {
+                session.clear_armed_sidebar_search();
                 let outcome = app_ui::borrow_focus_read(req, cancel).await?;
                 if let Some(frame) = outcome.window_frame {
                     session.set_window_frame(frame);
@@ -459,6 +508,13 @@ impl ToolSession {
     }
 
     pub fn set_window_frame(&mut self, meta: gui::WindowFrameMeta) {
+        if let Some(armed_app) = self.armed_sidebar_search_app.as_deref() {
+            if crate::os::ax::normalize_chat_label(armed_app)
+                != crate::os::ax::normalize_chat_label(&meta.app_name)
+            {
+                self.clear_armed_sidebar_search();
+            }
+        }
         self.gui.set_window_frame(meta);
     }
 
@@ -470,12 +526,81 @@ impl ToolSession {
         self.user_requested_file_save = allowed;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn armed_sidebar_search_for(&self) -> Option<&str> {
+        self.armed_sidebar_search_for.as_deref()
+    }
+
+    pub fn clear_armed_sidebar_search(&mut self) {
+        self.armed_sidebar_search_for = None;
+        self.armed_sidebar_search_app = None;
+    }
+
+    /// Arms unconfirmed `desktop_type_text` strictly when a single click landed inside the
+    /// top-left search bar zone (`rel_x < width * 0.45 && rel_y < 90.0`) of a messaging app
+    /// window while `pending_unverified_chat` is set for that app. Any other click disarms it.
+    pub fn arm_sidebar_search_if_eligible(
+        &mut self,
+        meta: &gui::WindowFrameMeta,
+        x: u32,
+        y: u32,
+    ) -> bool {
+        self.clear_armed_sidebar_search();
+        let Some(pending_chat) = self
+            .pending_target_chat_for(&meta.app_name)
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        if meta.is_top_left_search_bar_click(x, y) {
+            self.armed_sidebar_search_for = Some(pending_chat);
+            self.armed_sidebar_search_app = Some(meta.app_name.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` ONLY when `armed_sidebar_search_for` matches the pending target chat in
+    /// the currently framed messaging app window AND `text` is a single-line (no newlines)
+    /// match for that target chat name.
+    pub fn is_armed_sidebar_search_text(&self, text: &str) -> bool {
+        let (Some(armed_chat), Some(armed_app)) = (
+            self.armed_sidebar_search_for.as_deref(),
+            self.armed_sidebar_search_app.as_deref(),
+        ) else {
+            return false;
+        };
+        let Some(pending_chat) = self.pending_target_chat_for(armed_app) else {
+            return false;
+        };
+        let Some(frame) = self.gui.window_frame() else {
+            return false;
+        };
+        if crate::os::ax::normalize_chat_label(&frame.app_name)
+            != crate::os::ax::normalize_chat_label(armed_app)
+        {
+            return false;
+        }
+        if text.contains(['\n', '\r', '\0']) {
+            return false;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let armed_lower = armed_chat.trim().to_lowercase();
+        let pending_lower = pending_chat.trim().to_lowercase();
+        armed_lower == pending_lower && trimmed.to_lowercase() == armed_lower
+    }
+
     pub fn record_active_chat(&mut self, app_name: &str, target_chat: &str) {
         let app_norm = crate::os::ax::normalize_chat_label(app_name);
         let chat_norm = crate::os::ax::normalize_chat_label(target_chat);
         if !app_norm.is_empty() && !chat_norm.is_empty() {
             self.active_chat_target = Some((app_norm, chat_norm));
             self.pending_unverified_chat = None;
+            self.clear_armed_sidebar_search();
         }
     }
 
@@ -491,6 +616,7 @@ impl ToolSession {
                 self.active_chat_target = None;
             }
             self.pending_unverified_chat = Some((app_norm, trimmed.to_owned()));
+            self.clear_armed_sidebar_search();
         }
     }
 
@@ -1049,7 +1175,7 @@ impl Tool for Builtin {
                 &XY,
             ),
             Self::DesktopText => (
-                "Type text into the current desktop control after confirmation",
+                "Type text into the current desktop control (requires confirmation except when typing the matching single-line target_chat immediately after clicking a messaging app's top-left sidebar Search bar; never presses Return automatically)",
                 &[("text", "string", "Text to type")],
             ),
             Self::DesktopKeys => (
@@ -2001,5 +2127,104 @@ mod tests {
         assert!(session.already_switched_to_chat("Telegram", "Wishes"));
         // Without a pending unverified switch, even sidebar clicks no longer bypass confirmation.
         assert!(!session.is_read_safe_sidebar_click(240, 320));
+    }
+
+    #[test]
+    fn top_left_search_click_arms_matching_single_line_type_text_and_disarms_strictly() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+
+        let tg_meta = gui::WindowFrameMeta {
+            app_name: "Telegram".into(),
+            pid: 777,
+            window_rect: crate::os::ax::ScreenRect {
+                x: 80.0,
+                y: 40.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            image_width: 1500,
+            image_height: 1000,
+            protect_message_pane: true,
+        };
+        session.set_window_frame(tg_meta.clone());
+
+        // 1. Without pending_unverified_chat, clicking top-left search does NOT arm typing.
+        assert!(!session.arm_sidebar_search_if_eligible(&tg_meta, 200, 60));
+        assert_eq!(session.armed_sidebar_search_for(), None);
+        let unarmed_type = registry
+            .prepare("desktop_type_text", &json!({"text": "Wishes"}), &mut session)
+            .unwrap();
+        assert_eq!(unarmed_type.action_class(), ActionClass::MutatingExternal);
+
+        // 2. With pending_unverified_chat = "Wishes", clicking inside top-left Search bar
+        //    (img (200, 60) -> rel (160, 48): x < 45% and y < 90px) arms matching single-line typing.
+        session.record_pending_unverified_chat("Telegram", "Wishes");
+        assert!(session.arm_sidebar_search_if_eligible(&tg_meta, 200, 60));
+        assert_eq!(session.armed_sidebar_search_for(), Some("Wishes"));
+
+        let exact_match = registry
+            .prepare("desktop_type_text", &json!({"text": "Wishes"}), &mut session)
+            .unwrap();
+        assert_eq!(exact_match.action_class(), ActionClass::ReadNavigation);
+
+        let trimmed_case_match = registry
+            .prepare("desktop_type_text", &json!({"text": "  wishes  "}), &mut session)
+            .unwrap();
+        assert_eq!(trimmed_case_match.action_class(), ActionClass::ReadNavigation);
+
+        // Arbitrary text and multiline text MUST still require explicit confirmation!
+        let arbitrary = registry
+            .prepare("desktop_type_text", &json!({"text": "Hello friend!"}), &mut session)
+            .unwrap();
+        assert_eq!(arbitrary.action_class(), ActionClass::MutatingExternal);
+
+        let multiline = registry
+            .prepare("desktop_type_text", &json!({"text": "Wishes\n"}), &mut session)
+            .unwrap();
+        assert_eq!(multiline.action_class(), ActionClass::MutatingExternal);
+
+        // 3. Clicking outside the top-left search bar (e.g. sidebar chat row at rel_y = 240 >= 90)
+        //    immediately disarms desktop_type_text.
+        assert!(!session.arm_sidebar_search_if_eligible(&tg_meta, 200, 300));
+        assert_eq!(session.armed_sidebar_search_for(), None);
+        let after_other_click = registry
+            .prepare("desktop_type_text", &json!({"text": "Wishes"}), &mut session)
+            .unwrap();
+        assert_eq!(after_other_click.action_class(), ActionClass::MutatingExternal);
+
+        // 4. Re-arm, then verify window switch immediately disarms.
+        assert!(session.arm_sidebar_search_if_eligible(&tg_meta, 200, 60));
+        assert_eq!(session.armed_sidebar_search_for(), Some("Wishes"));
+        session.set_window_frame(gui::WindowFrameMeta {
+            app_name: "Google Chrome".into(),
+            pid: 888,
+            window_rect: crate::os::ax::ScreenRect {
+                x: 0.0,
+                y: 40.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            image_width: 1200,
+            image_height: 800,
+            protect_message_pane: false,
+        });
+        assert_eq!(session.armed_sidebar_search_for(), None);
+        let after_window_switch = registry
+            .prepare("desktop_type_text", &json!({"text": "Wishes"}), &mut session)
+            .unwrap();
+        assert_eq!(after_window_switch.action_class(), ActionClass::MutatingExternal);
+
+        // 5. Re-arm on Telegram, then verify clearing right after typing disarms immediately.
+        session.set_window_frame(tg_meta.clone());
+        assert!(session.arm_sidebar_search_if_eligible(&tg_meta, 200, 60));
+        assert!(session.is_armed_sidebar_search_text("Wishes"));
+        session.clear_armed_sidebar_search();
+        assert!(!session.is_armed_sidebar_search_text("Wishes"));
+        let after_use = registry
+            .prepare("desktop_type_text", &json!({"text": "Wishes"}), &mut session)
+            .unwrap();
+        assert_eq!(after_use.action_class(), ActionClass::MutatingExternal);
     }
 }

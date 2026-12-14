@@ -105,6 +105,13 @@ impl WindowFrameMeta {
                 .project_point(x, y)
                 .is_ok_and(|pt| ax::is_safe_sidebar_navigation_point(pt, self.window_rect))
     }
+
+    pub fn is_top_left_search_bar_click(&self, x: u32, y: u32) -> bool {
+        self.protect_message_pane
+            && self
+                .project_point(x, y)
+                .is_ok_and(|pt| ax::is_top_left_search_bar_point(pt, self.window_rect))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -642,5 +649,28 @@ mod tests {
         };
         assert_eq!(browser_meta.project_safe_click(1000, 500).unwrap(), (1000, 540));
         assert!(!browser_meta.is_safe_sidebar_click(200, 300));
+        assert!(!browser_meta.is_top_left_search_bar_click(150, 50));
+
+        // Top-left search bar zone in Telegram (rel_x < 45% of 1200 = 540, rel_y < 90):
+        // Image is 1500x1000 -> window is 1200x800 (scale x=0.8, y=0.8).
+        let tg_meta = WindowFrameMeta {
+            app_name: "Telegram".into(),
+            pid: 4242,
+            window_rect: ScreenRect {
+                x: 100.0,
+                y: 50.0,
+                width: 1200.0,
+                height: 800.0,
+            },
+            image_width: 1500,
+            image_height: 1000,
+            protect_message_pane: true,
+        };
+        // (200, 60) -> rel (160, 48) -> inside top-left search bar!
+        assert!(tg_meta.is_top_left_search_bar_click(200, 60));
+        // (200, 200) -> rel (160, 160) -> chat row below search bar (rel_y >= 90) -> NOT search bar!
+        assert!(!tg_meta.is_top_left_search_bar_click(200, 200));
+        // (750, 60) -> rel (600, 48) -> right pane header (rel_x >= 45%) -> NOT search bar!
+        assert!(!tg_meta.is_top_left_search_bar_click(750, 60));
     }
 }
