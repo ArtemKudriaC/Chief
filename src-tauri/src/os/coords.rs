@@ -13,6 +13,122 @@ use serde::{Deserialize, Serialize};
 
 use crate::os::ax::ScreenRect;
 
+/// Default highlight box width/height (in logical points) when projecting a single `image_point`.
+pub const DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX: f64 = 44.0;
+
+/// Pixel point `(x, y)` inside an attached screenshot image (top-left origin, in image pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImagePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl ImagePoint {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Pixel rectangle `(x, y, width, height)` inside an attached screenshot image (top-left origin).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ImageRect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Exact mapping between an attached screenshot's pixel dimensions (`image_width x image_height`)
+/// and the logical screen rectangle + target display it represents.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageFrameGeometry {
+    pub container: LogicalRect,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub display: DisplayGeometry,
+}
+
+impl ImageFrameGeometry {
+    pub fn is_valid(&self) -> bool {
+        self.container.is_valid() && self.image_width > 0 && self.image_height > 0
+    }
+
+    /// Projects a pixel point `(x, y)` inside the attached screenshot into a crisp centered
+    /// logical rectangle (default `44×44` logical px) in global CoreGraphics coordinates.
+    pub fn project_image_point(&self, pt: ImagePoint, box_logical_size: f64) -> Option<LogicalRect> {
+        if !self.is_valid() || !pt.x.is_finite() || !pt.y.is_finite() {
+            return None;
+        }
+        let w_px = f64::from(self.image_width);
+        let h_px = f64::from(self.image_height);
+        let clamped_x = pt.x.clamp(0.0, w_px);
+        let clamped_y = pt.y.clamp(0.0, h_px);
+        let cx = self.container.x + (clamped_x / w_px) * self.container.width;
+        let cy = self.container.y + (clamped_y / h_px) * self.container.height;
+        let side = if box_logical_size.is_finite() && box_logical_size >= 16.0 {
+            box_logical_size
+        } else {
+            DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX
+        };
+        let half = side * 0.5;
+        let rect = LogicalRect::new(cx - half, cy - half, side, side).clamp_to(self.container);
+        rect.is_valid().then_some(rect)
+    }
+
+    /// Projects a pixel rectangle inside the attached screenshot into global CoreGraphics
+    /// logical coordinates, enforcing a minimum 16×16 logical px highlight box.
+    pub fn project_image_rect(&self, rect: ImageRect) -> Option<LogicalRect> {
+        if !self.is_valid()
+            || !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return None;
+        }
+        let w_px = f64::from(self.image_width);
+        let h_px = f64::from(self.image_height);
+        let x0 = rect.x.clamp(0.0, w_px);
+        let y0 = rect.y.clamp(0.0, h_px);
+        let x1 = (rect.x + rect.width).clamp(x0, w_px);
+        let y1 = (rect.y + rect.height).clamp(y0, h_px);
+
+        let lx = self.container.x + (x0 / w_px) * self.container.width;
+        let ly = self.container.y + (y0 / h_px) * self.container.height;
+        let lw = (((x1 - x0) / w_px) * self.container.width).max(16.0);
+        let lh = (((y1 - y0) / h_px) * self.container.height).max(16.0);
+        let out = LogicalRect::new(lx, ly, lw, lh).clamp_to(self.container);
+        out.is_valid().then_some(out)
+    }
+
+    pub fn project_image_point_display_local(
+        &self,
+        pt: ImagePoint,
+        box_logical_size: f64,
+    ) -> Option<DisplayLocalRect> {
+        self.project_image_point(pt, box_logical_size)
+            .map(|r| r.to_display_local(&self.display))
+    }
+
+    pub fn project_image_rect_display_local(&self, rect: ImageRect) -> Option<DisplayLocalRect> {
+        self.project_image_rect(rect)
+            .map(|r| r.to_display_local(&self.display))
+    }
+}
+
 /// CoreGraphics global point in logical points (primary display top-left origin, +Y downward).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogicalPoint {
@@ -652,5 +768,47 @@ mod tests {
         let ns_right = right_monitor.ns_frame();
         assert_eq!(ns_right, NsRect::new(1512.0, -458.0, 2560.0, 1440.0));
         assert_eq!(ns_right.to_logical(982.0), right_monitor.bounds);
+    }
+
+    #[test]
+    fn image_point_and_image_rect_project_accurately_across_retina_and_downscaled_screenshots() {
+        // Retina 2x secondary display at x=1512, y=0, logical 1920x1080.
+        let disp = DisplayGeometry::new(
+            2,
+            LogicalRect::new(1512.0, 0.0, 1920.0, 1080.0),
+            2.0,
+            982.0,
+        );
+        // Browser window on secondary display at global (1612, 60) sized 1200x800 logical pts.
+        // Screenshot was downscaled to 1440x960 px (scale 1.2 px per logical pt).
+        let frame = ImageFrameGeometry {
+            container: LogicalRect::new(1612.0, 60.0, 1200.0, 800.0),
+            image_width: 1440,
+            image_height: 960,
+            display: disp,
+        };
+
+        // Search icon spotted in screenshot at (240, 84) px -> logical offset (200, 70) inside window
+        // -> global (1812, 130) -> display-local (300, 130), centered 44x44 box -> (278, 108, 44, 44).
+        let local_pt = frame
+            .project_image_point_display_local(
+                ImagePoint::new(240.0, 84.0),
+                DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX,
+            )
+            .unwrap();
+        assert!((local_pt.x - 278.0).abs() < 1e-6);
+        assert!((local_pt.y - 108.0).abs() < 1e-6);
+        assert!((local_pt.width - 44.0).abs() < 1e-6);
+        assert!((local_pt.height - 44.0).abs() < 1e-6);
+
+        // Explicit image_rect (120, 60, 240, 48) px -> logical offset (100, 50, 200, 40) inside window
+        // -> global (1712, 110, 200, 40) -> display-local (200, 110, 200, 40).
+        let local_rect = frame
+            .project_image_rect_display_local(ImageRect::new(120.0, 60.0, 240.0, 48.0))
+            .unwrap();
+        assert!((local_rect.x - 200.0).abs() < 1e-6);
+        assert!((local_rect.y - 110.0).abs() < 1e-6);
+        assert!((local_rect.width - 200.0).abs() < 1e-6);
+        assert!((local_rect.height - 40.0).abs() < 1e-6);
     }
 }

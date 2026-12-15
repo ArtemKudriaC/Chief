@@ -14,7 +14,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::os::ax::{self, AppAutomation, InteractiveAxElement};
-use crate::os::coords::{DisplayGeometry, LogicalRect, NormalizedTopLeftRect};
+use crate::os::coords::{
+    DisplayGeometry, ImageFrameGeometry, ImagePoint, ImageRect, LogicalRect, NormalizedTopLeftRect,
+    DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX,
+};
 use crate::os::live_capture::{LiveCaptureService, LiveFrame};
 use crate::os::vision_ocr::{self, RawOcrBox};
 use crate::tools::screen::PixelCropRect;
@@ -409,12 +412,15 @@ impl ScreenIndex {
     }
 
     /// Resolves a target rectangle from `node_id` (exact), `text_query` (fuzzy live OCR/AX match),
-    /// or `rect_norm` (normalized top-left `[0..1]` within `window_rect`).
-    pub fn resolve_target(
+    /// `image_rect` / `image_point` (pixel coordinates in the attached screenshot), or `rect_norm`.
+    pub fn resolve_target_with_image(
         &self,
         node_id: Option<usize>,
         text_query: Option<&str>,
+        image_point: Option<ImagePoint>,
+        image_rect: Option<ImageRect>,
         rect_norm: Option<NormalizedTopLeftRect>,
+        attached_image: Option<&ImageFrameGeometry>,
     ) -> Option<ResolvedTarget> {
         if let Some(id) = node_id {
             if let Some(node) = self.node_by_id(id) {
@@ -438,6 +444,30 @@ impl ScreenIndex {
             }
         }
 
+        if let (Some(irect), Some(frame)) = (image_rect, attached_image) {
+            if let Some(rect) = frame.project_image_rect(irect) {
+                return Some(ResolvedTarget {
+                    rect,
+                    node_id: None,
+                    matched_text: None,
+                    display: frame.display,
+                });
+            }
+        }
+
+        if let (Some(ipt), Some(frame)) = (image_point, attached_image) {
+            if let Some(rect) =
+                frame.project_image_point(ipt, DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX)
+            {
+                return Some(ResolvedTarget {
+                    rect,
+                    node_id: None,
+                    matched_text: None,
+                    display: frame.display,
+                });
+            }
+        }
+
         if let Some(norm) = rect_norm {
             let base = if self.window_rect.is_valid() {
                 self.window_rect
@@ -456,6 +486,16 @@ impl ScreenIndex {
         }
 
         None
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn resolve_target(
+        &self,
+        node_id: Option<usize>,
+        text_query: Option<&str>,
+        rect_norm: Option<NormalizedTopLeftRect>,
+    ) -> Option<ResolvedTarget> {
+        self.resolve_target_with_image(node_id, text_query, None, None, rect_norm, None)
     }
 
     /// Fuzzy-matches a user or model `text_query` against live nodes (exact > prefix > substring > token overlap).
@@ -510,12 +550,141 @@ impl ScreenIndex {
     }
 }
 
+/// Returns `true` when the user is asking Chief to visually point out, locate, or highlight
+/// something on screen (e.g. "Покажи, где здесь поиск", "Where is Settings?", "Highlight X").
+pub fn is_pointing_or_highlight_query(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    const CLEAR_MARKERS: &[&str] = &[
+        "убери подсветку",
+        "удали подсветку",
+        "очисти экран",
+        "clear overlay",
+        "clear highlight",
+        "remove highlight",
+    ];
+    if CLEAR_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    const POINTING_CUES: &[&str] = &[
+        "покажи",
+        "подсвети",
+        "выдели на экране",
+        "где здесь",
+        "где тут",
+        "где кнопка",
+        "где поиск",
+        "где находит",
+        "куда нажать",
+        "куда кликнуть",
+        "куда ткнуть",
+        "найди на экране",
+        "найди кнопку",
+        "найди здесь",
+        "show me where",
+        "show where",
+        "where is ",
+        "where's ",
+        "highlight ",
+        "point to ",
+        "point at ",
+        "point out ",
+        "locate ",
+        "which button",
+        "which icon",
+        "where do i click",
+    ];
+    POINTING_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Checks whether any node in `index` text-matches the target control/element requested by a
+/// pointing query (including common RU↔EN UI synonyms such as `поиск` ↔ `search`).
+pub fn pointing_query_matches_index(prompt: &str, index: &ScreenIndex) -> bool {
+    if index.nodes.is_empty() {
+        return false;
+    }
+    const STOPWORDS: &[&str] = &[
+        "покажи", "где", "здесь", "тут", "подсвети", "найди", "куда", "нажать", "кликнуть",
+        "кнопка", "кнопку", "иконка", "иконку", "значок", "поле", "мне", "пожалуйста", "на",
+        "экране", "этом", "этой", "этот", "в", "у", "ту", "тут", "там",
+        "show", "me", "where", "is", "the", "this", "that", "here", "highlight", "point", "to",
+        "at", "out", "locate", "find", "button", "icon", "field", "click", "press", "on", "screen",
+        "please", "do", "i", "a", "an", "in",
+    ];
+    const SYNONYMS: &[(&str, &[&str])] = &[
+        ("поиск", &["search", "find"]),
+        ("искать", &["search", "find"]),
+        ("настройк", &["settings", "preferences", "config"]),
+        ("вкладк", &["tab", "tabs"]),
+        ("меню", &["menu"]),
+        ("закры", &["close"]),
+        ("назад", &["back"]),
+        ("вперед", &["forward"]),
+        ("вперёд", &["forward"]),
+        ("обнов", &["refresh", "reload"]),
+        ("отправ", &["send", "submit"]),
+        ("добав", &["add", "new"]),
+        ("нов", &["new", "create"]),
+        ("сохран", &["save"]),
+        ("поделит", &["share"]),
+        ("скача", &["download"]),
+        ("профил", &["profile", "account"]),
+        ("уведомл", &["notifications"]),
+        ("фильтр", &["filter"]),
+        ("корзин", &["trash", "delete", "cart"]),
+        ("удалит", &["delete", "remove"]),
+    ];
+
+    let cleaned: String = prompt
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { ' ' })
+        .collect();
+
+    let mut target_terms: Vec<String> = Vec::new();
+    for tok in cleaned.split_whitespace() {
+        if tok.chars().count() < 2 || STOPWORDS.contains(&tok) {
+            continue;
+        }
+        target_terms.push(tok.to_owned());
+        for (ru_stem, en_list) in SYNONYMS {
+            if tok.starts_with(ru_stem) {
+                for en in *en_list {
+                    target_terms.push((*en).to_owned());
+                }
+            }
+        }
+    }
+
+    if target_terms.is_empty() {
+        return false;
+    }
+
+    index.nodes.iter().any(|node| {
+        let node_lower = normalize_match_key(&node.text);
+        if node_lower.is_empty() {
+            return false;
+        }
+        target_terms.iter().any(|term| {
+            let t = term.as_str();
+            node_lower.contains(t)
+                || (t.chars().count() >= 5 && {
+                    let stem: String = t.chars().take(t.chars().count() - 1).collect();
+                    node_lower.contains(&stem)
+                })
+        })
+    })
+}
+
 /// Companion mode Text-First / Image-On-Demand gating policy:
 /// - Skips uploading heavy base64 screenshots when `ScreenIndex` already has `>= 8` nodes and
-///   the user asks about text, errors, controls, navigation, or highlighting.
-/// - Attaches a compressed JPEG crop ONLY when the prompt asks about visual/non-text content
-///   (photos, charts, layouts, colors, icons), when `ScreenIndex` is sparse (`< 8` nodes),
-///   or when recalling an earlier frame from the visual ring buffer.
+///   the user asks about text, errors, controls, navigation, or highlighting a known text node.
+/// - Attaches a compressed JPEG crop when:
+///   1. The user recalls a recent visual moment from the ring buffer,
+///   2. `ScreenIndex` is sparse (`< 8` nodes),
+///   3. The query asks about visual/non-text content (photos, charts, layouts, colors, icons), OR
+///   4. The user asks to point out / highlight a control (`покажи / где / подсвети / where is`)
+///      that does NOT text-match any live `ScreenIndex` node (e.g. an icon-only magnifying glass).
 pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAttachDecision {
     let lower = prompt.to_lowercase();
 
@@ -587,6 +756,14 @@ pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAtta
         };
     }
 
+    // 4. Pointing/highlighting query whose target is NOT found in live OCR/AX nodes
+    //    (e.g. "Покажи, где здесь поиск" when the browser only shows a magnifying-glass icon).
+    if is_pointing_or_highlight_query(prompt) && !pointing_query_matches_index(prompt, index) {
+        return VisualAttachDecision::AttachLatestCrop {
+            reason: "pointing_unmatched_target",
+        };
+    }
+
     VisualAttachDecision::TextOnly
 }
 
@@ -638,6 +815,10 @@ pub fn is_fast_interactive_companion_query(prompt: &str) -> bool {
         "clear overlay",
         "убери подсветку",
     ];
+    if is_pointing_or_highlight_query(prompt) {
+        return true;
+    }
+
     INTERACTIVE_COMPANION_CUES.iter().any(|c| lower.contains(c))
 }
 
@@ -1010,14 +1191,32 @@ mod tests {
             delta: ScreenDelta::default(),
         };
 
-        let rich = make_index(20);
-        // Routine text/control/highlight questions stay TextOnly!
+        let mut rich = make_index(20);
+        rich.nodes[0].text = "Merge pull request".into();
+        // Routine text/control/highlight questions stay TextOnly when node exists in ScreenIndex!
         assert_eq!(
             decide_visual_attachment("Подсвети кнопку Merge pull request", &rich),
             VisualAttachDecision::TextOnly
         );
         assert_eq!(
             decide_visual_attachment("What does this TypeScript error mean?", &rich),
+            VisualAttachDecision::TextOnly
+        );
+
+        // Pointing query for an icon-only control NOT present in OCR/AX (e.g. magnifying glass
+        // "поиск" in Dia browser) MUST automatically attach the live RAM screenshot!
+        assert_eq!(
+            decide_visual_attachment("Покажи, где здесь поиск", &rich),
+            VisualAttachDecision::AttachLatestCrop {
+                reason: "pointing_unmatched_target"
+            }
+        );
+
+        // Once a matching "Search" node IS in ScreenIndex, "Покажи, где здесь поиск" stays TextOnly!
+        let mut with_search = make_index(20);
+        with_search.nodes[1].text = "Search".into();
+        assert_eq!(
+            decide_visual_attachment("Покажи, где здесь поиск", &with_search),
             VisualAttachDecision::TextOnly
         );
 

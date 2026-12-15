@@ -236,6 +236,11 @@ fn companion_toggle(app: AppHandle) -> Result<bool, String> {
     toggle_companion(&app).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn overlay_ready(app: AppHandle) {
+    os::overlay::mark_overlay_ready(&app);
+}
+
 /// Initial snapshot so a reloaded webview renders correct header state.
 #[tauri::command]
 fn hud_ready(app: AppHandle) {
@@ -571,6 +576,7 @@ fn main() {
             stop,
             mic_toggle,
             companion_toggle,
+            overlay_ready,
             hud_hide,
             hud_toggle_input,
             hud_close_input,

@@ -402,6 +402,7 @@ impl Brain {
                     companion_active_for_turn = true;
                     let decision = crate::tools::screen_index::decide_visual_attachment(prompt, &idx);
                     let mut badge_label = format!("Live · {}", idx.app_name);
+                    let mut context_text = idx.to_dense_prompt_text();
                     match decision {
                         crate::tools::screen_index::VisualAttachDecision::TextOnly => {}
                         crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop { .. } => {
@@ -410,11 +411,34 @@ impl Brain {
                                 .latest_frame()
                             {
                                 let crop = Some(idx.window_rect);
-                                if let Ok(Ok((b64, _, _))) = tokio::task::spawn_blocking(move || {
-                                    crate::os::live_capture::encode_frame_jpeg(&frame, crop, 1440, 78)
-                                })
-                                .await
+                                if let Ok(Ok((b64, img_w, img_h))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::os::live_capture::encode_frame_jpeg(
+                                            &frame, crop, 1440, 78,
+                                        )
+                                    })
+                                    .await
                                 {
+                                    tools.set_attached_image_frame(
+                                        crate::os::coords::ImageFrameGeometry {
+                                            container: idx.window_rect,
+                                            image_width: img_w,
+                                            image_height: img_h,
+                                            display: idx.display,
+                                        },
+                                    );
+                                    context_text.push_str(&format!(
+                                        "[Attached screenshot] {img_w}x{img_h} px mapped to window ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout.\n",
+                                        idx.window_rect.x,
+                                        idx.window_rect.y,
+                                        idx.window_rect.width,
+                                        idx.window_rect.height,
+                                        idx.display.bounds.x,
+                                        idx.display.bounds.y,
+                                        idx.display.bounds.width,
+                                        idx.display.bounds.height,
+                                        idx.display.backing_scale,
+                                    ));
                                     preattached_image = Some(b64);
                                     badge_label = format!("Live+Img · {}", idx.app_name);
                                 }
@@ -427,18 +451,38 @@ impl Brain {
                                 .state::<crate::os::live_capture::LiveCaptureService>()
                                 .keyframe_from_ago(secs_ago)
                             {
-                                if let Ok(Ok((b64, _, _))) = tokio::task::spawn_blocking(move || {
-                                    crate::os::live_capture::encode_frame_jpeg(&frame, None, 1440, 78)
-                                })
-                                .await
+                                let frame_disp = frame.display;
+                                if let Ok(Ok((b64, img_w, img_h))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::os::live_capture::encode_frame_jpeg(
+                                            &frame, None, 1440, 78,
+                                        )
+                                    })
+                                    .await
                                 {
+                                    tools.set_attached_image_frame(
+                                        crate::os::coords::ImageFrameGeometry {
+                                            container: frame_disp.bounds,
+                                            image_width: img_w,
+                                            image_height: img_h,
+                                            display: frame_disp,
+                                        },
+                                    );
+                                    context_text.push_str(&format!(
+                                        "[Attached ring-buffer screenshot -{secs_ago}s] {img_w}x{img_h} px mapped to display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x).\n",
+                                        frame_disp.bounds.x,
+                                        frame_disp.bounds.y,
+                                        frame_disp.bounds.width,
+                                        frame_disp.bounds.height,
+                                        frame_disp.backing_scale,
+                                    ));
                                     preattached_image = Some(b64);
                                     badge_label = format!("Ring -{secs_ago}s");
                                 }
                             }
                         }
                     }
-                    preattached_context = Some(idx.to_dense_prompt_text());
+                    preattached_context = Some(context_text);
                     tools.set_live_screen_index(idx);
                     tools.mark_app_grounded();
                     hud::emit(
@@ -477,12 +521,17 @@ impl Brain {
                             },
                         );
                         preattached_image = Some(captured.image_base64);
-                        preattached_context = Some(captured.context_line);
+                        let mut ctx_line = captured.context_line;
                         if let Some(frame) = captured.window_frame {
+                            ctx_line.push_str(&format!(
+                                " [Attached screenshot: {}x{} px — to highlight any element or icon visually on screen, call overlay_highlight or overlay_callout with image_point:{{\"x\":...,\"y\":...}} or image_rect in this screenshot's pixel coordinates.]",
+                                frame.image_width, frame.image_height
+                            ));
                             tools.set_window_frame(frame);
                         } else {
                             tools.mark_app_grounded();
                         }
+                        preattached_context = Some(ctx_line);
                     }
                     Err(error) => {
                         if error.is::<crate::tools::screen::ScreenPermissionDenied>() {
@@ -517,10 +566,19 @@ impl Brain {
         let mut model = select_initial_model(&config, companion_active_for_turn, prompt);
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
-        let execution_hint = turn_execution_hint(prompt, !history.is_empty(), user_save_requested);
+        let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
+        let pointing_has_screen = companion_active_for_turn || effective_image.is_some();
+        let execution_hint = turn_execution_hint_with_pointing(
+            prompt,
+            !history.is_empty(),
+            user_save_requested,
+            pointing_query && pointing_has_screen,
+        );
         let mut used_scroll_tool = false;
+        let mut used_overlay_tool = false;
         let mut saved_output_file = false;
         let mut auto_nudges = 0usize;
+        let mut overlay_nudges = 0usize;
 
         for round_idx in 0..MAX_ROUNDS {
             let mut definitions = self.tools.definitions(!escalated);
@@ -532,14 +590,17 @@ impl Brain {
                 tracing::warn!(%error, "Cannot read local memory context");
                 String::new()
             });
+            let require_tool_use =
+                round_idx == 0 && pointing_query && pointing_has_screen && !used_overlay_tool;
             let (request, input_tokens) = loop {
-                let request = anthropic::request_body_with_hint(
+                let request = anthropic::request_body_with_options(
                     model,
                     &messages,
                     definitions.clone(),
                     &memory_context,
                     voice_mode,
-                    execution_hint,
+                    execution_hint.as_deref(),
+                    require_tool_use,
                 );
                 let tokens = self.api.count(&key, &request).await?;
                 if tokens <= CONTEXT_CEILING {
@@ -637,6 +698,40 @@ impl Brain {
                         bail!("Claude did not return any reply text");
                     }
                     let rounds_remaining = MAX_ROUNDS.saturating_sub(round_idx + 1);
+                    if pointing_query
+                        && (pointing_has_screen || tools.attached_image_frame().is_some())
+                        && !used_overlay_tool
+                        && overlay_nudges == 0
+                        && rounds_remaining >= 2
+                    {
+                        overlay_nudges += 1;
+                        stream_sentences.reset();
+                        if streamed_any_sentence {
+                            if let Some(speech) = speech {
+                                speech.stop_playback();
+                            }
+                        }
+                        hud::emit(
+                            app,
+                            ChiefEvent::Progress {
+                                text: "Highlighting on screen…".into(),
+                            },
+                        );
+                        hud::emit(
+                            app,
+                            ChiefEvent::Assistant {
+                                delta: String::new(),
+                                reset: true,
+                            },
+                        );
+                        messages.push(json!({"role": "assistant", "content": reply.content}));
+                        messages.push(json!({
+                            "role": "user",
+                            "content": "You MUST call overlay_highlight or overlay_callout right now to draw a click-through visual highlight directly on the target (use node_id from [Live ScreenIndex], fuzzy text_query, or image_point:{x,y} / image_rect in the attached screenshot's pixel coordinates). Then give a brief 1–2 sentence reply WITHOUT reciting raw pixel coordinates."
+                        }));
+                        set_phase(app, Phase::Thinking);
+                        continue;
+                    }
                     if auto_nudges < 3 && rounds_remaining >= 2 {
                         if let Some(nudge) = mid_task_continuation_nudge(
                             &final_output,
@@ -825,6 +920,9 @@ impl Brain {
                         if name == "save_text_file" {
                             saved_output_file = true;
                         }
+                        if name == "overlay_highlight" || name == "overlay_callout" {
+                            used_overlay_tool = true;
+                        }
                         if let Some(card) = result.card {
                             hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
                         }
@@ -1007,16 +1105,17 @@ pub fn build_user_message_with_context(
     image_base64: Option<&str>,
     screen_context: Option<&str>,
 ) -> Value {
-    match image_base64 {
-        Some(data) => {
+    let ctx = screen_context.map(str::trim).filter(|c| !c.is_empty());
+    match (image_base64, ctx) {
+        (Some(data), maybe_ctx) => {
             let mut blocks = vec![json!({
                 "type": "image",
                 "source": {"type": "base64", "media_type": "image/jpeg", "data": data}
             })];
-            if let Some(ctx) = screen_context.map(str::trim).filter(|c| !c.is_empty()) {
+            if let Some(c) = maybe_ctx {
                 blocks.push(json!({
                     "type": "text",
-                    "text": format!("[Screen context] {ctx}")
+                    "text": format!("[Screen context] {c}")
                 }));
             }
             blocks.push(json!({"type": "text", "text": prompt}));
@@ -1025,7 +1124,14 @@ pub fn build_user_message_with_context(
                 "content": blocks
             })
         }
-        None => json!({"role": "user", "content": prompt}),
+        (None, Some(c)) => json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": format!("[Screen context] {c}")},
+                {"type": "text", "text": prompt}
+            ]
+        }),
+        (None, None) => json!({"role": "user", "content": prompt}),
     }
 }
 
@@ -1485,6 +1591,23 @@ pub fn is_collect_and_save_prompt(prompt: &str) -> bool {
         " полистай ",
     ];
     COLLECT_CUES.iter().any(|cue| padded.contains(cue))
+}
+
+const POINTING_OVERLAY_EXECUTION_HINT: &str = "Execution directive: the user is asking you to locate, show, or highlight something on screen. You MUST call overlay_highlight or overlay_callout FIRST (using node_id from [Live ScreenIndex], fuzzy text_query, or image_point:{x,y} / image_rect in the attached screenshot's pixel coordinates for icon-only controls). After the overlay is drawn, reply in 1–2 concise natural sentences describing its UI location — NEVER output raw pixel coordinates like '205×67' or 'x=412, y=88'.";
+
+pub fn turn_execution_hint_with_pointing(
+    prompt: &str,
+    has_history: bool,
+    user_save_requested: bool,
+    pointing_overlay_required: bool,
+) -> Option<String> {
+    let base = turn_execution_hint(prompt, has_history, user_save_requested);
+    match (base, pointing_overlay_required) {
+        (Some(b), true) => Some(format!("{b}\n\n{POINTING_OVERLAY_EXECUTION_HINT}")),
+        (Some(b), false) => Some(b.to_owned()),
+        (None, true) => Some(POINTING_OVERLAY_EXECUTION_HINT.to_owned()),
+        (None, false) => None,
+    }
 }
 
 pub fn turn_execution_hint(
@@ -2206,5 +2329,25 @@ mod tests {
             select_initial_model(&cfg, false, "Подсвети кнопку Deploy"),
             super::super::budget::Model::Sonnet
         );
+
+        // Text-first Companion mode MUST preserve ScreenIndex context even when image_base64 is None!
+        let msg = build_user_message_with_context(
+            "Покажи, где кнопка Save",
+            None,
+            Some("[Live ScreenIndex] App: Dia\n#1 [button] \"Save\" @(200,100 80x30)"),
+        );
+        let blocks = msg["content"].as_array().expect("content array");
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[Live ScreenIndex] App: Dia"));
+        assert_eq!(blocks[1]["text"], "Покажи, где кнопка Save");
+
+        // Pointing execution hint is included when pointing_overlay_required is true.
+        let hint = turn_execution_hint_with_pointing("Покажи, где здесь поиск", false, false, true)
+            .expect("pointing hint");
+        assert!(hint.contains("overlay_highlight"));
+        assert!(hint.contains("NEVER output raw pixel coordinates"));
     }
 }

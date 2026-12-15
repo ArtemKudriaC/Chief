@@ -3,7 +3,9 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::os::coords::{DisplayGeometry, DisplayLocalRect, LogicalRect};
@@ -15,6 +17,37 @@ pub const MIN_OVERLAY_TTL_MS: u64 = 1200;
 pub const MAX_OVERLAY_TTL_MS: u64 = 30_000;
 
 static NEXT_ANNOTATION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct OverlayRuntimeState {
+    ready: AtomicBool,
+    pending: Mutex<Vec<OverlayCommand>>,
+}
+
+fn overlay_state() -> &'static OverlayRuntimeState {
+    static STATE: OnceLock<OverlayRuntimeState> = OnceLock::new();
+    STATE.get_or_init(OverlayRuntimeState::default)
+}
+
+/// Called by `ui/overlay.js` right after `listen("chief:overlay")` is registered so any
+/// first-call highlight buffered during webview startup renders immediately.
+pub fn mark_overlay_ready<R: Runtime>(app: &AppHandle<R>) {
+    let state = overlay_state();
+    state.ready.store(true, Ordering::Release);
+    let queued: Vec<OverlayCommand> = {
+        let mut guard = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if !queued.is_empty() {
+        tracing::info!(
+            queued_count = queued.len(),
+            "Overlay webview ready — flushing buffered annotations"
+        );
+        for cmd in queued {
+            let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &cmd);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -59,7 +92,9 @@ mod macos_panel {
 
     pub fn configure<R: Runtime>(window: &WebviewWindow<R>) -> Result<()> {
         let panel = window.to_panel::<ChiefOverlayPanel<R>>()?;
-        panel.set_level(PanelLevel::Floating.value());
+        // Status window level ensures highlights float cleanly above browsers & fullscreen apps
+        // while staying strictly non-activating and click-through.
+        panel.set_level(PanelLevel::Status.value());
         panel.set_collection_behavior(
             CollectionBehavior::new()
                 .can_join_all_spaces()
@@ -89,7 +124,7 @@ mod macos_panel {
         Ok(())
     }
 
-    pub fn align_and_show<R: Runtime>(window: &WebviewWindow<R>, display: &DisplayGeometry) {
+    pub fn align_and_show<R: Runtime>(window: &WebviewWindow<R>, display: &DisplayGeometry) -> bool {
         let ns_frame = display.ns_frame();
         if let Ok(ns_win) = window.ns_window() {
             let obj = ns_win as *mut AnyObject;
@@ -105,8 +140,11 @@ mod macos_panel {
             }
         }
         if let Ok(panel) = window.app_handle().get_webview_panel(window.label()) {
+            panel.set_level(PanelLevel::Status.value());
             panel.order_front_regardless();
+            return panel.is_visible();
         }
+        window.is_visible().unwrap_or(false)
     }
 
     pub fn hide<R: Runtime>(window: &WebviewWindow<R>) {
@@ -221,6 +259,11 @@ pub fn show_callout<R: Runtime>(
 
 /// Immediately clears all active overlay annotations and hides the overlay window.
 pub fn clear_overlay<R: Runtime>(app: &AppHandle<R>) {
+    overlay_state()
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::Clear);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -235,27 +278,104 @@ pub fn clear_overlay<R: Runtime>(app: &AppHandle<R>) {
 
 fn dispatch_to_overlay<R: Runtime>(
     app: &AppHandle<R>,
-    display: DisplayGeometry,
+    target_display: DisplayGeometry,
     cmd: OverlayCommand,
 ) -> Result<()> {
     let handle = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let _ = app.run_on_main_thread(move || {
         if handle.get_webview_window(OVERLAY_LABEL).is_none() {
             if let Err(err) = create_overlay_window(&handle) {
                 tracing::warn!(%err, "Failed to lazily create overlay window");
+                let _ = tx.send(false);
                 return;
             }
         }
-        if let Some(w) = handle.get_webview_window(OVERLAY_LABEL) {
+        let visible = if let Some(w) = handle.get_webview_window(OVERLAY_LABEL) {
             #[cfg(target_os = "macos")]
-            macos_panel::align_and_show(&w, &display);
+            {
+                macos_panel::align_and_show(&w, &target_display)
+            }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = display;
+                let _ = target_display;
                 let _ = w.show();
+                w.is_visible().unwrap_or(false)
             }
-        }
+        } else {
+            false
+        };
+        let _ = tx.send(visible);
     });
+    let panel_visible = rx
+        .recv_timeout(Duration::from_millis(350))
+        .unwrap_or(false);
+
+    let state = overlay_state();
+    let ready = state.ready.load(Ordering::Acquire);
+    if !ready {
+        let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(cmd.clone());
+        if pending.len() > 8 {
+            let overflow = pending.len() - 8;
+            pending.drain(..overflow);
+        }
+    }
+
+    match &cmd {
+        OverlayCommand::Highlight {
+            id,
+            rect,
+            label,
+            color,
+            ttl_ms,
+        } => {
+            tracing::info!(
+                id = %id,
+                label = ?label,
+                color = %color,
+                ttl_ms = *ttl_ms,
+                local_x = rect.x.round(),
+                local_y = rect.y.round(),
+                local_w = rect.width.round(),
+                local_h = rect.height.round(),
+                display_id = target_display.display_id,
+                display_origin_x = target_display.bounds.x,
+                display_origin_y = target_display.bounds.y,
+                backing_scale = target_display.backing_scale,
+                panel_visible,
+                overlay_ready = ready,
+                "Rendered click-through overlay_highlight"
+            );
+        }
+        OverlayCommand::Callout {
+            id,
+            rect,
+            text,
+            color,
+            ttl_ms,
+        } => {
+            tracing::info!(
+                id = %id,
+                text = %text,
+                color = %color,
+                ttl_ms = *ttl_ms,
+                local_x = rect.x.round(),
+                local_y = rect.y.round(),
+                local_w = rect.width.round(),
+                local_h = rect.height.round(),
+                display_id = target_display.display_id,
+                display_origin_x = target_display.bounds.x,
+                display_origin_y = target_display.bounds.y,
+                backing_scale = target_display.backing_scale,
+                panel_visible,
+                overlay_ready = ready,
+                "Rendered click-through overlay_callout"
+            );
+        }
+        OverlayCommand::Clear => {}
+    }
+
     app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &cmd)?;
     Ok(())
 }

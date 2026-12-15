@@ -137,6 +137,8 @@ pub enum Operation {
 pub struct OverlayHighlightRequest {
     pub node_id: Option<usize>,
     pub text_query: Option<String>,
+    pub image_point: Option<crate::os::coords::ImagePoint>,
+    pub image_rect: Option<crate::os::coords::ImageRect>,
     pub rect_norm: Option<crate::os::coords::NormalizedTopLeftRect>,
     pub label: Option<String>,
     pub color: Option<String>,
@@ -147,6 +149,8 @@ pub struct OverlayHighlightRequest {
 pub struct OverlayCalloutRequest {
     pub node_id: Option<usize>,
     pub text_query: Option<String>,
+    pub image_point: Option<crate::os::coords::ImagePoint>,
+    pub image_rect: Option<crate::os::coords::ImageRect>,
     pub rect_norm: Option<crate::os::coords::NormalizedTopLeftRect>,
     pub text: String,
     pub color: Option<String>,
@@ -157,6 +161,7 @@ pub struct OverlayCalloutRequest {
 pub struct ToolSession {
     gui: gui::Gui,
     live_screen_index: Option<screen_index::ScreenIndex>,
+    attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
     user_requested_file_save: bool,
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
@@ -597,12 +602,21 @@ impl Registry {
     ) -> Result<Output> {
         let idx = resolve_index_for_overlay(app, session).await?;
         let target = idx
-            .resolve_target(req.node_id, req.text_query.as_deref(), req.rect_norm)
+            .resolve_target_with_image(
+                req.node_id,
+                req.text_query.as_deref(),
+                req.image_point,
+                req.image_rect,
+                req.rect_norm,
+                session.attached_image_frame(),
+            )
             .with_context(|| {
                 format!(
-                    "Could not resolve highlight target (node_id={:?}, text_query={:?}) on current screen ({} nodes indexed)",
+                    "Could not resolve highlight target (node_id={:?}, text_query={:?}, image_point={:?}, image_rect={:?}) on current screen ({} nodes indexed)",
                     req.node_id,
                     req.text_query,
+                    req.image_point,
+                    req.image_rect,
                     idx.nodes.len()
                 )
             })?;
@@ -616,11 +630,7 @@ impl Registry {
             req.ttl_ms,
         )?;
         Ok(Output::text(format!(
-            "Displayed click-through highlight {id} at ({:.0},{:.0} {:.0}x{:.0}){}",
-            target.rect.x,
-            target.rect.y,
-            target.rect.width,
-            target.rect.height,
+            "Displayed click-through highlight {id} on screen{}. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
             label
                 .as_deref()
                 .map(|l| format!(" labeled “{l}”"))
@@ -636,12 +646,21 @@ impl Registry {
     ) -> Result<Output> {
         let idx = resolve_index_for_overlay(app, session).await?;
         let target = idx
-            .resolve_target(req.node_id, req.text_query.as_deref(), req.rect_norm)
+            .resolve_target_with_image(
+                req.node_id,
+                req.text_query.as_deref(),
+                req.image_point,
+                req.image_rect,
+                req.rect_norm,
+                session.attached_image_frame(),
+            )
             .with_context(|| {
                 format!(
-                    "Could not resolve callout target (node_id={:?}, text_query={:?}) on current screen ({} nodes indexed)",
+                    "Could not resolve callout target (node_id={:?}, text_query={:?}, image_point={:?}, image_rect={:?}) on current screen ({} nodes indexed)",
                     req.node_id,
                     req.text_query,
+                    req.image_point,
+                    req.image_rect,
                     idx.nodes.len()
                 )
             })?;
@@ -654,11 +673,7 @@ impl Registry {
             req.ttl_ms,
         )?;
         Ok(Output::text(format!(
-            "Displayed click-through callout {id} at ({:.0},{:.0} {:.0}x{:.0}): “{}”",
-            target.rect.x,
-            target.rect.y,
-            target.rect.width,
-            target.rect.height,
+            "Displayed click-through callout {id} on screen: “{}”. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
             req.text
         )))
     }
@@ -717,6 +732,14 @@ impl ToolSession {
         self.live_screen_index = Some(index);
     }
 
+    pub fn set_attached_image_frame(&mut self, frame: crate::os::coords::ImageFrameGeometry) {
+        self.attached_image_frame = Some(frame);
+    }
+
+    pub fn attached_image_frame(&self) -> Option<&crate::os::coords::ImageFrameGeometry> {
+        self.attached_image_frame.as_ref()
+    }
+
     pub fn mark_app_grounded(&mut self) {
         self.gui.mark_app_grounded();
     }
@@ -728,6 +751,18 @@ impl ToolSession {
             {
                 self.clear_armed_sidebar_search();
             }
+        }
+        let container: crate::os::coords::LogicalRect = meta.window_rect.into();
+        if container.is_valid() && meta.image_width > 0 && meta.image_height > 0 {
+            let displays = crate::os::coords::active_displays();
+            let display = crate::os::coords::display_for_rect(&displays, container)
+                .unwrap_or_else(crate::os::coords::primary_display);
+            self.attached_image_frame = Some(crate::os::coords::ImageFrameGeometry {
+                container,
+                image_width: meta.image_width,
+                image_height: meta.image_height,
+                display,
+            });
         }
         self.gui.set_window_frame(meta);
     }
@@ -1345,12 +1380,34 @@ impl Tool for Builtin {
             Self::OverlayHighlight => {
                 return json!({
                     "name": self.name(),
-                    "description": "Draw a non-activating, click-through glowing highlight box and optional pill label directly over an on-screen element (never steals keyboard focus; no confirmation required). Prefer node_id from the live ScreenIndex, or fuzzy text_query, or normalized rect_norm fallback.",
+                    "description": "Draw a non-activating, click-through glowing highlight box and optional pill label directly over an on-screen element (never steals keyboard focus; no confirmation required). ALWAYS call this when the user asks to show, locate, or highlight anything on screen. Pass node_id from [Live ScreenIndex], fuzzy text_query, OR for icon-only controls spotted in an attached screenshot pass image_point:{x,y} or image_rect:{x,y,width,height} directly in that screenshot's pixel coordinates (or rect_norm fallback).",
                     "input_schema": {
                         "type": "object",
                         "properties": {
                             "node_id": {"type": "integer", "description": "Node #id from the live ScreenIndex"},
                             "text_query": {"type": "string", "description": "Fuzzy visible text/control label to locate on screen if node_id is omitted"},
+                            "image_point": {
+                                "type": "object",
+                                "description": "Pixel coordinates (x, y) inside the attached screenshot (e.g. an icon-only magnifying glass) — draws a crisp 44x44 logical px highlight centered on that icon",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"}
+                                },
+                                "required": ["x", "y"],
+                                "additionalProperties": false
+                            },
+                            "image_rect": {
+                                "type": "object",
+                                "description": "Pixel rectangle (x, y, width, height) inside the attached screenshot",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "width": {"type": "number"},
+                                    "height": {"type": "number"}
+                                },
+                                "required": ["x", "y", "width", "height"],
+                                "additionalProperties": false
+                            },
                             "rect_norm": {
                                 "type": "object",
                                 "description": "Fallback normalized [0..1] top-left rectangle relative to active window",
@@ -1375,12 +1432,34 @@ impl Tool for Builtin {
             Self::OverlayCallout => {
                 return json!({
                     "name": self.name(),
-                    "description": "Draw a non-activating, click-through directional callout badge pointing to an on-screen element without covering it (never steals keyboard focus; no confirmation required).",
+                    "description": "Draw a non-activating, click-through directional callout badge pointing to an on-screen element without covering it (never steals keyboard focus; no confirmation required). Accepts node_id, text_query, image_point:{x,y}, image_rect:{x,y,width,height}, or rect_norm.",
                     "input_schema": {
                         "type": "object",
                         "properties": {
                             "node_id": {"type": "integer", "description": "Node #id from the live ScreenIndex"},
                             "text_query": {"type": "string", "description": "Fuzzy visible text/control label to locate on screen if node_id is omitted"},
+                            "image_point": {
+                                "type": "object",
+                                "description": "Pixel coordinates (x, y) inside the attached screenshot",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"}
+                                },
+                                "required": ["x", "y"],
+                                "additionalProperties": false
+                            },
+                            "image_rect": {
+                                "type": "object",
+                                "description": "Pixel rectangle (x, y, width, height) inside the attached screenshot",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "width": {"type": "number"},
+                                    "height": {"type": "number"}
+                                },
+                                "required": ["x", "y", "width", "height"],
+                                "additionalProperties": false
+                            },
                             "rect_norm": {
                                 "type": "object",
                                 "description": "Fallback normalized [0..1] top-left rectangle relative to active window",
@@ -1732,9 +1811,16 @@ impl Tool for Builtin {
             Self::OverlayHighlight => {
                 let node_id = parse_opt_node_id(input)?;
                 let text_query = parse_opt_short_string(input, "text_query", 200)?;
+                let image_point = parse_opt_image_point(input)?;
+                let image_rect = parse_opt_image_rect(input)?;
                 let rect_norm = parse_opt_rect_norm(input)?;
-                if node_id.is_none() && text_query.is_none() && rect_norm.is_none() {
-                    bail!("overlay_highlight requires at least one of node_id, text_query, or rect_norm");
+                if node_id.is_none()
+                    && text_query.is_none()
+                    && image_point.is_none()
+                    && image_rect.is_none()
+                    && rect_norm.is_none()
+                {
+                    bail!("overlay_highlight requires at least one of node_id, text_query, image_point, image_rect, or rect_norm");
                 }
                 let label = parse_opt_short_string(input, "label", 120)?;
                 let color = parse_opt_short_string(input, "color", 24)?;
@@ -1742,6 +1828,8 @@ impl Tool for Builtin {
                 read(Operation::OverlayHighlight(OverlayHighlightRequest {
                     node_id,
                     text_query,
+                    image_point,
+                    image_rect,
                     rect_norm,
                     label,
                     color,
@@ -1751,9 +1839,16 @@ impl Tool for Builtin {
             Self::OverlayCallout => {
                 let node_id = parse_opt_node_id(input)?;
                 let text_query = parse_opt_short_string(input, "text_query", 200)?;
+                let image_point = parse_opt_image_point(input)?;
+                let image_rect = parse_opt_image_rect(input)?;
                 let rect_norm = parse_opt_rect_norm(input)?;
-                if node_id.is_none() && text_query.is_none() && rect_norm.is_none() {
-                    bail!("overlay_callout requires at least one of node_id, text_query, or rect_norm");
+                if node_id.is_none()
+                    && text_query.is_none()
+                    && image_point.is_none()
+                    && image_rect.is_none()
+                    && rect_norm.is_none()
+                {
+                    bail!("overlay_callout requires at least one of node_id, text_query, image_point, image_rect, or rect_norm");
                 }
                 let callout_text = text("text", 240)?;
                 let color = parse_opt_short_string(input, "color", 24)?;
@@ -1761,6 +1856,8 @@ impl Tool for Builtin {
                 read(Operation::OverlayCallout(OverlayCalloutRequest {
                     node_id,
                     text_query,
+                    image_point,
+                    image_rect,
                     rect_norm,
                     text: callout_text,
                     color,
@@ -2231,6 +2328,45 @@ fn parse_opt_short_string(input: &Value, key: &str, max_len: usize) -> Result<Op
                 bail!("{key} is invalid or too long");
             }
             Ok((!s.is_empty()).then(|| s.to_owned()))
+        }
+    }
+}
+
+fn parse_opt_image_point(input: &Value) -> Result<Option<crate::os::coords::ImagePoint>> {
+    match input.get("image_point") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let obj = v.as_object().context("image_point must be an object")?;
+            let f = |k: &str| -> Result<f64> {
+                obj.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 16_384.0)
+                    .with_context(|| format!("image_point.{k} must be a valid pixel coordinate"))
+            };
+            Ok(Some(crate::os::coords::ImagePoint::new(f("x")?, f("y")?)))
+        }
+    }
+}
+
+fn parse_opt_image_rect(input: &Value) -> Result<Option<crate::os::coords::ImageRect>> {
+    match input.get("image_rect") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let obj = v.as_object().context("image_rect must be an object")?;
+            let f = |k: &str| -> Result<f64> {
+                obj.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 16_384.0)
+                    .with_context(|| format!("image_rect.{k} must be a valid pixel coordinate"))
+            };
+            let x = f("x")?;
+            let y = f("y")?;
+            let width = f("width")?;
+            let height = f("height")?;
+            if width <= 0.0 || height <= 0.0 {
+                bail!("image_rect width and height must be > 0");
+            }
+            Ok(Some(crate::os::coords::ImageRect::new(x, y, width, height)))
         }
     }
 }
@@ -3111,5 +3247,51 @@ mod tests {
             .prepare("desktop_click", &json!({"node_id": 1}), &mut session)
             .unwrap();
         assert_eq!(ide_click.action_class(), ActionClass::MutatingExternal);
+
+        // 4. Companion tool list includes overlay_highlight, overlay_callout, and overlay_clear,
+        //    and overlay_highlight accepts image_point / image_rect directly without requiring node_id.
+        let defs = registry.definitions(true);
+        let names: Vec<&str> = defs
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert!(names.contains(&"overlay_highlight"));
+        assert!(names.contains(&"overlay_callout"));
+        assert!(names.contains(&"overlay_clear"));
+
+        let hl_pt = registry
+            .prepare(
+                "overlay_highlight",
+                &json!({"image_point": {"x": 205, "y": 67}, "label": "Поиск"}),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(hl_pt.action_class(), ActionClass::ReadNavigation);
+        let Operation::OverlayHighlight(req_pt) = hl_pt.operation else {
+            panic!("expected OverlayHighlight");
+        };
+        assert_eq!(
+            req_pt.image_point,
+            Some(crate::os::coords::ImagePoint::new(205.0, 67.0))
+        );
+
+        let hl_rect = registry
+            .prepare(
+                "overlay_callout",
+                &json!({
+                    "image_rect": {"x": 180, "y": 48, "width": 50, "height": 36},
+                    "text": "Поиск здесь"
+                }),
+                &mut session,
+            )
+            .unwrap();
+        assert_eq!(hl_rect.action_class(), ActionClass::ReadNavigation);
+        let Operation::OverlayCallout(req_rect) = hl_rect.operation else {
+            panic!("expected OverlayCallout");
+        };
+        assert_eq!(
+            req_rect.image_rect,
+            Some(crate::os::coords::ImageRect::new(180.0, 48.0, 50.0, 36.0))
+        );
     }
 }

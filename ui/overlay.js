@@ -1,5 +1,6 @@
 "use strict";
 
+const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -201,4 +202,6 @@ listen("chief:overlay", ({ payload }) => {
       clearAll();
       break;
   }
-}).catch(console.error);
+})
+  .then(() => invoke("overlay_ready"))
+  .catch(console.error);
