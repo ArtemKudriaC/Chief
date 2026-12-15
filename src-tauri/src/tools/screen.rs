@@ -427,19 +427,16 @@ pub async fn capture_screen_at_size(
                 (encoded, true)
             };
 
-        let window_frame = if !used_full_screen {
-            front_window.as_ref().zip(front_window_rect).map(|(win, rect)| {
-                crate::tools::gui::WindowFrameMeta {
-                    app_name: win.app_name.clone(),
-                    pid: win.pid,
-                    window_rect: rect,
-                    image_width: width,
-                    image_height: height,
-                }
-            })
-        } else {
-            None
-        };
+        let window_frame = front_window.as_ref().zip(front_window_rect).map(|(win, rect)| {
+            crate::tools::gui::WindowFrameMeta {
+                app_name: win.app_name.clone(),
+                pid: win.pid,
+                window_rect: rect,
+                image_width: width,
+                image_height: height,
+                captured_display: used_full_screen.then(crate::os::coords::primary_display),
+            }
+        });
 
         let mut context_line = format_screen_context(
             front_window.as_ref(),

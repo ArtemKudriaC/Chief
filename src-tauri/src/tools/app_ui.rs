@@ -148,6 +148,7 @@ async fn build_window_frame_meta(
         window_rect: rect,
         image_width,
         image_height,
+        captured_display: None,
     })
 }
 

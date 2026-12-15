@@ -1162,7 +1162,8 @@ pub async fn run_ui_act_sequence(
                             tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
                             check_ready()?;
                         }
-                        let before = ax::focused_text_edit(target_pid);
+                        let before = Some(ax::focused_text_edit(target_pid)
+                            .context("No editable field has focus after targeting the text input.")?);
                         check_ready()?;
                         attempted = true;
                         let payload = text.clone();
@@ -1235,9 +1236,14 @@ pub async fn run_ui_act_sequence(
             "ui_act completed"
         );
 
+        let verification = if steps.iter().any(|step| matches!(step, UiStep::TypeText { .. })) {
+            " Typed text was verified in the focused field via Accessibility."
+        } else {
+            ""
+        };
         Ok(SequenceRunOutcome {
             output: Ok(Output::text(format!(
-                "ui_act completed {}/{total_steps} step(s) in {target_app} ({elapsed_ms}ms): {summary}",
+                "ui_act completed {}/{total_steps} step(s) in {target_app} ({elapsed_ms}ms): {summary}.{verification}",
                 completed_log.len()
             ))),
             paused_by_speech: false,

@@ -478,17 +478,17 @@ impl ToolSession {
 
     pub fn set_captured_window(&mut self, meta: gui::WindowFrameMeta) {
         let displays = crate::os::coords::active_displays();
-        let container: crate::os::coords::LogicalRect = meta.window_rect.into();
-        let display = crate::os::coords::display_for_rect(&displays, container)
+        let window_rect: crate::os::coords::LogicalRect = meta.window_rect.into();
+        let display = crate::os::coords::display_for_rect(&displays, window_rect)
             .unwrap_or_else(crate::os::coords::primary_display);
         self.set_window_frame(crate::os::coords::ImageFrameGeometry {
-            container,
+            container: meta.captured_display.map_or(window_rect, |display| display.bounds),
             image_width: meta.image_width,
             image_height: meta.image_height,
-            display,
+            display: meta.captured_display.unwrap_or(display),
         });
         if !self.live_screen_index.as_ref().is_some_and(|index| {
-            index.pid == meta.pid && index.window_rect == container
+            index.pid == meta.pid && index.window_rect == window_rect
         }) {
             self.live_screen_index = Some(screen_index::ScreenIndex {
                 captured_at: std::time::Instant::now(),
@@ -496,7 +496,7 @@ impl ToolSession {
                 pid: meta.pid,
                 window_title: String::new(),
                 display,
-                window_rect: container,
+                window_rect,
                 frame_fingerprint: 0,
                 nodes: Vec::new(),
                 ax_elapsed_ms: 0,
@@ -1446,6 +1446,29 @@ fn schema(name: &str, description: &str, fields: &[(&str, &str, &str)]) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_display_fallback_uses_display_pixels_with_the_original_app_grounding() {
+        use crate::os::coords::{DisplayGeometry, ImagePoint, LogicalPoint, LogicalRect};
+        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1600.0, 1000.0), 2.0, 1000.0);
+        let window = LogicalRect::new(100.0, 40.0, 1200.0, 800.0);
+        let mut session = ToolSession::default();
+        session.set_captured_window(gui::WindowFrameMeta {
+            app_name: "Dia".into(),
+            pid: 42,
+            window_rect: window.into(),
+            image_width: 960,
+            image_height: 600,
+            captured_display: Some(display),
+        });
+        let index = session.live_screen_index().unwrap();
+        assert_eq!(index.pid, 42);
+        assert_eq!(index.window_rect, window);
+        assert_eq!(
+            session.attached_image_frame().unwrap().image_point_to_logical(ImagePoint::new(480.0, 300.0)),
+            Some(LogicalPoint::new(800.0, 500.0))
+        );
+    }
 
     #[test]
     fn core_tool_surface_is_at_most_16_orthogonal_builtins() {
