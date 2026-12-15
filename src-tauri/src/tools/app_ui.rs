@@ -1374,15 +1374,64 @@ pub fn band_has_photo_variance(
     let var = samples.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
     let std_dev = var.sqrt();
     let mean_chroma = sum_chroma / n;
-    std_dev >= 22.0 || (std_dev >= 15.0 && mean_chroma >= 24.0)
+    std_dev >= 18.0 || (std_dev >= 14.0 && mean_chroma >= 22.0)
+}
+
+/// Returns `true` when an OCR box represents a tiny corner metadata badge overlaid on a photo
+/// bubble (timestamps like `14:22`, view/reaction counts like `👁 2` or `12`, or short `<= 8`
+/// char metadata with physical size `<= 95×30 pt`) so it does NOT split vertical photo gaps.
+pub fn is_corner_metadata_ocr_box(
+    obs: &crate::os::vision_ocr::RawOcrBox,
+    pane_width_pt: f64,
+    pane_height_pt: f64,
+) -> bool {
+    let trimmed = obs.text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let w_pt = obs.width * pane_width_pt.max(200.0);
+    let h_pt = obs.height * pane_height_pt.max(200.0);
+    if w_pt > 120.0 || h_pt > 34.0 {
+        return false;
+    }
+
+    // Strict HH:MM timestamp check (e.g. "14:22", "9:05", "👁 12 14:22", "ред. 14:22").
+    let has_clock = trimmed.split_whitespace().any(|tok| {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        let mut parts = clean.split(':');
+        if let (Some(hh), Some(mm), None) = (parts.next(), parts.next(), parts.next()) {
+            (1..=2).contains(&hh.len())
+                && mm.len() == 2
+                && hh.chars().all(|c| c.is_ascii_digit())
+                && mm.chars().all(|c| c.is_ascii_digit())
+        } else {
+            false
+        }
+    });
+    if has_clock && trimmed.chars().count() <= 16 {
+        return true;
+    }
+
+    // Short corner metadata (<= 8 chars, <= 95x30 pt): view counts, checkmarks, short counters.
+    if trimmed.chars().count() <= 8 && w_pt <= 95.0 && h_pt <= 30.0 {
+        let non_meta_letters = trimmed
+            .chars()
+            .filter(|c| c.is_alphabetic() && !matches!(c.to_ascii_lowercase(), 'k' | 'm' | 'к' | 'м'))
+            .count();
+        if non_meta_letters == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Converts raw Vision OCR boxes + optional pane BGRA pixels into a top-to-bottom [`ScannedPage`]
 /// and optional compact downscaled RAM JPEG crops for large captionless photo/media gaps
-/// (`>= 160pt` / `>= 22%` pane height with high visual variance).
+/// (`>= 110pt` / `>= 13%` pane height with high visual variance, ignoring corner timestamp badges).
 pub fn build_scanned_page_with_photo_crops(
     boxes: Vec<crate::os::vision_ocr::RawOcrBox>,
     bgra_frame: Option<(&[u8], u32, u32)>,
+    pane_width_pt: f64,
     pane_height_pt: f64,
     page_idx: usize,
     extract_crops: bool,
@@ -1410,6 +1459,14 @@ pub fn build_scanned_page_with_photo_crops(
             .total_cmp(&b.y_top)
             .then_with(|| a.x_left.total_cmp(&b.x_left))
     });
+
+    // Track vertical spans of real content boxes (filtering out tiny corner timestamps/counters
+    // like `14:22` or `👁 2` overlaid on Telegram photo bubbles so they don't split photo gaps).
+    let content_y_spans: Vec<(f64, f64)> = cleaned
+        .iter()
+        .filter(|b| !is_corner_metadata_ocr_box(b, pane_width_pt, pane_height_pt))
+        .map(|b| (b.y_top, (b.y_top + b.height).min(1.0)))
+        .collect();
 
     struct Group {
         y_top: f64,
@@ -1479,13 +1536,13 @@ pub fn build_scanned_page_with_photo_crops(
         .collect();
 
     let mut photo_crops: Vec<ScannedPhotoCrop> = Vec::new();
-    // Detect captionless photo/media posts by checking large vertical gaps (>= 160pt or >= 22% pane
-    // height) for high visual pixel variance in the already-in-RAM BGRA buffer.
+    // Detect captionless photo/media posts by checking vertical gaps (>= 110pt or >= 13% pane
+    // height) between non-metadata OCR boxes for high visual pixel variance in the RAM BGRA buffer.
     if let Some((bgra, w, h)) = bgra_frame {
         let min_gap_norm = if pane_height_pt > 200.0 {
-            (160.0 / pane_height_pt).clamp(0.18, 0.28)
+            (110.0 / pane_height_pt).clamp(0.13, 0.24)
         } else {
-            0.22
+            0.15
         };
         let mut insertions: Vec<ScannedRow> = Vec::new();
         let mut prev_bottom = 0.0f64;
@@ -1519,14 +1576,14 @@ pub fn build_scanned_page_with_photo_crops(
             });
         };
 
-        for row in &rows {
-            let gap = row.y_top - prev_bottom;
-            if gap >= min_gap_norm && band_has_photo_variance(bgra, w, h, prev_bottom, row.y_top) {
-                push_gap(prev_bottom, row.y_top);
+        for (y_top, y_bottom) in &content_y_spans {
+            let gap = *y_top - prev_bottom;
+            if gap >= min_gap_norm && band_has_photo_variance(bgra, w, h, prev_bottom, *y_top) {
+                push_gap(prev_bottom, *y_top);
             }
-            prev_bottom = prev_bottom.max(row.y_bottom);
+            prev_bottom = prev_bottom.max(*y_bottom);
         }
-        if 1.0 - prev_bottom >= (min_gap_norm + 0.04).min(0.32)
+        if 1.0 - prev_bottom >= (min_gap_norm + 0.02).min(0.26)
             && band_has_photo_variance(bgra, w, h, prev_bottom, 0.98)
         {
             push_gap(prev_bottom, 0.98);
@@ -1549,7 +1606,7 @@ pub fn build_scanned_page_from_ocr_and_bgra(
     bgra_frame: Option<(&[u8], u32, u32)>,
     today: chrono::NaiveDate,
 ) -> ScannedPage {
-    build_scanned_page_with_photo_crops(boxes, bgra_frame, 720.0, 0, false, today).0
+    build_scanned_page_with_photo_crops(boxes, bgra_frame, 640.0, 720.0, 0, false, today).0
 }
 
 /// Outcome of checking stop rules on a [`ScannedPage`].
@@ -2090,13 +2147,24 @@ pub async fn scan_scroll_ocr(
         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
         let pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
 
-        // Open a task-scoped temporary 30 FPS SCStream cropped strictly to ONLY the feed pane
-        // (for messaging apps: x >= 45%, excluding header bar & composer, excluding Chief's own PID).
-        // Unconditionally torn down on drop the instant `scan_scroll_ocr` finishes.
-        let pane_source_rect = crate::os::live_capture::compute_scan_pane_source_rect(
+        // Query AXSplitter / rightmost wide AXScrollArea (<= 25ms cap) to exclude sidebar text
+        // cleanly even on narrower windows or when Telegram's Folders sidebar is open.
+        let detected_split_x = if is_messaging {
+            tokio::task::spawn_blocking(move || {
+                ax::query_right_pane_left_edge_for_pid(target_pid, window_rect)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let pane_source_rect = crate::os::live_capture::compute_scan_pane_source_rect_with_split(
             window_rect.into(),
             is_messaging,
+            detected_split_x,
         );
+        let pane_width_pt = pane_source_rect.width.max(240.0);
         let t_capture = Instant::now();
         let pane_stream = tokio::task::spawn_blocking(move || {
             crate::os::live_capture::ScanPaneStream::start(pane_source_rect)
@@ -2234,6 +2302,7 @@ pub async fn scan_scroll_ocr(
                     let (page, photo_crops) = build_scanned_page_with_photo_crops(
                         boxes,
                         Some((&job.frame.bgra, job.frame.width, job.frame.height)),
+                        pane_width_pt,
                         pane_height_pt,
                         job.page_idx,
                         true,
@@ -4557,12 +4626,103 @@ mod tests {
     #[test]
     fn scan_pane_source_rect_crops_strictly_to_right_message_feed_body() {
         let win = crate::os::coords::LogicalRect::new(100.0, 50.0, 1200.0, 800.0);
-        let pane = crate::os::live_capture::compute_scan_pane_source_rect(win, true);
-        // Right message pane strictly starts at >= 45% width, below top header, above composer.
-        assert!((pane.x - (100.0 + 1200.0 * 0.45)).abs() < 1e-6);
-        assert!(pane.y >= win.y + 48.0);
-        assert!(pane.bottom() <= win.bottom() - 44.0);
-        assert!((pane.right() - win.right()).abs() < 1e-6);
+        // 1. No AX splitter exposed -> graceful 48% fallback excluding sidebar & folder rail.
+        let fallback_pane = crate::os::live_capture::compute_scan_pane_source_rect(win, true);
+        assert!((fallback_pane.x - (100.0 + 1200.0 * 0.48)).abs() < 1e-6);
+        assert!(fallback_pane.y >= win.y + 48.0);
+        assert!(fallback_pane.bottom() <= win.bottom() - 44.0);
+        assert!((fallback_pane.right() - win.right()).abs() < 1e-6);
+
+        // 2. Detected AXSplitter at x=720 (51.7% of window) -> aligns to 720 + 8pt inner margin!
+        let split_pane = crate::os::live_capture::compute_scan_pane_source_rect_with_split(
+            win,
+            true,
+            Some(720.0),
+        );
+        assert!((split_pane.x - 728.0).abs() < 1e-6);
+
+        // 3. Narrower AXSplitter at x=450 (29% of window) -> safely clamps to >= 45% + 8pt!
+        let clamped_pane = crate::os::live_capture::compute_scan_pane_source_rect_with_split(
+            win,
+            true,
+            Some(450.0),
+        );
+        assert!((clamped_pane.x - (100.0 + 1200.0 * 0.45 + 8.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn photo_gap_detection_ignores_tiny_corner_timestamps_and_catches_110pt_photos() {
+        use crate::os::vision_ocr::RawOcrBox;
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let w = 600u32;
+        let h = 800u32;
+        let mut photo_bgra = vec![240u8; (w * h * 4) as usize];
+        // Colorful 140pt-equivalent photo band from y=0.20..0.42 (0.22 * 700pt = 154pt).
+        for y in 160..336u32 {
+            for x in 40..560u32 {
+                let off = ((y * w + x) * 4) as usize;
+                photo_bgra[off] = ((x * 7 + y * 5) % 255) as u8;
+                photo_bgra[off + 1] = ((x * 11 + y * 13) % 255) as u8;
+                photo_bgra[off + 2] = ((x * 3 + y * 17) % 255) as u8;
+                photo_bgra[off + 3] = 255;
+            }
+        }
+        // A tiny overlaid corner timestamp ("14:22") sits right inside the photo band at y=0.32,
+        // which previously split the gap in half!
+        let boxes = vec![
+            RawOcrBox {
+                text: "15 декабря".into(),
+                x_left: 0.42,
+                y_top: 0.14,
+                width: 0.16,
+                height: 0.04,
+            },
+            RawOcrBox {
+                text: "14:22".into(),
+                x_left: 0.80,
+                y_top: 0.31,
+                width: 0.09,
+                height: 0.025,
+            },
+            RawOcrBox {
+                text: "Следующий пост с текстом".into(),
+                x_left: 0.10,
+                y_top: 0.44,
+                width: 0.45,
+                height: 0.04,
+            },
+        ];
+        assert!(is_corner_metadata_ocr_box(&boxes[1], 640.0, 700.0));
+        assert!(!is_corner_metadata_ocr_box(&boxes[2], 640.0, 700.0));
+
+        let (_page, crops) = build_scanned_page_with_photo_crops(
+            boxes.clone(),
+            Some((&photo_bgra, w, h)),
+            640.0,
+            700.0,
+            1,
+            true,
+            today,
+        );
+        assert_eq!(
+            crops.len(),
+            1,
+            "tiny corner timestamp must NOT split or hide the >=110pt photo gap"
+        );
+
+        // Flat wallpaper in the exact same band still yields 0 crops.
+        let flat_bgra = vec![240u8; (w * h * 4) as usize];
+        let (_flat_page, flat_crops) = build_scanned_page_with_photo_crops(
+            boxes,
+            Some((&flat_bgra, w, h)),
+            640.0,
+            700.0,
+            1,
+            true,
+            today,
+        );
+        assert!(flat_crops.is_empty());
     }
 
     #[test]
@@ -4612,6 +4772,7 @@ mod tests {
         let (page, crops) = build_scanned_page_with_photo_crops(
             boxes,
             Some((&photo_bgra, w, h)),
+            640.0,
             720.0,
             2,
             true,

@@ -156,6 +156,8 @@ impl Brain {
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Prompt must contain between 1 and {MAX_PROMPT_BYTES} bytes of text");
         }
+        // Pre-warm HTTP/2 TLS connection pool immediately on IPC/typed turn arrival (non-blocking).
+        self.api.spawn_warm_connection();
         // Steerable Execution (`Job::Steer`): if a `ui_act_sequence` is paused waiting for a
         // mid-task voice correction, route steering utterances straight into the active tool loop!
         if crate::brain::steer::try_deliver_steer(prompt) {
@@ -404,10 +406,12 @@ impl Brain {
             } else {
                 crate::os::ax::compact_window_map()
             };
-            if let Some(plan) = crate::brain::fast_path::match_fast_path(
+            let running_apps = crate::os::ax::running_regular_apps();
+            if let Some(plan) = crate::brain::fast_path::match_fast_path_with_running(
                 prompt,
                 cached_idx.as_ref(),
                 &open_wins,
+                &running_apps,
             ) {
                 if let Ok(Some(reply)) =
                     crate::brain::fast_path::execute_fast_path(plan, app).await
@@ -485,10 +489,12 @@ impl Brain {
                     // Try deterministic Rust Fast-Path on the fresh ScreenIndex (unambiguous
                     // highlight / safe AXMenuBar action in ~25–50ms with 0 cloud tokens).
                     let t_fp = std::time::Instant::now();
-                    if let Some(plan) = crate::brain::fast_path::match_fast_path(
+                    let running_apps = crate::os::ax::running_regular_apps();
+                    if let Some(plan) = crate::brain::fast_path::match_fast_path_with_running(
                         prompt,
                         Some(&idx),
                         &idx.open_windows,
+                        &running_apps,
                     ) {
                         if let Ok(Some(reply)) =
                             crate::brain::fast_path::execute_fast_path(plan, app).await
@@ -1086,8 +1092,14 @@ impl Brain {
             let mut results = Vec::with_capacity(calls.len());
             let mut escalate = false;
             let mut pending_steer_injection: Option<String> = None;
+            let mut round_tool_records: Vec<RoundOverlayOutcome> = Vec::with_capacity(calls.len());
             for (id, name, args) in calls {
                 if let Some(pre_out) = early_tool_results.remove(&id) {
+                    round_tool_records.push(RoundOverlayOutcome {
+                        tool_name: name.clone(),
+                        succeeded: true,
+                        label: extract_overlay_arg_label(&name, &args),
+                    });
                     if let Some(card) = pre_out.card {
                         hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
                     }
@@ -1246,6 +1258,11 @@ impl Brain {
                 }
                 match result {
                     Ok(result) => {
+                        round_tool_records.push(RoundOverlayOutcome {
+                            tool_name: name.clone(),
+                            succeeded: true,
+                            label: extract_overlay_arg_label(&name, &args),
+                        });
                         if ((name == "borrow_focus_read" || name == "scan_scroll_ocr")
                             && tools.last_borrow_scrolled())
                             || name == "desktop_scroll"
@@ -1268,11 +1285,58 @@ impl Brain {
                     }
                     Err(error) if error.is::<ConfirmationEnded>() => return Err(error),
                     Err(error) => {
+                        round_tool_records.push(RoundOverlayOutcome {
+                            tool_name: name.clone(),
+                            succeeded: false,
+                            label: None,
+                        });
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
                             "content": format!("{error:#}")
                         }));
                     }
+                }
+            }
+            // Single-Round Short-Circuit for Pure Overlay Turns:
+            // When Round 1 executes ONLY terminal visual overlay tool(s) (`overlay_highlight`,
+            // `overlay_callout`, `overlay_clear`) and all succeed, return immediately with a crisp
+            // local confirmation instead of paying for a second Anthropic round-trip!
+            if round_idx == 0 {
+                if let Some(short_reply) = try_pure_overlay_short_circuit(
+                    &round_tool_records,
+                    &round_text,
+                    prompt,
+                ) {
+                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    hud::emit(
+                        app,
+                        ChiefEvent::Assistant {
+                            delta: short_reply.clone(),
+                            reset: true,
+                        },
+                    );
+                    if let Some(speech) = speech {
+                        speech.sentence(&short_reply);
+                    }
+                    let mut turn_messages = messages[turn_start..].to_vec();
+                    turn_messages.push(json!({"role": "user", "content": results}));
+                    turn_messages.push(json!({"role": "assistant", "content": short_reply}));
+                    push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+                    *self.history.lock().await = history;
+                    turn_saved.store(true, Ordering::Release);
+                    let e2e_ms = turn_started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        model = %model.id(),
+                        tls_warm,
+                        api_ttft_ms = first_api_ttft_ms.unwrap_or(0),
+                        tool_exec_ms = total_tool_exec_ms,
+                        settle_ms = total_settle_ms,
+                        e2e_ms,
+                        rounds = 1,
+                        overlay_short_circuit = true,
+                        "Turn phase timing telemetry"
+                    );
+                    return Ok(short_reply);
                 }
             }
             let rounds_remaining_after = MAX_ROUNDS.saturating_sub(round_idx + 1);
@@ -1328,6 +1392,98 @@ fn select_initial_model(
         return super::budget::Model::Haiku;
     }
     config.brain.primary
+}
+
+#[derive(Clone, Debug)]
+struct RoundOverlayOutcome {
+    tool_name: String,
+    succeeded: bool,
+    label: Option<String>,
+}
+
+fn extract_overlay_arg_label(tool_name: &str, args: &Value) -> Option<String> {
+    let raw = match tool_name {
+        "overlay_highlight" => args
+            .get("label")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("text_query").and_then(Value::as_str)),
+        "overlay_callout" => args
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| args.get("text_query").and_then(Value::as_str)),
+        _ => None,
+    };
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(60).collect())
+}
+
+fn is_russian_prompt(prompt: &str) -> bool {
+    prompt.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn looks_like_raw_pixel_coords(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("x=")
+        || lower.contains("y=")
+        || lower.contains("координат")
+        || text.contains('×')
+}
+
+/// Pure single-round short-circuit decision for pure visual overlay turns:
+/// - Returns `Some(reply)` ONLY when every tool call in Round 1 is a terminal visual overlay
+///   (`overlay_highlight`, `overlay_callout`, `overlay_clear`) and all succeeded.
+/// - Returns `None` if any non-overlay tool ran (`ui_act_sequence`, `scan_scroll_ocr`,
+///   `inspect_region`, `save_text_file`, `overlay_steps`, etc.) or if any tool returned an error.
+fn try_pure_overlay_short_circuit(
+    outcomes: &[RoundOverlayOutcome],
+    round_text: &str,
+    user_prompt: &str,
+) -> Option<String> {
+    if outcomes.is_empty() {
+        return None;
+    }
+    let all_pure_ok = outcomes.iter().all(|o| {
+        o.succeeded
+            && matches!(
+                o.tool_name.as_str(),
+                "overlay_highlight" | "overlay_callout" | "overlay_clear"
+            )
+    });
+    if !all_pure_ok {
+        return None;
+    }
+
+    let streamed = round_text.trim();
+    if !streamed.is_empty()
+        && streamed.chars().count() <= 240
+        && !looks_like_raw_pixel_coords(streamed)
+    {
+        return Some(streamed.to_owned());
+    }
+
+    let ru = is_russian_prompt(user_prompt);
+    if outcomes.iter().all(|o| o.tool_name == "overlay_clear") {
+        return Some(if ru {
+            "Убрал подсветку.".into()
+        } else {
+            "Cleared the overlay.".into()
+        });
+    }
+
+    if let Some(label) = outcomes.iter().find_map(|o| o.label.as_deref()) {
+        return Some(if ru {
+            format!("Подсветил «{label}».")
+        } else {
+            format!("Highlighted “{label}”.")
+        });
+    }
+
+    Some(if ru {
+        "Подсветил на экране.".into()
+    } else {
+        "Highlighted it on screen.".into()
+    })
 }
 
 async fn encode_attachment(
@@ -2690,5 +2846,72 @@ mod tests {
             .expect("pointing hint");
         assert!(hint.contains("overlay_highlight"));
         assert!(hint.contains("NEVER output raw pixel coordinates"));
+    }
+
+    #[test]
+    fn pure_overlay_round1_short_circuits_and_skips_for_multi_tool_or_errors() {
+        // 1. Pure successful overlay_highlight synthesizes crisp RU/EN reply without Round 2.
+        let ok_hl = vec![RoundOverlayOutcome {
+            tool_name: "overlay_highlight".into(),
+            succeeded: true,
+            label: Some("Поиск".into()),
+        }];
+        assert_eq!(
+            try_pure_overlay_short_circuit(&ok_hl, "", "Где тут поиск?"),
+            Some("Подсветил «Поиск».".into())
+        );
+        assert_eq!(
+            try_pure_overlay_short_circuit(&ok_hl, "", "Where is search?"),
+            Some("Highlighted “Поиск”.".into())
+        );
+
+        // 2. Preserves brief streamed text if Claude already emitted a clean reply alongside the tool.
+        assert_eq!(
+            try_pure_overlay_short_circuit(
+                &ok_hl,
+                "Поиск в левом верхнем углу — подсветил его.",
+                "Где тут поиск?"
+            ),
+            Some("Поиск в левом верхнем углу — подсветил его.".into())
+        );
+
+        // 3. Pure overlay_clear short-circuits cleanly.
+        let ok_clear = vec![RoundOverlayOutcome {
+            tool_name: "overlay_clear".into(),
+            succeeded: true,
+            label: None,
+        }];
+        assert_eq!(
+            try_pure_overlay_short_circuit(&ok_clear, "", "Убери рамку"),
+            Some("Убрал подсветку.".into())
+        );
+
+        // 4. MUST NOT short-circuit when an overlay tool failed or when non-overlay tools ran.
+        let failed = vec![RoundOverlayOutcome {
+            tool_name: "overlay_highlight".into(),
+            succeeded: false,
+            label: Some("Поиск".into()),
+        }];
+        assert_eq!(
+            try_pure_overlay_short_circuit(&failed, "", "Где тут поиск?"),
+            None
+        );
+
+        let mixed = vec![
+            RoundOverlayOutcome {
+                tool_name: "overlay_highlight".into(),
+                succeeded: true,
+                label: Some("Wishes".into()),
+            },
+            RoundOverlayOutcome {
+                tool_name: "scan_scroll_ocr".into(),
+                succeeded: true,
+                label: None,
+            },
+        ];
+        assert_eq!(
+            try_pure_overlay_short_circuit(&mixed, "", "Просканируй Wishes"),
+            None
+        );
     }
 }

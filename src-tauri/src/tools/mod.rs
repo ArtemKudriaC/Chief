@@ -1376,7 +1376,7 @@ impl Tool for Builtin {
                     "input_schema": {
                         "type": "object",
                         "properties": {
-                            "app_name": {"type": "string", "description": "Running app name to scan, e.g. Telegram, Slack, Notion, Google Chrome"},
+                            "app_name": {"type": "string", "description": "Optional target app name (defaults to the current frontmost non-Chief app; brings the specified app to front automatically when provided)"},
                             "target_chat": {"type": "string", "description": "Optional chat/channel name to verify is open before scanning (omit if you just visually verified the chat header in a front_window screenshot)"},
                             "direction": {"type": "string", "enum": ["up", "down"], "description": "Scroll direction: 'up' scans upward into older history and returns oldest-to-newest chronological text; 'down' scans downward (default 'up')"},
                             "reset_to_bottom": {"type": "boolean", "description": "Set true when extracting up to the present/latest posts so Chief deterministically returns to the bottom before scanning upward (default false)"},
@@ -1389,7 +1389,7 @@ impl Tool for Builtin {
                             },
                             "max_pages": {"type": "integer", "description": "Maximum pages to scan (1..=60, default 35)"}
                         },
-                        "required": ["app_name"],
+                        "required": [],
                         "additionalProperties": false
                     }
                 });
@@ -2291,7 +2291,28 @@ impl Tool for Builtin {
                 }))
             }
             Self::ScanScrollOcr => {
-                let app_name = text("app_name", 120)?;
+                let resolve_frontmost = || -> Result<String> {
+                    use crate::os::ax::AppAutomation;
+                    let own_pid = std::process::id() as i32;
+                    crate::os::current()
+                        .frontmost_app()
+                        .filter(|(pid, _)| *pid != own_pid)
+                        .map(|(_, name)| name)
+                        .context("Could not determine frontmost app; pass app_name to scan_scroll_ocr")
+                };
+                let app_name = match input.get("app_name") {
+                    None | Some(Value::Null) => resolve_frontmost()?,
+                    Some(v) => {
+                        let s = v.as_str().context("app_name must be a string")?.trim();
+                        if s.is_empty() {
+                            resolve_frontmost()?
+                        } else if s.len() > 120 || s.contains(['\n', '\r', '\0']) {
+                            bail!("app_name must be a short single line");
+                        } else {
+                            s.to_owned()
+                        }
+                    }
+                };
                 let target_chat = match input.get("target_chat") {
                     None | Some(Value::Null) => None,
                     Some(v) => {

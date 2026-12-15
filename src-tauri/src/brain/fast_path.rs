@@ -9,7 +9,7 @@
 use anyhow::Result;
 use tauri::AppHandle;
 
-use crate::os::ax::{self, AppAutomation, OpenWindowSummary};
+use crate::os::ax::{self, AppAutomation, OpenWindowSummary, RunningAppRecord};
 use crate::os::coords::{DisplayGeometry, LogicalRect};
 use crate::os::overlay;
 use crate::tools::screen_index::{NodeSource, ScreenIndex};
@@ -27,6 +27,9 @@ pub enum FastPathPlan {
     SwitchApp {
         pid: i32,
         app_name: String,
+        /// `true` when matched from `running_regular_apps()` (hidden/minimized/other-Space)
+        /// rather than `ON_SCREEN_ONLY` windows, so execution also reopens if 0 windows are visible.
+        from_background_apps: bool,
     },
     InvokeMenu {
         pid: i32,
@@ -101,7 +104,7 @@ const UI_SYNONYMS: &[(&str, &[&str])] = &[
 const APP_ALIASES: &[(&str, &[&str])] = &[
     ("telegram", &["телеграм", "телеграмм", "телегу", "телеге", "тг", "tg"]),
     ("google chrome", &["chrome", "хром", "хроме", "гугл хром"]),
-    ("dia", &["диа"]),
+    ("dia", &["диа", "браузер"]),
     ("safari", &["сафари"]),
     ("arc", &["арк"]),
     ("slack", &["слак", "слаке"]),
@@ -296,13 +299,61 @@ fn match_window_app(target: &str, windows: &[OpenWindowSummary]) -> Option<(i32,
     None
 }
 
-/// Pure, `< 5ms`, zero-token local intent matcher over pre-staged `ScreenIndex` and `CGWindowList`.
+fn match_running_regular_app(
+    target: &str,
+    running_apps: &[RunningAppRecord],
+) -> Option<(i32, String)> {
+    let cleaned = strip_leading_fillers(target);
+    if cleaned.chars().count() < 2 {
+        return None;
+    }
+    let mut canonical_needles: Vec<String> = vec![cleaned.clone()];
+    for (canonical, aliases) in APP_ALIASES {
+        if cleaned == *canonical || aliases.iter().any(|a| cleaned == *a) {
+            canonical_needles.push((*canonical).to_owned());
+        }
+    }
+
+    let mut matched: Vec<(i32, String, u8)> = Vec::new();
+    for app in running_apps {
+        let app_low = app.app_name.to_lowercase();
+        let bundle_tail = app
+            .bundle_id
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        let mut rank: u8 = 0;
+        for needle in &canonical_needles {
+            if app_low == *needle || (!bundle_tail.is_empty() && bundle_tail == *needle) {
+                rank = rank.max(3);
+            } else if app_low.starts_with(needle.as_str()) || app_low.contains(needle.as_str()) {
+                rank = rank.max(2);
+            }
+        }
+        if rank > 0 && !matched.iter().any(|(pid, _, _)| *pid == app.pid) {
+            matched.push((app.pid, app.app_name.clone(), rank));
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+    matched.sort_by_key(|a| std::cmp::Reverse(a.2));
+    if matched.len() == 1 || matched[0].2 > matched[1].2 {
+        return Some((matched[0].0, matched[0].1.clone()));
+    }
+    None
+}
+
+/// Pure, `< 5ms`, zero-token local intent matcher over pre-staged `ScreenIndex`, `CGWindowList`,
+/// and running regular GUI applications (`NSWorkspace.runningApplications`).
 /// Returns `Some(FastPathPlan)` ONLY for unambiguous high-confidence direct commands; returns
 /// `None` on any ambiguity, multi-step phrasing, or missing match so Claude handles it cleanly.
-pub fn match_fast_path(
+pub fn match_fast_path_with_running(
     prompt: &str,
     index: Option<&ScreenIndex>,
     open_windows: &[OpenWindowSummary],
+    running_apps: &[RunningAppRecord],
 ) -> Option<FastPathPlan> {
     let norm = clean_prompt(prompt);
     if norm.is_empty() {
@@ -373,7 +424,18 @@ pub fn match_fast_path(
                 &[]
             };
             if let Some((pid, app_name)) = match_window_app(target_app, windows_src) {
-                return Some(FastPathPlan::SwitchApp { pid, app_name });
+                return Some(FastPathPlan::SwitchApp {
+                    pid,
+                    app_name,
+                    from_background_apps: false,
+                });
+            }
+            if let Some((pid, app_name)) = match_running_regular_app(target_app, running_apps) {
+                return Some(FastPathPlan::SwitchApp {
+                    pid,
+                    app_name,
+                    from_background_apps: true,
+                });
             }
         }
     }
@@ -445,6 +507,15 @@ pub fn match_fast_path(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn match_fast_path(
+    prompt: &str,
+    index: Option<&ScreenIndex>,
+    open_windows: &[OpenWindowSummary],
+) -> Option<FastPathPlan> {
+    match_fast_path_with_running(prompt, index, open_windows, &[])
+}
+
 /// Executes a matched [`FastPathPlan`] locally in `~10–40ms` with zero cloud calls.
 /// Returns `Ok(Some(brief_reply))` on success, or `Ok(None)` if execution could not complete
 /// (e.g., menu item unavailable) so the caller can fall through seamlessly to Claude.
@@ -477,18 +548,40 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
             )?;
             Ok(Some(format!("Подсветил «{label}».")))
         }
-        FastPathPlan::SwitchApp { pid, app_name } => {
+        FastPathPlan::SwitchApp {
+            pid,
+            app_name,
+            from_background_apps,
+        } => {
             tracing::info!(
                 pid,
                 app_name = %app_name,
+                from_background_apps,
                 "Rust Fast-Path switching active window (0 tokens)"
             );
-            let res = tokio::task::spawn_blocking(move || crate::os::current().activate_pid(pid))
-                .await?;
-            if res.is_ok() {
-                Ok(Some(format!("Переключил на {app_name}.")))
-            } else {
-                Ok(None)
+            let name_for_reopen = app_name.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<bool> {
+                crate::os::current().activate_pid(pid)?;
+                if from_background_apps {
+                    let has_visible = crate::os::current()
+                        .window_bounds_for_pid(pid)
+                        .is_some_and(|r| r.is_valid());
+                    return Ok(!has_visible);
+                }
+                Ok(false)
+            })
+            .await?;
+            match res {
+                Ok(needs_reopen) => {
+                    if needs_reopen {
+                        let _ = tokio::process::Command::new("/usr/bin/open")
+                            .args(["-a", &name_for_reopen])
+                            .status()
+                            .await;
+                    }
+                    Ok(Some(format!("Переключил на {app_name}.")))
+                }
+                Err(_) => Ok(None),
             }
         }
         FastPathPlan::InvokeMenu {
@@ -637,6 +730,43 @@ mod tests {
             Some(FastPathPlan::SwitchApp {
                 pid: 900,
                 app_name: "Telegram".into(),
+                from_background_apps: false,
+            })
+        );
+    }
+
+    #[test]
+    fn fast_path_switches_to_hidden_or_minimized_running_app_absent_from_on_screen_windows() {
+        let running = vec![
+            RunningAppRecord {
+                app_name: "Telegram".into(),
+                bundle_id: "ru.keepcoder.Telegram".into(),
+                pid: 65877,
+                hidden: true,
+            },
+            RunningAppRecord {
+                app_name: "Dia".into(),
+                bundle_id: "company.thebrowser.dia".into(),
+                pid: 39575,
+                hidden: false,
+            },
+        ];
+
+        // Even with empty `open_windows` (ON_SCREEN_ONLY), hidden/other-Space Telegram matches!
+        assert_eq!(
+            match_fast_path_with_running("Переключись в Telegram", None, &[], &running),
+            Some(FastPathPlan::SwitchApp {
+                pid: 65877,
+                app_name: "Telegram".into(),
+                from_background_apps: true,
+            })
+        );
+        assert_eq!(
+            match_fast_path_with_running("Switch to браузер", None, &[], &running),
+            Some(FastPathPlan::SwitchApp {
+                pid: 39575,
+                app_name: "Dia".into(),
+                from_background_apps: true,
             })
         );
     }

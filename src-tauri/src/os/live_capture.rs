@@ -380,14 +380,28 @@ pub struct ScanPaneFrame {
 }
 
 /// Computes the exact feed-body `sourceRect` (global logical points) for `scan_scroll_ocr`:
-/// - For two-pane messaging apps (Telegram, Slack, Discord, WhatsApp): strictly crops to the
-///   right-hand message feed (`x >= window.x + 0.45 * width`), excluding the left chat sidebar,
-///   the top chat header bar (~58pt), and the bottom composer/mute bar (~54pt).
-/// - For general scrollable apps: crops inside the window below the ~40pt titlebar.
-pub fn compute_scan_pane_source_rect(window: LogicalRect, is_messaging: bool) -> LogicalRect {
+/// - For two-pane messaging apps (Telegram, Slack, Discord, WhatsApp):
+///   * When an `AXSplitter` / rightmost wide `AXScrollArea` left edge is detected, aligns cleanly
+///     to `max(detected_x, window.x + 0.45 * width) + 8pt` (excluding divider line & sidebar text).
+///   * When AX exposes no splitter (e.g., Qt Telegram), safely falls back to `48%` of window width
+///     so narrower windows and folder sidebars do not leak chat-list noise into message OCR.
+///   * Also trims the top chat header bar (~48–68pt) and bottom composer/mute bar (~44–62pt).
+/// - For general scrollable apps: crops inside the window below the ~28–46pt titlebar.
+pub fn compute_scan_pane_source_rect_with_split(
+    window: LogicalRect,
+    is_messaging: bool,
+    detected_right_pane_x: Option<f64>,
+) -> LogicalRect {
     if is_messaging {
-        let pane_x = window.x + window.width * 0.45;
-        let pane_w = (window.width * 0.55).max(80.0);
+        let min_safe_x = window.x + window.width * 0.45;
+        let max_safe_x = (window.right() - 140.0).max(min_safe_x);
+        let pane_x = match detected_right_pane_x.filter(|x| x.is_finite()) {
+            Some(edge) if edge >= window.x + window.width * 0.25 && edge <= max_safe_x => {
+                (edge.max(min_safe_x) + 8.0).min(max_safe_x)
+            }
+            _ => (window.x + window.width * 0.48).min(max_safe_x),
+        };
+        let pane_w = (window.right() - pane_x).max(80.0);
         let top_trim = (window.height * 0.08).clamp(48.0, 68.0);
         let bottom_trim = (window.height * 0.07).clamp(44.0, 62.0);
         let pane_y = window.y + top_trim;
@@ -403,6 +417,11 @@ pub fn compute_scan_pane_source_rect(window: LogicalRect, is_messaging: bool) ->
         )
         .clamp_to(window)
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn compute_scan_pane_source_rect(window: LogicalRect, is_messaging: bool) -> LogicalRect {
+    compute_scan_pane_source_rect_with_split(window, is_messaging, None)
 }
 
 /// Task-scoped temporary `SCStream` opened ONLY inside `scan_scroll_ocr` at 30 FPS cropped to

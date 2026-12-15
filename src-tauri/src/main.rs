@@ -286,6 +286,10 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
 
 pub fn open_text_input(app: &AppHandle) {
     app.state::<TextInputState>().0.store(true, Ordering::Release);
+    // Pre-warm HTTP/2 TLS connection pool while the user types in the HUD.
+    if let Some(brain) = app.try_state::<brain::Brain>() {
+        brain.warm_connection();
+    }
     let h = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(w) = hud::hud(&h) {
@@ -492,6 +496,108 @@ fn shortcut_plugin(cfg: &Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
     }
 }
 
+const MAX_CHIEF_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Size-capped rolling log sink (`chief.log` + `chief.log.1`, bounded to `<= 2 × max_bytes`)
+/// teeing tracing output to both `stdout` (when attached) and `~/.chief/chief.log` so
+/// Finder/LaunchServices-launched `Chief.app` instances always preserve structured telemetry.
+struct RollingLogFile {
+    path: std::path::PathBuf,
+    backup_path: std::path::PathBuf,
+    max_bytes: u64,
+    current_bytes: u64,
+    file: Option<std::fs::File>,
+}
+
+impl RollingLogFile {
+    fn open(path: std::path::PathBuf, max_bytes: u64) -> Self {
+        let backup_path = path.with_extension("log.1");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut s = Self {
+            path,
+            backup_path,
+            max_bytes: max_bytes.max(1024),
+            current_bytes: 0,
+            file: None,
+        };
+        s.open_current();
+        s
+    }
+
+    fn open_current(&mut self) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(f) = opts.open(&self.path) {
+            self.current_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = Some(f);
+        }
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) {
+        if self.current_bytes.saturating_add(buf.len() as u64) > self.max_bytes {
+            self.rotate();
+        }
+        if self.file.is_none() {
+            self.open_current();
+        }
+        if let Some(ref mut f) = self.file {
+            use std::io::Write;
+            if f.write_all(buf).is_ok() {
+                self.current_bytes = self.current_bytes.saturating_add(buf.len() as u64);
+            }
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.backup_path);
+        let _ = std::fs::rename(&self.path, &self.backup_path);
+        self.current_bytes = 0;
+        self.open_current();
+    }
+}
+
+#[derive(Clone)]
+struct TeeLogMakeWriter {
+    sink: std::sync::Arc<std::sync::Mutex<RollingLogFile>>,
+}
+
+struct TeeLogGuard {
+    sink: std::sync::Arc<std::sync::Mutex<RollingLogFile>>,
+}
+
+impl std::io::Write for TeeLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stdout().write_all(buf);
+        if let Ok(mut guard) = self.sink.lock() {
+            guard.write_bytes(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeLogMakeWriter {
+    type Writer = TeeLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeLogGuard {
+            sink: self.sink.clone(),
+        }
+    }
+}
+
 fn main() {
     if let Some(result) = socket::cli() {
         if let Err(error) = result {
@@ -500,9 +606,19 @@ fn main() {
         }
         return;
     }
+    let log_path = Config::chief_dir().join("chief.log");
+    let tee_writer = TeeLogMakeWriter {
+        sink: std::sync::Arc::new(std::sync::Mutex::new(RollingLogFile::open(
+            log_path,
+            MAX_CHIEF_LOG_BYTES,
+        ))),
+    };
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(tee_writer)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "chief=info,warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "chief=info,warn".into()),
         )
         .init();
 
@@ -648,4 +764,39 @@ fn main() {
                 _ => {}
             }
         });
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn rolling_log_rotates_at_cap_and_bounds_to_two_files() {
+        let dir = std::env::temp_dir().join(format!("chief-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log_path = dir.join("chief.log");
+        let backup_path = dir.join("chief.log.1");
+
+        let mut sink = RollingLogFile::open(log_path.clone(), 1024);
+        let chunk = vec![b'A'; 600];
+        sink.write_bytes(&chunk);
+        assert!(log_path.is_file());
+        assert!(!backup_path.exists());
+
+        // Second 600-byte write exceeds 1024 cap -> rotates chief.log to chief.log.1!
+        sink.write_bytes(&chunk);
+        assert!(backup_path.is_file());
+        assert_eq!(std::fs::metadata(&backup_path).unwrap().len(), 600);
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 600);
+
+        // Third 600-byte write rotates again, replacing old chief.log.1 so max 2 files exist.
+        let chunk_b = vec![b'B'; 700];
+        sink.write_bytes(&chunk_b);
+        assert_eq!(std::fs::metadata(&backup_path).unwrap().len(), 600);
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 700);
+
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(entries, 2, "rolling log must stay bounded to chief.log + chief.log.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

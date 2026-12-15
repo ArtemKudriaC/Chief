@@ -1712,6 +1712,33 @@ pub fn compact_window_map() -> Vec<OpenWindowSummary> {
     }
 }
 
+/// Fast (<= 25ms wall-clock cap) Accessibility probe locating the left `x` edge of the
+/// right-hand message/content pane (`AXSplitter` right edge or rightmost wide `AXScrollArea`).
+pub fn query_right_pane_left_edge_for_pid(pid: i32, window_rect: ScreenRect) -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::query_right_pane_left_edge_for_pid(pid, window_rect)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, window_rect);
+        None
+    }
+}
+
+/// Fast (<2ms) list of running regular GUI applications via `NSWorkspace.runningApplications`
+/// (includes hidden, minimized, and other-Space apps omitted from `ON_SCREEN_ONLY` window lists).
+pub fn running_regular_apps() -> Vec<RunningAppRecord> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::running_regular_apps()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Fast (<5ms) query for the currently highlighted text (`AXSelectedText`) in `pid`.
 pub fn focused_selected_text_for_pid(pid: i32) -> Option<String> {
     #[cfg(target_os = "macos")]
@@ -2194,7 +2221,91 @@ pub mod macos_impl {
         })
     }
 
-    fn running_regular_apps() -> Vec<RunningAppRecord> {
+    /// Fast (<= 25ms wall-clock budgeted) AX query locating the exact left `x` edge of the
+    /// right-hand message/content pane via `AXSplitGroup`/`AXSplitter` or rightmost wide
+    /// `AXScrollArea` (`width >= 35%` of window, `x >= 25%` of window).
+    pub fn query_right_pane_left_edge_for_pid(pid: i32, window_rect: ScreenRect) -> Option<f64> {
+        if pid <= 0 || !window_rect.is_valid() || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.025);
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
+                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
+                    || CFArrayGetCount(arr.as_ptr()) <= 0
+                {
+                    return None;
+                }
+                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
+            })?;
+
+            let mut best_splitter_right: Option<f64> = None;
+            let mut best_scroll_x: Option<f64> = None;
+            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
+            queue.push_back((win, 0));
+            let mut visited = 0usize;
+
+            while let Some((node, depth)) = queue.pop_front() {
+                visited += 1;
+                if visited > 120 || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                if role == "AXSplitter" {
+                    if let Some(r) = ax_element_rect(node.as_ptr()).filter(ScreenRect::is_valid) {
+                        let rel_x = (r.x - window_rect.x) / window_rect.width.max(1.0);
+                        if (0.22..=0.65).contains(&rel_x)
+                            && r.height >= window_rect.height * 0.45
+                        {
+                            let edge = r.right();
+                            if best_splitter_right.is_none_or(|prev| edge > prev) {
+                                best_splitter_right = Some(edge);
+                            }
+                        }
+                    }
+                } else if role == "AXScrollArea" {
+                    if let Some(r) = ax_element_rect(node.as_ptr()).filter(ScreenRect::is_valid) {
+                        let rel_x = (r.x - window_rect.x) / window_rect.width.max(1.0);
+                        let rel_w = r.width / window_rect.width.max(1.0);
+                        if rel_x >= 0.25
+                            && rel_w >= 0.35
+                            && r.height >= window_rect.height * 0.45
+                            && best_scroll_x.is_none_or(|prev| r.x > prev)
+                        {
+                            best_scroll_x = Some(r.x);
+                        }
+                    }
+                }
+
+                if depth < 6 {
+                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(30);
+                            for i in 0..count {
+                                if std::time::Instant::now() >= deadline {
+                                    break;
+                                }
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID()
+                                {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        queue.push_back((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            best_splitter_right.or(best_scroll_x)
+        }
+    }
+
+    pub fn running_regular_apps() -> Vec<RunningAppRecord> {
         running_apps_with_policy(false)
     }
 
