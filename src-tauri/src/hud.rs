@@ -17,6 +17,11 @@ pub const TEXT_INPUT_EVENT: &str = "chief:text-input";
 pub const REGION_EVENT: &str = "chief:region";
 pub const HUD_LABEL: &str = "hud";
 pub const COMPACT_HEIGHT: f64 = 54.0;
+/// Comfortable uncollapsed assistant text height threshold (logical px, ~15–18 rendered lines)
+/// below which `Show more` is NEVER shown after streaming finishes.
+pub const ASSISTANT_COLLAPSE_THRESHOLD_PX: f64 = 440.0;
+/// Maximum fraction of the active display height the HUD window may occupy.
+pub const HUD_MAX_DISPLAY_HEIGHT_RATIO: f64 = 0.55;
 
 // ---------------------------------------------------------------- protocol
 
@@ -518,6 +523,46 @@ impl CardActions {
 
 // ---------------------------------------------------------------- window geometry
 
+/// Computes the maximum comfortable HUD window height (in logical points), clamped to
+/// `<= 55%` of the active display height and the available work area below `margin_top`.
+pub fn compute_hud_height_cap(
+    display_height_pt: f64,
+    work_area_height_pt: f64,
+    margin_top: f64,
+) -> f64 {
+    let display_limit = display_height_pt * HUD_MAX_DISPLAY_HEIGHT_RATIO;
+    let work_area_limit = work_area_height_pt - margin_top;
+    display_limit
+        .min(work_area_limit)
+        .floor()
+        .max(COMPACT_HEIGHT)
+}
+
+/// Pure testable decision mirroring `ui/app.js`'s rendered-height `Show More` policy:
+/// - Never collapses or shows `Show More` while a response is actively streaming.
+/// - After completion, keeps short & medium answers (`<= 440px` rendered height, or `<= 260px`
+///   when cards are shown below, capped by `display_height_pt * 0.55`) fully expanded with no toggle.
+/// - Shows `Show More` ONLY for genuinely long multi-paragraph outputs exceeding that threshold.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_collapse_assistant_reply(
+    rendered_height_px: f64,
+    is_streaming: bool,
+    has_cards: bool,
+    display_height_pt: f64,
+) -> (bool, f64) {
+    let base_cap = if has_cards {
+        260.0
+    } else {
+        ASSISTANT_COLLAPSE_THRESHOLD_PX
+    };
+    let display_cap = (display_height_pt * HUD_MAX_DISPLAY_HEIGHT_RATIO - 110.0).max(200.0);
+    let threshold = base_cap.min(display_cap);
+    if is_streaming || !rendered_height_px.is_finite() {
+        return (false, threshold);
+    }
+    (rendered_height_px > threshold + 6.0, threshold)
+}
+
 /// Pins the HUD to the work area's top-right and returns the display height cap in points.
 pub fn place<R: Runtime>(
     win: &WebviewWindow<R>,
@@ -529,10 +574,18 @@ pub fn place<R: Runtime>(
     let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten())?;
     let scale = monitor.scale_factor();
     let work_area = monitor.work_area();
-    let display_limit = monitor.size().height as f64 / scale * 0.7;
-    let work_area_limit = work_area.size.height as f64 / scale - margin_top;
-    let max_height = display_limit.min(work_area_limit).floor().max(COMPACT_HEIGHT);
-    let height = height.ceil().clamp(COMPACT_HEIGHT, max_height);
+    let max_height = compute_hud_height_cap(
+        monitor.size().height as f64 / scale,
+        work_area.size.height as f64 / scale,
+        margin_top,
+    );
+    // Add a small 4pt safety cushion so bottom line descenders/padding are never clipped.
+    let padded = if height > COMPACT_HEIGHT + 1.0 {
+        height + 4.0
+    } else {
+        height
+    };
+    let height = padded.ceil().clamp(COMPACT_HEIGHT, max_height);
 
     let _ = win.set_size(LogicalSize::new(width, height));
     let x = work_area.position.x + work_area.size.width as i32 - ((width + margin_right) * scale).round() as i32;
@@ -760,5 +813,35 @@ mod tests {
         a.forget("x");
         assert!(!a.dispatch("x", "open"));
         assert_eq!(*hits.lock().unwrap(), vec!["open"]);
+    }
+
+    #[test]
+    fn hud_height_cap_clamps_to_55_percent_of_display() {
+        // 14" MacBook Pro logical height 982pt: 55% = 540.1 -> 540pt
+        assert_eq!(compute_hud_height_cap(982.0, 945.0, 12.0), 540.0);
+        // Large 1440pt display: 55% = 792pt
+        assert_eq!(compute_hud_height_cap(1440.0, 1410.0, 12.0), 792.0);
+        // Tight work area wins if smaller than 55%
+        assert_eq!(compute_hud_height_cap(1000.0, 420.0, 20.0), 400.0);
+    }
+
+    #[test]
+    fn assistant_reply_never_collapses_while_streaming_or_under_440px() {
+        // Streaming never collapses regardless of height.
+        let (collapsed, _) = should_collapse_assistant_reply(620.0, true, false, 1080.0);
+        assert!(!collapsed, "streaming text must never be hidden behind Show More");
+
+        // Normal 6–15 line replies (~120..440px) never collapse after streaming ends.
+        assert!(!should_collapse_assistant_reply(180.0, false, false, 1080.0).0);
+        assert!(!should_collapse_assistant_reply(440.0, false, false, 1080.0).0);
+
+        // Truly long multi-paragraph output (> 446px) collapses cleanly on a 1080pt display.
+        let (collapsed, threshold) = should_collapse_assistant_reply(560.0, false, false, 1080.0);
+        assert!(collapsed);
+        assert_eq!(threshold, ASSISTANT_COLLAPSE_THRESHOLD_PX);
+
+        // When cards are present, threshold tightens to 260px so cards stay visible.
+        assert!(!should_collapse_assistant_reply(220.0, false, true, 1080.0).0);
+        assert!(should_collapse_assistant_reply(320.0, false, true, 1080.0).0);
     }
 }

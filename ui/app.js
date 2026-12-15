@@ -33,10 +33,10 @@ const MAX_CARDS = 4;
 
 if (/Mac/i.test(navigator.platform)) root.classList.add("macos");
 
-// The webview's viewport is the HUD itself. Use the display height as the
+// The webview's viewport is the HUD itself. Use 55% of display height as the
 // initial limit, then use the native monitor and work area returned by Rust.
 root.style.setProperty("--hud-width", `${innerWidth}px`);
-let maxHeight = Math.floor(screen.height * 0.7);
+let maxHeight = Math.max(280, Math.floor(screen.height * 0.55));
 root.style.setProperty("--hud-max-height", `${maxHeight}px`);
 
 let sentHeight = 0;
@@ -44,16 +44,19 @@ let pendingResize = 0;
 let resizing = false;
 
 function syncScrollEdges() {
-  content.toggleAttribute("data-more-above", content.scrollTop > 1);
-  content.toggleAttribute("data-more-below",
-    content.scrollHeight - content.clientHeight - content.scrollTop > 1);
+  const canScroll = content.scrollHeight - content.clientHeight > 3;
+  content.toggleAttribute("data-more-above", canScroll && content.scrollTop > 1);
+  content.toggleAttribute(
+    "data-more-below",
+    canScroll && content.scrollHeight - content.clientHeight - content.scrollTop > 2,
+  );
 }
 
 function reportHeight() {
   pendingResize = 0;
   if (resizing) return;
 
-  const height = Math.ceil(hud.getBoundingClientRect().height);
+  const height = Math.ceil(Math.min(hudContent.scrollHeight, maxHeight));
   if (height === sentHeight) return;
   sentHeight = height;
   resizing = true;
@@ -65,7 +68,8 @@ function reportHeight() {
     }
   }).catch(console.error).finally(() => {
     resizing = false;
-    queueResize();
+    const latest = Math.ceil(Math.min(hudContent.scrollHeight, maxHeight));
+    if (latest !== sentHeight) queueResize();
   });
 }
 
@@ -167,7 +171,9 @@ function setPhase(next, label) {
   hud.dataset.phase = next;
   stateEl.textContent = (followUpActive && next === "idle") ? "Listening…" : label;
   syncWave();
+  syncSummaryClamp();
   syncContent();
+  queueResize();
 }
 
 function syncContent() {
@@ -208,18 +214,33 @@ function renderSources(urls) {
   sourcesEl.hidden = false;
 }
 
+function isActivelyStreaming() {
+  return phase === "thinking" || phase === "speaking";
+}
+
 function syncSummaryClamp() {
   if (!assistantRaw.trim()) {
     assistantEl.classList.remove("is-clamped");
     summaryToggle.hidden = true;
     return;
   }
+  // Never truncate or show "Show more" while tokens are actively streaming:
+  // expand cleanly up to the comfortable display-clamped HUD height.
+  if (isActivelyStreaming()) {
+    assistantEl.classList.remove("is-clamped");
+    summaryToggle.hidden = true;
+    return;
+  }
   const hasCards = cardsEl.childElementCount > 0;
-  // Temporarily remove clamp to measure true line overflow cleanly.
+  const baseCapPx = hasCards ? 260 : 440; // ~15-18 full rendered lines before collapsing
+  const displayCapPx = Math.max(200, Math.floor(maxHeight - 110));
+  const collapseThresholdPx = Math.min(baseCapPx, displayCapPx);
+  assistantEl.style.setProperty("--assistant-collapsed-max", `${collapseThresholdPx}px`);
+
+  // Measure actual rendered height without clamp so short/medium replies never show "Show more".
   assistantEl.classList.remove("is-clamped");
-  const maxCollapsedPx = 64; // ~3 lines at 13px * 1.44
-  const overflows = assistantEl.scrollHeight > maxCollapsedPx + 4;
-  if (overflows && (hasCards || !summaryExpanded)) {
+  const overflows = assistantEl.scrollHeight > collapseThresholdPx + 6;
+  if (overflows) {
     assistantEl.classList.toggle("is-clamped", !summaryExpanded);
     summaryToggle.hidden = false;
     summaryToggle.textContent = summaryExpanded ? "Show less ∧" : "Show more ∨";

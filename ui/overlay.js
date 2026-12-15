@@ -189,6 +189,168 @@ function renderCallout({ id, rect, text, color, ttl_ms }) {
   active.set(id, { svgEl: g, labelEl: calloutEl, timer });
 }
 
+function renderActionPreview({ id, kind, from, to, label, color, ttl_ms }) {
+  removeEntry(id, false);
+  const g = createSvgEl("g", { class: "hl-group" });
+  g.style.setProperty("--accent", color);
+
+  if (kind === "drag" && to) {
+    const line = createSvgEl("line", {
+      class: "preview-trajectory",
+      x1: from.x,
+      y1: from.y,
+      x2: to.x,
+      y2: to.y,
+      stroke: color,
+    });
+    const startDot = createSvgEl("circle", {
+      class: "preview-dot",
+      cx: from.x,
+      cy: from.y,
+      r: 6,
+      fill: color,
+    });
+    const endRing = createSvgEl("circle", {
+      class: "preview-reticle",
+      cx: to.x,
+      cy: to.y,
+      r: 14,
+      stroke: color,
+    });
+    g.appendChild(line);
+    g.appendChild(startDot);
+    g.appendChild(endRing);
+  } else if (kind === "reticle") {
+    const outer = createSvgEl("circle", {
+      class: "preview-reticle",
+      cx: from.x,
+      cy: from.y,
+      r: 18,
+      stroke: color,
+    });
+    const inner = createSvgEl("circle", {
+      class: "preview-dot",
+      cx: from.x,
+      cy: from.y,
+      r: 4,
+      fill: color,
+    });
+    g.appendChild(outer);
+    g.appendChild(inner);
+  } else {
+    // Safe read-navigation 0ms click ripple
+    const ripple = createSvgEl("circle", {
+      class: "preview-ripple",
+      cx: from.x,
+      cy: from.y,
+      r: 14,
+      stroke: color,
+    });
+    g.appendChild(ripple);
+  }
+
+  svg.appendChild(g);
+  let labelEl = null;
+  if (label && label.trim()) {
+    labelEl = document.createElement("div");
+    labelEl.className = "pill";
+    labelEl.style.setProperty("--accent", color);
+    labelEl.textContent = label.trim();
+    const anchor = kind === "drag" && to ? to : from;
+    placeEdgeClampedBadge(labelEl, { x: anchor.x - 16, y: anchor.y - 16, width: 32, height: 32 }, true);
+  }
+
+  const timer = setTimeout(() => removeEntry(id, true), ttl_ms || 500);
+  active.set(id, { svgEl: g, labelEl, timer });
+}
+
+function renderSteps({ steps, current_index, color }) {
+  clearAll();
+  if (!Array.isArray(steps) || steps.length === 0) return;
+
+  const g = createSvgEl("g", { class: "hl-group" });
+  g.style.setProperty("--accent", color);
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+
+  const activeStep = steps[current_index] || steps.find((s) => s.active);
+  if (activeStep && activeStep.rect) {
+    const r = activeStep.rect;
+    const pad = 6;
+    const sx = Math.max(0, r.x - pad);
+    const sy = Math.max(0, r.y - pad);
+    const sw = Math.max(16, r.width + pad * 2);
+    const sh = Math.max(16, r.height + pad * 2);
+    const maskId = `chief-spotlight-${Date.now()}`;
+    const defs = createSvgEl("defs");
+    const mask = createSvgEl("mask", { id: maskId });
+    mask.appendChild(createSvgEl("rect", { x: 0, y: 0, width: vw, height: vh, fill: "white" }));
+    mask.appendChild(createSvgEl("rect", { x: sx, y: sy, width: sw, height: sh, rx: 10, fill: "black" }));
+    defs.appendChild(mask);
+    g.appendChild(defs);
+
+    g.appendChild(createSvgEl("rect", {
+      class: "spotlight-backdrop",
+      x: 0,
+      y: 0,
+      width: vw,
+      height: vh,
+      mask: `url(#${maskId})`,
+    }));
+
+    g.appendChild(createSvgEl("rect", {
+      class: "hl-pulse",
+      x: sx,
+      y: sy,
+      width: sw,
+      height: sh,
+      rx: 10,
+      stroke: color,
+    }));
+    g.appendChild(createSvgEl("rect", {
+      class: "hl-box",
+      x: sx,
+      y: sy,
+      width: sw,
+      height: sh,
+      rx: 10,
+      fill: color,
+      stroke: color,
+    }));
+  }
+
+  svg.appendChild(g);
+
+  const stepLabels = [];
+  for (const step of steps) {
+    const r = step.rect;
+    if (!r) continue;
+    const pin = document.createElement("div");
+    pin.className = `step-pin${step.active ? " is-active" : ""}${step.completed ? " is-done" : ""}`;
+    pin.style.setProperty("--accent", color);
+    pin.textContent = step.completed ? "✓" : String(step.index + 1);
+    pin.style.left = `${Math.round(clamp(r.x - 10, 8, vw - 30))}px`;
+    pin.style.top = `${Math.round(clamp(r.y - 10, 8, vh - 30))}px`;
+    labelsRoot.appendChild(pin);
+    stepLabels.push(pin);
+
+    if (step.active && step.instruction) {
+      const card = document.createElement("div");
+      card.className = "callout step-instruction";
+      card.style.setProperty("--accent", color);
+      card.textContent = `Step ${step.index + 1}/${steps.length}: ${step.instruction}`;
+      placeEdgeClampedBadge(card, r, true);
+      stepLabels.push(card);
+    }
+  }
+
+  active.set("coach-steps", {
+    svgEl: g,
+    labelEl: { remove: () => stepLabels.forEach((el) => el.remove()), classList: { add: () => {} } },
+    timer: null,
+  });
+}
+
 listen("chief:overlay", ({ payload }) => {
   if (!payload || !payload.action) return;
   switch (payload.action) {
@@ -197,6 +359,12 @@ listen("chief:overlay", ({ payload }) => {
       break;
     case "callout":
       renderCallout(payload);
+      break;
+    case "action_preview":
+      renderActionPreview(payload);
+      break;
+    case "steps":
+      renderSteps(payload);
       break;
     case "clear":
       clearAll();

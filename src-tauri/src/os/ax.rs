@@ -1559,6 +1559,239 @@ impl ScrollProgressTracker {
     }
 }
 
+/// Compact on-screen window entry from `CGWindowListCopyWindowInfo` (<2ms, zero permissions).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenWindowSummary {
+    pub pid: i32,
+    pub app_name: String,
+    pub title: String,
+    pub rect: ScreenRect,
+}
+
+/// Physical macOS ANSI virtual keycode + CGEventFlags parsed from a shortcut string like `"Cmd+K"`,
+/// `"Cmd+Shift+P"`, `"Ctrl+Alt+Tab"`, `"Escape"`. Layout-independent across RU/EN keyboards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnsiHotkeySpec {
+    pub keycode: u16,
+    pub flags: u64,
+}
+
+pub const CG_FLAG_SHIFT: u64 = 0x0002_0000;
+pub const CG_FLAG_CTRL: u64 = 0x0004_0000;
+pub const CG_FLAG_ALT: u64 = 0x0008_0000;
+pub const CG_FLAG_CMD: u64 = 0x0010_0000;
+
+/// Maps an ANSI key name to its physical macOS Carbon virtual keycode (`kVK_ANSI_*` / special keys)
+/// so shortcuts like `Cmd+C`, `Cmd+V`, `Cmd+K`, `Cmd+Z` work identically on Russian & English layouts.
+pub fn parse_ansi_hotkey(combo: &str) -> Result<AnsiHotkeySpec> {
+    let parts: Vec<String> = combo
+        .split('+')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        bail!("Empty hotkey string");
+    }
+    let mut flags: u64 = 0;
+    let mut main_key: Option<&str> = None;
+    for part in &parts {
+        match part.as_str() {
+            "cmd" | "command" | "meta" | "super" | "⌘" => flags |= CG_FLAG_CMD,
+            "shift" | "⇧" => flags |= CG_FLAG_SHIFT,
+            "alt" | "opt" | "option" | "⌥" => flags |= CG_FLAG_ALT,
+            "ctrl" | "control" | "⌃" => flags |= CG_FLAG_CTRL,
+            other => {
+                if main_key.is_some() {
+                    bail!("Hotkey '{combo}' has multiple primary keys");
+                }
+                main_key = Some(other);
+            }
+        }
+    }
+    let key = main_key.ok_or_else(|| anyhow::anyhow!("Hotkey '{combo}' is missing a primary key"))?;
+    let keycode: u16 = match key {
+        "a" => 0x00,
+        "s" => 0x01,
+        "d" => 0x02,
+        "f" => 0x03,
+        "h" => 0x04,
+        "g" => 0x05,
+        "z" => 0x06,
+        "x" => 0x07,
+        "c" => 0x08,
+        "v" => 0x09,
+        "b" => 0x0B,
+        "q" => 0x0C,
+        "w" => 0x0D,
+        "e" => 0x0E,
+        "r" => 0x0F,
+        "y" => 0x10,
+        "t" => 0x11,
+        "1" => 0x12,
+        "2" => 0x13,
+        "3" => 0x14,
+        "4" => 0x15,
+        "6" => 0x16,
+        "5" => 0x17,
+        "=" | "equal" | "plus" => 0x18,
+        "9" => 0x19,
+        "7" => 0x1A,
+        "-" | "minus" => 0x1B,
+        "8" => 0x1C,
+        "0" => 0x1D,
+        "]" | "rightbracket" => 0x1E,
+        "o" => 0x1F,
+        "u" => 0x20,
+        "[" | "leftbracket" => 0x21,
+        "i" => 0x22,
+        "p" => 0x23,
+        "return" | "enter" => 0x24,
+        "l" => 0x25,
+        "j" => 0x26,
+        "'" | "quote" => 0x27,
+        "k" => 0x28,
+        ";" | "semicolon" => 0x29,
+        "\\" | "backslash" => 0x2A,
+        "," | "comma" => 0x2B,
+        "/" | "slash" => 0x2C,
+        "n" => 0x2D,
+        "m" => 0x2E,
+        "." | "period" => 0x2F,
+        "tab" => 0x30,
+        "space" => 0x31,
+        "`" | "grave" => 0x32,
+        "backspace" | "delete" => 0x33,
+        "esc" | "escape" => 0x35,
+        "f1" => 0x7A,
+        "f2" => 0x78,
+        "f3" => 0x63,
+        "f4" => 0x76,
+        "f5" => 0x60,
+        "f6" => 0x61,
+        "f7" => 0x62,
+        "f8" => 0x64,
+        "f9" => 0x65,
+        "f10" => 0x6D,
+        "f11" => 0x67,
+        "f12" => 0x6F,
+        "home" => 0x73,
+        "pageup" => 0x74,
+        "forwarddelete" => 0x75,
+        "end" => 0x77,
+        "pagedown" => 0x79,
+        "left" | "leftarrow" => 0x7B,
+        "right" | "rightarrow" => 0x7C,
+        "down" | "downarrow" => 0x7D,
+        "up" | "uparrow" => 0x7E,
+        other => bail!("Unsupported ANSI hotkey key '{other}' in '{combo}'"),
+    };
+    Ok(AnsiHotkeySpec { keycode, flags })
+}
+
+/// Returns `true` if `app_name` is a known desktop web browser (used to opportunistically extract
+/// the active tab URL via `AXDocument` / `AXWebArea`).
+pub fn is_browser_app(app_name: &str) -> bool {
+    let lower = app_name.to_ascii_lowercase();
+    [
+        "safari", "chrome", "chromium", "dia", "arc", "firefox", "brave", "edge", "opera",
+        "vivaldi", "orion", "zen",
+    ]
+    .iter()
+    .any(|b| lower.contains(b))
+}
+
+/// Fast (<2ms, zero permissions) map of visible desktop app windows from `CGWindowList`.
+pub fn compact_window_map() -> Vec<OpenWindowSummary> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::compact_window_map()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Fast (<5ms) query for the currently highlighted text (`AXSelectedText`) in `pid`.
+pub fn focused_selected_text_for_pid(pid: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::focused_selected_text_for_pid(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Invokes a macOS top menu bar item directly via `AXMenuBar` in ~20–40ms without moving the mouse.
+pub fn ax_menu_invoke(pid: i32, path: &[String]) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::ax_menu_invoke(pid, path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, path);
+        bail!("AXMenuBar invocation is available on macOS")
+    }
+}
+
+/// Queries the UI element directly under global logical screen coordinates `(x, y)` via
+/// `AXUIElementCopyElementAtPosition` (used by Pre-Click Drift Guard).
+pub fn ax_element_at_point(x: f64, y: f64) -> Option<FocusedElementInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::ax_element_at_point(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
+/// Attempts native `AXPress` on the element at global logical `(x, y)` before falling back to CGEvent.
+pub fn ax_press_at_point(x: f64, y: f64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::ax_press_at_point(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
+/// Posts a layout-independent physical ANSI hotkey (`kVK_ANSI_*`) tagged with `CHIEF_EVENT_TAG`.
+pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::post_ansi_hotkey(combo)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = combo;
+        bail!("ANSI hotkey posting is available on macOS")
+    }
+}
+
+/// Types arbitrary UTF-8 / Cyrillic / multi-word text reliably across RU/EN layouts via
+/// NSPasteboard save -> set -> physical ANSI `Cmd+V` -> restore.
+pub fn pasteboard_type_text(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::pasteboard_type_text(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        bail!("Pasteboard text input is available on macOS")
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub mod macos_impl {
     use super::*;
@@ -1587,6 +1820,7 @@ pub mod macos_impl {
     const K_CG_WINDOW_LIST_OPTION_ALL: u32 = 0;
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
     const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
@@ -1681,6 +1915,12 @@ pub mod macos_impl {
         ) -> CFTypeRef;
         fn CGEventSetLocation(event: CFTypeRef, location: CGPoint);
         fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
+        fn CGEventSetFlags(event: CFTypeRef, flags: u64);
+        fn CGEventCreateKeyboardEvent(
+            source: CFTypeRef,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CFTypeRef;
         fn CGEventPost(tap: u32, event: CFTypeRef);
     }
 
@@ -1690,7 +1930,14 @@ pub mod macos_impl {
         fn AXIsProcessTrusted() -> bool;
         fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
         fn AXUIElementGetTypeID() -> usize;
+        fn AXUIElementCreateSystemWide() -> CFTypeRef;
         fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        fn AXUIElementCopyElementAtPosition(
+            application: CFTypeRef,
+            x: f32,
+            y: f32,
+            element: *mut CFTypeRef,
+        ) -> i32;
         fn AXUIElementCopyAttributeValue(
             element: CFTypeRef,
             attribute: CFStringRef,
@@ -2816,6 +3063,62 @@ pub mod macos_impl {
         Ok(())
     }
 
+    /// Posts smooth pixel-unit CoreGraphics 2D scroll-wheel events (`kCGScrollEventUnitPixel`)
+    /// at exact screen coordinates. `total_dy_px > 0` scrolls UP (earlier history); `< 0` scrolls
+    /// DOWN (newer history). Tagged with `CHIEF_SYNTHETIC_EVENT_USER_DATA`.
+    pub fn post_pixel_scroll_wheel_xy(
+        point: (i32, i32),
+        total_dx_px: i32,
+        total_dy_px: i32,
+    ) -> Result<()> {
+        if total_dx_px == 0 && total_dy_px == 0 {
+            return Ok(());
+        }
+        let max_mag = total_dx_px.abs().max(total_dy_px.abs());
+        let steps = ((max_mag + 179) / 180).clamp(1, 6);
+        let loc = CGPoint {
+            x: f64::from(point.0),
+            y: f64::from(point.1),
+        };
+        let mut rem_x = total_dx_px;
+        let mut rem_y = total_dy_px;
+        for step in 0..steps {
+            let left = steps - step;
+            let dx = if left == 1 { rem_x } else { rem_x / left };
+            let dy = if left == 1 { rem_y } else { rem_y / left };
+            rem_x -= dx;
+            rem_y -= dy;
+            unsafe {
+                let raw = CGEventCreateScrollWheelEvent2(
+                    ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    if dx != 0 { 2 } else { 1 },
+                    dy,
+                    dx,
+                    0,
+                );
+                let event = CfRef::wrap_owned(raw)
+                    .context("Failed to create macOS pixel CGEvent scroll wheel event")?;
+                CGEventSetIntegerValueField(
+                    event.as_ptr(),
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    CHIEF_SYNTHETIC_EVENT_USER_DATA,
+                );
+                CGEventSetLocation(event.as_ptr(), loc);
+                CGEventPost(K_CG_HID_EVENT_TAP, event.as_ptr());
+            }
+            if step + 1 < steps {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    }
+
+    /// Posts crisp pixel-unit vertical scroll-wheel bursts (`kCGScrollEventUnitPixel`) at `point`.
+    pub fn post_pixel_scroll_wheel(point: (i32, i32), total_dy_px: i32) -> Result<()> {
+        post_pixel_scroll_wheel_xy(point, 0, total_dy_px)
+    }
+
     /// Best-effort browser URL lookup via Accessibility without triggering Automation dialogs.
     /// Returns `None` immediately if Accessibility is not trusted or no HTTP(S) URL is exposed.
     pub fn active_window_url(pid: i32) -> Option<String> {
@@ -2924,6 +3227,407 @@ pub mod macos_impl {
             Some(format!("https://{}", trimmed.chars().take(300).collect::<String>()))
         } else {
             None
+        }
+    }
+
+    /// Fast (<2ms, zero permissions) list of visible app windows from `CGWindowListCopyWindowInfo`.
+    pub fn compact_window_map() -> Vec<OpenWindowSummary> {
+        let own_pid = std::process::id() as i32;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::<(i32, String)>::new();
+        unsafe {
+            let raw = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            );
+            let Some(arr) = CfRef::wrap_owned(raw) else {
+                return out;
+            };
+            let count = CFArrayGetCount(arr.as_ptr());
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let layer = cf_to_i32(dict_val(dict, "kCGWindowLayer")).unwrap_or(0);
+                if layer != 0 {
+                    continue;
+                }
+                let pid = cf_to_i32(dict_val(dict, "kCGWindowOwnerPID")).unwrap_or(0);
+                if pid <= 0 || pid == own_pid {
+                    continue;
+                }
+                let app_name = cf_to_string(dict_val(dict, "kCGWindowOwnerName"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if app_name.is_empty()
+                    || matches!(
+                        app_name.as_str(),
+                        "Window Server" | "Control Center" | "Dock" | "Notification Center" | "Wallpaper"
+                    )
+                {
+                    continue;
+                }
+                let bounds = dict_val(dict, "kCGWindowBounds");
+                if bounds.is_null() || CFGetTypeID(bounds) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let rect = ScreenRect {
+                    x: cf_to_f64(dict_val(bounds, "X")).unwrap_or(0.0),
+                    y: cf_to_f64(dict_val(bounds, "Y")).unwrap_or(0.0),
+                    width: cf_to_f64(dict_val(bounds, "Width")).unwrap_or(0.0),
+                    height: cf_to_f64(dict_val(bounds, "Height")).unwrap_or(0.0),
+                };
+                if rect.width < 120.0 || rect.height < 80.0 {
+                    continue;
+                }
+                let title = cf_to_string(dict_val(dict, "kCGWindowName"))
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(64)
+                    .collect::<String>();
+                if !seen.insert((pid, title.clone())) {
+                    continue;
+                }
+                out.push(OpenWindowSummary {
+                    pid,
+                    app_name,
+                    title,
+                    rect,
+                });
+                if out.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Fast (<5ms) query for `AXSelectedText` on `AXFocusedUIElement` of `pid`.
+    pub fn focused_selected_text_for_pid(pid: i32) -> Option<String> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.08);
+            let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            let raw = ax_string_attr(focused.as_ptr(), "AXSelectedText")?;
+            let cleaned: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned.chars().take(320).collect())
+            }
+        }
+    }
+
+    /// Queries the UI element at global logical `(x, y)` via `AXUIElementCopyElementAtPosition`.
+    pub fn ax_element_at_point(x: f64, y: f64) -> Option<FocusedElementInfo> {
+        if !x.is_finite() || !y.is_finite() || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let sys = CfRef::wrap_owned(AXUIElementCreateSystemWide())?;
+            AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.06);
+            let mut hit: CFTypeRef = ptr::null();
+            let err = AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut hit);
+            if err != K_AX_ERROR_SUCCESS || hit.is_null() {
+                return None;
+            }
+            let el = CfRef::wrap_owned(hit)?;
+            let role = ax_string_attr(el.as_ptr(), "AXRole").unwrap_or_default();
+            let subrole = ax_string_attr(el.as_ptr(), "AXSubrole").unwrap_or_default();
+            let title = ax_string_attr(el.as_ptr(), "AXTitle");
+            let desc = ax_string_attr(el.as_ptr(), "AXDescription");
+            let help = ax_string_attr(el.as_ptr(), "AXHelp");
+            let placeholder = ax_string_attr(el.as_ptr(), "AXPlaceholderValue");
+            let value = ax_string_attr(el.as_ptr(), "AXValue");
+            let label = combine_ax_label_parts(
+                title.as_deref(),
+                desc.as_deref(),
+                help.as_deref(),
+                placeholder.as_deref(),
+            );
+            let rect = ax_element_rect(el.as_ptr());
+            Some(FocusedElementInfo {
+                role,
+                subrole,
+                label,
+                value,
+                rect,
+            })
+        }
+    }
+
+    /// Attempts `AXPress` on the interactive UI element at global logical `(x, y)`.
+    /// Returns `true` only when `AXUIElementPerformAction(AXPress)` succeeded.
+    pub fn ax_press_at_point(x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() || !unsafe { AXIsProcessTrusted() } {
+            return false;
+        }
+        unsafe {
+            let Some(sys) = CfRef::wrap_owned(AXUIElementCreateSystemWide()) else {
+                return false;
+            };
+            AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.08);
+            let mut hit: CFTypeRef = ptr::null();
+            if AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut hit)
+                != K_AX_ERROR_SUCCESS
+                || hit.is_null()
+            {
+                return false;
+            }
+            let Some(el) = CfRef::wrap_owned(hit) else {
+                return false;
+            };
+            let role = ax_string_attr(el.as_ptr(), "AXRole").unwrap_or_default();
+            // Only prefer AXPress on genuine controls where AXPress is reliable.
+            if !matches!(
+                role.as_str(),
+                "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXTab" | "AXLink"
+            ) {
+                return false;
+            }
+            let mut actions_ptr: CFTypeRef = ptr::null();
+            let has_press = AXUIElementCopyActionNames(el.as_ptr(), &mut actions_ptr)
+                == K_AX_ERROR_SUCCESS
+                && CfRef::wrap_owned(actions_ptr).is_some_and(|arr| {
+                    if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+                        return false;
+                    }
+                    let count = CFArrayGetCount(arr.as_ptr());
+                    for i in 0..count {
+                        let item = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                        if cf_to_string(item).as_deref() == Some("AXPress") {
+                            return true;
+                        }
+                    }
+                    false
+                });
+            if !has_press {
+                return false;
+            }
+            let action = cf_str("AXPress");
+            AXUIElementPerformAction(el.as_ptr(), action.as_ptr()) == K_AX_ERROR_SUCCESS
+        }
+    }
+
+    fn menu_title_matches(candidate: &str, needle: &str) -> bool {
+        let norm_c = candidate
+            .trim()
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .to_lowercase();
+        let norm_n = needle
+            .trim()
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .to_lowercase();
+        if norm_c.is_empty() || norm_n.is_empty() {
+            return false;
+        }
+        norm_c == norm_n || norm_c.starts_with(&norm_n) || norm_c.contains(&norm_n)
+    }
+
+    /// Invokes a macOS top menu bar item directly via `AXMenuBar` without moving the mouse.
+    /// Accepts either a full path (`["File", "Export…"]`) or a single item name (`["Settings"]`)
+    /// searched across top-level menus.
+    pub fn ax_menu_invoke(pid: i32, path: &[String]) -> Result<String> {
+        if pid <= 0 {
+            bail!("Invalid target pid for ax_menu_invoke");
+        }
+        if !unsafe { AXIsProcessTrusted() } {
+            bail!("Accessibility permission is required for ax_menu_invoke");
+        }
+        let cleaned: Vec<String> = path
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            bail!("ax_menu_invoke requires a non-empty menu path");
+        }
+
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))
+                .context("Could not create AXUIElement for app")?;
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.25);
+            let menu_bar = ax_copy_attr(app_el.as_ptr(), "AXMenuBar")
+                .context("App does not expose AXMenuBar")?;
+            let top_children = ax_copy_attr(menu_bar.as_ptr(), "AXChildren")
+                .context("AXMenuBar has no children")?;
+            if CFGetTypeID(top_children.as_ptr()) != CFArrayGetTypeID() {
+                bail!("AXMenuBar children not an array");
+            }
+            let top_count = CFArrayGetCount(top_children.as_ptr());
+
+            let find_in_menu = |container: CFTypeRef, needle: &str| -> Option<(CfRef, String)> {
+                let children = ax_copy_attr(container, "AXChildren")?;
+                if CFGetTypeID(children.as_ptr()) != CFArrayGetTypeID() {
+                    return None;
+                }
+                let count = CFArrayGetCount(children.as_ptr());
+                for i in 0..count {
+                    let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                    if child.is_null() || CFGetTypeID(child) != AXUIElementGetTypeID() {
+                        continue;
+                    }
+                    let role = ax_string_attr(child, "AXRole").unwrap_or_default();
+                    if role == "AXMenu" {
+                        if let Some(sub_children) = ax_copy_attr(child, "AXChildren") {
+                            if CFGetTypeID(sub_children.as_ptr()) == CFArrayGetTypeID() {
+                                let sc = CFArrayGetCount(sub_children.as_ptr());
+                                for j in 0..sc {
+                                    let item = CFArrayGetValueAtIndex(sub_children.as_ptr(), j);
+                                    if item.is_null() || CFGetTypeID(item) != AXUIElementGetTypeID() {
+                                        continue;
+                                    }
+                                    let title = ax_string_attr(item, "AXTitle").unwrap_or_default();
+                                    if menu_title_matches(&title, needle) {
+                                        return CfRef::retain(item).map(|r| (r, title));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let title = ax_string_attr(child, "AXTitle").unwrap_or_default();
+                        if menu_title_matches(&title, needle) {
+                            return CfRef::retain(child).map(|r| (r, title));
+                        }
+                    }
+                }
+                None
+            };
+
+            // If single-segment path (e.g. ["Settings"]), search first level of every top menu.
+            if cleaned.len() == 1 {
+                for i in 0..top_count {
+                    let top = CFArrayGetValueAtIndex(top_children.as_ptr(), i);
+                    if top.is_null() || CFGetTypeID(top) != AXUIElementGetTypeID() {
+                        continue;
+                    }
+                    if let Some((item, title)) = find_in_menu(top, &cleaned[0]) {
+                        let press = cf_str("AXPress");
+                        if AXUIElementPerformAction(item.as_ptr(), press.as_ptr())
+                            == K_AX_ERROR_SUCCESS
+                        {
+                            return Ok(title);
+                        }
+                    }
+                }
+                bail!("Menu item '{}' not found in AXMenuBar", cleaned[0]);
+            }
+
+            // Multi-segment path: match top-level menu bar item, then descend.
+            let mut current: Option<CfRef> = None;
+            let mut matched_trail: Vec<String> = Vec::new();
+            for i in 0..top_count {
+                let top = CFArrayGetValueAtIndex(top_children.as_ptr(), i);
+                if top.is_null() || CFGetTypeID(top) != AXUIElementGetTypeID() {
+                    continue;
+                }
+                let title = ax_string_attr(top, "AXTitle").unwrap_or_default();
+                if menu_title_matches(&title, &cleaned[0]) {
+                    current = CfRef::retain(top);
+                    matched_trail.push(title);
+                    break;
+                }
+            }
+            let mut node = current.with_context(|| {
+                format!("Top-level menu '{}' not found in AXMenuBar", cleaned[0])
+            })?;
+            for seg in &cleaned[1..] {
+                let (next, title) = find_in_menu(node.as_ptr(), seg).with_context(|| {
+                    format!(
+                        "Menu item '{}' not found under {}",
+                        seg,
+                        matched_trail.join(" > ")
+                    )
+                })?;
+                matched_trail.push(title);
+                node = next;
+            }
+            let press = cf_str("AXPress");
+            let rc = AXUIElementPerformAction(node.as_ptr(), press.as_ptr());
+            if rc != K_AX_ERROR_SUCCESS {
+                bail!(
+                    "AXPress failed on menu item '{}' (AXError={rc})",
+                    matched_trail.join(" > ")
+                );
+            }
+            Ok(matched_trail.join(" > "))
+        }
+    }
+
+    /// Posts a layout-independent physical ANSI hotkey (`kVK_ANSI_*` + modifier flags) tagged with
+    /// `CHIEF_SYNTHETIC_EVENT_USER_DATA` so Cmd+K/C/V/Z work identically on RU and EN layouts.
+    pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
+        let spec = parse_ansi_hotkey(combo)?;
+        unsafe {
+            let down = CfRef::wrap_owned(CGEventCreateKeyboardEvent(ptr::null(), spec.keycode, true))
+                .context("Failed to create CGEvent keyDown")?;
+            CGEventSetFlags(down.as_ptr(), spec.flags);
+            CGEventSetIntegerValueField(
+                down.as_ptr(),
+                K_CG_EVENT_SOURCE_USER_DATA,
+                CHIEF_SYNTHETIC_EVENT_USER_DATA,
+            );
+            CGEventPost(K_CG_HID_EVENT_TAP, down.as_ptr());
+
+            std::thread::sleep(std::time::Duration::from_millis(12));
+
+            let up = CfRef::wrap_owned(CGEventCreateKeyboardEvent(ptr::null(), spec.keycode, false))
+                .context("Failed to create CGEvent keyUp")?;
+            CGEventSetFlags(up.as_ptr(), spec.flags);
+            CGEventSetIntegerValueField(
+                up.as_ptr(),
+                K_CG_EVENT_SOURCE_USER_DATA,
+                CHIEF_SYNTHETIC_EVENT_USER_DATA,
+            );
+            CGEventPost(K_CG_HID_EVENT_TAP, up.as_ptr());
+        }
+        Ok(())
+    }
+
+    /// Types arbitrary UTF-8 / Cyrillic / multi-word text reliably on RU/EN macOS layouts via
+    /// NSPasteboard save -> set -> physical ANSI `Cmd+V` -> restore.
+    pub fn pasteboard_type_text(text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if pb.is_null() {
+                bail!("Could not access NSPasteboard.generalPasteboard");
+            }
+            let pb_type = NSString::from_str("public.utf8-plain-text");
+            let prev_ns: *mut NSString = msg_send![pb, stringForType: &*pb_type];
+            let saved_prev: Option<String> = if prev_ns.is_null() {
+                None
+            } else {
+                Some((*prev_ns).to_string())
+            };
+
+            let _: isize = msg_send![pb, clearContents];
+            let new_ns = NSString::from_str(text);
+            let ok: bool = msg_send![pb, setString: &*new_ns, forType: &*pb_type];
+            if !ok {
+                bail!("Failed to write text to NSPasteboard");
+            }
+
+            let paste_res = post_ansi_hotkey("cmd+v");
+            std::thread::sleep(std::time::Duration::from_millis(55));
+
+            // Always restore the user's previous clipboard text.
+            let _: isize = msg_send![pb, clearContents];
+            if let Some(prev) = saved_prev {
+                let prev_str = NSString::from_str(&prev);
+                let _: bool = msg_send![pb, setString: &*prev_str, forType: &*pb_type];
+            }
+            paste_res
         }
     }
 

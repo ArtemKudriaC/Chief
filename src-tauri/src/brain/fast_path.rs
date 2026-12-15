@@ -1,0 +1,656 @@
+//! Deterministic Rust Fast-Path (`< 5ms` match, `0` cloud tokens).
+//!
+//! Handles unambiguous direct screen/window commands locally using the pre-staged `ScreenIndex`,
+//! `CGWindowList` map, and `AXMenuBar` — delivering `20–60ms` response latency without touching
+//! Anthropic. Whenever there is any ambiguity, multiple competing matches, an icon-only target,
+//! or compound multi-step reasoning, returns `None` immediately so the turn falls through cleanly
+//! to Claude with zero wasted latency.
+
+use anyhow::Result;
+use tauri::AppHandle;
+
+use crate::os::ax::{self, AppAutomation, OpenWindowSummary};
+use crate::os::coords::{DisplayGeometry, LogicalRect};
+use crate::os::overlay;
+use crate::tools::screen_index::{NodeSource, ScreenIndex};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FastPathPlan {
+    ClearOverlay,
+    Highlight {
+        node_id: usize,
+        label: String,
+        rect: LogicalRect,
+        display: DisplayGeometry,
+        score: f64,
+    },
+    SwitchApp {
+        pid: i32,
+        app_name: String,
+    },
+    InvokeMenu {
+        pid: i32,
+        app_name: String,
+        menu_candidates: Vec<Vec<String>>,
+        spoken_reply: String,
+    },
+}
+
+const COMPOUND_BLOCKERS: &[&str] = &[
+    " и ",
+    " потом ",
+    " затем ",
+    " чтобы ",
+    " собери ",
+    " сохрани в файл",
+    " прокрути ",
+    " пролистай ",
+    " прочитай ",
+    " найди в ",
+    " напиши ",
+    " отправь ",
+    " удали ",
+    " and ",
+    " then ",
+    " after ",
+    " collect ",
+    " scroll ",
+    " save to ",
+    " write ",
+    " send ",
+    " delete ",
+];
+
+const UI_SYNONYMS: &[(&str, &[&str])] = &[
+    ("поиск", &["search", "find"]),
+    ("поиска", &["search", "find"]),
+    ("искать", &["search", "find"]),
+    ("настройки", &["settings", "preferences", "config"]),
+    ("настройках", &["settings", "preferences"]),
+    ("настройку", &["settings", "preferences"]),
+    ("параметры", &["settings", "preferences"]),
+    ("экспорт", &["export"]),
+    ("экспортировать", &["export"]),
+    ("закрыть", &["close"]),
+    ("отправить", &["send", "submit"]),
+    ("сохранить", &["save"]),
+    ("назад", &["back"]),
+    ("вперед", &["forward"]),
+    ("вперёд", &["forward"]),
+    ("обновить", &["refresh", "reload"]),
+    ("меню", &["menu"]),
+    ("вкладка", &["tab", "tabs"]),
+    ("вкладку", &["tab", "tabs"]),
+    ("фильтр", &["filter", "filters"]),
+    ("фильтры", &["filter", "filters"]),
+    ("профиль", &["profile", "account"]),
+    ("уведомления", &["notifications"]),
+    ("скачать", &["download"]),
+    ("поделиться", &["share"]),
+    ("удалить", &["delete", "remove", "trash"]),
+    ("добавить", &["add", "new"]),
+    ("search", &["поиск", "найти"]),
+    ("settings", &["настройки", "параметры", "preferences"]),
+    ("preferences", &["настройки", "settings"]),
+    ("export", &["экспорт", "экспортировать"]),
+    ("close", &["закрыть"]),
+    ("send", &["отправить"]),
+    ("save", &["сохранить"]),
+];
+
+const APP_ALIASES: &[(&str, &[&str])] = &[
+    ("telegram", &["телеграм", "телеграмм", "телегу", "телеге", "тг", "tg"]),
+    ("google chrome", &["chrome", "хром", "хроме", "гугл хром"]),
+    ("dia", &["диа"]),
+    ("safari", &["сафари"]),
+    ("arc", &["арк"]),
+    ("slack", &["слак", "слаке"]),
+    ("terminal", &["терминал", "консоль"]),
+    ("iterm", &["айтерм", "iterm2"]),
+    ("finder", &["файндер"]),
+    ("visual studio code", &["vscode", "vs code", "вс код", "код"]),
+    ("cursor", &["курсор"]),
+    ("intellij idea", &["idea", "intellij", "идея", "идею"]),
+    ("notion", &["ноушн", "ноушен"]),
+    ("mail", &["почта", "почту", "мейл"]),
+    ("discord", &["дискорд"]),
+    ("notes", &["заметки", "заметках"]),
+    ("calendar", &["календарь"]),
+    ("messages", &["сообщения"]),
+    ("whatsapp", &["ватсап", "вотсап"]),
+    ("spotify", &["спотифай"]),
+];
+
+fn clean_prompt(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '«' | '»' | '"' | '\''))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn is_compound_or_long(norm: &str, max_words: usize) -> bool {
+    let words = norm.split_whitespace().count();
+    if words == 0 || words > max_words {
+        return true;
+    }
+    let padded = format!(" {norm} ");
+    COMPOUND_BLOCKERS.iter().any(|b| padded.contains(b))
+}
+
+fn extract_after_prefix<'a>(norm: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for p in prefixes {
+        if let Some(rest) = norm.strip_prefix(p) {
+            let trimmed = rest.trim().trim_matches(|c: char| {
+                matches!(c, ',' | ':' | '?' | '!' | '.' | '"' | '\'' | '«' | '»')
+            });
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn strip_leading_fillers(raw: &str) -> String {
+    const FILLERS: &[&str] = &[
+        "пожалуйста",
+        "плиз",
+        "мне",
+        "здесь",
+        "тут",
+        "на экране",
+        "кнопку",
+        "кнопка",
+        "поле",
+        "раздел",
+        "вкладку",
+        "the",
+        "me",
+        "please",
+        "button",
+        "icon",
+        "field",
+        "here",
+        "on screen",
+    ];
+    let mut cur = raw.trim().to_owned();
+    loop {
+        let mut changed = false;
+        for f in FILLERS {
+            if let Some(rest) = cur.strip_prefix(f) {
+                let next = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+                if !next.is_empty() && next.len() < cur.len() {
+                    cur = next.to_owned();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for suffix in [" пожалуйста", " please", " тут", " здесь", " на экране", " here", " on screen"] {
+        if let Some(trimmed) = cur.strip_suffix(suffix) {
+            if !trimmed.trim().is_empty() {
+                cur = trimmed.trim().to_owned();
+            }
+        }
+    }
+    cur
+}
+
+fn expand_query_terms(target: &str) -> Vec<String> {
+    let mut out = vec![target.to_owned()];
+    for (k, syns) in UI_SYNONYMS {
+        if target == *k {
+            for s in *syns {
+                if !out.iter().any(|e| e == s) {
+                    out.push((*s).to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn score_node_against_terms(node_text: &str, source: NodeSource, terms: &[String]) -> f64 {
+    let norm_node = node_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if norm_node.is_empty() {
+        return 0.0;
+    }
+    let mut best = 0.0f64;
+    for (idx, term) in terms.iter().enumerate() {
+        if term.chars().count() < 2 {
+            continue;
+        }
+        let synonym_penalty = if idx == 0 { 0.0 } else { 2.0 };
+        let base = if norm_node == *term {
+            100.0
+        } else if norm_node.starts_with(term.as_str())
+            && norm_node.chars().count() <= term.chars().count() + 14
+        {
+            90.0
+        } else if norm_node
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == term.as_str())
+            && norm_node.chars().count() <= 36
+        {
+            86.0
+        } else if term.chars().count() >= 4
+            && norm_node.contains(term.as_str())
+            && norm_node.chars().count() <= 32
+        {
+            80.0
+        } else {
+            0.0
+        };
+        if base > 0.0 {
+            let interactive_bonus = if source != NodeSource::Ocr { 3.0 } else { 0.0 };
+            best = best.max(base + interactive_bonus - synonym_penalty);
+        }
+    }
+    best
+}
+
+fn match_window_app(target: &str, windows: &[OpenWindowSummary]) -> Option<(i32, String)> {
+    let cleaned = strip_leading_fillers(target);
+    if cleaned.chars().count() < 2 {
+        return None;
+    }
+    let mut canonical_needles: Vec<String> = vec![cleaned.clone()];
+    for (canonical, aliases) in APP_ALIASES {
+        if cleaned == *canonical || aliases.iter().any(|a| cleaned == *a) {
+            canonical_needles.push((*canonical).to_owned());
+        }
+    }
+
+    let mut matched_pids: Vec<(i32, String, u8)> = Vec::new();
+    for win in windows {
+        let app_low = win.app_name.to_lowercase();
+        let mut rank: u8 = 0;
+        for needle in &canonical_needles {
+            if app_low == *needle {
+                rank = rank.max(3);
+            } else if app_low.starts_with(needle.as_str()) || app_low.contains(needle.as_str()) {
+                rank = rank.max(2);
+            }
+        }
+        if rank > 0 && !matched_pids.iter().any(|(pid, _, _)| *pid == win.pid) {
+            matched_pids.push((win.pid, win.app_name.clone(), rank));
+        }
+    }
+    if matched_pids.is_empty() {
+        return None;
+    }
+    matched_pids.sort_by_key(|a| std::cmp::Reverse(a.2));
+    if matched_pids.len() == 1 || matched_pids[0].2 > matched_pids[1].2 {
+        return Some((matched_pids[0].0, matched_pids[0].1.clone()));
+    }
+    None
+}
+
+/// Pure, `< 5ms`, zero-token local intent matcher over pre-staged `ScreenIndex` and `CGWindowList`.
+/// Returns `Some(FastPathPlan)` ONLY for unambiguous high-confidence direct commands; returns
+/// `None` on any ambiguity, multi-step phrasing, or missing match so Claude handles it cleanly.
+pub fn match_fast_path(
+    prompt: &str,
+    index: Option<&ScreenIndex>,
+    open_windows: &[OpenWindowSummary],
+) -> Option<FastPathPlan> {
+    let norm = clean_prompt(prompt);
+    if norm.is_empty() {
+        return None;
+    }
+
+    // 1. Instant overlay clear (< 1ms).
+    const CLEAR_EXACT: &[&str] = &[
+        "убери рамку",
+        "убери подсветку",
+        "удали подсветку",
+        "очисти экран",
+        "clear overlay",
+        "clear highlight",
+        "remove highlight",
+        "clear",
+    ];
+    if CLEAR_EXACT.contains(&norm.as_str()) {
+        return Some(FastPathPlan::ClearOverlay);
+    }
+
+    // Reject multi-step or verbose prompts immediately.
+    if is_compound_or_long(&norm, 8) {
+        return None;
+    }
+
+    // 2. Direct safe menu commands ("открой настройки", "open settings", "open preferences").
+    if let Some(idx) = index.filter(|i| i.pid > 0) {
+        const SETTINGS_CMDS: &[&str] = &[
+            "открой настройки",
+            "открыть настройки",
+            "open settings",
+            "open preferences",
+        ];
+        if SETTINGS_CMDS.contains(&norm.as_str()) {
+            return Some(FastPathPlan::InvokeMenu {
+                pid: idx.pid,
+                app_name: idx.app_name.clone(),
+                menu_candidates: vec![
+                    vec!["Settings".into()],
+                    vec!["Preferences".into()],
+                    vec!["Настройки".into()],
+                ],
+                spoken_reply: "Открыл настройки.".into(),
+            });
+        }
+    }
+
+    // 3. Direct App / Window switch ("переключись в Telegram", "открой Chrome", "switch to Dia").
+    const SWITCH_PREFIXES: &[&str] = &[
+        "переключись в ",
+        "переключись на ",
+        "переключи в ",
+        "переключи на ",
+        "перейди в ",
+        "открой ",
+        "switch to ",
+        "focus ",
+        "open ",
+    ];
+    if norm.split_whitespace().count() <= 5 {
+        if let Some(target_app) = extract_after_prefix(&norm, SWITCH_PREFIXES) {
+            let windows_src: &[OpenWindowSummary] = if !open_windows.is_empty() {
+                open_windows
+            } else if let Some(idx) = index {
+                &idx.open_windows
+            } else {
+                &[]
+            };
+            if let Some((pid, app_name)) = match_window_app(target_app, windows_src) {
+                return Some(FastPathPlan::SwitchApp { pid, app_name });
+            }
+        }
+    }
+
+    // 4. Direct Point / Highlight over pre-staged ScreenIndex (single clear high-confidence winner).
+    let idx = index?;
+    if idx.nodes.is_empty() {
+        return None;
+    }
+    const HIGHLIGHT_PREFIXES: &[&str] = &[
+        "подсвети ",
+        "покажи где тут ",
+        "покажи где здесь ",
+        "покажи где ",
+        "покажи ",
+        "где тут ",
+        "где здесь ",
+        "где кнопка ",
+        "где ",
+        "найди на экране ",
+        "where is the ",
+        "where is ",
+        "where's the ",
+        "where's ",
+        "highlight the ",
+        "highlight ",
+        "point to the ",
+        "point to ",
+        "show me where ",
+        "show me ",
+    ];
+    let raw_target = extract_after_prefix(&norm, HIGHLIGHT_PREFIXES)?;
+    let target = strip_leading_fillers(raw_target);
+    if target.chars().count() < 2 || target.split_whitespace().count() > 4 {
+        return None;
+    }
+    let terms = expand_query_terms(&target);
+
+    let mut scored: Vec<(&crate::tools::screen_index::ScreenNode, f64)> = idx
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let s = score_node_against_terms(&node.text, node.source, &terms);
+            (s > 0.0).then_some((node, s))
+        })
+        .collect();
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let (winner, top_score) = scored[0];
+    let runner_up_score = scored.get(1).map(|(_, s)| *s).unwrap_or(0.0);
+
+    // Require high confidence (>= 82) and clear winner margin (>= 12 over #2, or distinct non-identical
+    // high-confidence single match) so ambiguous screens fall through cleanly to Claude.
+    let clear_winner = top_score >= 82.0
+        && (scored.len() == 1 || (top_score - runner_up_score) >= 12.0);
+    if !clear_winner {
+        return None;
+    }
+
+    Some(FastPathPlan::Highlight {
+        node_id: winner.id,
+        label: winner.text.clone(),
+        rect: winner.rect,
+        display: idx.display,
+        score: top_score,
+    })
+}
+
+/// Executes a matched [`FastPathPlan`] locally in `~10–40ms` with zero cloud calls.
+/// Returns `Ok(Some(brief_reply))` on success, or `Ok(None)` if execution could not complete
+/// (e.g., menu item unavailable) so the caller can fall through seamlessly to Claude.
+pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Option<String>> {
+    match plan {
+        FastPathPlan::ClearOverlay => {
+            overlay::clear_overlay(app);
+            Ok(Some("Убрал подсветку.".into()))
+        }
+        FastPathPlan::Highlight {
+            node_id,
+            label,
+            rect,
+            display,
+            score,
+        } => {
+            tracing::info!(
+                node_id,
+                label = %label,
+                score,
+                "Rust Fast-Path executing local overlay_highlight (0 tokens)"
+            );
+            let _ = overlay::show_highlight(
+                app,
+                rect,
+                display,
+                Some(label.clone()),
+                None,
+                Some(overlay::DEFAULT_OVERLAY_TTL_MS),
+            )?;
+            Ok(Some(format!("Подсветил «{label}».")))
+        }
+        FastPathPlan::SwitchApp { pid, app_name } => {
+            tracing::info!(
+                pid,
+                app_name = %app_name,
+                "Rust Fast-Path switching active window (0 tokens)"
+            );
+            let res = tokio::task::spawn_blocking(move || crate::os::current().activate_pid(pid))
+                .await?;
+            if res.is_ok() {
+                Ok(Some(format!("Переключил на {app_name}.")))
+            } else {
+                Ok(None)
+            }
+        }
+        FastPathPlan::InvokeMenu {
+            pid,
+            app_name,
+            menu_candidates,
+            spoken_reply,
+        } => {
+            let invoked = tokio::task::spawn_blocking(move || {
+                for path in &menu_candidates {
+                    if let Ok(matched) = ax::ax_menu_invoke(pid, path) {
+                        return Some(matched);
+                    }
+                }
+                None
+            })
+            .await?;
+            if let Some(matched) = invoked {
+                tracing::info!(
+                    pid,
+                    app_name = %app_name,
+                    menu = %matched,
+                    "Rust Fast-Path invoked AXMenuBar item (0 tokens)"
+                );
+                Ok(Some(spoken_reply))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os::ax::ScreenRect;
+    use crate::tools::screen_index::{ScreenDelta, ScreenNode};
+    use std::time::Instant;
+
+    fn sample_index(nodes: Vec<ScreenNode>, open_windows: Vec<OpenWindowSummary>) -> ScreenIndex {
+        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0);
+        ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Dia".into(),
+            pid: 555,
+            window_title: "GitHub".into(),
+            display,
+            window_rect: LogicalRect::new(0.0, 25.0, 1512.0, 957.0),
+            frame_fingerprint: 7,
+            nodes,
+            ax_elapsed_ms: 8,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 42,
+            delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows,
+        }
+    }
+
+    #[test]
+    fn fast_path_highlights_unambiguous_ru_en_synonym_match_with_zero_tokens() {
+        let idx = sample_index(
+            vec![
+                ScreenNode {
+                    id: 1,
+                    role: "input".into(),
+                    text: "Search".into(),
+                    rect: LogicalRect::new(180.0, 60.0, 220.0, 32.0),
+                    source: NodeSource::Merged,
+                },
+                ScreenNode {
+                    id: 2,
+                    role: "button".into(),
+                    text: "Export".into(),
+                    rect: LogicalRect::new(1120.0, 60.0, 90.0, 32.0),
+                    source: NodeSource::Merged,
+                },
+            ],
+            vec![],
+        );
+
+        match match_fast_path("Где тут поиск?", Some(&idx), &[]) {
+            Some(FastPathPlan::Highlight { node_id, label, .. }) => {
+                assert_eq!(node_id, 1);
+                assert_eq!(label, "Search");
+            }
+            other => panic!("expected Highlight for Search, got {other:?}"),
+        }
+
+        match match_fast_path("Highlight Export", Some(&idx), &[]) {
+            Some(FastPathPlan::Highlight { node_id, label, .. }) => {
+                assert_eq!(node_id, 2);
+                assert_eq!(label, "Export");
+            }
+            other => panic!("expected Highlight for Export, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fast_path_falls_through_on_ambiguous_duplicate_targets_or_multi_step_commands() {
+        let idx = sample_index(
+            vec![
+                ScreenNode {
+                    id: 1,
+                    role: "button".into(),
+                    text: "Save".into(),
+                    rect: LogicalRect::new(100.0, 60.0, 80.0, 28.0),
+                    source: NodeSource::Merged,
+                },
+                ScreenNode {
+                    id: 2,
+                    role: "button".into(),
+                    text: "Save".into(),
+                    rect: LogicalRect::new(500.0, 420.0, 80.0, 28.0),
+                    source: NodeSource::Merged,
+                },
+            ],
+            vec![OpenWindowSummary {
+                pid: 900,
+                app_name: "Telegram".into(),
+                title: "Wishes".into(),
+                rect: ScreenRect {
+                    x: 0.0,
+                    y: 25.0,
+                    width: 1200.0,
+                    height: 800.0,
+                },
+            }],
+        );
+
+        // Two equally scored "Save" buttons -> ambiguous -> MUST fall through to Claude (`None`).
+        assert_eq!(match_fast_path("Подсвети Save", Some(&idx), &[]), None);
+
+        // Compound multi-step request -> MUST fall through to Claude (`None`).
+        assert_eq!(
+            match_fast_path("Открой Telegram и собери вишлист", Some(&idx), &idx.open_windows),
+            None
+        );
+
+        // Simple unambiguous app switch -> matches instantly!
+        assert_eq!(
+            match_fast_path("Переключись в Телеграм", Some(&idx), &idx.open_windows),
+            Some(FastPathPlan::SwitchApp {
+                pid: 900,
+                app_name: "Telegram".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn fast_path_matches_clear_overlay_and_direct_settings_menu() {
+        let idx = sample_index(vec![], vec![]);
+        assert_eq!(
+            match_fast_path("Убери рамку", Some(&idx), &[]),
+            Some(FastPathPlan::ClearOverlay)
+        );
+        assert!(matches!(
+            match_fast_path("Открой настройки", Some(&idx), &[]),
+            Some(FastPathPlan::InvokeMenu { pid: 555, .. })
+        ));
+    }
+}

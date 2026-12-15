@@ -435,10 +435,10 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
 .user.partial { opacity: 0.65; font-style: italic; }
 .assistant { font-size: 13px; line-height: 1.44; color: var(--ink-1); }
 .assistant.is-clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
+  max-block-size: var(--assistant-collapsed-max, 440px);
   overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
 }
 .assistant:empty { display: none; }
 .user:empty { display: none; }

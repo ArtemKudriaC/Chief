@@ -14,11 +14,13 @@ use image::{
     imageops::{self, FilterType},
     Rgb, RgbImage,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::os::coords::{active_displays, primary_display, DisplayGeometry, LogicalRect};
+use crate::os::coords::{
+    active_displays, display_for_rect, primary_display, DisplayGeometry, LogicalRect,
+};
 
 const PRESTAGE_COOLDOWN_MS: u64 = 1200;
 
@@ -79,6 +81,7 @@ pub fn bgra_luma_fingerprint(
 
 /// Encodes a [`LiveFrame`] (optionally cropped to a global [`LogicalRect`]) directly from RAM into
 /// a compressed base64 JPEG for on-demand multimodal inspection.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn encode_frame_jpeg(
     frame: &LiveFrame,
     crop_logical: Option<LogicalRect>,
@@ -163,6 +166,158 @@ mod macos_sc {
         ) -> c_int;
         fn chief_sc_snapshot_free(snapshot: ChiefScSnapshot);
         fn chief_sc_free_error(err: *mut c_char);
+        fn chief_sc_start_pane_stream(
+            display_id: u32,
+            exclude_pid: i32,
+            src_x: f64,
+            src_y: f64,
+            src_w: f64,
+            src_h: f64,
+            fps: f64,
+            callback: ChiefScPaneFrameCallback,
+            callback_ctx: *mut std::ffi::c_void,
+            out_error: *mut *mut c_char,
+        ) -> *mut std::ffi::c_void;
+        fn chief_sc_stop_pane_stream(handle: *mut std::ffi::c_void);
+    }
+
+    type ChiefScPaneFrameCallback = extern "C" fn(
+        ctx: *mut std::ffi::c_void,
+        bgra_base: *const u8,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+    );
+
+    pub struct PaneStreamShared {
+        pub latest: Mutex<Option<ScanPaneFrame>>,
+        pub seq: AtomicU64,
+        pub notify: tokio::sync::Notify,
+    }
+
+    extern "C" fn on_pane_frame(
+        ctx: *mut std::ffi::c_void,
+        bgra_base: *const u8,
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+    ) {
+        if ctx.is_null() || bgra_base.is_null() || width == 0 || height == 0 {
+            return;
+        }
+        let stride = bytes_per_row as usize;
+        let row_bytes = (width as usize).saturating_mul(4);
+        if stride < row_bytes {
+            return;
+        }
+        let total = stride.saturating_mul(height as usize);
+        let raw_slice = unsafe { std::slice::from_raw_parts(bgra_base, total) };
+        let fp = bgra_luma_fingerprint(raw_slice, width, height, stride);
+
+        let shared = unsafe { &*(ctx as *const PaneStreamShared) };
+        {
+            let guard = shared.latest.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|f| f.fingerprint == fp) {
+                // Frame content unchanged — skip full-buffer memcpy.
+                return;
+            }
+        }
+
+        let mut packed = Vec::with_capacity(row_bytes * (height as usize));
+        if stride == row_bytes {
+            packed.extend_from_slice(&raw_slice[..row_bytes * (height as usize)]);
+        } else {
+            for y in 0..(height as usize) {
+                let start = y * stride;
+                packed.extend_from_slice(&raw_slice[start..start + row_bytes]);
+            }
+        }
+        let seq = shared.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let frame = ScanPaneFrame {
+            width,
+            height,
+            bgra: Arc::new(packed),
+            fingerprint: fp,
+            seq,
+        };
+        *shared.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        shared.notify.notify_waiters();
+    }
+
+    pub struct NativePaneStream {
+        raw: *mut std::ffi::c_void,
+        shared_ptr: *mut PaneStreamShared,
+    }
+
+    unsafe impl Send for NativePaneStream {}
+    unsafe impl Sync for NativePaneStream {}
+
+    impl NativePaneStream {
+        pub fn start(
+            display: DisplayGeometry,
+            pane_logical: LogicalRect,
+            fps: f64,
+        ) -> Result<Self> {
+            let local = pane_logical.to_display_local(&display);
+            let shared = Box::new(PaneStreamShared {
+                latest: Mutex::new(None),
+                seq: AtomicU64::new(0),
+                notify: tokio::sync::Notify::new(),
+            });
+            let shared_ptr = Box::into_raw(shared);
+            let exclude_pid = std::process::id() as i32;
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let raw = unsafe {
+                chief_sc_start_pane_stream(
+                    display.display_id,
+                    exclude_pid,
+                    local.x,
+                    local.y,
+                    local.width,
+                    local.height,
+                    fps,
+                    on_pane_frame,
+                    shared_ptr.cast::<std::ffi::c_void>(),
+                    &mut err_ptr,
+                )
+            };
+            if raw.is_null() {
+                unsafe {
+                    drop(Box::from_raw(shared_ptr));
+                }
+                let msg = if !err_ptr.is_null() {
+                    let s = unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() };
+                    unsafe { chief_sc_free_error(err_ptr) };
+                    s
+                } else {
+                    "Failed to start task-scoped pane SCStream".into()
+                };
+                bail!("{msg}");
+            }
+            if !err_ptr.is_null() {
+                unsafe { chief_sc_free_error(err_ptr) };
+            }
+            Ok(Self { raw, shared_ptr })
+        }
+
+        pub fn shared(&self) -> &PaneStreamShared {
+            unsafe { &*self.shared_ptr }
+        }
+    }
+
+    impl Drop for NativePaneStream {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { chief_sc_stop_pane_stream(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+            if !self.shared_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(self.shared_ptr));
+                }
+                self.shared_ptr = std::ptr::null_mut();
+            }
+        }
     }
 
     pub fn capture_once(mut display: DisplayGeometry) -> Result<LiveFrame> {
@@ -211,6 +366,193 @@ mod macos_sc {
             bgra: Arc::new(packed),
             fingerprint: fp,
         })
+    }
+}
+
+/// One pane-cropped 32-bit BGRA frame produced by the task-scoped [`ScanPaneStream`].
+#[derive(Clone)]
+pub struct ScanPaneFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Arc<Vec<u8>>,
+    pub fingerprint: u64,
+    pub seq: u64,
+}
+
+/// Computes the exact feed-body `sourceRect` (global logical points) for `scan_scroll_ocr`:
+/// - For two-pane messaging apps (Telegram, Slack, Discord, WhatsApp): strictly crops to the
+///   right-hand message feed (`x >= window.x + 0.45 * width`), excluding the left chat sidebar,
+///   the top chat header bar (~58pt), and the bottom composer/mute bar (~54pt).
+/// - For general scrollable apps: crops inside the window below the ~40pt titlebar.
+pub fn compute_scan_pane_source_rect(window: LogicalRect, is_messaging: bool) -> LogicalRect {
+    if is_messaging {
+        let pane_x = window.x + window.width * 0.45;
+        let pane_w = (window.width * 0.55).max(80.0);
+        let top_trim = (window.height * 0.08).clamp(48.0, 68.0);
+        let bottom_trim = (window.height * 0.07).clamp(44.0, 62.0);
+        let pane_y = window.y + top_trim;
+        let pane_h = (window.height - top_trim - bottom_trim).max(120.0);
+        LogicalRect::new(pane_x, pane_y, pane_w, pane_h).clamp_to(window)
+    } else {
+        let top_trim = (window.height * 0.05).clamp(28.0, 46.0);
+        LogicalRect::new(
+            window.x,
+            window.y + top_trim,
+            window.width.max(80.0),
+            (window.height - top_trim).max(120.0),
+        )
+        .clamp_to(window)
+    }
+}
+
+/// Task-scoped temporary `SCStream` opened ONLY inside `scan_scroll_ocr` at 30 FPS cropped to
+/// the target message pane (`sourceRect`), excluding Chief's own PID. Unconditionally torn down
+/// on drop so zero persistent menu-bar capture indicator or idle overhead remains.
+pub struct ScanPaneStream {
+    #[cfg(target_os = "macos")]
+    inner: macos_sc::NativePaneStream,
+}
+
+impl ScanPaneStream {
+    pub fn start(pane_logical: LogicalRect) -> Result<Self> {
+        if !crate::tools::screen::has_screen_recording_permission() {
+            bail!("Screen Recording permission is required for fast pane streaming");
+        }
+        let displays = active_displays();
+        let display = display_for_rect(&displays, pane_logical).unwrap_or_else(primary_display);
+        #[cfg(target_os = "macos")]
+        {
+            let inner = macos_sc::NativePaneStream::start(display, pane_logical, 30.0)?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = display;
+            bail!("Task-scoped SCStream is available on macOS")
+        }
+    }
+
+    pub fn latest_frame(&self) -> Option<ScanPaneFrame> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner
+                .shared()
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// Waits up to `timeout_ms` for the initial pane frame right after stream start (~20–40ms).
+    pub async fn wait_initial_frame(&self, timeout_ms: u64) -> Option<ScanPaneFrame> {
+        if let Some(frame) = self.latest_frame() {
+            return Some(frame);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let shared = self.inner.shared();
+            loop {
+                let notified = shared.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(frame) = self.latest_frame() {
+                    return Some(frame);
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return self.latest_frame();
+                }
+                let _ = tokio::time::timeout(rem, notified).await;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = timeout_ms;
+            None
+        }
+    }
+
+    /// Event-driven scroll-settle wait:
+    /// 1. Waits up to `change_timeout_ms` for the pane fingerprint to differ from `prev_fp`.
+    /// 2. Once movement is seen, waits until no new frame arrives for `stable_window_ms` (~65ms),
+    ///    capped at `max_settle_ms` (~180ms), returning `(settled_frame, true)`.
+    /// 3. If `prev_fp` never changed within `change_timeout_ms`, returns `(latest, false)`.
+    pub async fn wait_for_scroll_settle(
+        &self,
+        prev_fp: u64,
+        change_timeout_ms: u64,
+        stable_window_ms: u64,
+        max_settle_ms: u64,
+    ) -> Option<(ScanPaneFrame, bool)> {
+        #[cfg(target_os = "macos")]
+        {
+            let shared = self.inner.shared();
+            let change_deadline = Instant::now() + Duration::from_millis(change_timeout_ms);
+
+            // Phase 1: wait for first frame whose fingerprint differs from `prev_fp`.
+            let mut current = loop {
+                let notified = shared.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(cur) = self.latest_frame() {
+                    if cur.fingerprint != prev_fp {
+                        break cur;
+                    }
+                }
+                let rem = change_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return self.latest_frame().map(|f| {
+                        let moved = f.fingerprint != prev_fp;
+                        (f, moved)
+                    });
+                }
+                let _ = tokio::time::timeout(rem, notified).await;
+            };
+
+            // Phase 2: wait for scroll animation/momentum to settle (`stable_window_ms` quiet).
+            let settle_deadline = Instant::now() + Duration::from_millis(max_settle_ms);
+            loop {
+                let rem_total = settle_deadline.saturating_duration_since(Instant::now());
+                if rem_total.is_zero() {
+                    return Some((current, true));
+                }
+                let wait = Duration::from_millis(stable_window_ms).min(rem_total);
+                let notified = shared.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(latest) = self.latest_frame() {
+                    if latest.seq != current.seq {
+                        current = latest;
+                        continue;
+                    }
+                }
+                match tokio::time::timeout(wait, notified).await {
+                    Ok(()) => {
+                        if let Some(latest) = self.latest_frame() {
+                            current = latest;
+                        }
+                    }
+                    Err(_) => {
+                        // Quiet for `stable_window_ms` — frame is sharp and settled!
+                        if let Some(latest) = self.latest_frame() {
+                            current = latest;
+                        }
+                        return Some((current, true));
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (prev_fp, change_timeout_ms, stable_window_ms, max_settle_ms);
+            None
+        }
     }
 }
 
@@ -270,7 +612,17 @@ fn prestage_throttle() -> &'static PrestageThrottle {
 /// strictly locally in RAM while the user finishes speaking — never sent to Claude unless
 /// smart screen-context gating determines the finalized transcript needs screen context.
 pub fn trigger_speech_onset_prestage(app: &tauri::AppHandle) {
-    // Never trigger a TCC permission prompt during passive voice onset.
+    use tauri::Manager;
+    // 1. Speech-Onset Freeze: instantaneously pause any running `ui_act_sequence` BEFORE the next
+    //    atomic step so zero stray clicks fire during the VAD silence tail.
+    crate::brain::steer::freeze_active_sequence_on_speech_onset(app);
+
+    // 2. Speech-Onset HTTP/2 TLS Connection Warmer: keep persistent `TCP_NODELAY` TLS pool warm.
+    if let Some(brain) = app.try_state::<crate::brain::Brain>() {
+        brain.warm_connection();
+    }
+
+    // 3. Never trigger a TCC permission prompt during passive voice onset.
     if !crate::tools::screen::has_screen_recording_permission() {
         return;
     }

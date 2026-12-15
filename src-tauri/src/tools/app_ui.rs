@@ -369,106 +369,163 @@ async fn capture_window_pane_fingerprint(
     Some(fp)
 }
 
+/// Computes crisp pixel-unit scroll delta (`kCGScrollEventUnitPixel`) equal to ~78% of the
+/// pane's logical height so consecutive frames keep ~22% visual overlap for overlap deduplication.
+pub fn scroll_pixel_delta_for_pane(direction: ScrollDirection, pane_height_pt: f64) -> i32 {
+    let mag = (pane_height_pt * 0.78).round().clamp(260.0, 920.0) as i32;
+    match direction {
+        ScrollDirection::Up => mag,
+        ScrollDirection::Down => -mag,
+    }
+}
+
+/// Compact downscaled RAM JPEG crop extracted for a captionless photo/media post gap.
+#[derive(Clone, Debug)]
+pub struct ScannedPhotoCrop {
+    pub marker_key: String,
+    pub jpeg_base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+const MAX_SCAN_PHOTO_CROPS: usize = 6;
+const SCAN_PHOTO_CROP_MAX_DIM: u32 = 384;
 #[cfg(target_os = "macos")]
-async fn capture_window_temp_with_pane_fingerprint(
-    app_name: &str,
-    crop_message_pane: bool,
-    window_rect: Option<ax::ScreenRect>,
-) -> Option<(TempWindowFile, u64)> {
-    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows())
-        .await
-        .ok()?
-        .ok()?;
-    let win = select_window_for_app(&windows, app_name)
-        .filter(|w| w.has_window && w.window_id != 0)?
-        .clone();
-    let temp = TempWindowFile(temp_window_path());
-    let status = tokio::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-l", &win.window_id.to_string()])
-        .arg(&temp.0)
-        .kill_on_drop(true)
-        .status()
-        .await
-        .ok()?;
-    if !status.success() || !temp.0.is_file() {
+const SCAN_OCR_WORKERS: usize = 3;
+
+/// Crops a vertical band `[y_top_norm..y_bot_norm]` directly from an in-RAM BGRA pane buffer,
+/// downscales it so `max(w, h) <= max_dim`, and encodes a compact JPEG base64 string (zero disk).
+pub fn encode_bgra_band_jpeg(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    y_top_norm: f64,
+    y_bot_norm: f64,
+    max_dim: u32,
+) -> Option<(String, u32, u32)> {
+    use base64::Engine;
+    if width < 32 || height < 32 || bgra.len() < (width as usize) * (height as usize) * 4 {
         return None;
     }
-    let path = temp.0.clone();
-    let fp = tokio::task::spawn_blocking(move || {
-        crate::tools::screen::fingerprint_screen_file_pane(
-            &path,
-            crop_message_pane,
-            window_rect,
-            None,
-        )
-    })
-    .await
-    .ok()?
-    .ok()?;
-    Some((temp, fp))
-}
-
-#[cfg(target_os = "macos")]
-async fn ocr_temp_window_file(
-    temp: TempWindowFile,
-    crop_message_pane: bool,
-    window_rect: Option<ax::ScreenRect>,
-) -> Result<Vec<String>> {
-    let path = temp.0.clone();
-    let (lines, _) = tokio::task::spawn_blocking(move || {
-        crate::tools::screen::ocr_and_fingerprint_screen_file(
-            &path,
-            crop_message_pane,
-            window_rect,
-            None,
-        )
-    })
-    .await??;
-    drop(temp);
-    Ok(lines)
-}
-
-#[cfg(target_os = "macos")]
-async fn capture_window_pane_ocr_and_fingerprint(
-    app_name: &str,
-    crop_message_pane: bool,
-    window_rect: Option<ax::ScreenRect>,
-) -> Result<(Vec<String>, u64)> {
-    let windows = tokio::task::spawn_blocking(|| crate::os::current().list_windows()).await??;
-    let win = select_window_for_app(&windows, app_name)
-        .filter(|w| w.has_window && w.window_id != 0)
-        .with_context(|| format!("No open window found for {app_name}"))?
-        .clone();
-    let temp = TempWindowFile(temp_window_path());
-    let status = tokio::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-l", &win.window_id.to_string()])
-        .arg(&temp.0)
-        .kill_on_drop(true)
-        .status()
-        .await
-        .context("Could not run macOS screencapture")?;
-    if !status.success() || !temp.0.is_file() {
-        bail!(
-            "Could not capture window {} of {} for Vision OCR (check Screen Recording permission)",
-            win.window_id,
-            win.app_name
-        );
+    let y0 = (y_top_norm.clamp(0.0, 0.98) * f64::from(height)).floor() as u32;
+    let y1 = (y_bot_norm.clamp(0.02, 1.0) * f64::from(height)).ceil() as u32;
+    let crop_h = y1.saturating_sub(y0);
+    if crop_h < 24 {
+        return None;
     }
-    let path = temp.0.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        crate::tools::screen::ocr_and_fingerprint_screen_file(
-            &path,
-            crop_message_pane,
-            window_rect,
-            None,
-        )
+    let x0 = (0.04 * f64::from(width)).floor() as u32;
+    let x1 = (0.96 * f64::from(width)).ceil() as u32;
+    let crop_w = x1.saturating_sub(x0);
+    if crop_w < 24 {
+        return None;
+    }
+
+    let mut rgb = Vec::with_capacity((crop_w as usize) * (crop_h as usize) * 3);
+    let stride = (width as usize) * 4;
+    for y in y0..y1 {
+        let row_off = (y as usize) * stride;
+        for x in x0..x1 {
+            let off = row_off + (x as usize) * 4;
+            rgb.push(bgra[off + 2]); // R
+            rgb.push(bgra[off + 1]); // G
+            rgb.push(bgra[off]); // B
+        }
+    }
+
+    let img = image::RgbImage::from_raw(crop_w, crop_h, rgb)?;
+    let dyn_img = image::DynamicImage::ImageRgb8(img);
+    let resized = if crop_w > max_dim || crop_h > max_dim {
+        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let out_w = resized.width();
+    let out_h = resized.height();
+    let mut jpeg = Vec::with_capacity(16 * 1024);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72);
+    encoder.encode_image(&resized).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    Some((b64, out_w, out_h))
+}
+
+/// Renumbers chronological photo-gap tokens in `stitched_lines` into `[PHOTO_CROP_#1]`..`[PHOTO_CROP_#N]`
+/// (capped at `max_crops`) and returns the ordered JPEG crops to attach to `Output.content`.
+pub fn finalize_photo_crop_markers(
+    stitched_lines: &mut [String],
+    crops: &[ScannedPhotoCrop],
+    max_crops: usize,
+) -> Vec<(usize, ScannedPhotoCrop)> {
+    let mut map: std::collections::HashMap<&str, &ScannedPhotoCrop> =
+        std::collections::HashMap::with_capacity(crops.len());
+    for crop in crops {
+        map.insert(crop.marker_key.as_str(), crop);
+    }
+    let mut attached: Vec<(usize, ScannedPhotoCrop)> = Vec::new();
+    for line in stitched_lines.iter_mut() {
+        let trimmed = line.trim();
+        if let Some(crop) = map.get(trimmed) {
+            if attached.len() < max_crops {
+                let idx = attached.len() + 1;
+                *line = format!("[PHOTO_CROP_#{idx}] (captionless media post — see attached image #{idx})");
+                attached.push((idx, (*crop).clone()));
+            } else {
+                *line = "[Photo/media post without text caption]".into();
+            }
+        }
+    }
+    attached
+}
+
+/// Fast pixel-unit scroll burst (`kCGScrollEventUnitPixel`) when the cursor is already over `point`.
+#[cfg(target_os = "macos")]
+async fn send_fast_pixel_scroll_mac(
+    target_pid: i32,
+    point: (i32, i32),
+    total_dy_px: i32,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if ax::macos_impl::frontmost_app().map(|(p, _)| p) != Some(target_pid) {
+            let _ = ax::macos_impl::position_cursor_for_scroll(target_pid, point)?;
+        }
+        ax::macos_impl::post_pixel_scroll_wheel(point, total_dy_px)
     })
-    .await??;
-    drop(temp);
-    Ok(result)
+    .await?
 }
 
 #[cfg(target_os = "macos")]
+async fn send_verified_pixel_scroll_mac(
+    target_pid: i32,
+    point: (i32, i32),
+    total_dy_px: i32,
+) -> Result<(i32, i32)> {
+    tokio::task::spawn_blocking(move || {
+        let verified = ax::macos_impl::position_cursor_for_scroll(target_pid, point)?;
+        ax::macos_impl::post_pixel_scroll_wheel(verified, total_dy_px)?;
+        Ok(verified)
+    })
+    .await?
+}
+
+/// Fast scroll burst when the cursor is already verified over `point` during `scan_scroll_ocr`
+/// (re-verifies focus only if `target_pid` is no longer frontmost).
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+async fn send_fast_scroll_wheel_mac(
+    target_pid: i32,
+    point: (i32, i32),
+    total_wheel_delta: i32,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if ax::macos_impl::frontmost_app().map(|(p, _)| p) != Some(target_pid) {
+            let _ = ax::macos_impl::position_cursor_for_scroll(target_pid, point)?;
+        }
+        ax::macos_impl::post_chunked_scroll_wheel(point, total_wheel_delta)
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 async fn send_verified_scroll_wheel_mac(
     target_pid: i32,
     point: (i32, i32),
@@ -722,15 +779,11 @@ pub const RESET_TO_BOTTOM_WHEEL_DELTA: i32 = -36;
 /// Fast settle delay (ms) between `reset_to_bottom` downward nudges.
 pub const RESET_TO_BOTTOM_SETTLE_MS: u64 = 120;
 /// Single probe scroll tick (line units) for probe-first scrollability verification.
+#[allow(dead_code)]
 pub const PROBE_SCROLL_LINES: i32 = 6;
-/// Settle wait (ms) after emitting a single probe scroll tick.
+/// Settle wait (ms) after emitting a single probe scroll tick (used in unit tests).
+#[cfg(test)]
 pub const PROBE_SETTLE_MS: u64 = 180;
-/// Post-scroll settle delay (ms) inside the fast local `scan_scroll_ocr` loop.
-pub const SCAN_STEP_SETTLE_MS: u64 = 200;
-/// First lazy-load backoff wait (ms) inside `scan_scroll_ocr`.
-pub const SCAN_LAZY_LOAD_WAIT_MS: u64 = 600;
-/// Second lazy-load backoff wait (ms) after retrying scroll inside `scan_scroll_ocr`.
-pub const SCAN_LAZY_LOAD_RETRY_WAIT_MS: u64 = 1000;
 /// Default maximum pages scanned by `scan_scroll_ocr`.
 pub const DEFAULT_SCAN_MAX_PAGES: usize = 35;
 /// Hard ceiling on pages scanned by a single `scan_scroll_ocr` call.
@@ -895,6 +948,7 @@ where
 }
 
 /// Result of the probe-first check before entering a local scroll-and-OCR scan loop.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeOutcome {
     Moved {
@@ -912,6 +966,7 @@ pub enum ProbeOutcome {
 /// Probe-first scrollability check: emits a single small scroll tick at `primary` and checks the
 /// 32×32 grayscale pane fingerprint after `PROBE_SETTLE_MS` (~180ms); if unchanged, tries
 /// `fallback` once; if still unchanged, fails fast immediately with diagnostics instead of looping.
+#[cfg(test)]
 pub async fn probe_scrollable_pane<FProbe, FutProbe, FSleep, FutSleep, FCap, FutCap, FDiag>(
     initial_fp: u64,
     primary: (i32, i32),
@@ -978,24 +1033,675 @@ pub fn normalize_ocr_line(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Returns the first `stop_patterns` entry matching any line (or the joined text) of a scanned
-/// page using case- and `ё/е`-insensitive substring matching.
+/// Parsed standalone date-divider pill from a messaging feed (e.g. `24 сентября`, `August 29`, `01.09.2026`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDatePill {
+    pub display_text: String,
+    pub month: u32,
+    pub day: u32,
+    pub year: Option<i32>,
+}
+
+impl ParsedDatePill {
+    /// Resolves calendar `NaiveDate` relative to `today` when the year is omitted on the pill.
+    pub fn resolve_date(&self, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
+        use chrono::Datelike;
+        if let Some(y) = self.year {
+            return chrono::NaiveDate::from_ymd_opt(y, self.month, self.day);
+        }
+        let cur_year = today.year();
+        if let Some(candidate) = chrono::NaiveDate::from_ymd_opt(cur_year, self.month, self.day) {
+            // Allow 1-day clock-skew tolerance; dates strictly in the future belong to last year.
+            if candidate > today + chrono::Duration::days(1) {
+                return chrono::NaiveDate::from_ymd_opt(cur_year - 1, self.month, self.day);
+            }
+            return Some(candidate);
+        }
+        chrono::NaiveDate::from_ymd_opt(cur_year - 1, self.month, self.day)
+    }
+}
+
+fn parse_month_name_token(tok: &str) -> Option<u32> {
+    let cleaned = tok.trim_matches(|c: char| !c.is_alphabetic());
+    match cleaned {
+        "январь" | "января" | "янв" | "january" | "jan" => Some(1),
+        "февраль" | "февраля" | "фев" | "february" | "feb" => Some(2),
+        "март" | "марта" | "мар" | "march" | "mar" => Some(3),
+        "апрель" | "апреля" | "апр" | "april" | "apr" => Some(4),
+        "май" | "мая" | "may" => Some(5),
+        "июнь" | "июня" | "июн" | "june" | "jun" => Some(6),
+        "июль" | "июля" | "июл" | "july" | "jul" => Some(7),
+        "август" | "августа" | "авг" | "august" | "aug" => Some(8),
+        "сентябрь" | "сентября" | "сен" | "сент" | "september" | "sep" | "sept" => Some(9),
+        "октябрь" | "октября" | "окт" | "october" | "oct" => Some(10),
+        "ноябрь" | "ноября" | "ноя" | "november" | "nov" => Some(11),
+        "декабрь" | "декабря" | "дек" | "december" | "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_year_token(raw: &str) -> Option<i32> {
+    let trimmed = raw
+        .trim_end_matches("г.")
+        .trim_end_matches('г')
+        .trim_matches(|c: char| !c.is_ascii_digit());
+    if trimmed.len() == 4 {
+        let y: i32 = trimmed.parse().ok()?;
+        (2000..=2100).contains(&y).then_some(y)
+    } else if trimmed.len() == 2 {
+        let y: i32 = trimmed.parse().ok()?;
+        Some(2000 + y)
+    } else {
+        None
+    }
+}
+
+/// Parses a short standalone date string (RU/EN/numeric/relative) without geometry checks.
+pub fn parse_standalone_date_text(raw: &str, today: chrono::NaiveDate) -> Option<ParsedDatePill> {
+    use chrono::Datelike;
+
+    let display = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if display.is_empty() || display.chars().count() > 28 {
+        return None;
+    }
+    let norm = normalize_ocr_line(&display);
+
+    // 1. Relative date pills ("Сегодня", "Вчера", "Today", "Yesterday").
+    if matches!(norm.as_str(), "сегодня" | "today") {
+        return Some(ParsedDatePill {
+            display_text: display,
+            month: today.month(),
+            day: today.day(),
+            year: Some(today.year()),
+        });
+    }
+    if matches!(norm.as_str(), "вчера" | "yesterday") {
+        let yest = today - chrono::Duration::days(1);
+        return Some(ParsedDatePill {
+            display_text: display,
+            month: yest.month(),
+            day: yest.day(),
+            year: Some(yest.year()),
+        });
+    }
+
+    // 2. ISO date YYYY-MM-DD (used mainly for `stop_before_date` inputs).
+    if let Ok(iso) = chrono::NaiveDate::parse_from_str(&norm, "%Y-%m-%d") {
+        return Some(ParsedDatePill {
+            display_text: display,
+            month: iso.month(),
+            day: iso.day(),
+            year: Some(iso.year()),
+        });
+    }
+
+    // 3. Numeric DD.MM or DD.MM.YY(YY)
+    if !norm.contains(' ') && norm.contains('.') {
+        let parts: Vec<&str> = norm.split('.').collect();
+        if (parts.len() == 2 || parts.len() == 3)
+            && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            let day: u32 = parts[0].parse().ok()?;
+            let month: u32 = parts[1].parse().ok()?;
+            let year = if parts.len() == 3 {
+                Some(parse_year_token(parts[2])?)
+            } else {
+                None
+            };
+            if (1..=12).contains(&month) && (1..=31).contains(&day) {
+                return Some(ParsedDatePill {
+                    display_text: display,
+                    month,
+                    day,
+                    year,
+                });
+            }
+        }
+    }
+
+    // 4. Tokenized RU/EN date pills: `24 сентября [2026]`, `September 24[, 2026]`, `24 September [2026]`.
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    if !(2..=4).contains(&tokens.len()) {
+        return None;
+    }
+    // Strip trailing standalone "г." / "г" if present as a separate token.
+    let effective = if tokens.last().is_some_and(|t| matches!(*t, "г" | "г.")) {
+        &tokens[..tokens.len() - 1]
+    } else {
+        &tokens[..]
+    };
+    if !(2..=3).contains(&effective.len()) {
+        return None;
+    }
+
+    // Case A: `DD Month [YYYY]`
+    if let Ok(day) = effective[0].trim_end_matches(',').parse::<u32>() {
+        if (1..=31).contains(&day) {
+            if let Some(month) = parse_month_name_token(effective[1]) {
+                let year = if effective.len() == 3 {
+                    Some(parse_year_token(effective[2])?)
+                } else {
+                    None
+                };
+                return Some(ParsedDatePill {
+                    display_text: display,
+                    month,
+                    day,
+                    year,
+                });
+            }
+        }
+    }
+
+    // Case B: `Month DD[, YYYY]`
+    if let Some(month) = parse_month_name_token(effective[0]) {
+        if let Ok(day) = effective[1].trim_end_matches(',').parse::<u32>() {
+            if (1..=31).contains(&day) {
+                let year = if effective.len() == 3 {
+                    Some(parse_year_token(effective[2])?)
+                } else {
+                    None
+                };
+                return Some(ParsedDatePill {
+                    display_text: display,
+                    month,
+                    day,
+                    year,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Strictly classifies whether an OCR observation box inside a message pane is a centered
+/// standalone date-divider pill (rejecting inline dates inside paragraph lines or link previews).
+pub fn is_standalone_date_divider(
+    obs: &crate::os::vision_ocr::RawOcrBox,
+    today: chrono::NaiveDate,
+) -> Option<ParsedDatePill> {
+    let center_x = obs.x_left + obs.width * 0.5;
+    if !(0.22..=0.78).contains(&center_x) || obs.width > 0.55 {
+        return None;
+    }
+    parse_standalone_date_text(&obs.text, today)
+}
+
+/// Compiled stop rule distinguishing strict date-divider rules from literal non-date patterns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopRule {
+    /// Trigger ONLY on a verified standalone date-divider pill strictly earlier than `cutoff`.
+    DateBefore {
+        cutoff: chrono::NaiveDate,
+        label: String,
+    },
+    /// Trigger ONLY on a verified standalone date-divider pill in `month` (1..=12).
+    DateMonth { month: u32, label: String },
+    /// Trigger on any literal substring match for non-date patterns (e.g. `"Order #1234"`).
+    LiteralText { norm: String, label: String },
+}
+
+/// Compiles `stop_before_date` and `stop_patterns` into typed [`StopRule`]s so month/date
+/// cutoffs NEVER false-trigger on ordinary message body text or link previews.
+pub fn compile_stop_rules(
+    stop_before_date: Option<&str>,
+    stop_patterns: &[String],
+    today: chrono::NaiveDate,
+) -> Vec<StopRule> {
+    let mut rules = Vec::new();
+    if let Some(raw_date) = stop_before_date.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pill) = parse_standalone_date_text(raw_date, today) {
+            if let Some(cutoff) = pill.resolve_date(today) {
+                rules.push(StopRule::DateBefore {
+                    cutoff,
+                    label: raw_date.to_owned(),
+                });
+            }
+        } else if let Some(month) = parse_month_name_token(&normalize_ocr_line(raw_date)) {
+            rules.push(StopRule::DateMonth {
+                month,
+                label: raw_date.to_owned(),
+            });
+        }
+    }
+
+    for pat in stop_patterns {
+        let trimmed = pat.trim();
+        let norm = normalize_ocr_line(trimmed);
+        if norm.is_empty() {
+            continue;
+        }
+        // Single month token like "август", "августа", "июль", "august", "july" -> strict date-divider rule!
+        if !norm.contains(' ') {
+            if let Some(month) = parse_month_name_token(&norm) {
+                rules.push(StopRule::DateMonth {
+                    month,
+                    label: trimmed.to_owned(),
+                });
+                continue;
+            }
+        }
+        // Full date string like "31 августа", "2026-09-01", "31.08.2026" -> strict date-divider rule!
+        if let Some(pill) = parse_standalone_date_text(trimmed, today) {
+            if let Some(d) = pill.resolve_date(today) {
+                // Stop when a date pill is strictly earlier than the next day (i.e. `<= d`).
+                rules.push(StopRule::DateBefore {
+                    cutoff: d + chrono::Duration::days(1),
+                    label: trimmed.to_owned(),
+                });
+                continue;
+            }
+        }
+        rules.push(StopRule::LiteralText {
+            norm,
+            label: trimmed.to_owned(),
+        });
+    }
+
+    rules
+}
+
+/// One row on a scanned page, ordered top-to-bottom (`y_top` ascending).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScannedRow {
+    pub text: String,
+    pub y_top: f64,
+    pub y_bottom: f64,
+    pub date_pill: Option<ParsedDatePill>,
+}
+
+/// Structured result of one scanned viewport page (ordered top-to-bottom).
+#[derive(Clone, Debug, Default)]
+pub struct ScannedPage {
+    pub rows: Vec<ScannedRow>,
+}
+
+impl ScannedPage {
+    pub fn into_lines(self) -> Vec<String> {
+        self.rows.into_iter().map(|r| r.text).collect()
+    }
+}
+
+/// Detects whether a horizontal band `[y_top_norm..y_bot_norm]` inside a pane BGRA frame contains
+/// rich visual media (photo/video/sticker) rather than uniform chat background.
+pub fn band_has_photo_variance(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    y_top_norm: f64,
+    y_bot_norm: f64,
+) -> bool {
+    if width < 32 || height < 32 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return false;
+    }
+    let y0 = ((y_top_norm + 0.03).clamp(0.0, 0.98) * f64::from(height)) as u32;
+    let y1 = ((y_bot_norm - 0.03).clamp(0.02, 1.0) * f64::from(height)) as u32;
+    if y1 <= y0 + 16 {
+        return false;
+    }
+    let x0 = (0.18 * f64::from(width)) as u32;
+    let x1 = (0.82 * f64::from(width)) as u32;
+    if x1 <= x0 + 16 {
+        return false;
+    }
+
+    let mut samples = Vec::with_capacity(16 * 16);
+    let mut sum_luma = 0.0f64;
+    let mut sum_chroma = 0.0f64;
+    let stride = (width as usize) * 4;
+    for gy in 0..16u32 {
+        let py = y0 + (gy * (y1 - y0)) / 16;
+        let row_off = (py as usize) * stride;
+        for gx in 0..16u32 {
+            let px = x0 + (gx * (x1 - x0)) / 16;
+            let off = row_off + (px as usize) * 4;
+            let b = f64::from(bgra[off]);
+            let g = f64::from(bgra[off + 1]);
+            let r = f64::from(bgra[off + 2]);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let chroma = (r - g).abs().max((g - b).abs()).max((r - b).abs());
+            sum_luma += luma;
+            sum_chroma += chroma;
+            samples.push(luma);
+        }
+    }
+    let n = samples.len() as f64;
+    if n < 16.0 {
+        return false;
+    }
+    let mean = sum_luma / n;
+    let var = samples.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    let std_dev = var.sqrt();
+    let mean_chroma = sum_chroma / n;
+    std_dev >= 22.0 || (std_dev >= 15.0 && mean_chroma >= 24.0)
+}
+
+/// Converts raw Vision OCR boxes + optional pane BGRA pixels into a top-to-bottom [`ScannedPage`]
+/// and optional compact downscaled RAM JPEG crops for large captionless photo/media gaps
+/// (`>= 160pt` / `>= 22%` pane height with high visual variance).
+pub fn build_scanned_page_with_photo_crops(
+    boxes: Vec<crate::os::vision_ocr::RawOcrBox>,
+    bgra_frame: Option<(&[u8], u32, u32)>,
+    pane_height_pt: f64,
+    page_idx: usize,
+    extract_crops: bool,
+    today: chrono::NaiveDate,
+) -> (ScannedPage, Vec<ScannedPhotoCrop>) {
+    let mut cleaned: Vec<crate::os::vision_ocr::RawOcrBox> = boxes
+        .into_iter()
+        .filter_map(|mut b| {
+            let trimmed = b.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if trimmed.is_empty() {
+                None
+            } else {
+                b.text = trimmed;
+                b.y_top = b.y_top.clamp(0.0, 1.0);
+                b.x_left = b.x_left.clamp(0.0, 1.0);
+                b.width = b.width.clamp(0.005, (1.0 - b.x_left).max(0.005));
+                b.height = b.height.clamp(0.005, (1.0 - b.y_top).max(0.005));
+                Some(b)
+            }
+        })
+        .collect();
+
+    cleaned.sort_by(|a, b| {
+        a.y_top
+            .total_cmp(&b.y_top)
+            .then_with(|| a.x_left.total_cmp(&b.x_left))
+    });
+
+    struct Group {
+        y_top: f64,
+        y_bottom: f64,
+        height: f64,
+        parts: Vec<crate::os::vision_ocr::RawOcrBox>,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for item in cleaned {
+        let item_is_date = is_standalone_date_divider(&item, today).is_some();
+        let matched = !item_is_date
+            && groups.last().is_some_and(|g| {
+                let g_is_date = g.parts.len() == 1
+                    && is_standalone_date_divider(&g.parts[0], today).is_some();
+                if g_is_date {
+                    return false;
+                }
+                let tol = (g.height.min(item.height) * 0.55).max(0.012);
+                (item.y_top - g.y_top).abs() <= tol
+            });
+        if matched {
+            let g = groups.last_mut().expect("non-empty");
+            g.height = g.height.max(item.height);
+            g.y_bottom = g.y_bottom.max(item.y_top + item.height);
+            g.parts.push(item);
+        } else {
+            let y_top = item.y_top;
+            let y_bottom = (item.y_top + item.height).min(1.0);
+            let height = item.height;
+            groups.push(Group {
+                y_top,
+                y_bottom,
+                height,
+                parts: vec![item],
+            });
+        }
+    }
+
+    let mut rows: Vec<ScannedRow> = groups
+        .into_iter()
+        .map(|mut g| {
+            g.parts.sort_by(|a, b| a.x_left.total_cmp(&b.x_left));
+            if g.parts.len() == 1 {
+                if let Some(pill) = is_standalone_date_divider(&g.parts[0], today) {
+                    return ScannedRow {
+                        text: format!("=== DATE: {} ===", pill.display_text),
+                        y_top: g.y_top,
+                        y_bottom: g.y_bottom,
+                        date_pill: Some(pill),
+                    };
+                }
+            }
+            let text = g
+                .parts
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            ScannedRow {
+                text,
+                y_top: g.y_top,
+                y_bottom: g.y_bottom,
+                date_pill: None,
+            }
+        })
+        .collect();
+
+    let mut photo_crops: Vec<ScannedPhotoCrop> = Vec::new();
+    // Detect captionless photo/media posts by checking large vertical gaps (>= 160pt or >= 22% pane
+    // height) for high visual pixel variance in the already-in-RAM BGRA buffer.
+    if let Some((bgra, w, h)) = bgra_frame {
+        let min_gap_norm = if pane_height_pt > 200.0 {
+            (160.0 / pane_height_pt).clamp(0.18, 0.28)
+        } else {
+            0.22
+        };
+        let mut insertions: Vec<ScannedRow> = Vec::new();
+        let mut prev_bottom = 0.0f64;
+        let mut slot = 0usize;
+
+        let mut push_gap = |y0: f64, y1: f64| {
+            slot += 1;
+            let text = if extract_crops {
+                if let Some((b64, cw, ch)) =
+                    encode_bgra_band_jpeg(bgra, w, h, y0, y1, SCAN_PHOTO_CROP_MAX_DIM)
+                {
+                    let marker_key = format!("[[PHOTO_GAP:{page_idx}:{slot}]]");
+                    photo_crops.push(ScannedPhotoCrop {
+                        marker_key: marker_key.clone(),
+                        jpeg_base64: b64,
+                        width: cw,
+                        height: ch,
+                    });
+                    marker_key
+                } else {
+                    "[Photo/media post without text caption]".into()
+                }
+            } else {
+                "[Photo/media post without text caption]".into()
+            };
+            insertions.push(ScannedRow {
+                text,
+                y_top: y0 + 0.02,
+                y_bottom: (y1 - 0.02).max(y0 + 0.04),
+                date_pill: None,
+            });
+        };
+
+        for row in &rows {
+            let gap = row.y_top - prev_bottom;
+            if gap >= min_gap_norm && band_has_photo_variance(bgra, w, h, prev_bottom, row.y_top) {
+                push_gap(prev_bottom, row.y_top);
+            }
+            prev_bottom = prev_bottom.max(row.y_bottom);
+        }
+        if 1.0 - prev_bottom >= (min_gap_norm + 0.04).min(0.32)
+            && band_has_photo_variance(bgra, w, h, prev_bottom, 0.98)
+        {
+            push_gap(prev_bottom, 0.98);
+        }
+        if !insertions.is_empty() {
+            rows.extend(insertions);
+            rows.sort_by(|a, b| a.y_top.total_cmp(&b.y_top));
+        }
+    }
+
+    (ScannedPage { rows }, photo_crops)
+}
+
+/// Converts raw Vision OCR boxes + optional pane BGRA pixels into a top-to-bottom [`ScannedPage`],
+/// tagging standalone centered date dividers as `=== DATE: <date> ===` and marking large
+/// captionless photo/media gaps explicitly so image-only posts are never lost.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn build_scanned_page_from_ocr_and_bgra(
+    boxes: Vec<crate::os::vision_ocr::RawOcrBox>,
+    bgra_frame: Option<(&[u8], u32, u32)>,
+    today: chrono::NaiveDate,
+) -> ScannedPage {
+    build_scanned_page_with_photo_crops(boxes, bgra_frame, 720.0, 0, false, today).0
+}
+
+/// Outcome of checking stop rules on a [`ScannedPage`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageStopHit {
+    pub reason: String,
+    pub stop_row_idx: usize,
+    pub stop_y_top: f64,
+    pub is_date_rule: bool,
+}
+
+fn pill_triggers_rule(
+    pill: &ParsedDatePill,
+    rule: &StopRule,
+    today: chrono::NaiveDate,
+) -> bool {
+    match rule {
+        StopRule::DateBefore { cutoff, .. } => pill
+            .resolve_date(today)
+            .is_some_and(|d| d < *cutoff),
+        StopRule::DateMonth { month, .. } => pill.month == *month,
+        StopRule::LiteralText { .. } => false,
+    }
+}
+
+/// Evaluates stop rules against a scanned page:
+/// - Date/month stop rules ONLY trigger on verified standalone centered date-divider pills
+///   (never on inline message body text or URLs).
+/// - Literal non-date rules match any normalized line as before.
+pub fn evaluate_page_stop(
+    page: &ScannedPage,
+    rules: &[StopRule],
+    today: chrono::NaiveDate,
+) -> Option<PageStopHit> {
+    if page.rows.is_empty() || rules.is_empty() {
+        return None;
+    }
+
+    // 1. Check strict standalone date-divider rules first (scanning top-to-bottom; find the
+    //    lowest/newest older-than-cutoff pill on this page so we know the exact boundary).
+    let mut best_date_hit: Option<PageStopHit> = None;
+    for (idx, row) in page.rows.iter().enumerate() {
+        let Some(pill) = row.date_pill.as_ref() else {
+            continue;
+        };
+        for rule in rules {
+            if pill_triggers_rule(pill, rule, today) {
+                let label = match rule {
+                    StopRule::DateBefore { label, .. } | StopRule::DateMonth { label, .. } => {
+                        format!("{} (pill: {})", label, pill.display_text)
+                    }
+                    StopRule::LiteralText { label, .. } => label.clone(),
+                };
+                best_date_hit = Some(PageStopHit {
+                    reason: label,
+                    stop_row_idx: idx,
+                    stop_y_top: row.y_top,
+                    is_date_rule: true,
+                });
+            }
+        }
+    }
+    if best_date_hit.is_some() {
+        return best_date_hit;
+    }
+
+    // 2. Check non-date literal text stop rules.
+    for rule in rules {
+        let StopRule::LiteralText { norm, label } = rule else {
+            continue;
+        };
+        for (idx, row) in page.rows.iter().enumerate() {
+            if normalize_ocr_line(&row.text).contains(norm) {
+                return Some(PageStopHit {
+                    reason: label.clone(),
+                    stop_row_idx: idx,
+                    stop_y_top: row.y_top,
+                    is_date_rule: false,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Trims a stopping page so lines strictly *above* an older-than-cutoff date pill are dropped
+/// while retaining all in-range lines below it (if a newer in-range date divider sits below the
+/// cutoff pill, retains from that in-range divider downward; otherwise retains from `stop_row_idx`).
+pub fn trim_page_for_date_stop(
+    page: &ScannedPage,
+    hit: &PageStopHit,
+    rules: &[StopRule],
+    today: chrono::NaiveDate,
+) -> Vec<String> {
+    if !hit.is_date_rule {
+        return page.rows.iter().map(|r| r.text.clone()).collect();
+    }
+    // Check if an in-range standalone date pill appears BELOW the older-than-cutoff pill on this page.
+    let next_in_range_idx = page
+        .rows
+        .iter()
+        .enumerate()
+        .skip(hit.stop_row_idx + 1)
+        .find_map(|(idx, row)| {
+            let pill = row.date_pill.as_ref()?;
+            let still_older = rules.iter().any(|r| pill_triggers_rule(pill, r, today));
+            (!still_older).then_some(idx)
+        });
+
+    let start_idx = next_in_range_idx.unwrap_or(hit.stop_row_idx);
+    page.rows[start_idx..]
+        .iter()
+        .map(|r| r.text.clone())
+        .collect()
+}
+
+/// Returns the first `stop_patterns` entry matching a page of plain lines (used for unit tests
+/// and literal pattern compatibility; date/month patterns only match standalone date lines).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn matches_stop_pattern(page_lines: &[String], stop_patterns: &[String]) -> Option<String> {
     if page_lines.is_empty() || stop_patterns.is_empty() {
         return None;
     }
-    let norm_lines: Vec<String> = page_lines.iter().map(|l| normalize_ocr_line(l)).collect();
-    let joined = norm_lines.join(" ");
-    for pat in stop_patterns {
-        let norm_pat = normalize_ocr_line(pat);
-        if norm_pat.is_empty() {
-            continue;
-        }
-        if norm_lines.iter().any(|l| l.contains(&norm_pat)) || joined.contains(&norm_pat) {
-            return Some(pat.trim().to_owned());
-        }
-    }
-    None
+    let today = chrono::Local::now().date_naive();
+    let rules = compile_stop_rules(None, stop_patterns, today);
+    let rows = page_lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let trimmed = l.trim();
+            let stripped = trimmed
+                .strip_prefix("=== DATE:")
+                .and_then(|s| s.strip_suffix("==="))
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            let date_pill = parse_standalone_date_text(stripped, today);
+            ScannedRow {
+                text: l.clone(),
+                y_top: (i as f64) * 0.05,
+                y_bottom: (i as f64) * 0.05 + 0.03,
+                date_pill,
+            }
+        })
+        .collect();
+    evaluate_page_stop(&ScannedPage { rows }, &rules, today).map(|hit| {
+        hit.reason
+            .split(" (pill:")
+            .next()
+            .unwrap_or(&hit.reason)
+            .to_owned()
+    })
 }
 
 fn is_short_noisy_timestamp(norm: &str) -> bool {
@@ -1006,11 +1712,60 @@ fn is_short_noisy_timestamp(norm: &str) -> bool {
         .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | 'a' | 'p' | 'm' | 'k' | 'м' | 'к'))
 }
 
-/// Stitches consecutive overlapping OCR pages into one clean, deduplicated chronological sequence
+fn is_date_divider_marker_line(line: &str) -> bool {
+    line.starts_with("=== DATE:") && line.ends_with("===")
+}
+
+/// Fuzzy normalized line similarity (`>= 0.85` character bigram Dice coefficient or exact/containment)
+/// so minor 1-char Vision OCR jitter across adjacent frames never breaks overlap deduplication.
+fn ocr_lines_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let len_a = a.chars().count();
+    let len_b = b.chars().count();
+    if len_a < 10 || len_b < 10 {
+        return false;
+    }
+    let (min_len, max_len) = (len_a.min(len_b), len_a.max(len_b));
+    if (min_len as f64) / (max_len as f64) < 0.78 {
+        return false;
+    }
+    if a.contains(b) || b.contains(a) {
+        return true;
+    }
+    let chars_a: Vec<char> = a.chars().collect();
+    let chars_b: Vec<char> = b.chars().collect();
+    let mut bigrams_a: Vec<(char, char)> = chars_a.windows(2).map(|w| (w[0], w[1])).collect();
+    let mut bigrams_b: Vec<(char, char)> = chars_b.windows(2).map(|w| (w[0], w[1])).collect();
+    if bigrams_a.is_empty() || bigrams_b.is_empty() {
+        return false;
+    }
+    bigrams_a.sort_unstable();
+    bigrams_b.sort_unstable();
+    let (mut i, mut j, mut shared) = (0usize, 0usize, 0usize);
+    while i < bigrams_a.len() && j < bigrams_b.len() {
+        match bigrams_a[i].cmp(&bigrams_b[j]) {
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let dice = (2.0 * shared as f64) / ((bigrams_a.len() + bigrams_b.len()) as f64);
+    dice >= 0.85
+}
+
+/// Stitches consecutive overlapping OCR pages into one clean, strictly chronological sequence
 /// (oldest-to-newest when `direction == ScrollDirection::Up`, newest-to-oldest when `Down`).
 ///
-/// Uses normalized whitespace/case comparison with a small sliding edge window (`0..=2` lines)
-/// so clipped partial lines or floating timestamps at frame borders do not break overlap matching.
+/// Reverses captured pages on `ScrollDirection::Up` so pages run oldest → newest while preserving
+/// top-to-bottom line order within each page, aligns `tail(acc)` against `head(next)` with fuzzy
+/// normalized line matching (tolerating floating sticky date headers & minor OCR jitter), and
+/// suppresses duplicate consecutive date dividers so sawtooth date jumps cannot occur.
 pub fn stitch_ocr_pages(pages: &[Vec<String>], direction: ScrollDirection) -> Vec<String> {
     let ordered: Vec<&Vec<String>> = match direction {
         ScrollDirection::Up => pages.iter().rev().collect(),
@@ -1019,6 +1774,29 @@ pub fn stitch_ocr_pages(pages: &[Vec<String>], direction: ScrollDirection) -> Ve
 
     let mut acc: Vec<String> = Vec::new();
     let mut acc_norm: Vec<String> = Vec::new();
+    let mut active_date_norm: Option<String> = None;
+
+    let push_line = |acc: &mut Vec<String>,
+                     acc_norm: &mut Vec<String>,
+                     active_date_norm: &mut Option<String>,
+                     line: String,
+                     norm: String| {
+        if is_date_divider_marker_line(&line) {
+            // Never emit a duplicate floating sticky date divider for the already-active date.
+            if active_date_norm.as_deref() == Some(norm.as_str()) {
+                return;
+            }
+            *active_date_norm = Some(norm.clone());
+            acc.push(line);
+            acc_norm.push(norm);
+            return;
+        }
+        if acc_norm.last().is_some_and(|prev| ocr_lines_match(prev, &norm)) {
+            return;
+        }
+        acc.push(line);
+        acc_norm.push(norm);
+    };
 
     for page in ordered {
         let next: Vec<String> = page
@@ -1032,35 +1810,46 @@ pub fn stitch_ocr_pages(pages: &[Vec<String>], direction: ScrollDirection) -> Ve
         let next_norm: Vec<String> = next.iter().map(|l| normalize_ocr_line(l)).collect();
 
         if acc.is_empty() {
-            acc = next;
-            acc_norm = next_norm;
+            for (line, norm) in next.into_iter().zip(next_norm) {
+                push_line(&mut acc, &mut acc_norm, &mut active_date_norm, line, norm);
+            }
             continue;
         }
 
-        // Find the longest matching overlap block between the tail of `acc` and head of `next`,
-        // allowing up to 2 clipped/noisy edge lines on either side of the seam.
-        let max_tail_trim = acc_norm.len().saturating_sub(1).min(2);
-        let max_head_trim = next_norm.len().saturating_sub(1).min(2);
+        // Find the longest fuzzy-matching overlap block between the tail of `acc` and head of `next`,
+        // allowing up to 3 clipped/noisy lines on the tail and up to 4 on the head (to skip a
+        // floating sticky date pill + partially clipped top message on the newer page).
+        let max_tail_trim = acc_norm.len().saturating_sub(1).min(3);
+        let max_head_trim = next_norm.len().saturating_sub(1).min(4);
         let mut best: Option<(usize, usize, usize)> = None; // (overlap_len, tail_trim, head_trim)
 
         for tail_trim in 0..=max_tail_trim {
             let acc_end = acc_norm.len() - tail_trim;
             for head_trim in 0..=max_head_trim {
                 let next_slice = &next_norm[head_trim..];
-                let max_k = acc_end.min(next_slice.len()).min(24);
+                let max_k = acc_end.min(next_slice.len()).min(28);
                 for k in (1..=max_k).rev() {
                     if k == 1 {
                         let single = &next_slice[0];
-                        if single.chars().count() < 12 || is_short_noisy_timestamp(single) {
+                        if single.chars().count() < 12
+                            || is_short_noisy_timestamp(single)
+                            || is_date_divider_marker_line(&next[head_trim])
+                        {
                             continue;
                         }
                     }
                     let tail_slice = &acc_norm[acc_end - k..acc_end];
-                    if tail_slice == &next_slice[..k] {
+                    let all_match = tail_slice
+                        .iter()
+                        .zip(&next_slice[..k])
+                        .all(|(a, b)| ocr_lines_match(a, b));
+                    if all_match {
                         let better = match best {
                             None => true,
                             Some((best_k, best_tt, best_ht)) => {
-                                k > best_k || (k == best_k && (tail_trim + head_trim) < (best_tt + best_ht))
+                                k > best_k
+                                    || (k == best_k
+                                        && (tail_trim + head_trim) < (best_tt + best_ht))
                             }
                         };
                         if better {
@@ -1077,25 +1866,39 @@ pub fn stitch_ocr_pages(pages: &[Vec<String>], direction: ScrollDirection) -> Ve
                 let new_len = acc.len().saturating_sub(tail_trim);
                 acc.truncate(new_len);
                 acc_norm.truncate(new_len);
+                active_date_norm = acc
+                    .iter()
+                    .rev()
+                    .find(|l| is_date_divider_marker_line(l))
+                    .map(|l| normalize_ocr_line(l));
             }
             for (line, norm) in next
                 .into_iter()
                 .zip(next_norm)
                 .skip(head_trim + overlap_len)
             {
-                if acc_norm.last().is_some_and(|prev| prev == &norm) {
-                    continue;
-                }
-                acc.push(line);
-                acc_norm.push(norm);
+                push_line(&mut acc, &mut acc_norm, &mut active_date_norm, line, norm);
             }
         } else {
-            for (line, norm) in next.into_iter().zip(next_norm) {
-                if acc_norm.last().is_some_and(|prev| prev == &norm) {
-                    continue;
+            // Even when no multi-line seam block matched (e.g. photo post straddling the seam),
+            // suppress leading lines in `next` that already appeared in the last 16 lines of `acc`.
+            let seam_start = acc_norm.len().saturating_sub(16);
+            let mut skip_leading = 0usize;
+            for (idx, (line, norm)) in next.iter().zip(next_norm.iter()).enumerate().take(6) {
+                let is_dup_date = is_date_divider_marker_line(line)
+                    && active_date_norm.as_deref() == Some(norm.as_str());
+                let is_recent_dup = norm.chars().count() >= 14
+                    && acc_norm[seam_start..]
+                        .iter()
+                        .any(|prev| ocr_lines_match(prev, norm));
+                if is_dup_date || is_recent_dup {
+                    skip_leading = idx + 1;
+                } else {
+                    break;
                 }
-                acc.push(line);
-                acc_norm.push(norm);
+            }
+            for (line, norm) in next.into_iter().zip(next_norm).skip(skip_leading) {
+                push_line(&mut acc, &mut acc_norm, &mut active_date_norm, line, norm);
             }
         }
     }
@@ -1109,6 +1912,7 @@ pub struct ScanScrollOcrRequest {
     pub target_chat: Option<String>,
     pub direction: ScrollDirection,
     pub reset_to_bottom: bool,
+    pub stop_before_date: Option<String>,
     pub stop_patterns: Vec<String>,
     pub max_pages: usize,
     pub skip_redundant_chat_switch: bool,
@@ -1286,224 +2090,400 @@ pub async fn scan_scroll_ocr(
         let _cursor_restore = CursorRestoreGuard(current_cursor_mac().await);
         let pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
 
-        // Optional fast deterministic reset_to_bottom before scanning upward (zero LLM turns, zero clicks).
-        let mut reset_note: Option<String> = None;
-        if request.reset_to_bottom && matches!(request.direction, ScrollDirection::Up) {
-            if let Some(init_fp) = capture_window_pane_fingerprint(
-                &resolved_name,
-                is_messaging,
-                Some(window_rect),
-            )
-            .await
-            {
-                let stats = reset_pane_to_bottom_loop(
-                    init_fp,
-                    RESET_TO_BOTTOM_MAX_NUDGES,
-                    || async {
-                        if cancel.load(Ordering::SeqCst) {
-                            bail!("Turn stopped");
-                        }
-                        let _ = send_verified_scroll_wheel_mac(
-                            target_pid,
-                            scroll_points.primary,
-                            RESET_TO_BOTTOM_WHEEL_DELTA,
-                        )
-                        .await?;
-                        Ok(())
-                    },
-                    |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                    || {
-                        capture_window_pane_fingerprint(
-                            &resolved_name,
-                            is_messaging,
-                            Some(window_rect),
-                        )
-                    },
-                )
-                .await?;
-                reset_note = Some(format!(
-                    "reset_to_bottom: {} ({} nudge(s))",
-                    if stats.reached_bottom {
-                        "reached_bottom"
-                    } else {
-                        "nudge_cap"
-                    },
-                    stats.nudges
-                ));
-            }
-        }
-
-        // Page 0: capture initial native-resolution pane OCR + grayscale fingerprint before probing.
-        let (page0_lines, page0_fp) = capture_pane_ocr_and_fingerprint(
-            &resolved_name,
+        // Open a task-scoped temporary 30 FPS SCStream cropped strictly to ONLY the feed pane
+        // (for messaging apps: x >= 45%, excluding header bar & composer, excluding Chief's own PID).
+        // Unconditionally torn down on drop the instant `scan_scroll_ocr` finishes.
+        let pane_source_rect = crate::os::live_capture::compute_scan_pane_source_rect(
+            window_rect.into(),
             is_messaging,
-            Some(window_rect),
-        )
-        .await?;
-        let mut collected_pages: Vec<Vec<String>> = vec![page0_lines];
+        );
+        let t_capture = Instant::now();
+        let pane_stream = tokio::task::spawn_blocking(move || {
+            crate::os::live_capture::ScanPaneStream::start(pane_source_rect)
+        })
+        .await??;
 
-        let mut stop_reason = String::from("reached_max_pages");
-        if let Some(matched) = matches_stop_pattern(&collected_pages[0], &request.stop_patterns) {
-            stop_reason = format!("matched_stop_pattern ({matched:?})");
-        } else if max_pages > 1 {
-            // Probe-first check: emit 1 small scroll tick at primary (fallback once if unchanged)
-            // and fail fast with diagnostics if the pane does not move at all.
-            let probe_delta = match request.direction {
-                ScrollDirection::Up => PROBE_SCROLL_LINES,
-                ScrollDirection::Down => -PROBE_SCROLL_LINES,
-            };
-            let probe = probe_scrollable_pane(
-                page0_fp,
-                scroll_points.primary,
-                scroll_points.fallback,
-                |pt| async move {
-                    if cancel.load(Ordering::SeqCst) {
-                        bail!("Turn stopped");
-                    }
-                    let _ = send_verified_scroll_wheel_mac(target_pid, pt, probe_delta).await?;
-                    Ok(())
-                },
-                |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                || {
-                    capture_window_pane_fingerprint(
-                        &resolved_name,
-                        is_messaging,
-                        Some(window_rect),
-                    )
-                },
-                || {
-                    let cursor = ax::macos_impl::current_cg_cursor_location();
-                    let front = ax::macos_impl::frontmost_app().map(|(_, n)| n);
-                    (cursor, front)
-                },
-            )
-            .await?;
+        let initial_frame = pane_stream
+            .wait_initial_frame(650)
+            .await
+            .context("Task-scoped ScreenCaptureKit pane stream delivered no initial frame")?;
+        let capture_ms = t_capture.elapsed().as_millis() as u64;
+        let today = chrono::Local::now().date_naive();
+        let stop_rules = std::sync::Arc::new(compile_stop_rules(
+            request.stop_before_date.as_deref(),
+            &request.stop_patterns,
+            today,
+        ));
+        let setup_ms = started.elapsed().as_millis() as u64;
+        let pane_height_pt = pane_source_rect.height.max(240.0);
 
-            let (active_point, mut prev_fp) = match probe {
-                ProbeOutcome::Moved {
-                    active_point,
-                    moved_fp,
-                } => (active_point, moved_fp),
-                ProbeOutcome::Unscrollable {
-                    primary,
-                    fallback,
-                    cursor_pos,
-                    frontmost_app,
-                } => {
-                    drop(pointer_guard);
-                    drop(_cursor_restore);
-                    drop(hud_guard);
-                    drop(_restore);
-                    bail!(
-                        "Scroll probe failed fast in {resolved_name}: pane fingerprint did not change after probing primary={primary:?} and fallback={fallback:?} (cursor_pos={cursor_pos:?}, scroll_point={primary:?}, frontmost_app={frontmost_app:?}). The pane may already be at the top/bottom boundary or not scrollable at that point."
-                    );
+        // Optional fast zero-disk deterministic reset_to_bottom before scanning upward.
+        let mut reset_note: Option<String> = None;
+        let mut reset_bottom_ms: u64 = 0;
+        let mut current_frame = initial_frame;
+        if request.reset_to_bottom && matches!(request.direction, ScrollDirection::Up) {
+            let t_reset = Instant::now();
+            let reset_px = -((pane_height_pt * 1.45).round().clamp(520.0, 1400.0) as i32);
+            let _ = send_verified_pixel_scroll_mac(target_pid, scroll_points.primary, reset_px)
+                .await?;
+            let mut nudges = 1usize;
+            let mut unchanged_streak = 0usize;
+            let mut prev_reset_fp = current_frame.fingerprint;
+            let mut reached_bottom = false;
+
+            if let Some((f, moved)) = pane_stream
+                .wait_for_scroll_settle(prev_reset_fp, 85, 32, 100)
+                .await
+            {
+                current_frame = f;
+                if moved {
+                    prev_reset_fp = current_frame.fingerprint;
+                } else {
+                    unchanged_streak = 1;
                 }
-            };
+            }
 
-            let full_step_delta =
-                scroll_wheel_delta_for_pane(request.direction, Some(window_rect.height));
-            // Complete the first ~65–70% viewport step beyond the small probe tick so page 1 has
-            // clean ~25–35% overlap with page 0 without duplicating almost the entire screen.
-            let remainder_mag = (full_step_delta.abs() - PROBE_SCROLL_LINES).max(4);
-            let first_remainder_delta = match request.direction {
-                ScrollDirection::Up => remainder_mag,
-                ScrollDirection::Down => -remainder_mag,
-            };
-
-            for page_idx in 1..max_pages {
+            while nudges < RESET_TO_BOTTOM_MAX_NUDGES {
                 if cancel.load(Ordering::SeqCst) {
                     bail!("Turn stopped");
                 }
-                // Hardware-delta + double-Esc check (zero false positives from CGWarp).
-                if let Err(err) = pointer_guard.check() {
-                    drop(pointer_guard);
-                    drop(_cursor_restore);
-                    drop(hud_guard);
-                    drop(_restore);
-                    return Err(err);
-                }
-                let step_delta = if page_idx == 1 {
-                    first_remainder_delta
-                } else {
-                    full_step_delta
-                };
-
-                let step_outcome = scroll_step_with_backoff_delays(
-                    prev_fp,
-                    SCAN_STEP_SETTLE_MS,
-                    SCAN_LAZY_LOAD_WAIT_MS,
-                    SCAN_LAZY_LOAD_RETRY_WAIT_MS,
-                    || async {
-                        if cancel.load(Ordering::SeqCst) {
-                            bail!("Turn stopped");
-                        }
-                        pointer_guard.check()?;
-                        let _ = send_verified_scroll_wheel_mac(
-                            target_pid,
-                            active_point,
-                            step_delta,
-                        )
-                        .await?;
-                        Ok(())
-                    },
-                    |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                    || {
-                        capture_window_temp_with_pane_fingerprint(
-                            &resolved_name,
-                            is_messaging,
-                            Some(window_rect),
-                        )
-                    },
-                )
-                .await?;
-
-                match step_outcome {
-                    Some(ScrollStepOutcome::Moved {
-                        frame: temp_png,
-                        fingerprint,
-                        ..
-                    }) => {
-                        prev_fp = fingerprint;
-                        let lines =
-                            ocr_temp_window_file(temp_png, is_messaging, Some(window_rect)).await?;
-                        let matched = matches_stop_pattern(&lines, &request.stop_patterns);
-                        collected_pages.push(lines);
-                        if let Some(pat) = matched {
-                            stop_reason = format!("matched_stop_pattern ({pat:?})");
+                pointer_guard.check()?;
+                send_fast_pixel_scroll_mac(target_pid, scroll_points.primary, reset_px).await?;
+                nudges += 1;
+                if let Some((f, moved)) = pane_stream
+                    .wait_for_scroll_settle(prev_reset_fp, 80, 32, 95)
+                    .await
+                {
+                    current_frame = f;
+                    if moved {
+                        prev_reset_fp = current_frame.fingerprint;
+                        unchanged_streak = 0;
+                    } else {
+                        unchanged_streak += 1;
+                        if unchanged_streak >= 2 {
+                            reached_bottom = true;
                             break;
                         }
                     }
-                    Some(ScrollStepOutcome::Stalled { .. }) => {
-                        // On page 1 the probe tick already moved the pane slightly; capture its
-                        // OCR if we stalled right after the probe so nothing is missed.
-                        if page_idx == 1 {
-                            if let Ok((lines, _)) = capture_pane_ocr_and_fingerprint(
-                                &resolved_name,
-                                is_messaging,
-                                Some(window_rect),
-                            )
-                            .await
-                            {
-                                collected_pages.push(lines);
-                            }
+                } else {
+                    break;
+                }
+            }
+            reset_bottom_ms = t_reset.elapsed().as_millis() as u64;
+            reset_note = Some(format!(
+                "reset_to_bottom: {} ({nudges} nudge(s), {reset_bottom_ms}ms)",
+                if reached_bottom {
+                    "reached_bottom"
+                } else {
+                    "nudge_cap"
+                }
+            ));
+        }
+
+        // Parallel ANE OCR worker pool (3 workers over bounded channel + AtomicBool early-stop).
+        // The main loop dispatches settled BGRA frames and IMMEDIATELY scrolls the next page
+        // without waiting on OCR; workers trip `early_stop` the instant a standalone cutoff date
+        // pill is recognized.
+        struct OcrJob {
+            page_idx: usize,
+            frame: crate::os::live_capture::ScanPaneFrame,
+        }
+        struct OcrWorkerOut {
+            page_idx: usize,
+            page: ScannedPage,
+            photo_crops: Vec<ScannedPhotoCrop>,
+            stop_hit: Option<PageStopHit>,
+            ocr_ms: u64,
+        }
+
+        let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<OcrJob>(4);
+        let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+        let worker_results: std::sync::Arc<std::sync::Mutex<Vec<OcrWorkerOut>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(max_pages)));
+        let early_stop = std::sync::Arc::new(AtomicBool::new(false));
+        let early_stop_y_low = std::sync::Arc::new(AtomicBool::new(false));
+
+        let t_ocr_pool_start = Instant::now();
+        let mut ocr_workers = Vec::with_capacity(SCAN_OCR_WORKERS);
+        for _ in 0..SCAN_OCR_WORKERS {
+            let rx = shared_rx.clone();
+            let results = worker_results.clone();
+            let rules = stop_rules.clone();
+            let stop_flag = early_stop.clone();
+            let stop_y_low = early_stop_y_low.clone();
+            ocr_workers.push(tokio::task::spawn_blocking(move || {
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else { break };
+                    let t0 = Instant::now();
+                    let boxes = match crate::os::vision_ocr::ocr_bgra_boxes(
+                        &job.frame.bgra,
+                        job.frame.width,
+                        job.frame.height,
+                        None,
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            tracing::warn!(page = job.page_idx, "Vision OCR worker error: {e:#}");
+                            Vec::new()
                         }
-                        stop_reason = "reached_boundary".into();
-                        break;
+                    };
+                    let (page, photo_crops) = build_scanned_page_with_photo_crops(
+                        boxes,
+                        Some((&job.frame.bgra, job.frame.width, job.frame.height)),
+                        pane_height_pt,
+                        job.page_idx,
+                        true,
+                        today,
+                    );
+                    let stop_hit = evaluate_page_stop(&page, &rules, today);
+                    if let Some(ref hit) = stop_hit {
+                        if hit.is_date_rule && hit.stop_y_top > 0.72 {
+                            stop_y_low.store(true, Ordering::Release);
+                        } else {
+                            stop_flag.store(true, Ordering::Release);
+                        }
                     }
-                    None => {
-                        stop_reason = "capture_unavailable".into();
-                        break;
+                    let ocr_ms = t0.elapsed().as_millis() as u64;
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(OcrWorkerOut {
+                            page_idx: job.page_idx,
+                            page,
+                            photo_crops,
+                            stop_hit,
+                            ocr_ms,
+                        });
+                }
+            }));
+        }
+
+        // Dispatch page 0 immediately so ANE OCR starts in parallel with the probe check!
+        let page0_fp = current_frame.fingerprint;
+        let _ = job_tx.send(OcrJob {
+            page_idx: 0,
+            frame: current_frame,
+        });
+
+        let mut stop_reason = String::from("reached_max_pages");
+        let mut probe_ms: u64 = 0;
+        let mut scroll_settle_ms: u64 = 0;
+        let mut active_point_opt: Option<(i32, i32)> = None;
+        let mut prev_fp = page0_fp;
+        let mut probe_moved_frame: Option<crate::os::live_capture::ScanPaneFrame> = None;
+
+        // Probe-first check (small pixel burst ~180px) while page 0 OCR runs in background.
+        let probe_px = match request.direction {
+            ScrollDirection::Up => 180,
+            ScrollDirection::Down => -180,
+        };
+        if max_pages > 1 {
+            let t_probe = Instant::now();
+            let _ = send_verified_pixel_scroll_mac(target_pid, scroll_points.primary, probe_px)
+                .await?;
+            if let Some((f1, moved1)) = pane_stream
+                .wait_for_scroll_settle(page0_fp, 140, 35, 160)
+                .await
+            {
+                if moved1 {
+                    active_point_opt = Some(scroll_points.primary);
+                    prev_fp = f1.fingerprint;
+                    probe_moved_frame = Some(f1);
+                }
+            }
+            if active_point_opt.is_none() && scroll_points.fallback != scroll_points.primary {
+                let _ =
+                    send_verified_pixel_scroll_mac(target_pid, scroll_points.fallback, probe_px)
+                        .await?;
+                if let Some((f2, moved2)) = pane_stream
+                    .wait_for_scroll_settle(page0_fp, 140, 35, 160)
+                    .await
+                {
+                    if moved2 {
+                        active_point_opt = Some(scroll_points.fallback);
+                        prev_fp = f2.fingerprint;
+                        probe_moved_frame = Some(f2);
                     }
                 }
             }
+            probe_ms = t_probe.elapsed().as_millis() as u64;
         }
 
+        let mut probe_failed = false;
+        if max_pages > 1 && !early_stop.load(Ordering::Acquire) {
+            if let Some(active_point) = active_point_opt {
+                let full_step_px = scroll_pixel_delta_for_pane(request.direction, pane_height_pt);
+                let first_rem_mag = (full_step_px.abs() - probe_px.abs()).max(160);
+                let first_remainder_px = match request.direction {
+                    ScrollDirection::Up => first_rem_mag,
+                    ScrollDirection::Down => -first_rem_mag,
+                };
+                let mut extra_verify_budget: usize = 0;
+
+                for page_idx in 1..max_pages {
+                    if cancel.load(Ordering::SeqCst) {
+                        drop(job_tx);
+                        bail!("Turn stopped");
+                    }
+                    if early_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if early_stop_y_low.swap(false, Ordering::AcqRel) {
+                        // Cutoff pill appeared near the bottom of a prior frame; allow 1 final
+                        // verification step so any earlier target-month lines above are captured.
+                        extra_verify_budget = 1;
+                    }
+                    if let Err(err) = pointer_guard.check() {
+                        drop(job_tx);
+                        drop(pane_stream);
+                        drop(pointer_guard);
+                        drop(_cursor_restore);
+                        drop(hud_guard);
+                        drop(_restore);
+                        return Err(err);
+                    }
+
+                    let step_px = if page_idx == 1 {
+                        first_remainder_px
+                    } else {
+                        full_step_px
+                    };
+
+                    let t_scroll = Instant::now();
+                    send_fast_pixel_scroll_mac(target_pid, active_point, step_px).await?;
+                    // Adaptive luma-strip settle (~32ms quiet window ≈ 2 ticks @ 30fps, ~110ms cap).
+                    let mut settled = pane_stream
+                        .wait_for_scroll_settle(prev_fp, 110, 32, 115)
+                        .await;
+
+                    // Lazy-load backoff stage 1 (network history fetch): wait up to 480ms.
+                    if settled.as_ref().is_none_or(|(_, moved)| !*moved)
+                        && !early_stop.load(Ordering::Acquire)
+                    {
+                        if let Some(s1) = pane_stream
+                            .wait_for_scroll_settle(prev_fp, 480, 45, 540)
+                            .await
+                        {
+                            if s1.1 {
+                                settled = Some(s1);
+                            }
+                        }
+                    }
+                    // Lazy-load backoff stage 2: re-verify cursor & retry once + wait up to 880ms.
+                    if settled.as_ref().is_none_or(|(_, moved)| !*moved)
+                        && !early_stop.load(Ordering::Acquire)
+                    {
+                        pointer_guard.check()?;
+                        let _ = send_verified_pixel_scroll_mac(target_pid, active_point, step_px)
+                            .await?;
+                        if let Some(s2) = pane_stream
+                            .wait_for_scroll_settle(prev_fp, 880, 45, 920)
+                            .await
+                        {
+                            settled = Some(s2);
+                        }
+                    }
+                    scroll_settle_ms += t_scroll.elapsed().as_millis() as u64;
+
+                    match settled {
+                        Some((frame, true)) => {
+                            prev_fp = frame.fingerprint;
+                            if job_tx.send(OcrJob { page_idx, frame }).is_err() {
+                                break;
+                            }
+                            if extra_verify_budget > 0 {
+                                extra_verify_budget -= 1;
+                                if extra_verify_budget == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        Some((_, false)) => {
+                            if page_idx == 1 {
+                                if let Some(pf) = probe_moved_frame.take() {
+                                    let _ = job_tx.send(OcrJob { page_idx, frame: pf });
+                                }
+                            }
+                            stop_reason = "reached_boundary".into();
+                            break;
+                        }
+                        None => {
+                            stop_reason = "capture_unavailable".into();
+                            break;
+                        }
+                    }
+                }
+            } else {
+                probe_failed = true;
+            }
+        }
+
+        // Close channel & tear down the temporary SCStream immediately while workers finish the
+        // final 1–2 frames already in RAM!
+        drop(job_tx);
+        drop(pane_stream);
         drop(pointer_guard);
         drop(_cursor_restore);
         drop(hud_guard);
         drop(_restore);
 
-        let stitched = stitch_ocr_pages(&collected_pages, request.direction);
+        for worker in ocr_workers {
+            let _ = worker.await;
+        }
+        let ocr_wall_ms = t_ocr_pool_start.elapsed().as_millis() as u64;
+
+        let mut done_pages = worker_results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect::<Vec<_>>();
+        done_pages.sort_by_key(|p| p.page_idx);
+
+        // If probe failed and page 0 didn't already satisfy a stop rule, fail fast with diagnostics.
+        let page0_has_stop = done_pages
+            .first()
+            .is_some_and(|p| p.page_idx == 0 && p.stop_hit.is_some());
+        if probe_failed && !page0_has_stop {
+            let cursor_pos = ax::macos_impl::current_cg_cursor_location();
+            let frontmost_app = ax::macos_impl::frontmost_app().map(|(_, n)| n);
+            bail!(
+                "Scroll probe failed fast in {resolved_name}: pane fingerprint did not change after probing primary={:?} and fallback={:?} (cursor_pos={cursor_pos:?}, frontmost_app={frontmost_app:?}). The pane may already be at the top/bottom boundary or not scrollable at that point.",
+                scroll_points.primary,
+                scroll_points.fallback
+            );
+        }
+
+        let mut collected_pages: Vec<Vec<String>> = Vec::with_capacity(done_pages.len());
+        let mut all_photo_crops: Vec<ScannedPhotoCrop> = Vec::new();
+        let mut ocr_sum_ms: u64 = 0;
+        let mut verification_step_used = false;
+        for entry in done_pages {
+            ocr_sum_ms += entry.ocr_ms;
+            all_photo_crops.extend(entry.photo_crops);
+            if let Some(hit) = entry.stop_hit {
+                let trimmed = trim_page_for_date_stop(&entry.page, &hit, &stop_rules, today);
+                collected_pages.push(trimmed);
+                if hit.is_date_rule && hit.stop_y_top > 0.72 && !verification_step_used {
+                    verification_step_used = true;
+                } else {
+                    stop_reason = format!("matched_stop_rule ({})", hit.reason);
+                    break;
+                }
+            } else {
+                collected_pages.push(entry.page.into_lines());
+            }
+        }
+
+        let t_stitch = Instant::now();
+        let mut stitched = stitch_ocr_pages(&collected_pages, request.direction);
+        let attached_crops =
+            finalize_photo_crop_markers(&mut stitched, &all_photo_crops, MAX_SCAN_PHOTO_CROPS);
+        let stitch_ms = t_stitch.elapsed().as_millis() as u64;
+
         let mut transcript = stitched.join("\n");
         let mut truncated_note = "";
         if transcript.chars().count() > MAX_STITCHED_TRANSCRIPT_CHARS {
@@ -1515,14 +2495,36 @@ pub async fn scan_scroll_ocr(
             truncated_note = "\n[transcript truncated at 48,000 chars]";
         }
 
-        let order_desc = match request.direction {
-            ScrollDirection::Up => "oldest-to-newest (chronological)",
-            ScrollDirection::Down => "newest-to-oldest (top-to-bottom)",
+        let ordering = match request.direction {
+            ScrollDirection::Up => "oldest_to_newest",
+            ScrollDirection::Down => "newest_to_oldest",
         };
-        let elapsed_ms = started.elapsed().as_millis();
+        let order_desc = match request.direction {
+            ScrollDirection::Up => "oldest_to_newest (strictly chronological — preserve exact monotonic date order)",
+            ScrollDirection::Down => "newest_to_oldest (top-to-bottom)",
+        };
+        let total_scan_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(
+            app = %resolved_name,
+            stop_reason = %stop_reason,
+            pages = collected_pages.len(),
+            photo_crops = attached_crops.len(),
+            ordering,
+            setup_ms,
+            capture_ms,
+            reset_bottom_ms,
+            probe_ms,
+            scroll_settle_ms,
+            ocr_wall_ms,
+            ocr_sum_ms,
+            stitch_ms,
+            total_scan_ms,
+            "scan_scroll_ocr phase timing telemetry"
+        );
         let mut header = format!(
-            "scan_scroll_ocr completed for {resolved_name}.\nstop_reason: {stop_reason}\npages_scanned: {}\nelapsed_ms: {elapsed_ms}\norder: {order_desc}",
-            collected_pages.len()
+            "scan_scroll_ocr completed for {resolved_name}.\nstop_reason: {stop_reason}\nordering: {ordering}\npages_scanned: {}\nphoto_crops_attached: {}\nelapsed_ms: {total_scan_ms}\ntiming_ms: setup={setup_ms}, capture={capture_ms}, reset_bottom={reset_bottom_ms}, probe={probe_ms}, scroll_settle={scroll_settle_ms}, ocr_wall={ocr_wall_ms}, stitch={stitch_ms}, total_scan={total_scan_ms}\norder_note: {order_desc}",
+            collected_pages.len(),
+            attached_crops.len()
         );
         if let Some(rn) = reset_note {
             header.push('\n');
@@ -1534,23 +2536,33 @@ pub async fn scan_scroll_ocr(
             format!("{header}\n\n--- Extracted Transcript ---\n{transcript}{truncated_note}")
         };
 
+        let mut content = vec![json!({"type": "text", "text": body})];
+        for (idx, crop) in attached_crops {
+            content.push(json!({
+                "type": "text",
+                "text": format!("[PHOTO_CROP_#{idx}] ({}x{} px):", crop.width, crop.height)
+            }));
+            content.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": crop.jpeg_base64
+                }
+            }));
+        }
+
         Ok(ScanScrollOcrOutcome {
-            output: Output::text(body),
+            output: Output {
+                content,
+                card: None,
+            },
             verified_target_chat,
             pending_unverified_chat: None,
             window_frame: None,
             scanned: true,
         })
     }
-}
-
-#[cfg(target_os = "macos")]
-async fn capture_pane_ocr_and_fingerprint(
-    app_name: &str,
-    crop_message_pane: bool,
-    window_rect: Option<ax::ScreenRect>,
-) -> Result<(Vec<String>, u64)> {
-    capture_window_pane_ocr_and_fingerprint(app_name, crop_message_pane, window_rect).await
 }
 
 /// Summary of the deterministic `reset_to_bottom` downward scroll loop.
@@ -3343,5 +4355,294 @@ mod tests {
         );
         assert_eq!(*probed.borrow(), vec![primary, fallback]);
         assert_eq!(*sleeps.borrow(), vec![PROBE_SETTLE_MS, PROBE_SETTLE_MS]);
+    }
+
+    #[test]
+    fn standalone_date_divider_ignores_body_text_and_triggers_only_on_centered_date_pills() {
+        use crate::os::vision_ocr::RawOcrBox;
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let rules = compile_stop_rules(Some("2026-09-01"), &["август".into(), "июль".into()], today);
+
+        // Page with September date pill AND ordinary message body mentioning "август" -> MUST NOT STOP!
+        let sep_page = build_scanned_page_from_ocr_and_bgra(
+            vec![
+                RawOcrBox {
+                    text: "24 сентября".into(),
+                    x_left: 0.42,
+                    y_top: 0.08,
+                    width: 0.16,
+                    height: 0.03,
+                },
+                RawOcrBox {
+                    text: "В августе я мечтала про Dyson Airwrap, вот ссылка на скидку".into(),
+                    x_left: 0.06,
+                    y_top: 0.20,
+                    width: 0.78,
+                    height: 0.03,
+                },
+                RawOcrBox {
+                    text: "август 2026 — лучшие подарки на лето".into(),
+                    x_left: 0.08,
+                    y_top: 0.34,
+                    width: 0.62,
+                    height: 0.03,
+                },
+            ],
+            None,
+            today,
+        );
+        assert!(
+            evaluate_page_stop(&sep_page, &rules, today).is_none(),
+            "inline 'август' in body text or link preview MUST NOT trigger date cutoff"
+        );
+        assert_eq!(sep_page.rows[0].text, "=== DATE: 24 сентября ===");
+
+        // Page containing a real centered standalone "29 августа" pill above "2 сентября" -> MUST STOP
+        // AND trim lines strictly above "29 августа", keeping "2 сентября" posts below!
+        let boundary_page = build_scanned_page_from_ocr_and_bgra(
+            vec![
+                RawOcrBox {
+                    text: "Старый пост до 29 августа".into(),
+                    x_left: 0.08,
+                    y_top: 0.10,
+                    width: 0.55,
+                    height: 0.03,
+                },
+                RawOcrBox {
+                    text: "29 августа".into(),
+                    x_left: 0.43,
+                    y_top: 0.25,
+                    width: 0.14,
+                    height: 0.03,
+                },
+                RawOcrBox {
+                    text: "Пост от 29 августа (должен отсечься)".into(),
+                    x_left: 0.08,
+                    y_top: 0.36,
+                    width: 0.60,
+                    height: 0.03,
+                },
+                RawOcrBox {
+                    text: "2 сентября".into(),
+                    x_left: 0.43,
+                    y_top: 0.60,
+                    width: 0.14,
+                    height: 0.03,
+                },
+                RawOcrBox {
+                    text: "Керамическая кружка Matcha Set".into(),
+                    x_left: 0.08,
+                    y_top: 0.72,
+                    width: 0.58,
+                    height: 0.03,
+                },
+            ],
+            None,
+            today,
+        );
+        let hit = evaluate_page_stop(&boundary_page, &rules, today)
+            .expect("centered standalone '29 августа' date pill must trigger cutoff");
+        assert!(hit.is_date_rule);
+        let trimmed = trim_page_for_date_stop(&boundary_page, &hit, &rules, today);
+        assert_eq!(
+            trimmed,
+            vec![
+                "=== DATE: 2 сентября ===",
+                "Керамическая кружка Matcha Set"
+            ]
+        );
+    }
+
+    #[test]
+    fn upward_stitching_is_strictly_chronological_without_sawtooth_dates_even_with_sticky_pills_and_ocr_jitter() {
+        // Captured newest-first while scrolling UP:
+        // Page 0 (newest): Nov 23 + Nov 22 (with floating sticky date pill at top + 1-char OCR jitter)
+        // Page 1 (middle): Nov 10 + Nov 22
+        // Page 2 (oldest): Nov 4 + Nov 10
+        let pages = vec![
+            vec![
+                "=== DATE: 22 ноября ===".into(), // floating sticky pill on newer viewport
+                "Наушники Sony WH-1000XM5 черныe".into(), // subtle latin 'e' OCR jitter
+                "=== DATE: 23 ноября ===".into(),
+                "Увлажнитель воздуха Dyson".into(),
+            ],
+            vec![
+                "=== DATE: 10 ноября ===".into(),
+                "Кофемашина Delonghi Dedica".into(),
+                "=== DATE: 22 ноября ===".into(),
+                "Наушники Sony WH-1000XM5 черные".into(),
+            ],
+            vec![
+                "=== DATE: 4 ноября ===".into(),
+                "Шарф кашемировый бежевый".into(),
+                "=== DATE: 10 ноября ===".into(),
+                "Кофемашина Delonghi Dedica".into(),
+            ],
+        ];
+
+        let stitched = stitch_ocr_pages(&pages, ScrollDirection::Up);
+        assert_eq!(
+            stitched,
+            vec![
+                "=== DATE: 4 ноября ===",
+                "Шарф кашемировый бежевый",
+                "=== DATE: 10 ноября ===",
+                "Кофемашина Delonghi Dedica",
+                "=== DATE: 22 ноября ===",
+                "Наушники Sony WH-1000XM5 черные",
+                "=== DATE: 23 ноября ===",
+                "Увлажнитель воздуха Dyson",
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_captionless_photo_post_gap_and_ignores_uniform_chat_background() {
+        use crate::os::vision_ocr::RawOcrBox;
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let w = 200u32;
+        let h = 400u32;
+
+        // 1. Frame with a colorful photo region in y = 15%..65% between "15 декабря" and timestamp "14:32".
+        let mut photo_bgra = vec![240u8; (w * h * 4) as usize];
+        for y in 60..260u32 {
+            for x in 20..180u32 {
+                let off = ((y * w + x) * 4) as usize;
+                photo_bgra[off] = ((x * 7 + y * 3) % 255) as u8;
+                photo_bgra[off + 1] = ((x * 13 + y * 11) % 255) as u8;
+                photo_bgra[off + 2] = ((x * 5 + y * 17) % 255) as u8;
+                photo_bgra[off + 3] = 255;
+            }
+        }
+        let boxes = vec![
+            RawOcrBox {
+                text: "15 декабря".into(),
+                x_left: 0.42,
+                y_top: 0.04,
+                width: 0.16,
+                height: 0.04,
+            },
+            RawOcrBox {
+                text: "14:32".into(),
+                x_left: 0.78,
+                y_top: 0.70,
+                width: 0.10,
+                height: 0.03,
+            },
+        ];
+        let page = build_scanned_page_from_ocr_and_bgra(
+            boxes.clone(),
+            Some((&photo_bgra, w, h)),
+            today,
+        );
+        let texts: Vec<&str> = page.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "=== DATE: 15 декабря ===",
+                "[Photo/media post without text caption]",
+                "14:32",
+            ]
+        );
+
+        // 2. Uniform solid chat background in the same gap MUST NOT fabricate a photo marker.
+        let flat_bgra = vec![240u8; (w * h * 4) as usize];
+        let flat_page = build_scanned_page_from_ocr_and_bgra(boxes, Some((&flat_bgra, w, h)), today);
+        let flat_texts: Vec<&str> = flat_page.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(flat_texts, vec!["=== DATE: 15 декабря ===", "14:32"]);
+    }
+
+    #[test]
+    fn scan_pane_source_rect_crops_strictly_to_right_message_feed_body() {
+        let win = crate::os::coords::LogicalRect::new(100.0, 50.0, 1200.0, 800.0);
+        let pane = crate::os::live_capture::compute_scan_pane_source_rect(win, true);
+        // Right message pane strictly starts at >= 45% width, below top header, above composer.
+        assert!((pane.x - (100.0 + 1200.0 * 0.45)).abs() < 1e-6);
+        assert!(pane.y >= win.y + 48.0);
+        assert!(pane.bottom() <= win.bottom() - 44.0);
+        assert!((pane.right() - win.right()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pixel_scroll_delta_targets_78_percent_of_pane_height() {
+        let up = scroll_pixel_delta_for_pane(ScrollDirection::Up, 700.0);
+        assert_eq!(up, 546);
+        let down = scroll_pixel_delta_for_pane(ScrollDirection::Down, 700.0);
+        assert_eq!(down, -546);
+        // Clamps reasonably for very small or very tall panes.
+        assert_eq!(scroll_pixel_delta_for_pane(ScrollDirection::Up, 200.0), 260);
+        assert_eq!(scroll_pixel_delta_for_pane(ScrollDirection::Up, 1800.0), 920);
+    }
+
+    #[test]
+    fn captionless_photo_crops_encode_downscaled_jpeg_and_renumber_chronologically_capped_at_6() {
+        use crate::os::vision_ocr::RawOcrBox;
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let w = 600u32;
+        let h = 800u32;
+        let mut photo_bgra = vec![240u8; (w * h * 4) as usize];
+        for y in 120..520u32 {
+            for x in 40..560u32 {
+                let off = ((y * w + x) * 4) as usize;
+                photo_bgra[off] = ((x * 7 + y * 3) % 255) as u8;
+                photo_bgra[off + 1] = ((x * 13 + y * 11) % 255) as u8;
+                photo_bgra[off + 2] = ((x * 5 + y * 17) % 255) as u8;
+                photo_bgra[off + 3] = 255;
+            }
+        }
+        let boxes = vec![
+            RawOcrBox {
+                text: "15 декабря".into(),
+                x_left: 0.42,
+                y_top: 0.04,
+                width: 0.16,
+                height: 0.04,
+            },
+            RawOcrBox {
+                text: "14:32".into(),
+                x_left: 0.78,
+                y_top: 0.72,
+                width: 0.10,
+                height: 0.03,
+            },
+        ];
+        let (page, crops) = build_scanned_page_with_photo_crops(
+            boxes,
+            Some((&photo_bgra, w, h)),
+            720.0,
+            2,
+            true,
+            today,
+        );
+        assert_eq!(crops.len(), 1);
+        assert!(crops[0].width <= SCAN_PHOTO_CROP_MAX_DIM);
+        assert!(crops[0].height <= SCAN_PHOTO_CROP_MAX_DIM);
+        assert!(!crops[0].jpeg_base64.is_empty());
+
+        // Verify chronological renumbering and cap at 6 crops.
+        let mut lines = vec![
+            "=== DATE: 15 декабря ===".into(),
+            crops[0].marker_key.clone(),
+        ];
+        let mut all_crops = crops.clone();
+        for i in 1..8usize {
+            let key = format!("[[PHOTO_GAP:9:{i}]]");
+            lines.push(key.clone());
+            all_crops.push(ScannedPhotoCrop {
+                marker_key: key,
+                jpeg_base64: "abc".into(),
+                width: 200,
+                height: 150,
+            });
+        }
+        let attached = finalize_photo_crop_markers(&mut lines, &all_crops, MAX_SCAN_PHOTO_CROPS);
+        assert_eq!(attached.len(), MAX_SCAN_PHOTO_CROPS);
+        assert!(lines[1].starts_with("[PHOTO_CROP_#1]"));
+        assert!(lines[6].starts_with("[PHOTO_CROP_#6]"));
+        assert_eq!(lines[7], "[Photo/media post without text caption]");
+        assert_eq!(page.rows.len(), 3);
     }
 }

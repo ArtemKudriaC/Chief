@@ -8,6 +8,7 @@ pub mod gui;
 mod images;
 pub mod screen;
 pub mod screen_index;
+pub mod sequence;
 pub mod shell;
 mod weather;
 
@@ -96,7 +97,13 @@ pub enum Operation {
     },
     OverlayHighlight(OverlayHighlightRequest),
     OverlayCallout(OverlayCalloutRequest),
+    OverlaySteps {
+        steps: Vec<crate::os::overlay::CoachStepSpec>,
+        color: Option<String>,
+    },
     OverlayClear,
+    UiActSequence(Vec<sequence::UiStep>),
+    InspectRegion(crate::os::coords::NormalizedTopLeftRect),
     ProposeMemory(WriteProposal),
     LoadPlaybook(String),
     SavePlaybook(WriteProposal),
@@ -162,6 +169,7 @@ pub struct ToolSession {
     gui: gui::Gui,
     live_screen_index: Option<screen_index::ScreenIndex>,
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
+    som_tags: Vec<screen_index::SomTag>,
     user_requested_file_save: bool,
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
@@ -303,6 +311,28 @@ impl Registry {
                 if session.already_switched_to_chat(&req.app_name, target_chat) {
                     req.skip_redundant_chat_switch = true;
                 }
+            }
+        }
+        if let Operation::UiActSequence(ref steps) = prepared.operation {
+            let class = sequence::classify_sequence_safety(
+                steps,
+                session.live_screen_index.as_ref(),
+                &session.som_tags,
+                session.armed_sidebar_search_for.as_deref(),
+            )?;
+            if class == ActionClass::ReadNavigation {
+                prepared.approval = None;
+            } else {
+                let summary_steps = steps
+                    .iter()
+                    .map(sequence::UiStep::short_label)
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                prepared.approval = Some(Approval {
+                    summary: format!("Run GUI sequence ({} steps): {summary_steps}", steps.len()),
+                    detail: None,
+                    section: None,
+                });
             }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
@@ -586,8 +616,17 @@ impl Registry {
             }
             Operation::OverlayHighlight(_)
             | Operation::OverlayCallout(_)
-            | Operation::OverlayClear => {
-                bail!("Overlay actions are executed with the Tauri AppHandle by the router")
+            | Operation::OverlaySteps { .. }
+            | Operation::OverlayClear
+            | Operation::UiActSequence(_) => {
+                bail!("Overlay and batched GUI actions are executed with the Tauri AppHandle by the router")
+            }
+            Operation::InspectRegion(rect_norm) => {
+                let (output, geom, som_tags) =
+                    sequence::inspect_region(rect_norm, session.live_screen_index.clone()).await?;
+                session.set_attached_image_frame(geom);
+                session.set_som_tags(som_tags);
+                return Ok(output);
             }
             Operation::Escalate => bail!("Escalation is handled by the model router"),
         };
@@ -600,42 +639,7 @@ impl Registry {
         app: &tauri::AppHandle,
         session: &mut ToolSession,
     ) -> Result<Output> {
-        let idx = resolve_index_for_overlay(app, session).await?;
-        let target = idx
-            .resolve_target_with_image(
-                req.node_id,
-                req.text_query.as_deref(),
-                req.image_point,
-                req.image_rect,
-                req.rect_norm,
-                session.attached_image_frame(),
-            )
-            .with_context(|| {
-                format!(
-                    "Could not resolve highlight target (node_id={:?}, text_query={:?}, image_point={:?}, image_rect={:?}) on current screen ({} nodes indexed)",
-                    req.node_id,
-                    req.text_query,
-                    req.image_point,
-                    req.image_rect,
-                    idx.nodes.len()
-                )
-            })?;
-        let label = req.label.or_else(|| target.matched_text.clone());
-        let id = crate::os::overlay::show_highlight(
-            app,
-            target.rect,
-            target.display,
-            label.clone(),
-            req.color.as_deref(),
-            req.ttl_ms,
-        )?;
-        Ok(Output::text(format!(
-            "Displayed click-through highlight {id} on screen{}. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
-            label
-                .as_deref()
-                .map(|l| format!(" labeled “{l}”"))
-                .unwrap_or_default()
-        )))
+        execute_overlay_highlight(req, app, session).await
     }
 
     pub async fn run_overlay_callout(
@@ -644,37 +648,22 @@ impl Registry {
         app: &tauri::AppHandle,
         session: &mut ToolSession,
     ) -> Result<Output> {
+        execute_overlay_callout(req, app, session).await
+    }
+
+    pub async fn run_overlay_steps(
+        &self,
+        steps: Vec<crate::os::overlay::CoachStepSpec>,
+        color: Option<String>,
+        app: &tauri::AppHandle,
+        session: &mut ToolSession,
+    ) -> Result<Output> {
+        let total = steps.len();
         let idx = resolve_index_for_overlay(app, session).await?;
-        let target = idx
-            .resolve_target_with_image(
-                req.node_id,
-                req.text_query.as_deref(),
-                req.image_point,
-                req.image_rect,
-                req.rect_norm,
-                session.attached_image_frame(),
-            )
-            .with_context(|| {
-                format!(
-                    "Could not resolve callout target (node_id={:?}, text_query={:?}, image_point={:?}, image_rect={:?}) on current screen ({} nodes indexed)",
-                    req.node_id,
-                    req.text_query,
-                    req.image_point,
-                    req.image_rect,
-                    idx.nodes.len()
-                )
-            })?;
-        let id = crate::os::overlay::show_callout(
-            app,
-            target.rect,
-            target.display,
-            req.text.clone(),
-            req.color.as_deref(),
-            req.ttl_ms,
-        )?;
+        let resolved =
+            crate::os::overlay::start_steps_coach(app, steps, &idx, color.as_deref())?;
         Ok(Output::text(format!(
-            "Displayed click-through callout {id} on screen: “{}”. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
-            req.text
+            "Started interactive self-regrounding walkthrough ({total} step(s), {resolved} immediately grounded). Each step advances automatically when the user clicks the highlighted target and re-grounds locally after UI updates (press Esc twice or say 'убери рамку' to cancel)."
         )))
     }
 
@@ -700,6 +689,29 @@ impl Registry {
             session.record_pending_unverified_chat(&app_name, &chat);
         }
         Ok(outcome.output)
+    }
+
+    pub async fn run_ui_act_sequence(
+        &self,
+        steps: Vec<sequence::UiStep>,
+        action_class: ActionClass,
+        app: Option<&tauri::AppHandle>,
+        session: &mut ToolSession,
+        cancel: &AtomicBool,
+        speech_freeze_flag: Option<&AtomicBool>,
+    ) -> Result<sequence::SequenceRunOutcome> {
+        let outcome = sequence::run_ui_act_sequence(
+            steps,
+            session.live_screen_index.clone(),
+            session.som_tags.clone(),
+            action_class,
+            app,
+            cancel,
+            speech_freeze_flag,
+        )
+        .await?;
+        session.clear_armed_sidebar_search();
+        Ok(outcome)
     }
 
     fn clipboard<T>(
@@ -732,8 +744,16 @@ impl ToolSession {
         self.live_screen_index = Some(index);
     }
 
+    pub fn live_screen_index(&self) -> Option<&screen_index::ScreenIndex> {
+        self.live_screen_index.as_ref()
+    }
+
     pub fn set_attached_image_frame(&mut self, frame: crate::os::coords::ImageFrameGeometry) {
         self.attached_image_frame = Some(frame);
+    }
+
+    pub fn set_som_tags(&mut self, tags: Vec<screen_index::SomTag>) {
+        self.som_tags = tags;
     }
 
     pub fn attached_image_frame(&self) -> Option<&crate::os::coords::ImageFrameGeometry> {
@@ -1044,12 +1064,15 @@ enum Builtin {
     ShowCard,
     OverlayHighlight,
     OverlayCallout,
+    OverlaySteps,
     OverlayClear,
+    UiActSequence,
+    InspectRegion,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 36] = [
+    const ALL: [Self; 39] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -1084,7 +1107,10 @@ impl Builtin {
         Self::ShowCard,
         Self::OverlayHighlight,
         Self::OverlayCallout,
+        Self::OverlaySteps,
         Self::OverlayClear,
+        Self::UiActSequence,
+        Self::InspectRegion,
         Self::Escalate,
     ];
 
@@ -1124,7 +1150,10 @@ impl Builtin {
             "show_card",
             "overlay_highlight",
             "overlay_callout",
+            "overlay_steps",
             "overlay_clear",
+            "ui_act_sequence",
+            "inspect_region",
             "escalate",
             "web_search",
         ]
@@ -1166,7 +1195,10 @@ impl Builtin {
             Self::ShowCard => "show_card",
             Self::OverlayHighlight => "overlay_highlight",
             Self::OverlayCallout => "overlay_callout",
+            Self::OverlaySteps => "overlay_steps",
             Self::OverlayClear => "overlay_clear",
+            Self::UiActSequence => "ui_act_sequence",
+            Self::InspectRegion => "inspect_region",
             Self::Escalate => "escalate",
         }
     }
@@ -1348,11 +1380,12 @@ impl Tool for Builtin {
                             "target_chat": {"type": "string", "description": "Optional chat/channel name to verify is open before scanning (omit if you just visually verified the chat header in a front_window screenshot)"},
                             "direction": {"type": "string", "enum": ["up", "down"], "description": "Scroll direction: 'up' scans upward into older history and returns oldest-to-newest chronological text; 'down' scans downward (default 'up')"},
                             "reset_to_bottom": {"type": "boolean", "description": "Set true when extracting up to the present/latest posts so Chief deterministically returns to the bottom before scanning upward (default false)"},
+                            "stop_before_date": {"type": "string", "description": "Preferred date cutoff (e.g. '2026-09-01', '1 сентября', or 'September 1'): stops ONLY when a verified standalone centered date-divider pill strictly earlier than this date appears (never false-triggers on message body text)"},
                             "stop_patterns": {
                                 "type": "array",
                                 "items": {"type": "string"},
                                 "maxItems": 16,
-                                "description": "Case-insensitive substrings (RU/EN) checked on each page's OCR text — stops immediately after capturing the first page that matches (e.g. ['август', 'июль', 'august', 'july'] when collecting from September)"
+                                "description": "Case-insensitive stop markers (month names like ['август', 'июль'] match ONLY standalone centered date-divider pills; non-date literals match any line)"
                             },
                             "max_pages": {"type": "integer", "description": "Maximum pages to scan (1..=60, default 35)"}
                         },
@@ -1489,6 +1522,104 @@ impl Tool for Builtin {
                         "type": "object",
                         "properties": {},
                         "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::OverlaySteps => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Display a self-regrounding interactive multi-step walkthrough with numbered pins and a dimmed spotlight on screen (read-only overlay, no confirmation required). Advances automatically as the user clicks each target and locally re-grounds the next step after UI transitions.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 8,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "instruction": {"type": "string", "description": "Short action instruction shown for this step"},
+                                        "node_id": {"type": "integer", "description": "Optional node #id from live ScreenIndex"},
+                                        "text_query": {"type": "string", "description": "Semantic UI label used to locate and re-ground this step after UI transitions"},
+                                        "ax_role": {"type": "string", "description": "Optional role hint (button, input, menu, tab, link)"},
+                                        "rect_norm": {
+                                            "type": "object",
+                                            "properties": {
+                                                "x": {"type": "number"},
+                                                "y": {"type": "number"},
+                                                "width": {"type": "number"},
+                                                "height": {"type": "number"}
+                                            },
+                                            "required": ["x", "y", "width", "height"]
+                                        }
+                                    },
+                                    "required": ["instruction"]
+                                }
+                            },
+                            "color": {"type": "string", "description": "Accent color: cyan (default), amber, green, violet, blue, or #RRGGBB"}
+                        },
+                        "required": ["steps"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::UiActSequence => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Execute 1–6 atomic GUI steps in a single turn (click, double_click, drag, hover, scroll_at, hotkey via physical ANSI keycodes, type_text via RU/EN-safe pasteboard Cmd+V, ax_menu_invoke via native AXMenuBar in 20–40ms, wait_settled with <0.8% noise threshold). Includes Pre-Click Drift Guard, Local Effect Guard, action previews, and messaging-app safety.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 6,
+                                "description": "Ordered list of atomic GUI steps",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "op": {"type": "string", "enum": ["click", "double_click", "drag", "hover", "scroll_at", "hotkey", "type_text", "ax_menu_invoke", "wait_settled"]},
+                                        "target": {"type": "object", "properties": {"node_id": {"type": "integer"}, "som_tag": {"type": "integer"}, "text_query": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}},
+                                        "from": {"type": "object", "properties": {"node_id": {"type": "integer"}, "som_tag": {"type": "integer"}, "text_query": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}},
+                                        "to": {"type": "object", "properties": {"node_id": {"type": "integer"}, "som_tag": {"type": "integer"}, "text_query": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}},
+                                        "duration_ms": {"type": "integer"},
+                                        "delta_x": {"type": "integer"},
+                                        "delta_y": {"type": "integer"},
+                                        "keys": {"type": "string"},
+                                        "text": {"type": "string"},
+                                        "path": {"type": "array", "items": {"type": "string"}},
+                                        "timeout_ms": {"type": "integer"}
+                                    },
+                                    "required": ["op"]
+                                }
+                            }
+                        },
+                        "required": ["steps"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::InspectRegion => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Return a sharp native 2x Retina crop of a normalized region inside the active window (with enlarged OCR-subtracted Set-of-Mark tags [1]..[24]) for near-100% accuracy on dense toolbars or tiny 16x16 icons (read-only, no confirmation required).",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "rect_norm": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "width": {"type": "number"},
+                                    "height": {"type": "number"}
+                                },
+                                "required": ["x", "y", "width", "height"]
+                            }
+                        },
+                        "required": ["rect_norm"],
                         "additionalProperties": false
                     }
                 });
@@ -1672,7 +1803,10 @@ impl Tool for Builtin {
             | Self::CaptureScreen
             | Self::OverlayHighlight
             | Self::OverlayCallout
+            | Self::OverlaySteps
             | Self::OverlayClear
+            | Self::UiActSequence
+            | Self::InspectRegion
             | Self::ShowCard => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
@@ -1865,6 +1999,19 @@ impl Tool for Builtin {
                 }))
             }
             Self::OverlayClear => read(Operation::OverlayClear),
+            Self::OverlaySteps => {
+                let raw_steps = input
+                    .get("steps")
+                    .context("overlay_steps requires a steps array")?;
+                let steps: Vec<crate::os::overlay::CoachStepSpec> =
+                    serde_json::from_value(raw_steps.clone())
+                        .context("Invalid overlay_steps payload")?;
+                if steps.is_empty() || steps.len() > 8 {
+                    bail!("overlay_steps requires between 1 and 8 steps");
+                }
+                let color = parse_opt_short_string(input, "color", 32)?;
+                read(Operation::OverlaySteps { steps, color })
+            }
             Self::DesktopKeys => {
                 let raw = text("keys", 40)?;
                 let action = gui::key_combo(&raw)?;
@@ -2172,6 +2319,19 @@ impl Tool for Builtin {
                         .as_bool()
                         .context("reset_to_bottom must be a boolean")?,
                 };
+                let stop_before_date = match input.get("stop_before_date") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let s = v
+                            .as_str()
+                            .context("stop_before_date must be a string")?
+                            .trim();
+                        if s.len() > 64 || s.contains(['\n', '\r', '\0']) {
+                            bail!("stop_before_date must be a short single-line date string");
+                        }
+                        (!s.is_empty()).then(|| s.to_owned())
+                    }
+                };
                 let stop_patterns = match input.get("stop_patterns") {
                     None | Some(Value::Null) => Vec::new(),
                     Some(v) => {
@@ -2210,6 +2370,7 @@ impl Tool for Builtin {
                     target_chat,
                     direction,
                     reset_to_bottom,
+                    stop_before_date,
                     stop_patterns,
                     max_pages,
                     skip_redundant_chat_switch: false,
@@ -2264,6 +2425,29 @@ impl Tool for Builtin {
             Self::ShowCard => read(Operation::ShowCard(Box::new(cards::parse_and_validate(
                 input,
             )?))),
+            Self::UiActSequence => {
+                let raw_steps = input
+                    .get("steps")
+                    .context("ui_act_sequence requires a steps array")?;
+                let steps: Vec<sequence::UiStep> = serde_json::from_value(raw_steps.clone())
+                    .context("Invalid ui_act_sequence steps payload")?;
+                if steps.is_empty() || steps.len() > sequence::MAX_SEQUENCE_STEPS {
+                    bail!(
+                        "ui_act_sequence requires between 1 and {} steps",
+                        sequence::MAX_SEQUENCE_STEPS
+                    );
+                }
+                // Approval classification is refined in Registry::prepare() with session ScreenIndex.
+                approved(
+                    Operation::UiActSequence(steps),
+                    "Execute batched GUI sequence".into(),
+                )
+            }
+            Self::InspectRegion => {
+                let rect_norm = parse_opt_rect_norm(input)?
+                    .context("inspect_region requires a valid rect_norm {x, y, width, height}")?;
+                read(Operation::InspectRegion(rect_norm))
+            }
             Self::Escalate => read(Operation::Escalate),
         })
     }
@@ -2299,7 +2483,94 @@ async fn resolve_index_for_overlay(
         ax_timed_out: false,
         ocr_elapsed_ms: 0,
         delta: screen_index::ScreenDelta::default(),
+        cursor: None,
+        hovered_node_id: None,
+        selected_text: None,
+        active_url: None,
+        open_windows: Vec::new(),
     })
+}
+
+pub async fn execute_overlay_highlight(
+    req: OverlayHighlightRequest,
+    app: &tauri::AppHandle,
+    session: &mut ToolSession,
+) -> Result<Output> {
+    let idx = resolve_index_for_overlay(app, session).await?;
+    let target = idx
+        .resolve_target_with_image(
+            req.node_id,
+            req.text_query.as_deref(),
+            req.image_point,
+            req.image_rect,
+            req.rect_norm,
+            session.attached_image_frame(),
+        )
+        .with_context(|| {
+            format!(
+                "Could not resolve highlight target (node_id={:?}, text_query={:?}, image_point={:?}, image_rect={:?}) on current screen ({} nodes indexed)",
+                req.node_id,
+                req.text_query,
+                req.image_point,
+                req.image_rect,
+                idx.nodes.len()
+            )
+        })?;
+    let label = req.label.or_else(|| target.matched_text.clone());
+    let id = crate::os::overlay::show_highlight(
+        app,
+        target.rect,
+        target.display,
+        label.clone(),
+        req.color.as_deref(),
+        req.ttl_ms,
+    )?;
+    Ok(Output::text(format!(
+        "Displayed click-through highlight {id} on screen{}. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
+        label
+            .as_deref()
+            .map(|l| format!(" labeled “{l}”"))
+            .unwrap_or_default()
+    )))
+}
+
+pub async fn execute_overlay_callout(
+    req: OverlayCalloutRequest,
+    app: &tauri::AppHandle,
+    session: &mut ToolSession,
+) -> Result<Output> {
+    let idx = resolve_index_for_overlay(app, session).await?;
+    let target = idx
+        .resolve_target_with_image(
+            req.node_id,
+            req.text_query.as_deref(),
+            req.image_point,
+            req.image_rect,
+            req.rect_norm,
+            session.attached_image_frame(),
+        )
+        .with_context(|| {
+            format!(
+                "Could not resolve callout target (node_id={:?}, text_query={:?}, image_point={:?}, image_rect={:?}) on current screen ({} nodes indexed)",
+                req.node_id,
+                req.text_query,
+                req.image_point,
+                req.image_rect,
+                idx.nodes.len()
+            )
+        })?;
+    let id = crate::os::overlay::show_callout(
+        app,
+        target.rect,
+        target.display,
+        req.text.clone(),
+        req.color.as_deref(),
+        req.ttl_ms,
+    )?;
+    Ok(Output::text(format!(
+        "Displayed click-through callout {id} on screen: “{}”. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
+        req.text
+    )))
 }
 
 fn parse_opt_node_id(input: &Value) -> Result<Option<usize>> {
@@ -3207,6 +3478,11 @@ mod tests {
             ax_timed_out: false,
             ocr_elapsed_ms: 55,
             delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
         };
         session.set_live_screen_index(tg_index);
 
@@ -3241,6 +3517,11 @@ mod tests {
             ax_timed_out: false,
             ocr_elapsed_ms: 48,
             delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
         };
         session.set_live_screen_index(ide_index);
         let ide_click = registry

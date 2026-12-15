@@ -37,6 +37,8 @@ fn main() {
             "Foundation",
             "CoreText",
             "ScreenCaptureKit",
+            "CoreMedia",
+            "CoreVideo",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

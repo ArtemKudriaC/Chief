@@ -138,6 +138,11 @@ impl Brain {
         }
     }
 
+    /// Non-blockingly pre-warms the persistent HTTP/2 TLS connection pool to Anthropic on VAD onset.
+    pub fn warm_connection(&self) {
+        self.api.spawn_warm_connection();
+    }
+
     async fn route(
         &self,
         app: &AppHandle,
@@ -150,6 +155,11 @@ impl Brain {
         let prompt = input.trim();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Prompt must contain between 1 and {MAX_PROMPT_BYTES} bytes of text");
+        }
+        // Steerable Execution (`Job::Steer`): if a `ui_act_sequence` is paused waiting for a
+        // mid-task voice correction, route steering utterances straight into the active tool loop!
+        if crate::brain::steer::try_deliver_steer(prompt) {
+            return Ok("Принял корректировку.".into());
         }
         let confirmations = app.state::<Confirmations>();
         if guard.is_none() {
@@ -375,7 +385,62 @@ impl Brain {
         image_base64: Option<&str>,
         turn_saved: &AtomicBool,
     ) -> Result<String> {
+        let turn_started = std::time::Instant::now();
         let voice_mode = speech.is_some();
+
+        // 0. Zero-cloud Rust Fast-Path (< 5ms match, 0 cloud tokens) for instant overlay clear or
+        //    unambiguous app/window switches using `CGWindowList` (< 2ms, zero ScreenIndex wait).
+        if image_base64.is_none() {
+            let t_fp = std::time::Instant::now();
+            let cached_idx = app
+                .try_state::<crate::tools::screen_index::ScreenIndexStore>()
+                .and_then(|s| s.latest_fresh_staged(crate::tools::screen_index::PRESTAGE_FRESH_MAX_AGE_MS))
+                .map(|s| s.index);
+            let open_wins = if cached_idx
+                .as_ref()
+                .is_some_and(|i| !i.open_windows.is_empty())
+            {
+                Vec::new()
+            } else {
+                crate::os::ax::compact_window_map()
+            };
+            if let Some(plan) = crate::brain::fast_path::match_fast_path(
+                prompt,
+                cached_idx.as_ref(),
+                &open_wins,
+            ) {
+                if let Ok(Some(reply)) =
+                    crate::brain::fast_path::execute_fast_path(plan, app).await
+                {
+                    let fast_path_ms = t_fp.elapsed().as_millis() as u64;
+                    let e2e_ms = turn_started.elapsed().as_millis() as u64;
+                    tracing::info!(fast_path_ms, e2e_ms, "Turn completed via Rust Fast-Path (0 tokens)");
+                    hud::emit(
+                        app,
+                        ChiefEvent::Assistant {
+                            delta: reply.clone(),
+                            reset: false,
+                        },
+                    );
+                    if let Some(speech) = speech {
+                        speech.sentence(&reply);
+                    }
+                    let mut history = self.history.lock().await;
+                    push_turn_history(
+                        &mut history,
+                        TurnRecord {
+                            messages: vec![
+                                json!({"role": "user", "content": prompt}),
+                                json!({"role": "assistant", "content": reply}),
+                            ],
+                        },
+                    );
+                    turn_saved.store(true, Ordering::Release);
+                    return Ok(reply);
+                }
+            }
+        }
+
         let key = self.api.key().await?;
         let config = app.state::<crate::config::LiveConfig>().get();
         let mut history = self.history.lock().await.clone();
@@ -416,48 +481,144 @@ impl Brain {
                 Ok(staged) => {
                     screen_index_attached = true;
                     let idx = staged.index;
+
+                    // Try deterministic Rust Fast-Path on the fresh ScreenIndex (unambiguous
+                    // highlight / safe AXMenuBar action in ~25–50ms with 0 cloud tokens).
+                    let t_fp = std::time::Instant::now();
+                    if let Some(plan) = crate::brain::fast_path::match_fast_path(
+                        prompt,
+                        Some(&idx),
+                        &idx.open_windows,
+                    ) {
+                        if let Ok(Some(reply)) =
+                            crate::brain::fast_path::execute_fast_path(plan, app).await
+                        {
+                            if let Some(store) =
+                                app.try_state::<crate::tools::screen_index::ScreenIndexStore>()
+                            {
+                                store.discard_unused_frame();
+                            }
+                            let fast_path_ms = t_fp.elapsed().as_millis() as u64;
+                            let e2e_ms = turn_started.elapsed().as_millis() as u64;
+                            tracing::info!(
+                                fast_path_ms,
+                                e2e_ms,
+                                "Turn completed via ScreenIndex Rust Fast-Path (0 tokens)"
+                            );
+                            hud::emit(
+                                app,
+                                ChiefEvent::ScreenCaptured {
+                                    active: true,
+                                    label: Some(idx.app_name),
+                                },
+                            );
+                            hud::emit(
+                                app,
+                                ChiefEvent::Assistant {
+                                    delta: reply.clone(),
+                                    reset: false,
+                                },
+                            );
+                            if let Some(speech) = speech {
+                                speech.sentence(&reply);
+                            }
+                            let mut h = self.history.lock().await;
+                            push_turn_history(
+                                &mut h,
+                                TurnRecord {
+                                    messages: vec![
+                                        json!({"role": "user", "content": prompt}),
+                                        json!({"role": "assistant", "content": reply}),
+                                    ],
+                                },
+                            );
+                            turn_saved.store(true, Ordering::Release);
+                            return Ok(reply);
+                        }
+                    }
+
                     let decision =
                         crate::tools::screen_index::decide_visual_attachment(prompt, &idx);
                     let badge_label = idx.app_name.clone();
                     let mut context_text = idx.to_dense_prompt_text();
 
-                    if let crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop {
-                        ..
-                    } = decision
-                    {
-                        if let Some(frame) = staged.frame {
-                            let crop = Some(idx.window_rect);
-                            if let Ok(Ok((b64, img_w, img_h))) =
-                                tokio::task::spawn_blocking(move || {
-                                    crate::os::live_capture::encode_frame_jpeg(
-                                        &frame, crop, 1440, 78,
-                                    )
-                                })
-                                .await
-                            {
-                                tools.set_attached_image_frame(
-                                    crate::os::coords::ImageFrameGeometry {
-                                        container: idx.window_rect,
-                                        image_width: img_w,
-                                        image_height: img_h,
-                                        display: idx.display,
-                                    },
-                                );
-                                context_text.push_str(&format!(
-                                    "[Attached screenshot] {img_w}x{img_h} px mapped to window ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout.\n",
-                                    idx.window_rect.x,
-                                    idx.window_rect.y,
-                                    idx.window_rect.width,
-                                    idx.window_rect.height,
-                                    idx.display.bounds.x,
-                                    idx.display.bounds.y,
-                                    idx.display.bounds.width,
-                                    idx.display.bounds.height,
-                                    idx.display.backing_scale,
-                                ));
-                                preattached_image = Some(b64);
+                    match decision {
+                        crate::tools::screen_index::VisualAttachDecision::AttachCursorMicroCrop {
+                            center,
+                        } => {
+                            if let Some(frame) = staged.frame {
+                                if let Ok(Some((b64, img_w, img_h, geom))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::tools::screen_index::encode_cursor_micro_crop_jpeg(
+                                            &frame, center,
+                                        )
+                                    })
+                                    .await
+                                {
+                                    tools.set_attached_image_frame(geom);
+                                    context_text.push_str(&format!(
+                                        "[Attached 300x300 cursor micro-crop] {img_w}x{img_h} px centered on pointer ({:.0},{:.0}) covering ({:.0},{:.0} {:.0}x{:.0}). Use image_point/image_rect if highlighting something inside this crop.\n",
+                                        center.x,
+                                        center.y,
+                                        geom.container.x,
+                                        geom.container.y,
+                                        geom.container.width,
+                                        geom.container.height,
+                                    ));
+                                    preattached_image = Some(b64);
+                                }
                             }
                         }
+                        crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop {
+                            ..
+                        } => {
+                            if let Some(frame) = staged.frame {
+                                let som_tags =
+                                    crate::tools::screen_index::select_ocr_subtracted_som_candidates(
+                                        &idx.nodes, 24,
+                                    );
+                                let crop_rect = idx.window_rect;
+                                let som_for_encode = som_tags.clone();
+                                if let Ok(Some((b64, img_w, img_h, geom))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::tools::screen_index::encode_logical_crop_with_som_jpeg(
+                                            &frame,
+                                            crop_rect,
+                                            1440,
+                                            &som_for_encode,
+                                        )
+                                    })
+                                    .await
+                                {
+                                    tools.set_attached_image_frame(geom);
+                                    if !som_tags.is_empty() {
+                                        let legend = som_tags
+                                            .iter()
+                                            .map(|t| format!("[{}] {}", t.id, t.label))
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        tools.set_som_tags(som_tags);
+                                        context_text.push_str(&format!(
+                                            "[OCR-Subtracted Set-of-Mark Tags]: {legend}\n"
+                                        ));
+                                    }
+                                    context_text.push_str(&format!(
+                                        "[Attached screenshot] {img_w}x{img_h} px mapped to window ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout (or call inspect_region(rect_norm) for a 2x Retina zoom).\n",
+                                        idx.window_rect.x,
+                                        idx.window_rect.y,
+                                        idx.window_rect.width,
+                                        idx.window_rect.height,
+                                        idx.display.bounds.x,
+                                        idx.display.bounds.y,
+                                        idx.display.bounds.width,
+                                        idx.display.bounds.height,
+                                        idx.display.backing_scale,
+                                    ));
+                                    preattached_image = Some(b64);
+                                }
+                            }
+                        }
+                        crate::tools::screen_index::VisualAttachDecision::TextOnly => {}
                     }
 
                     // Release the raw BGRA buffer immediately after encoding/indexing.
@@ -548,6 +709,11 @@ impl Brain {
             preattached_context.as_deref(),
         ));
 
+        let tls_warm = self.api.is_tls_warm();
+        let mut first_api_ttft_ms: Option<u64> = None;
+        let mut total_tool_exec_ms: u64 = 0;
+        let mut total_settle_ms: u64 = 0;
+
         let mut model = select_initial_model(&config, screen_index_attached, prompt);
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
@@ -607,39 +773,141 @@ impl Brain {
             self.sync_spend(app).await;
 
             // Stream each round fresh into the HUD and pipeline completed sentences straight
-            // into TTS on voice turns for ~0.9-1.2s TTFA; if the round ends in `tool_use`,
-            // cancel any premature speech immediately.
+            // into TTS on voice turns for ~0.9-1.2s TTFA; execute safe read-only overlay tools
+            // immediately on SSE `content_block_stop` without waiting for `message_stop`!
+            let t_api_round = std::time::Instant::now();
+            let round_ttft_ms = std::sync::atomic::AtomicU64::new(first_api_ttft_ms.unwrap_or(u64::MAX));
             let mut round_text = String::new();
             let mut first_text = true;
             let mut stream_sentences = IncrementalSentenceSplitter::new();
             let mut streamed_any_sentence = false;
+            let mut early_tool_results: std::collections::HashMap<String, crate::tools::Output> =
+                std::collections::HashMap::new();
+            let mut early_tool_tasks: Vec<(
+                String,
+                String,
+                tokio::task::JoinHandle<Result<crate::tools::Output>>,
+            )> = Vec::new();
             let result = self
                 .api
-                .stream(&key, &request, |delta| {
-                    let reset = first_text;
-                    if first_text {
-                        first_text = false;
-                        if let Some(speech) = speech {
-                            speech.metrics().mark_llm_first_token();
+                .stream_with_early_tools(
+                    &key,
+                    &request,
+                    |delta| {
+                        let reset = first_text;
+                        if first_text {
+                            first_text = false;
+                            let _ = round_ttft_ms.compare_exchange(
+                                u64::MAX,
+                                t_api_round.elapsed().as_millis() as u64,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                            if let Some(speech) = speech {
+                                speech.metrics().mark_llm_first_token();
+                            }
+                            set_phase(app, Phase::Speaking);
                         }
-                        set_phase(app, Phase::Speaking);
-                    }
-                    round_text.push_str(delta);
-                    if let Some(speech) = speech {
-                        stream_sentences.push(delta, |sentence| {
-                            streamed_any_sentence = true;
-                            speech.sentence(&sentence);
-                        });
-                    }
-                    hud::emit(
-                        app,
-                        ChiefEvent::Assistant {
-                            delta: delta.into(),
-                            reset,
-                        },
-                    );
-                })
+                        round_text.push_str(delta);
+                        if let Some(speech) = speech {
+                            stream_sentences.push(delta, |sentence| {
+                                streamed_any_sentence = true;
+                                speech.sentence(&sentence);
+                            });
+                        }
+                        hud::emit(
+                            app,
+                            ChiefEvent::Assistant {
+                                delta: delta.into(),
+                                reset,
+                            },
+                        );
+                    },
+                    |tool_block| {
+                        let _ = round_ttft_ms.compare_exchange(
+                            u64::MAX,
+                            t_api_round.elapsed().as_millis() as u64,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                        // Fire safe zero-confirmation instant overlay tools right on
+                        // `content_block_stop` without waiting for `message_stop`!
+                        let Some(id) = tool_block["id"].as_str().map(str::to_owned) else {
+                            return;
+                        };
+                        let Some(name) = tool_block["name"].as_str().map(str::to_owned) else {
+                            return;
+                        };
+                        if !matches!(
+                            name.as_str(),
+                            "overlay_highlight" | "overlay_callout" | "overlay_clear"
+                        ) {
+                            return;
+                        }
+                        let args = tool_block["input"].clone();
+                        let Ok(prepared) = self.tools.prepare(&name, &args, &mut tools) else {
+                            return;
+                        };
+                        if prepared.approval.is_some() {
+                            return;
+                        }
+                        let app_c = app.clone();
+                        let live_idx = tools.live_screen_index().cloned();
+                        let attached_frame = tools.attached_image_frame().cloned();
+                        early_tool_tasks.push((
+                            id,
+                            name,
+                            tokio::spawn(async move {
+                                let mut ephemeral = ToolSession::default();
+                                if let Some(idx) = live_idx {
+                                    ephemeral.set_live_screen_index(idx);
+                                }
+                                if let Some(frame) = attached_frame {
+                                    ephemeral.set_attached_image_frame(frame);
+                                }
+                                match prepared.operation {
+                                    Operation::OverlayHighlight(req) => {
+                                        crate::tools::execute_overlay_highlight(
+                                            req,
+                                            &app_c,
+                                            &mut ephemeral,
+                                        )
+                                        .await
+                                    }
+                                    Operation::OverlayCallout(req) => {
+                                        crate::tools::execute_overlay_callout(
+                                            req,
+                                            &app_c,
+                                            &mut ephemeral,
+                                        )
+                                        .await
+                                    }
+                                    Operation::OverlayClear => {
+                                        crate::os::overlay::clear_overlay(&app_c);
+                                        Ok(crate::tools::Output {
+                                            content: vec![json!({"type": "text", "text": "Cleared all active screen overlays."})],
+                                            card: None,
+                                        })
+                                    }
+                                    _ => bail!("Not an early-exec overlay tool"),
+                                }
+                            }),
+                        ));
+                    },
+                )
                 .await;
+            let ttft_val = round_ttft_ms.load(Ordering::Acquire);
+            if ttft_val != u64::MAX {
+                first_api_ttft_ms = Some(ttft_val);
+            }
+            for (eid, ename, handle) in early_tool_tasks {
+                if let Ok(Ok(out)) = handle.await {
+                    if ename == "overlay_highlight" || ename == "overlay_callout" {
+                        used_overlay_tool = true;
+                    }
+                    early_tool_results.insert(eid, out);
+                }
+            }
             let reply = match result {
                 Ok(reply) => {
                     self.budget
@@ -765,6 +1033,17 @@ impl Brain {
                     *self.history.lock().await = history;
                     turn_saved.store(true, Ordering::Release);
 
+                    let e2e_ms = turn_started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        model = %model.id(),
+                        tls_warm,
+                        api_ttft_ms = first_api_ttft_ms.unwrap_or(0),
+                        tool_exec_ms = total_tool_exec_ms,
+                        settle_ms = total_settle_ms,
+                        e2e_ms,
+                        rounds = round_idx + 1,
+                        "Turn phase timing telemetry"
+                    );
                     if !citations.is_empty() {
                         hud::emit(
                             app,
@@ -806,8 +1085,18 @@ impl Brain {
 
             let mut results = Vec::with_capacity(calls.len());
             let mut escalate = false;
+            let mut pending_steer_injection: Option<String> = None;
             for (id, name, args) in calls {
+                if let Some(pre_out) = early_tool_results.remove(&id) {
+                    if let Some(card) = pre_out.card {
+                        hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
+                    }
+                    results.push(json!({"type": "tool_result", "tool_use_id": id, "content": pre_out.content}));
+                    continue;
+                }
                 set_phase(app, Phase::Acting);
+                let t_tool = std::time::Instant::now();
+                let mut paused_seq_report: Option<String> = None;
                 let result = async {
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
@@ -825,6 +1114,7 @@ impl Brain {
                             card: None,
                         });
                     }
+                    let prepared_class = prepared.action_class();
                     if let Some(approval) = prepared.approval {
                         confirm(app, approval, speech)
                             .await
@@ -879,6 +1169,12 @@ impl Brain {
                             .run_overlay_callout(req, app, &mut tools)
                             .await;
                     }
+                    if let Operation::OverlaySteps { steps, color } = prepared.operation {
+                        return self
+                            .tools
+                            .run_overlay_steps(steps, color, app, &mut tools)
+                            .await;
+                    }
                     if matches!(prepared.operation, Operation::OverlayClear) {
                         crate::os::overlay::clear_overlay(app);
                         return Ok(crate::tools::Output {
@@ -886,8 +1182,62 @@ impl Brain {
                             card: None,
                         });
                     }
+                    if let Operation::UiActSequence(steps) = prepared.operation {
+                        let freeze_guard = crate::brain::steer::SequenceFreezeGuard::enter();
+                        let outcome = self
+                            .tools
+                            .run_ui_act_sequence(
+                                steps,
+                                prepared_class,
+                                Some(app),
+                                &mut tools,
+                                &state.cancel,
+                                Some(freeze_guard.freeze_flag()),
+                            )
+                            .await?;
+                        total_settle_ms += outcome.settle_ms;
+                        drop(freeze_guard);
+                        if outcome.paused_by_speech {
+                            let report_text = outcome
+                                .output
+                                .content
+                                .first()
+                                .and_then(|v| v["text"].as_str())
+                                .unwrap_or("Sequence paused by user speech.")
+                                .to_owned();
+                            paused_seq_report = Some(report_text);
+                        }
+                        return Ok(outcome.output);
+                    }
                     self.tools.run(prepared.operation, &mut tools, &state.cancel).await
                 }.await;
+                total_tool_exec_ms += t_tool.elapsed().as_millis() as u64;
+
+                if let Some(report_text) = paused_seq_report {
+                    let steer_rx = crate::brain::steer::register_steer_waiter();
+                    match tokio::time::timeout(Duration::from_secs(7), steer_rx).await {
+                        Ok(Ok(crate::brain::steer::SteerDecision::Correction { instruction })) => {
+                            let fresh_ctx = crate::tools::screen_index::prestage_one_shot(app)
+                                .await
+                                .ok()
+                                .map(|s| {
+                                    let text = s.index.to_dense_prompt_text();
+                                    tools.set_live_screen_index(s.index);
+                                    text
+                                });
+                            pending_steer_injection = Some(
+                                crate::brain::steer::build_steer_injection_message(
+                                    &report_text,
+                                    &instruction,
+                                    fresh_ctx.as_deref(),
+                                ),
+                            );
+                        }
+                        _ => {
+                            crate::brain::steer::clear_steer_waiter();
+                        }
+                    }
+                }
                 if tools.interrupted() {
                     let msg = crate::os::pointer_guard::tripped_reason()
                         .map(|r| r.message())
@@ -905,7 +1255,10 @@ impl Brain {
                         if name == "save_text_file" {
                             saved_output_file = true;
                         }
-                        if name == "overlay_highlight" || name == "overlay_callout" {
+                        if name == "overlay_highlight"
+                            || name == "overlay_callout"
+                            || name == "overlay_steps"
+                        {
                             used_overlay_tool = true;
                         }
                         if let Some(card) = result.card {
@@ -932,6 +1285,9 @@ impl Brain {
                     "type": "text",
                     "text": "[Budget notice: 2 tool rounds remaining. Immediately call save_text_file now with all items collected so far (including a clear note of the exact date range reached), then summarize concisely.]"
                 }));
+            }
+            if let Some(steer_msg) = pending_steer_injection {
+                results.push(json!({"type": "text", "text": steer_msg}));
             }
             messages.push(json!({"role": "user", "content": results}));
             trim_images(&mut messages);

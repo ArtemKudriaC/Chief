@@ -1,7 +1,9 @@
 mod anthropic;
 mod budget;
 pub mod confirm;
+pub mod fast_path;
 mod router;
+pub mod steer;
 
 pub use router::Brain;
 #[cfg(test)]

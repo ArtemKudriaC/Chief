@@ -1609,6 +1609,7 @@ fn transcribe(
                     let cleaned = clean_partial(&raw);
                     if !cleaned.is_empty() {
                         hud::emit_partial_transcript(&app, cleaned.to_owned());
+                        crate::brain::steer::handle_partial_transcript_reflex(&app, cleaned);
                     }
                 }
             }

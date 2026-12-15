@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use crate::tools::screen::PixelCropRect;
 
 /// One visual line of OCR text ordered top-to-bottom in normalized pane coordinates (`0.0..=1.0`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrLine {
     pub text: String,
@@ -30,6 +31,7 @@ pub struct RawOcrBox {
 
 /// Sorts Vision observations top-to-bottom (`y_top`) and groups fragments sitting on the same
 /// visual row left-to-right (`x_left`), joining same-row segments with a single space.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn sort_and_group_ocr_lines(boxes: Vec<RawOcrBox>) -> Vec<OcrLine> {
     let mut cleaned: Vec<RawOcrBox> = boxes
         .into_iter()
@@ -136,6 +138,7 @@ mod macos_ffi {
     }
 
     extern "C" {
+        #[cfg(test)]
         fn chief_vision_ocr_png(
             png_bytes: *const u8,
             png_len: usize,
@@ -195,6 +198,7 @@ mod macos_ffi {
         Ok(boxes)
     }
 
+    #[cfg(test)]
     pub fn recognize_png(png_bytes: &[u8], crop: Option<PixelCropRect>) -> Result<Vec<OcrLine>> {
         if png_bytes.is_empty() {
             bail!("Cannot run Vision OCR on empty image buffer");
@@ -270,6 +274,7 @@ mod macos_ffi {
 }
 
 /// Runs in-process macOS Vision OCR on raw PNG bytes (at native resolution, optionally cropped).
+#[cfg(test)]
 pub fn ocr_png_bytes(png_bytes: &[u8], crop: Option<PixelCropRect>) -> Result<Vec<OcrLine>> {
     #[cfg(target_os = "macos")]
     {

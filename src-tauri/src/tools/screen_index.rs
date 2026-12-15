@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::os::ax::{self, AppAutomation, InteractiveAxElement};
 use crate::os::coords::{
-    DisplayGeometry, ImageFrameGeometry, ImagePoint, ImageRect, LogicalRect, NormalizedTopLeftRect,
-    DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX,
+    DisplayGeometry, ImageFrameGeometry, ImagePoint, ImageRect, LogicalPoint, LogicalRect,
+    NormalizedTopLeftRect, DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX,
 };
 use crate::os::live_capture::{self, LiveFrame};
 use crate::os::vision_ocr::{self, RawOcrBox};
@@ -87,6 +87,25 @@ pub struct ScreenIndex {
     pub ax_timed_out: bool,
     pub ocr_elapsed_ms: u64,
     pub delta: ScreenDelta,
+    /// Live global cursor coordinates at capture time.
+    pub cursor: Option<LogicalPoint>,
+    /// Smallest spatial node currently under the cursor, if any.
+    pub hovered_node_id: Option<usize>,
+    /// Currently highlighted text in `AXFocusedUIElement` (`AXSelectedText`, <5ms).
+    pub selected_text: Option<String>,
+    /// Active browser tab URL (`AXDocument` / `AXWebArea`), if frontmost app is a browser.
+    pub active_url: Option<String>,
+    /// Compact map of visible on-screen windows (`CGWindowList`, <2ms, zero permissions).
+    pub open_windows: Vec<ax::OpenWindowSummary>,
+}
+
+/// One OCR-subtracted Set-of-Mark tag (`[1]..[24]`) stamped over unlabeled interactive controls or
+/// compact visual icon candidates (`14–56pt`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SomTag {
+    pub id: usize,
+    pub rect: LogicalRect,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,10 +116,12 @@ pub struct ResolvedTarget {
     pub display: DisplayGeometry,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum VisualAttachDecision {
     /// Text-first: `ScreenIndex` has sufficient structure and query doesn't require raw pixels.
     TextOnly,
+    /// Deictic query ("это", "тут", "this", "here") over a non-text area under cursor -> compact 300x300 RAM crop.
+    AttachCursorMicroCrop { center: LogicalPoint },
     /// Attach compressed JPEG crop from the one-shot RAM frame.
     AttachLatestCrop { reason: &'static str },
 }
@@ -388,6 +409,53 @@ impl ScreenIndex {
             self.ax_elapsed_ms,
             if self.ax_timed_out { " cap" } else { "" },
         ));
+
+        // Rich low-latency context header (cursor, hovered node, selected text, active browser URL, open windows).
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(cur) = self.cursor {
+            if let Some(hid) = self.hovered_node_id {
+                meta_parts.push(format!("Cursor: ({:.0},{:.0}) over #{hid}", cur.x, cur.y));
+            } else {
+                meta_parts.push(format!("Cursor: ({:.0},{:.0}) [non-text area]", cur.x, cur.y));
+            }
+        }
+        if let Some(ref sel) = self.selected_text {
+            meta_parts.push(format!("Selected: \"{}\"", truncate_chars(sel, 140)));
+        }
+        if let Some(ref url) = self.active_url {
+            meta_parts.push(format!("URL: {}", truncate_chars(url, 140)));
+        }
+        if !meta_parts.is_empty() {
+            out.push_str(&meta_parts.join(" | "));
+            out.push('\n');
+        }
+        if !self.open_windows.is_empty() {
+            let win_summary = self
+                .open_windows
+                .iter()
+                .take(8)
+                .map(|w| {
+                    if w.title.is_empty() || w.title.eq_ignore_ascii_case(&w.app_name) {
+                        format!(
+                            "{} [{:.0},{:.0} {:.0}x{:.0}]",
+                            w.app_name, w.rect.x, w.rect.y, w.rect.width, w.rect.height
+                        )
+                    } else {
+                        format!(
+                            "{} ({}) [{:.0},{:.0} {:.0}x{:.0}]",
+                            w.app_name,
+                            truncate_chars(&w.title, 28),
+                            w.rect.x,
+                            w.rect.y,
+                            w.rect.width,
+                            w.rect.height
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            out.push_str(&format!("OpenWindows: {win_summary}\n"));
+        }
 
         if !self.delta.is_empty() {
             let mut parts = Vec::new();
@@ -845,9 +913,252 @@ pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -
     false
 }
 
+/// Returns `true` when the user refers deictically to whatever sits under their pointer
+/// (`"что это"`, `"тут"`, `"сюда"`, `"вот этот"`, `"what is this"`, `"here"`, `"under my cursor"`).
+pub fn is_deictic_cursor_query(prompt: &str) -> bool {
+    let lower = prompt.trim().to_lowercase();
+    const CUES: &[&str] = &[
+        "что это",
+        "что тут",
+        "что здесь",
+        "вот этот",
+        "вот эта",
+        "вот это",
+        "сюда",
+        "под курсором",
+        "объясни это",
+        "объясни этот",
+        "what is this",
+        "what's this",
+        "right here",
+        "under my cursor",
+        "under the cursor",
+        "this icon",
+        "this button",
+        "this chart",
+    ];
+    CUES.iter().any(|c| lower.contains(c))
+}
+
+/// Finds the smallest-area `ScreenNode` containing `cursor` (logical coordinates).
+pub fn find_hovered_node_id(nodes: &[ScreenNode], cursor: LogicalPoint) -> Option<usize> {
+    nodes
+        .iter()
+        .filter(|n| n.rect.contains_point(cursor))
+        .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+        .map(|n| n.id)
+}
+
+/// Selects up to `max_tags` (default 24) OCR-subtracted Set-of-Mark candidates: unlabeled
+/// interactive `AX` controls (`NodeSource::Ax`) and compact visual icon candidates (`14–56pt`)
+/// that do NOT already overlap an OCR text node (`IoU < 0.25`).
+pub fn select_ocr_subtracted_som_candidates(
+    nodes: &[ScreenNode],
+    max_tags: usize,
+) -> Vec<SomTag> {
+    let ocr_rects: Vec<LogicalRect> = nodes
+        .iter()
+        .filter(|n| matches!(n.source, NodeSource::Ocr | NodeSource::Merged))
+        .map(|n| n.rect)
+        .collect();
+
+    let mut out = Vec::new();
+    for node in nodes {
+        if node.source != NodeSource::Ax {
+            continue;
+        }
+        let is_compact_icon = node.rect.width >= 14.0
+            && node.rect.width <= 64.0
+            && node.rect.height >= 14.0
+            && node.rect.height <= 64.0;
+        let is_unlabeled_control = node.text.eq_ignore_ascii_case(&node.role)
+            || node.text.chars().count() <= 2
+            || is_compact_icon;
+        if !is_unlabeled_control {
+            continue;
+        }
+        let overlaps_ocr = ocr_rects.iter().any(|r| {
+            r.iou(node.rect) >= 0.25 || r.contains_point(node.rect.center())
+        });
+        if overlaps_ocr {
+            continue;
+        }
+        out.push(SomTag {
+            id: out.len() + 1,
+            rect: node.rect,
+            label: node.text.clone(),
+        });
+        if out.len() >= max_tags.min(24) {
+            break;
+        }
+    }
+    out
+}
+
+/// Minimal 3×5 bitmap font glyphs for crisp Set-of-Mark numbered badges `[1]..[24]` stamped in RAM.
+fn draw_som_badge(rgb: &mut [u8], img_w: u32, img_h: u32, x0: i32, y0: i32, tag_num: usize) {
+    const DIGITS: [[u8; 5]; 10] = [
+        [0b111, 0b101, 0b101, 0b101, 0b111], // 0
+        [0b010, 0b110, 0b010, 0b010, 0b111], // 1
+        [0b111, 0b001, 0b111, 0b100, 0b111], // 2
+        [0b111, 0b001, 0b111, 0b001, 0b111], // 3
+        [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+        [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+        [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+        [0b111, 0b001, 0b001, 0b010, 0b010], // 7
+        [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+        [0b111, 0b101, 0b111, 0b001, 0b111], // 9
+    ];
+    let text = tag_num.to_string();
+    let scale = 2i32;
+    let char_w = 4 * scale;
+    let badge_w = (text.len() as i32) * char_w + 6;
+    let badge_h = 5 * scale + 6;
+    let bx0 = x0.clamp(0, (img_w as i32 - badge_w).max(0));
+    let by0 = y0.clamp(0, (img_h as i32 - badge_h).max(0));
+
+    let set_px = |buf: &mut [u8], px: i32, py: i32, r: u8, g: u8, b: u8| {
+        if px >= 0 && py >= 0 && (px as u32) < img_w && (py as u32) < img_h {
+            let off = ((py as usize) * (img_w as usize) + (px as usize)) * 3;
+            buf[off] = r;
+            buf[off + 1] = g;
+            buf[off + 2] = b;
+        }
+    };
+
+    // High-contrast orange/amber pill background with crisp white border.
+    for dy in 0..badge_h {
+        for dx in 0..badge_w {
+            let is_border = dx == 0 || dy == 0 || dx + 1 == badge_w || dy + 1 == badge_h;
+            if is_border {
+                set_px(rgb, bx0 + dx, by0 + dy, 255, 255, 255);
+            } else {
+                set_px(rgb, bx0 + dx, by0 + dy, 234, 88, 12);
+            }
+        }
+    }
+    for (ci, ch) in text.chars().enumerate() {
+        let Some(d) = ch.to_digit(10) else { continue };
+        let glyph = DIGITS[d as usize];
+        let ox = bx0 + 3 + (ci as i32) * char_w;
+        let oy = by0 + 3;
+        for (row_idx, bits) in glyph.iter().enumerate() {
+            for col in 0..3 {
+                if (bits & (1 << (2 - col))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            set_px(
+                                rgb,
+                                ox + col * scale + sx,
+                                oy + (row_idx as i32) * scale + sy,
+                                255,
+                                255,
+                                255,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes a RAM crop of `frame` around `crop_logical` as JPEG base64 (max dimension `max_dim`),
+/// optionally stamping OCR-subtracted Set-of-Mark numbered badges `[1]..[24]` over unlabeled controls.
+pub fn encode_logical_crop_with_som_jpeg(
+    frame: &LiveFrame,
+    crop_logical: LogicalRect,
+    max_dim: u32,
+    som_tags: &[SomTag],
+) -> Option<(String, u32, u32, ImageFrameGeometry)> {
+    use base64::Engine;
+    let clamped = crop_logical.clamp_to(frame.display.bounds);
+    if !clamped.is_valid() {
+        return None;
+    }
+    let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
+    let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
+    let local = clamped.to_display_local(&frame.display);
+    let x0 = (local.x * scale_x)
+        .floor()
+        .clamp(0.0, f64::from(frame.width.saturating_sub(1))) as u32;
+    let y0 = (local.y * scale_y)
+        .floor()
+        .clamp(0.0, f64::from(frame.height.saturating_sub(1))) as u32;
+    let cw = ((local.width * scale_x).ceil() as u32)
+        .min(frame.width.saturating_sub(x0))
+        .max(1);
+    let ch = ((local.height * scale_y).ceil() as u32)
+        .min(frame.height.saturating_sub(y0))
+        .max(1);
+
+    let mut rgb = Vec::with_capacity((cw as usize) * (ch as usize) * 3);
+    let stride = (frame.width as usize) * 4;
+    for y in y0..(y0 + ch) {
+        let row_off = (y as usize) * stride;
+        for x in x0..(x0 + cw) {
+            let off = row_off + (x as usize) * 4;
+            rgb.push(frame.bgra[off + 2]);
+            rgb.push(frame.bgra[off + 1]);
+            rgb.push(frame.bgra[off]);
+        }
+    }
+
+    let img = image::RgbImage::from_raw(cw, ch, rgb)?;
+    let dyn_img = image::DynamicImage::ImageRgb8(img);
+    let resized = if cw > max_dim || ch > max_dim {
+        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    let out_w = resized.width();
+    let out_h = resized.height();
+    let mut rgb_out = resized.to_rgb8();
+
+    // Stamp compact OCR-subtracted Set-of-Mark badges on unlabeled icon controls inside this crop.
+    if !som_tags.is_empty() {
+        let sx = f64::from(out_w) / clamped.width.max(1.0);
+        let sy = f64::from(out_h) / clamped.height.max(1.0);
+        let buf = rgb_out.as_mut();
+        for tag in som_tags {
+            let center = tag.rect.center();
+            if !clamped.contains_point(center) {
+                continue;
+            }
+            let px = ((tag.rect.x - clamped.x) * sx).round() as i32;
+            let py = ((tag.rect.y - clamped.y) * sy).round() as i32;
+            draw_som_badge(buf, out_w, out_h, px, py, tag.id);
+        }
+    }
+
+    let mut jpeg = Vec::with_capacity(32 * 1024);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82);
+    enc.encode_image(&image::DynamicImage::ImageRgb8(rgb_out)).ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+    let geom = ImageFrameGeometry {
+        container: clamped,
+        image_width: out_w,
+        image_height: out_h,
+        display: frame.display,
+    };
+    Some((b64, out_w, out_h, geom))
+}
+
+/// Crops a compact `300x300` logical pt RAM micro-crop centered on `cursor` for deictic non-text
+/// queries ("что это", "тут", "this") when no OCR/AX text node sits under the pointer.
+pub fn encode_cursor_micro_crop_jpeg(
+    frame: &LiveFrame,
+    cursor: LogicalPoint,
+) -> Option<(String, u32, u32, ImageFrameGeometry)> {
+    let crop = LogicalRect::new(cursor.x - 150.0, cursor.y - 150.0, 300.0, 300.0);
+    encode_logical_crop_with_som_jpeg(frame, crop, 480, &[])
+}
+
 /// Text-First / Image-On-Demand gating policy (once `should_attach_screen_context` is true):
 /// - Skips uploading heavy base64 screenshots when `ScreenIndex` already has `>= 8` nodes and
 ///   the user asks about text, errors, controls, navigation, or highlighting a known text node.
+/// - Attaches a compact `300x300` RAM micro-crop centered on the cursor on deictic queries
+///   (`это`, `тут`, `сюда`, `вот этот`, `this`, `here`) when no text sits under the cursor.
 /// - Attaches a compressed JPEG crop from the one-shot RAM frame ONLY when:
 ///   1. `ScreenIndex` is sparse (`< 8` nodes),
 ///   2. The query asks about visual/non-text content (photos, charts, layouts, colors, icons), OR
@@ -855,6 +1166,16 @@ pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -
 ///      that does NOT text-match any live `ScreenIndex` node (e.g. an icon-only magnifying glass).
 pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAttachDecision {
     let lower = prompt.to_lowercase();
+
+    // 0. Deictic cursor query ("что это", "тут", "this", "here") over a non-text area (icon/chart/photo)
+    //    -> fast compact 300x300 RAM micro-crop centered on the cursor!
+    if is_deictic_cursor_query(prompt) && index.hovered_node_id.is_none() {
+        if let Some(cur) = index.cursor {
+            if index.display.bounds.contains_point(cur) {
+                return VisualAttachDecision::AttachCursorMicroCrop { center: cur };
+            }
+        }
+    }
 
     // 1. Sparse spatial DOM fallback (< 8 nodes -> likely image/canvas/video/game/photo viewer).
     if index.nodes.len() < TEXT_FIRST_MIN_NODES {
@@ -1025,7 +1346,8 @@ pub async fn build_screen_index_from_frame(
     let fw = frame.width;
     let fh = frame.height;
 
-    // Run Vision OCR (~50–90ms on ANE) and <=40ms AX enrichment concurrently!
+    // Run Vision OCR (~50–90ms on ANE), <=40ms AX enrichment, and <10ms rich context probes
+    // (cursor, AXSelectedText, CGWindowList map, active browser URL) concurrently!
     let ocr_task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
         let boxes = vision_ocr::ocr_bgra_boxes(&bgra, fw, fh, pixel_crop)?;
@@ -1043,13 +1365,44 @@ pub async fn build_screen_index_from_frame(
             ax::InteractiveAxQueryResult::default()
         }
     });
+    let front_app_for_ctx = front_app.clone();
+    let rich_ctx_task = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let cursor = ax::macos_impl::current_cg_cursor_location()
+            .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)));
+        #[cfg(not(target_os = "macos"))]
+        let cursor: Option<LogicalPoint> = None;
 
-    let (ocr_res, ax_res) = tokio::join!(ocr_task, ax_task);
+        let selected_text = if front_pid > 0 {
+            ax::focused_selected_text_for_pid(front_pid)
+        } else {
+            None
+        };
+        let active_url = if front_pid > 0 && ax::is_browser_app(&front_app_for_ctx) {
+            #[cfg(target_os = "macos")]
+            {
+                ax::macos_impl::active_window_url(front_pid)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        } else {
+            None
+        };
+        let open_windows = ax::compact_window_map();
+        (cursor, selected_text, active_url, open_windows)
+    });
+
+    let (ocr_res, ax_res, rich_res) = tokio::join!(ocr_task, ax_task, rich_ctx_task);
     let (ocr_boxes, ocr_elapsed_ms) = ocr_res??;
     let ax_out = ax_res.unwrap_or_default();
+    let (cursor, selected_text, active_url, open_windows) =
+        rich_res.unwrap_or((None, None, None, Vec::new()));
 
     let window_title = ax_out.window_title.unwrap_or_default();
     let nodes = merge_and_deduplicate_nodes(&ocr_boxes, &ax_out.elements, container, MAX_INDEX_NODES);
+    let hovered_node_id = cursor.and_then(|c| find_hovered_node_id(&nodes, c));
     let delta = compute_delta(previous.as_ref(), &front_app, &window_title, &nodes);
 
     Ok(ScreenIndex {
@@ -1065,6 +1418,11 @@ pub async fn build_screen_index_from_frame(
         ax_timed_out: ax_out.timed_out,
         ocr_elapsed_ms,
         delta,
+        cursor,
+        hovered_node_id,
+        selected_text,
+        active_url,
+        open_windows,
     })
 }
 
@@ -1236,6 +1594,11 @@ mod tests {
             ax_timed_out: false,
             ocr_elapsed_ms: 55,
             delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
         };
 
         let next_nodes = vec![
@@ -1285,6 +1648,11 @@ mod tests {
             ax_timed_out: false,
             ocr_elapsed_ms: 60,
             delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
         };
 
         // 1. Exact node_id
@@ -1328,6 +1696,11 @@ mod tests {
             ax_timed_out: false,
             ocr_elapsed_ms: 50,
             delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
         };
 
         let mut rich = make_index(20);

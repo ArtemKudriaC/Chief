@@ -1,0 +1,481 @@
+//! Speech-Onset Freeze, Partial-STT Local Reflexes (`< 40ms`, `0` tokens), Speculative Early
+//! Dispatch classification, and Steerable Execution (`Job::Steer`) for mid-task GUI corrections.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
+
+use crate::hud::{self, ChiefEvent};
+use crate::os::{ax, overlay};
+use crate::state::AppState;
+use crate::tools::{screen_index, sequence};
+
+/// High-priority short commands intercepted directly from partial `sherpa-onnx` / STT tokens
+/// in `< 40ms` with `0` cloud tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialReflex {
+    /// `"стоп"` / `"стой"` / `"отмена"` / `"stop"` / `"cancel"` -> immediate `Job::Abort` + clear overlay.
+    Abort,
+    /// `"убери рамку"` / `"убери подсветку"` / `"clear"` -> immediate `overlay_clear`.
+    ClearOverlay,
+    /// `"жми туда"` / `"нажми туда"` / `"кликни"` / `"click it"` when exactly ONE highlight is active.
+    ClickHighlighted,
+    /// `"откати"` / `"верни назад"` / `"undo"` -> physical ANSI `Cmd+Z` to `LastActionJournal.target_pid`.
+    UndoLastAction,
+}
+
+/// Steering signal delivered to an active `ui_act_sequence` turn paused by Speech-Onset Freeze.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SteerDecision {
+    Correction { instruction: String },
+    UnrelatedAbort,
+}
+
+struct SteerRuntime {
+    sequence_running: AtomicBool,
+    sequence_frozen: AtomicBool,
+    last_reflex_at: Mutex<Option<Instant>>,
+    steer_waiter: Mutex<Option<tokio::sync::oneshot::Sender<SteerDecision>>>,
+}
+
+impl Default for SteerRuntime {
+    fn default() -> Self {
+        Self {
+            sequence_running: AtomicBool::new(false),
+            sequence_frozen: AtomicBool::new(false),
+            last_reflex_at: Mutex::new(None),
+            steer_waiter: Mutex::new(None),
+        }
+    }
+}
+
+fn steer_runtime() -> &'static SteerRuntime {
+    static RT: OnceLock<SteerRuntime> = OnceLock::new();
+    RT.get_or_init(SteerRuntime::default)
+}
+
+/// RAII guard marking an active `ui_act_sequence` execution so VAD speech onset can freeze it
+/// instantaneously (`Paused · Listening`) before the next atomic step.
+pub struct SequenceFreezeGuard;
+
+impl SequenceFreezeGuard {
+    pub fn enter() -> Self {
+        let rt = steer_runtime();
+        rt.sequence_frozen.store(false, Ordering::Release);
+        rt.sequence_running.store(true, Ordering::Release);
+        Self
+    }
+
+    pub fn freeze_flag(&self) -> &'static AtomicBool {
+        &steer_runtime().sequence_frozen
+    }
+}
+
+impl Drop for SequenceFreezeGuard {
+    fn drop(&mut self) {
+        let rt = steer_runtime();
+        rt.sequence_running.store(false, Ordering::Release);
+        rt.sequence_frozen.store(false, Ordering::Release);
+    }
+}
+
+/// Called instantaneously from VAD speech onset: if a `ui_act_sequence` is running, freezes it
+/// before the next atomic step and emits `Paused · Listening` so zero stray clicks fire during
+/// the VAD silence tail.
+pub fn freeze_active_sequence_on_speech_onset(app: &AppHandle) -> bool {
+    let rt = steer_runtime();
+    if !rt.sequence_running.load(Ordering::Acquire) {
+        return false;
+    }
+    if !rt.sequence_frozen.swap(true, Ordering::AcqRel) {
+        tracing::info!("Speech-Onset Freeze paused active ui_act_sequence before next atomic step");
+        hud::emit(
+            app,
+            ChiefEvent::Progress {
+                text: "Paused · Listening".into(),
+            },
+        );
+    }
+    true
+}
+
+/// Registers a one-shot receiver for `Job::Steer` while a paused `ui_act_sequence` waits for the
+/// user's mid-task voice correction.
+pub fn register_steer_waiter() -> tokio::sync::oneshot::Receiver<SteerDecision> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *steer_runtime()
+        .steer_waiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// Clears any stale `Job::Steer` waiter.
+pub fn clear_steer_waiter() {
+    *steer_runtime()
+        .steer_waiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Attempts to route a finalized user utterance as `Job::Steer` into a currently paused
+/// `ui_act_sequence` turn.
+/// - If the utterance is a mid-task correction (`"правее"`, `"не это, возьми ниже"`, `"сначала..."`),
+///   delivers `SteerDecision::Correction` and returns `true` (caller skips starting a fresh turn!).
+/// - If unrelated, delivers `SteerDecision::UnrelatedAbort` and returns `false` so a fresh turn runs.
+pub fn try_deliver_steer(utterance: &str) -> bool {
+    let waiter = steer_runtime()
+        .steer_waiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(tx) = waiter else {
+        return false;
+    };
+    if is_steer_correction_utterance(utterance) {
+        tracing::info!(utterance = %utterance, "Delivered Job::Steer correction to paused sequence");
+        let _ = tx.send(SteerDecision::Correction {
+            instruction: utterance.trim().to_owned(),
+        });
+        true
+    } else {
+        let _ = tx.send(SteerDecision::UnrelatedAbort);
+        false
+    }
+}
+
+/// Pure classifier detecting mid-task steering corrections vs. unrelated new requests.
+pub fn is_steer_correction_utterance(text: &str) -> bool {
+    let norm = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ','))
+        .to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    const STEER_CUES: &[&str] = &[
+        "правее",
+        "левее",
+        "ниже",
+        "выше",
+        "не это",
+        "не туда",
+        "не ту",
+        "не тот",
+        "возьми ниже",
+        "возьми выше",
+        "сначала",
+        "другую",
+        "другой",
+        "вместо этого",
+        "подожди",
+        "нажми соседн",
+        "чуть ",
+        "right",
+        "left",
+        "lower",
+        "higher",
+        "not that",
+        "instead",
+        "wait",
+        "first ",
+        "try the other",
+        "move ",
+        "click the other",
+    ];
+    STEER_CUES.iter().any(|c| norm.contains(c))
+}
+
+/// Formats the `<user_steer>` injection message fed back into the active Claude tool loop.
+pub fn build_steer_injection_message(
+    paused_report: &str,
+    user_steer: &str,
+    fresh_screen_context: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "<user_steer>\nPaused sequence status:\n{paused_report}\n\nUser mid-task correction: {user_steer}\nAdapt immediately from the current screen state without repeating already-completed steps."
+    );
+    if let Some(ctx) = fresh_screen_context.map(str::trim).filter(|c| !c.is_empty()) {
+        out.push_str("\n\nFresh screen state:\n");
+        out.push_str(ctx);
+    }
+    out.push_str("\n</user_steer>");
+    out
+}
+
+/// Pure, `< 1ms`, zero-token classifier for partial-STT local reflexes.
+pub fn classify_partial_reflex(
+    partial_text: &str,
+    has_single_highlight: bool,
+) -> Option<PartialReflex> {
+    let norm = partial_text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '…'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    if norm.is_empty() || norm.split_whitespace().count() > 4 {
+        return None;
+    }
+
+    const ABORT_CMDS: &[&str] = &[
+        "стоп",
+        "стой",
+        "отмена",
+        "хватит",
+        "прекрати",
+        "stop",
+        "cancel",
+        "abort",
+    ];
+    if ABORT_CMDS.contains(&norm.as_str()) {
+        return Some(PartialReflex::Abort);
+    }
+
+    const CLEAR_CMDS: &[&str] = &[
+        "убери рамку",
+        "убери подсветку",
+        "очисти экран",
+        "clear",
+        "clear overlay",
+        "clear highlight",
+    ];
+    if CLEAR_CMDS.contains(&norm.as_str()) {
+        return Some(PartialReflex::ClearOverlay);
+    }
+
+    const UNDO_CMDS: &[&str] = &[
+        "откати",
+        "откат",
+        "верни назад",
+        "отмени действие",
+        "undo",
+    ];
+    if UNDO_CMDS.contains(&norm.as_str()) {
+        return Some(PartialReflex::UndoLastAction);
+    }
+
+    if has_single_highlight {
+        const CLICK_HL_CMDS: &[&str] = &[
+            "жми туда",
+            "нажми туда",
+            "кликни",
+            "кликни туда",
+            "ткни туда",
+            "click it",
+            "click there",
+            "press it",
+        ];
+        if CLICK_HL_CMDS.contains(&norm.as_str()) {
+            return Some(PartialReflex::ClickHighlighted);
+        }
+    }
+
+    None
+}
+
+/// Executes a matched partial-STT reflex locally in `< 40ms` (`0` cloud tokens).
+/// Debounced per 900ms so repeated partial refreshes of the same word fire only once.
+pub fn handle_partial_transcript_reflex(app: &AppHandle, partial_text: &str) -> bool {
+    let single_hl = overlay::single_active_highlight();
+    let Some(reflex) = classify_partial_reflex(partial_text, single_hl.is_some()) else {
+        return false;
+    };
+
+    // Debounce to prevent firing twice on consecutive partial refreshes of the same utterance.
+    {
+        let mut last = steer_runtime()
+            .last_reflex_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(900)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+    }
+
+    match reflex {
+        PartialReflex::Abort => {
+            tracing::info!(partial = %partial_text, "Partial-STT reflex: Abort (<40ms, 0 tokens)");
+            overlay::clear_overlay(app);
+            clear_steer_waiter();
+            if let Some(state) = app.try_state::<AppState>() {
+                state.interrupt_turn("partial_reflex");
+            }
+            hud::emit(
+                app,
+                ChiefEvent::Progress {
+                    text: "Stopped".into(),
+                },
+            );
+            true
+        }
+        PartialReflex::ClearOverlay => {
+            tracing::info!(partial = %partial_text, "Partial-STT reflex: ClearOverlay (<40ms, 0 tokens)");
+            overlay::clear_overlay(app);
+            true
+        }
+        PartialReflex::ClickHighlighted => {
+            let Some(hl) = single_hl else {
+                return false;
+            };
+            // Preserve strict messaging-app safety: never click inside message history (>= 45%).
+            let latest_idx = app
+                .try_state::<screen_index::ScreenIndexStore>()
+                .and_then(|s| s.latest());
+            if let Some(ref idx) = latest_idx {
+                if ax::is_messaging_app(&idx.app_name) && idx.window_rect.is_valid() {
+                    let center = hl.rect.center();
+                    let rel_x = (center.x - idx.window_rect.x) / idx.window_rect.width.max(1.0);
+                    if idx.window_rect.contains_point(center) && rel_x >= 0.45 {
+                        tracing::warn!(
+                            rel_x,
+                            "Partial-STT reflex ClickHighlighted blocked by messaging-app message-pane guardrail"
+                        );
+                        return false;
+                    }
+                }
+            }
+            let center = hl.rect.center();
+            tracing::info!(
+                partial = %partial_text,
+                x = center.x.round(),
+                y = center.y.round(),
+                "Partial-STT reflex: ClickHighlighted (<40ms, 0 tokens)"
+            );
+            overlay::clear_overlay(app);
+            std::thread::spawn(move || {
+                if !ax::ax_press_at_point(center.x, center.y) {
+                    #[cfg(target_os = "macos")]
+                    {
+                        use crate::os::desktop::with_input;
+                        use enigo::{Button, Coordinate, Direction, Mouse};
+                        let pt = (center.x.round() as i32, center.y.round() as i32);
+                        crate::tools::gui::record_programmatic_move_start(pt);
+                        let _ = with_input(move |input| {
+                            let _ = input.0.move_mouse(pt.0, pt.1, Coordinate::Abs);
+                            let _ = input.0.button(Button::Left, Direction::Click);
+                            Ok(())
+                        });
+                        crate::tools::gui::record_programmatic_move_finish(pt);
+                    }
+                }
+            });
+            true
+        }
+        PartialReflex::UndoLastAction => {
+            tracing::info!(partial = %partial_text, "Partial-STT reflex: UndoLastAction (<40ms, 0 tokens)");
+            let app_clone = app.clone();
+            std::thread::spawn(move || {
+                if let Ok(msg) = sequence::undo_last_action() {
+                    hud::emit(&app_clone, ChiefEvent::Progress { text: msg });
+                }
+            });
+            true
+        }
+    }
+}
+
+/// Pure gate determining whether a partial STT transcript at a brief VAD pause (`>= 160ms`)
+/// is syntactically complete enough for speculative fast-tier dispatch.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_speculatively_dispatch(partial_text: &str, pause_ms: u64) -> bool {
+    if pause_ms < 160 {
+        return false;
+    }
+    let norm = partial_text.trim().to_lowercase();
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.len() < 2 || words.len() > 14 {
+        return false;
+    }
+    // Never dispatch if the utterance ends on a dangling preposition/conjunction/article.
+    const DANGLING_ENDINGS: &[&str] = &[
+        "в", "на", "к", "с", "и", "или", "а", "но", "из", "от", "до", "для", "про", "что", "как",
+        "где", "the", "a", "an", "to", "in", "on", "at", "for", "and", "or", "of", "with", "from",
+    ];
+    let last = words
+        .last()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .unwrap_or("");
+    !(last.is_empty() || DANGLING_ENDINGS.contains(&last))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_stt_reflexes_classify_abort_clear_click_and_undo_with_zero_tokens() {
+        assert_eq!(classify_partial_reflex("Стоп!", false), Some(PartialReflex::Abort));
+        assert_eq!(classify_partial_reflex("cancel", false), Some(PartialReflex::Abort));
+        assert_eq!(
+            classify_partial_reflex("Убери рамку", false),
+            Some(PartialReflex::ClearOverlay)
+        );
+        assert_eq!(
+            classify_partial_reflex("Откати", false),
+            Some(PartialReflex::UndoLastAction)
+        );
+        assert_eq!(
+            classify_partial_reflex("undo", false),
+            Some(PartialReflex::UndoLastAction)
+        );
+
+        // "Жми туда" / "click it" ONLY activates when exactly ONE highlight is visible!
+        assert_eq!(classify_partial_reflex("Жми туда", false), None);
+        assert_eq!(
+            classify_partial_reflex("Жми туда", true),
+            Some(PartialReflex::ClickHighlighted)
+        );
+        assert_eq!(
+            classify_partial_reflex("click it", true),
+            Some(PartialReflex::ClickHighlighted)
+        );
+
+        // Ordinary longer sentences never false-trigger reflexes.
+        assert_eq!(
+            classify_partial_reflex("Останови видео на ютубе пожалуйста", true),
+            None
+        );
+    }
+
+    #[test]
+    fn steer_classifier_distinguishes_mid_task_corrections_from_unrelated_topics() {
+        assert!(is_steer_correction_utterance("Правее возьми"));
+        assert!(is_steer_correction_utterance("Не это, возьми ниже"));
+        assert!(is_steer_correction_utterance("Not that one, click lower"));
+        assert!(!is_steer_correction_utterance("Какая завтра погода в Варшаве?"));
+        assert!(!is_steer_correction_utterance("What time is my standup?"));
+
+        let injected = build_steer_injection_message(
+            "Completed: click(#1)\nRemaining: type_text(\"foo\")",
+            "не это, возьми ниже",
+            Some("[Live ScreenIndex] App: Dia"),
+        );
+        assert!(injected.contains("<user_steer>"));
+        assert!(injected.contains("не это, возьми ниже"));
+        assert!(injected.contains("[Live ScreenIndex] App: Dia"));
+    }
+
+    #[test]
+    fn speculative_dispatch_rejects_dangling_phrases_and_short_pauses() {
+        assert!(!should_speculatively_dispatch("Покажи поиск", 100));
+        assert!(!should_speculatively_dispatch("Переключись в", 200));
+        assert!(!should_speculatively_dispatch("Show me the", 200));
+        assert!(should_speculatively_dispatch("Где тут поиск", 180));
+        assert!(should_speculatively_dispatch("Highlight export button", 170));
+    }
+
+    #[test]
+    fn sequence_freeze_guard_toggles_flag_and_resets_on_drop() {
+        let guard = SequenceFreezeGuard::enter();
+        assert!(!guard.freeze_flag().load(Ordering::Acquire));
+        steer_runtime().sequence_frozen.store(true, Ordering::Release);
+        assert!(guard.freeze_flag().load(Ordering::Acquire));
+        drop(guard);
+        assert!(!steer_runtime().sequence_running.load(Ordering::Acquire));
+        assert!(!steer_runtime().sequence_frozen.load(Ordering::Acquire));
+    }
+}
