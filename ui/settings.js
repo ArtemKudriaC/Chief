@@ -817,16 +817,6 @@ const audioView = {
   backend: "whisper",
 };
 
-const ASR_BACKEND_DESCS = {
-  whisper: "Whisper large-v3-turbo quantized (RU/EN) on Apple Silicon Metal",
-  "sherpa-onnx": "Lightweight sherpa-onnx transducer fallback",
-};
-
-const REPLY_PROVIDER_DESCS = {
-  macos: "Built-in macOS system voice, no downloads required",
-  qwen: "Local Qwen3-TTS 0.6B on Apple Silicon Metal",
-};
-
 function renderWhisperState() {
   const whisper = audioView.whisper;
   const pill = $("#whisper-status-pill");
@@ -842,12 +832,15 @@ function renderWhisperState() {
 
   const status = whisper?.status || "not_installed";
   const downloading = status === "downloading" || audioView.downloading;
+  const modelName = "Large v3 Turbo";
   pill.classList.toggle("is-active", status === "installed" && !downloading);
   dot.hidden = status !== "installed" && !downloading;
-  downloadBtn.hidden = downloading || status === "installed";
+  downloadBtn.hidden = downloading || status === "installed" || !whisper;
   cancelBtn.hidden = !downloading;
-  removeBtn.hidden = downloading || status === "not_installed";
+  removeBtn.hidden = downloading || status === "not_installed" || !whisper;
   progressRow.hidden = !downloading;
+  desc.title = whisper?.path || "";
+  desc.textContent = `${modelName} · ${formatSize(whisper?.expected_bytes || 574041195)}`;
 
   if (downloading) {
     label.textContent = `Downloading ${whisper?.percent || 0}%`;
@@ -855,39 +848,34 @@ function renderWhisperState() {
     const got = (whisper?.bytes_downloaded || 0) / 1e6;
     const total = (whisper?.total_bytes || 574041195) / 1e6;
     progressLabel.textContent = `${got.toFixed(0)} MB of ${total.toFixed(0)} MB`;
-    desc.textContent = whisper?.path || "ggml-large-v3-turbo-q5_0.bin";
   } else if (status === "installed") {
     label.textContent = "Installed";
-    desc.textContent = `${whisper.path} · ${formatSize(whisper.bytes || whisper.expected_bytes)}`;
-  } else if (status === "size_mismatch") {
-    label.textContent = "Corrupted";
-    desc.textContent = `Size mismatch (${formatSize(whisper.bytes || 0)} of ${formatSize(whisper.expected_bytes)}); download again`;
-  } else if (status === "corrupted") {
-    label.textContent = "Corrupted";
-    desc.textContent = whisper.state?.detail || "Model file is unreadable";
+  } else if (status === "size_mismatch" || status === "corrupted") {
+    label.textContent = "Damaged";
+    desc.textContent = "Download again to repair";
+  } else if (!whisper) {
+    label.textContent = "Checking…";
+    downloadBtn.hidden = true;
   } else {
     label.textContent = "Not installed";
-    desc.textContent = `ggml-large-v3-turbo-q5_0.bin · ${formatSize(whisper?.expected_bytes || 574041195)}`;
   }
   renderEngineState();
 }
 
 function renderEngineState() {
-  const pill = $("#asr-engine-pill");
   const label = $("#asr-engine-label");
-  const desc = $("#asr-engine-desc");
   const backend = $("#asr-backend").value;
   const installed = audioView.whisper?.status === "installed";
-  pill.classList.toggle("is-active", backend === "whisper" && installed && audioView.metalActive);
-  if (backend === "sherpa-onnx") {
-    label.textContent = "sherpa-onnx";
-    desc.textContent = "sherpa-onnx fallback is active for transcription";
+  if (!audioView.whisper) {
+    label.textContent = "...";
+  } else if (backend === "sherpa-onnx") {
+    label.textContent = "sherpa-onnx fallback";
+  } else if (installed && audioView.metalActive) {
+    label.textContent = "Running locally";
   } else if (installed) {
-    label.textContent = "Whisper Metal active";
-    desc.textContent = "Whisper large-v3-turbo runs locally on Apple Silicon Metal";
+    label.textContent = "Running on CPU";
   } else {
-    label.textContent = "Needs model";
-    desc.textContent = "Download the Whisper model or switch the backend to sherpa-onnx";
+    label.textContent = "Model not installed";
   }
 }
 
@@ -898,7 +886,6 @@ async function saveAsr() {
       whisperModelPath: null,
     });
     audioView.backend = $("#asr-backend").value;
-    $("#asr-backend-desc").textContent = ASR_BACKEND_DESCS[audioView.backend];
     renderEngineState();
     announce("Saved");
   } catch (error) {
@@ -933,8 +920,6 @@ async function saveReplyVoice() {
       voiceReplies: $("#voice-replies").checked,
       provider: $("#voice-reply-provider").value,
     });
-    $("#voice-reply-provider-desc").textContent =
-      REPLY_PROVIDER_DESCS[$("#voice-reply-provider").value] || REPLY_PROVIDER_DESCS.macos;
     announce("Saved");
   } catch (error) {
     announce(String(error), true);
@@ -983,7 +968,7 @@ $("#btn-whisper-remove").addEventListener("click", async () => {
 $("#mic-device").addEventListener("change", saveMicrophone);
 $("#voice-processing").addEventListener("change", saveMicrophone);
 $("#vad-hangover").addEventListener("input", () => {
-  $("#vad-hangover-value").textContent = $("#vad-hangover").value;
+  $("#vad-hangover-value").textContent = `${$("#vad-hangover").value} ms`;
   scheduleMicrophoneSave();
 });
 $("#voice-replies").addEventListener("change", saveReplyVoice);
@@ -1043,9 +1028,14 @@ function stopMicMeter() {
 }
 listen("chief:settings-mic-level", ({ payload }) => {
   const level = Math.max(0, Math.min(1, Number(payload?.level) || 0));
-  $("#mic-level-fill").style.width = `${Math.round(level * 100)}%`;
   const rms = Number(payload?.rms) || 0;
-  $("#mic-level-label").textContent = rms < 0.0005 ? "Silent" : `${Math.round(level * 100)}%`;
+  const pct = rms < 0.0005 || level < 0.01 ? 0 : Math.round(level * 100);
+  const width = `${pct}%`;
+  const label = pct === 0 ? "Silent" : `${pct}%`;
+  const fill = $("#mic-level-fill");
+  if (fill.style.width !== width) fill.style.width = width;
+  const text = $("#mic-level-label");
+  if (text.textContent !== label) text.textContent = label;
 }).catch(() => {});
 window.addEventListener("pagehide", stopMicMeter);
 window.addEventListener("beforeunload", stopMicMeter);
@@ -1061,7 +1051,6 @@ function renderAudioView(view) {
   audioView.metalActive = Boolean(view.metal_whisper_active);
   audioView.backend = config.audio.asr_backend === "sherpa-onnx" ? "sherpa-onnx" : "whisper";
   $("#asr-backend").value = audioView.backend;
-  $("#asr-backend-desc").textContent = ASR_BACKEND_DESCS[audioView.backend];
 
   const deviceSelect = $("#mic-device");
   deviceSelect.replaceChildren();
@@ -1077,7 +1066,7 @@ function renderAudioView(view) {
   $("#voice-processing").checked = Boolean(config.audio.voice_processing);
   const pause = Math.max(400, Math.min(1500, Number(config.audio.min_silence_duration_ms) || 700));
   $("#vad-hangover").value = String(pause);
-  $("#vad-hangover-value").textContent = String(pause);
+  $("#vad-hangover-value").textContent = `${pause} ms`;
 
   $("#voice-replies").checked = Boolean(config.tts?.voice_replies);
   const provider = config.audio.tts_provider || config.tts?.provider || "qwen";
@@ -1086,7 +1075,6 @@ function renderAudioView(view) {
     replySelect.add(new Option(PROVIDER_DESCS[provider] ? `${provider} (from Models)` : provider, provider));
   }
   replySelect.value = provider;
-  $("#voice-reply-provider-desc").textContent = REPLY_PROVIDER_DESCS[provider] || PROVIDER_DESCS[provider] || "Configured in Models";
   renderWhisperState();
   startMicMeter();
 }

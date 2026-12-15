@@ -242,6 +242,8 @@ ul { padding: 0; list-style: none; }
   padding: 2px 24px 28px;
   scrollbar-width: thin;
   scrollbar-color: var(--control-hover) transparent;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent 100%);
 }
 .pane-scroll::-webkit-scrollbar { width: 8px; }
 .pane-scroll::-webkit-scrollbar-track { background: transparent; }
@@ -623,14 +625,31 @@ button:disabled { opacity: 0.45; cursor: default; }
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
+.engine-state {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
 .range-control {
   width: 150px;
-  accent-color: var(--accent);
+  accent-color: var(--ink-2);
 }
 .range-control:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: var(--r-ctrl);
+}
+.range-value {
+  min-width: 48px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+#panel-voice .btn-ghost,
+#panel-voice .btn-danger {
+  border-radius: var(--r-pill);
 }
 
 /* ---- Memory editor & lists ---- */
@@ -847,4 +866,44 @@ button:disabled { opacity: 0.45; cursor: default; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0ms !important; }
+}
+
+
+@media (max-width: 659px) {
+  .shell { flex-direction: column; }
+  .sidebar {
+    width: 100%;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--divider);
+  }
+  .sidebar-foot { display: none; }
+  .nav {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    gap: 2px;
+  }
+  .nav-item { width: auto; flex: none; gap: 0; padding: 0 7px; font-size: 12.5px; }
+  .nav-ico { display: none; }
+  .pane { height: auto; flex: 1; min-height: 0; }
+  .pane-head { padding: 12px 16px 8px; }
+  .pane-scroll { padding: 2px 16px 28px; }
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 14px;
+  }
+  .row-control { width: 100%; justify-content: flex-start; }
+  .row-control .select-wrap { width: 100%; }
+  .select-wrap select { width: 100%; min-width: 0; }
+  .meter-control { min-width: 0; }
+  .range-control { flex: 1; width: auto; min-width: 0; }
+  .row-actions { flex-wrap: wrap; }
 }

@@ -77,8 +77,7 @@
           <div class="group" id="asr-group">
             <div class="setting-row">
               <div class="row-info">
-                <label class="row-label" for="asr-backend">Active backend</label>
-                <span class="row-desc" id="asr-backend-desc">Local transcription engine for voice turns</span>
+                <label class="row-label" for="asr-backend">Speech engine</label>
               </div>
               <div class="row-control">
                 <div class="select-wrap">
@@ -93,14 +92,14 @@
             <div class="setting-row">
               <div class="row-info">
                 <span class="row-label">Whisper model</span>
-                <span class="row-desc" id="whisper-model-desc">ggml-large-v3-turbo-q5_0.bin · 574 MB</span>
+                <span class="row-desc" id="whisper-model-desc">Large v3 Turbo · 574 MB</span>
               </div>
               <div class="row-control row-actions">
                 <span class="status-pill" id="whisper-status-pill">
                   <span class="pill-dot" id="whisper-status-dot" aria-hidden="true"></span>
                   <span id="whisper-status-label">Checking…</span>
                 </span>
-                <button type="button" class="btn-ghost" id="btn-whisper-download">Download</button>
+                <button type="button" class="btn-ghost" id="btn-whisper-download" hidden>Download</button>
                 <button type="button" class="btn-ghost" id="btn-whisper-cancel" hidden>Cancel</button>
                 <button type="button" class="btn-danger" id="btn-whisper-remove" hidden>Remove</button>
               </div>
@@ -114,27 +113,22 @@
             <div class="setting-row">
               <div class="row-info">
                 <span class="row-label">Engine status</span>
-                <span class="row-desc" id="asr-engine-desc">Checking local Whisper runtime…</span>
               </div>
               <div class="row-control">
-                <span class="status-pill" id="asr-engine-pill">
-                  <span class="pill-dot" aria-hidden="true"></span>
-                  <span id="asr-engine-label">Checking…</span>
-                </span>
+                <span class="engine-state" id="asr-engine-label">...</span>
               </div>
             </div>
           </div>
 
-          <h2 class="group-label">Microphone &amp; VAD</h2>
+          <h2 class="group-label">Microphone</h2>
           <div class="group" id="mic-group">
             <div class="setting-row">
               <div class="row-info">
                 <label class="row-label" for="mic-device">Input device</label>
-                <span class="row-desc">Preferred microphone for voice turns</span>
               </div>
               <div class="row-control">
                 <div class="select-wrap">
-                  <select id="mic-device"></select>
+                  <select id="mic-device"><option value="">Finding microphones…</option></select>
                   <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
                 </div>
               </div>
@@ -142,17 +136,16 @@
             <div class="setting-row">
               <div class="row-info">
                 <span class="row-label">Live input level</span>
-                <span class="row-desc">Active only while Settings is open</span>
               </div>
               <div class="row-control meter-control">
                 <div class="meter-track"><div class="meter-fill" id="mic-level-fill"></div></div>
-                <span class="meter-label" id="mic-level-label">Listening…</span>
+                <span class="meter-label" id="mic-level-label">Silent</span>
               </div>
             </div>
             <div class="setting-row">
               <div class="row-info">
-                <label class="row-label" for="voice-processing">System Echo Cancellation (VpioUnit)</label>
-                <span class="row-desc">Opt-in VoiceProcessingIO; leave off for clean 16 kHz capture</span>
+                <label class="row-label" for="voice-processing">Echo cancellation</label>
+                <span class="row-desc">Reduces echo from speakers</span>
               </div>
               <div class="row-control">
                 <label class="switch">
@@ -164,10 +157,10 @@
             <div class="setting-row">
               <div class="row-info">
                 <label class="row-label" for="vad-hangover">End-of-speech pause</label>
-                <span class="row-desc">Silence before Chief finishes listening (<span id="vad-hangover-value">700</span> ms)</span>
               </div>
               <div class="row-control">
                 <input id="vad-hangover" class="range-control" type="range" min="400" max="1500" step="25" value="700">
+                <span class="range-value" id="vad-hangover-value">700 ms</span>
               </div>
             </div>
           </div>
@@ -177,7 +170,7 @@
             <div class="setting-row">
               <div class="row-info">
                 <label class="row-label" for="voice-replies">Speak replies aloud</label>
-                <span class="row-desc">Off: action turns stay silent with HUD captions</span>
+                <span class="row-desc">Off: replies stay hidden</span>
               </div>
               <div class="row-control">
                 <label class="switch">
@@ -189,7 +182,6 @@
             <div class="setting-row">
               <div class="row-info">
                 <label class="row-label" for="voice-reply-provider">Provider</label>
-                <span class="row-desc" id="voice-reply-provider-desc">Built-in macOS voice, no downloads</span>
               </div>
               <div class="row-control">
                 <div class="select-wrap">
@@ -204,10 +196,10 @@
             <div class="setting-row">
               <div class="row-info">
                 <span class="row-label">Voice sample</span>
-                <span class="row-desc">Plays “Готово.” with the selected provider</span>
+                <span class="row-desc">Says Готово.</span>
               </div>
               <div class="row-control row-actions">
-                <button type="button" class="btn-ghost" id="btn-test-reply-voice">Test Voice</button>
+                <button type="button" class="btn-ghost" id="btn-test-reply-voice">Test voice</button>
               </div>
             </div>
           </div>

@@ -282,6 +282,49 @@ pub struct MicLevel {
     pub rms: f32,
 }
 
+/// Smooths the input meter and keeps it shut under the room's noise floor so
+/// the bar and label do not flicker while nothing is being said.
+struct MicMeter {
+    smoothed: f64,
+    open: bool,
+}
+
+impl Default for MicMeter {
+    fn default() -> Self {
+        Self {
+            smoothed: 0.0,
+            open: false,
+        }
+    }
+}
+
+impl MicMeter {
+    const OPEN_LEVEL: f64 = 0.07;
+    const CLOSE_LEVEL: f64 = 0.045;
+
+    fn update(&mut self, rms: f32) -> MicLevel {
+        let db = 20.0 * f64::from(rms.max(1e-5)).log10();
+        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let alpha = if level > self.smoothed { 0.6 } else { 0.15 };
+        self.smoothed = self.smoothed * (1.0 - alpha) + level * alpha;
+        if self.open {
+            if self.smoothed < Self::CLOSE_LEVEL {
+                self.open = false;
+            }
+        } else if self.smoothed > Self::OPEN_LEVEL {
+            self.open = true;
+        }
+        if self.open {
+            MicLevel {
+                level: self.smoothed,
+                rms,
+            }
+        } else {
+            MicLevel { level: 0.0, rms: 0.0 }
+        }
+    }
+}
+
 static MIC_METER: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
     std::sync::Mutex::new(None);
 
@@ -318,31 +361,48 @@ pub fn settings_mic_meter_start(
                 );
                 return;
             };
-            let mut smoothed = 0.0_f64;
-            let mut last_window_check = std::time::Instant::now();
+            let mut meter = MicMeter::default();
+            let mut last_emit = std::time::Instant::now();
+            let mut energy = 0.0_f64;
+            let mut frames_in_window = 0_u32;
             while !stop.load(Ordering::Acquire) {
                 if app.get_webview_window(LABEL).is_none() {
                     break;
                 }
-                if last_window_check.elapsed() >= std::time::Duration::from_millis(250) {
-                    last_window_check = std::time::Instant::now();
-                }
-                match frames_rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                match frames_rx.recv_timeout(std::time::Duration::from_millis(40)) {
                     Ok(frame) => {
                         let rms = audio::capture::rms(&frame.samples);
-                        let db = 20.0 * f64::from(rms.max(1e-5)).log10();
-                        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                        smoothed = smoothed * 0.6 + level * 0.4;
-                        let _ = app.emit_to(
-                            LABEL,
-                            "chief:settings-mic-level",
-                            MicLevel {
-                                level: smoothed,
-                                rms,
-                            },
-                        );
+                        energy += f64::from(rms) * f64::from(rms);
+                        frames_in_window += 1;
+                        if last_emit.elapsed() >= std::time::Duration::from_millis(100) {
+                            let avg_rms =
+                                (energy / f64::from(frames_in_window.max(1))).sqrt() as f32;
+                            energy = 0.0;
+                            frames_in_window = 0;
+                            last_emit = std::time::Instant::now();
+                            let _ = app.emit_to(
+                                LABEL,
+                                "chief:settings-mic-level",
+                                meter.update(avg_rms),
+                            );
+                        }
                     }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        if frames_in_window > 0
+                            && last_emit.elapsed() >= std::time::Duration::from_millis(100)
+                        {
+                            let avg_rms =
+                                (energy / f64::from(frames_in_window.max(1))).sqrt() as f32;
+                            energy = 0.0;
+                            frames_in_window = 0;
+                            last_emit = std::time::Instant::now();
+                            let _ = app.emit_to(
+                                LABEL,
+                                "chief:settings-mic-level",
+                                meter.update(avg_rms),
+                            );
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -790,4 +850,40 @@ pub fn settings_open_onboarding(window: WebviewWindow) -> Result<(), String> {
 
 pub fn ui_error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rms_for_level(level: f64) -> f32 {
+        let db = level * 60.0 - 60.0;
+        10.0_f32.powf((db / 20.0) as f32)
+    }
+
+    #[test]
+    fn mic_meter_stays_shut_under_noise_floor_and_holds_hysteresis() {
+        let mut meter = MicMeter::default();
+        let quiet = rms_for_level(0.03);
+        for _ in 0..30 {
+            let reading = meter.update(quiet);
+            assert_eq!(reading.level, 0.0);
+            assert_eq!(reading.rms, 0.0);
+        }
+        let speech = rms_for_level(0.5);
+        let mut opened = false;
+        for _ in 0..10 {
+            if meter.update(speech).level > 0.0 {
+                opened = true;
+            }
+        }
+        assert!(opened);
+        let held = meter.update(rms_for_level(0.05));
+        assert!(held.level > 0.0);
+        for _ in 0..30 {
+            meter.update(quiet);
+        }
+        assert_eq!(meter.update(quiet).level, 0.0);
+    }
 }
