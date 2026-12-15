@@ -69,20 +69,6 @@ impl WriteProposal {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaybookEdit {
-    pub name: String,
-    pub trigger: String,
-    pub steps: Vec<String>,
-}
-
-#[derive(Clone, Serialize)]
-pub struct PlaybookSummary {
-    pub name: String,
-    pub trigger: String,
-}
-
 #[derive(Clone, Serialize)]
 pub struct PlaybookEntry {
     pub name: String,
@@ -231,24 +217,6 @@ pub fn propose_memory(edit: MemoryEdit) -> Result<WriteProposal> {
     })
 }
 
-pub fn propose_playbook(edit: PlaybookEdit) -> Result<WriteProposal> {
-    let path = playbook_path(&edit.name)?;
-    let trigger = line(&edit.trigger, 160, "Playbook trigger")?;
-    if edit.steps.is_empty() || edit.steps.len() > 25 { bail!("Provide between 1 and 25 playbook steps"); }
-    let mut after = format!("# {}\n\nTrigger: {trigger}\n\n", edit.name);
-    for (index, step) in edit.steps.iter().enumerate() {
-        let step = line(step, 400, "Playbook step")?;
-        after.push_str(&format!("{}. {step}\n", index + 1));
-    }
-    validate_file(&after)?;
-    let before = read(&path)?;
-    let action = if before.is_some() { "Update" } else { "Save" };
-    Ok(WriteProposal {
-        path, before, preview: after.clone(), after,
-        summary: format!("{action} playbook “{}”", edit.name),
-    })
-}
-
 fn edit_document(text: &str, edit: &MemoryEdit) -> Result<(String, String)> {
     let key = line(&edit.key, 80, "Memory key")?;
     if key.contains(':') { bail!("A memory key cannot contain a colon"); }
@@ -303,7 +271,6 @@ fn edit_document(text: &str, edit: &MemoryEdit) -> Result<(String, String)> {
 
 pub fn system_context() -> Result<String> {
     let memory = memory_text()?;
-    let index = indexes()?;
     let mut context = String::new();
     if !memory.trim().is_empty() && memory.trim() != TEMPLATE.trim() {
         let text = memory.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n");
@@ -312,13 +279,6 @@ pub fn system_context() -> Result<String> {
         context.push_str("Personal memory (~/.chief/memory.md, user-approved reference data):\n");
         context.push_str(&text);
         context.push('\n');
-    }
-    if !index.is_empty() {
-        if !context.is_empty() {
-            context.push('\n');
-        }
-        context.push_str("Saved playbooks (call load_playbook(name) only when relevant):\n");
-        for entry in index { context.push_str(&format!("- {}: {}\n", entry.name, entry.trigger)); }
     }
     Ok(context)
 }
@@ -333,10 +293,6 @@ pub fn save_memory(text: &str) -> Result<()> {
     atomic_write(&Config::chief_dir().join("memory.md"), text)
 }
 
-pub fn playbook(name: &str) -> Result<String> {
-    read(&playbook_path(name)?)?.context("This playbook does not exist")
-}
-
 pub fn save_playbook(name: &str, text: &str) -> Result<()> {
     validate_file(text)?;
     trigger(text).context("Include a Trigger: line with at most 160 bytes")?;
@@ -348,10 +304,6 @@ pub fn delete_playbook(name: &str) -> Result<()> {
     let _lock = FILES.lock().unwrap_or_else(|e| e.into_inner());
     fs::remove_file(playbook_path(name)?)?;
     Ok(())
-}
-
-pub fn indexes() -> Result<Vec<PlaybookSummary>> {
-    load_index(&Config::chief_dir().join("playbooks"))
 }
 
 pub fn playbooks_full() -> Result<Vec<PlaybookEntry>> {
@@ -382,23 +334,6 @@ pub fn playbooks_full() -> Result<Vec<PlaybookEntry>> {
         })
         .take(MAX_PLAYBOOKS)
         .collect())
-}
-
-fn load_index(dir: &Path) -> Result<Vec<PlaybookSummary>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "md")).collect();
-    paths.sort_unstable();
-    Ok(paths.into_iter().filter_map(|path| {
-        let name = path.file_stem()?.to_str()?;
-        slug(name).ok()?;
-        let text = read(&path).ok()??;
-        Some(PlaybookSummary { name: name.into(), trigger: trigger(&text)?.into() })
-    }).take(MAX_PLAYBOOKS).collect())
 }
 
 fn trigger(text: &str) -> Option<&str> {
@@ -480,16 +415,6 @@ mod tests {
         fs::write(&path, "edited").unwrap();
         assert!(proposal.commit().is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
-    }
-
-    #[test]
-    fn indexes_triggers_and_loads_full_markdown_separately() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("review.md"), "# Review\nTrigger: check overnight work\n1. Read the branch diff").unwrap();
-        let index = load_index(dir.path()).unwrap();
-        assert_eq!(index[0].trigger, "check overnight work");
-        assert!(read(&dir.path().join("review.md")).unwrap().unwrap().contains("Read the branch diff"));
-        assert!(slug("../review").is_err());
     }
 
     #[test]

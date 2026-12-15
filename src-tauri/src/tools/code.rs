@@ -2,7 +2,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,18 +41,6 @@ pub struct RunScript {
     pub interpreter: Interpreter,
     pub code: String,
     pub summary: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SaveTool {
-    pub name: String,
-    pub description: String,
-    pub parameters_schema: Value,
-    pub interpreter: Interpreter,
-    pub code: String,
-    #[serde(default = "default_confirm")]
-    pub needs_confirm: bool,
 }
 
 fn default_confirm() -> bool {
@@ -213,89 +200,6 @@ impl Tool for ManagedTool {
             }),
             approval,
         })
-    }
-}
-
-impl SaveTool {
-    pub fn validate(&self, reserved_names: &[&str]) -> Result<()> {
-        crate::memory::slug(&self.name)?;
-        if reserved_names.contains(&self.name.as_str()) {
-            bail!("Cannot overwrite built-in tool “{}”", self.name);
-        }
-        short_line(&self.description, 240)?;
-        validate_code(&self.code)?;
-        validate_schema(&self.parameters_schema)
-    }
-
-    pub fn approval(&self) -> Approval {
-        let confirm_note = if self.needs_confirm {
-            "asks for confirmation on each run"
-        } else {
-            "runs without confirmation"
-        };
-        let schema_text =
-            serde_json::to_string_pretty(&self.parameters_schema).unwrap_or_default();
-        let body = format!(
-            "# Description: {}\n# Parameters schema:\n{}\n\n# Script ({}):\n{}",
-            self.description.trim(),
-            schema_text,
-            self.interpreter.label(),
-            self.code
-        );
-        Approval {
-            summary: format!(
-                "Save custom tool “{}” ({}, {confirm_note})",
-                self.name,
-                self.interpreter.label()
-            ),
-            detail: None,
-            section: Some(Section {
-                label: "View script and schema".into(),
-                body,
-                format: SectionFormat::Log,
-            }),
-        }
-    }
-
-    pub fn install(self, tools_dir: &Path, reserved_names: &[&str]) -> Result<String> {
-        self.validate(reserved_names)?;
-        let scripts = tools_dir.join("scripts");
-        fs::create_dir_all(&scripts)?;
-        if !fs::symlink_metadata(&scripts)?.is_dir() {
-            bail!("The scripts directory must be a real directory");
-        }
-        let script_name = format!("{}.{}", self.name, script_ext(self.interpreter, &self.code));
-        let descriptor_path = tools_dir.join(format!("{}.toml", self.name));
-        let previous_script = fs::read_to_string(&descriptor_path)
-            .ok()
-            .and_then(|raw| toml::from_str::<ManagedToolDescriptor>(&raw).ok())
-            .map(|old| old.script);
-
-        let descriptor = ManagedToolDescriptor {
-            name: self.name.clone(),
-            description: self.description.trim().to_owned(),
-            parameters_schema: self.parameters_schema,
-            interpreter: self.interpreter,
-            script: script_name.clone(),
-            needs_confirm: self.needs_confirm,
-        };
-
-        let mut source = tempfile::NamedTempFile::new_in(&scripts)?;
-        source.write_all(self.code.as_bytes())?;
-        source.as_file().sync_all()?;
-        source.persist(scripts.join(&script_name))?;
-
-        let mut descriptor_file = tempfile::NamedTempFile::new_in(tools_dir)?;
-        descriptor_file.write_all(toml::to_string_pretty(&descriptor)?.as_bytes())?;
-        descriptor_file.as_file().sync_all()?;
-        descriptor_file.persist(&descriptor_path)?;
-
-        if let Some(old_script) = previous_script {
-            if old_script != script_name && !old_script.contains(['/', '\\']) {
-                let _ = fs::remove_file(scripts.join(old_script));
-            }
-        }
-        Ok(self.name)
     }
 }
 
@@ -637,31 +541,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn save_tool_persists_script_and_rejects_builtins() {
-        let dir = tempfile::tempdir().unwrap();
-        let req = SaveTool {
-            name: "word_count".into(),
-            description: "Count words in text".into(),
-            parameters_schema: json!({
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "Text to count"}
-                },
-                "required": ["text"],
-                "additionalProperties": false
-            }),
-            interpreter: Interpreter::Python3,
-            code: "import json, os\nargs = json.loads(os.environ['CHIEF_ARGS_JSON'])\nprint(len(args['text'].split()))\n".into(),
-            needs_confirm: false,
-        };
-        assert!(req.validate(&["word_count"]).is_err());
-        let installed = req.install(dir.path(), &["run_script"]).unwrap();
-        assert_eq!(installed, "word_count");
-        assert!(dir.path().join("word_count.toml").is_file());
-        assert!(dir.path().join("scripts/word_count.py").is_file());
-        let loaded = ManagedTool::load_file(&dir.path().join("word_count.toml"), dir.path()).unwrap();
-        assert_eq!(loaded.descriptor.name, "word_count");
-        assert!(!loaded.descriptor.needs_confirm);
-    }
 }

@@ -11,30 +11,18 @@ use crate::tools::shell::web_url;
 pub fn tool_definition() -> Value {
     json!({
         "name": "show_card",
-        "description": "Display a structured interactive card in the HUD alongside a brief 1-2 sentence reply. Supported kinds: message_list, message_detail, article, custom (metrics, bars/sparkline chart, table, collapsible sections, actions), agenda, list, weather. Never put raw HTML in fields; URLs must be https:// or http://.",
+        "description": "Display a structured HUD card (kinds: message_list, message_detail, article, custom, agenda, list, weather).",
         "input_schema": {
             "type": "object",
             "properties": {
                 "card": {
                     "type": "object",
-                    "description": "Typed card object with 'kind' ('message_list' | 'message_detail' | 'article' | 'custom' | 'agenda' | 'list' | 'weather'), optional 'source' ({label, url?}), optional 'refresh_prompt', and kind-specific fields.",
                     "properties": {
-                        "kind": {
-                            "type": "string",
-                            "enum": ["message_list", "message_detail", "article", "custom", "agenda", "list", "weather"]
-                        },
+                        "kind": {"type": "string", "enum": ["message_list", "message_detail", "article", "custom", "agenda", "list", "weather"]},
                         "title": {"type": "string"},
                         "subtitle": {"type": "string"},
                         "badge": {"type": "string"},
-                        "source": {
-                            "type": "object",
-                            "properties": {
-                                "label": {"type": "string"},
-                                "url": {"type": "string"}
-                            },
-                            "required": ["label"]
-                        },
-                        "refresh_prompt": {"type": "string"}
+                        "source": {"type": "object", "properties": {"label": {"type": "string"}, "url": {"type": "string"}}, "required": ["label"]}
                     },
                     "required": ["kind"]
                 }

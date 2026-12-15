@@ -154,9 +154,13 @@ impl ScreenIndexStore {
     }
 
     pub fn latest_fresh_staged(&self, max_age_ms: u64) -> Option<PreStagedScreen> {
+        let current_pid = crate::os::current().frontmost_app().map(|(pid, _)| pid);
         let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().and_then(|staged| {
-            if staged.index.captured_at.elapsed() <= Duration::from_millis(max_age_ms) {
+            let same_app = current_pid.is_none_or(|pid| {
+                pid == staged.index.pid || pid == std::process::id() as i32
+            });
+            if same_app && staged.index.captured_at.elapsed() <= Duration::from_millis(max_age_ms) {
                 Some(staged.clone())
             } else {
                 None
@@ -625,7 +629,7 @@ impl ScreenIndex {
         None
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn resolve_target(
         &self,
         node_id: Option<usize>,
@@ -813,20 +817,108 @@ pub fn pointing_query_matches_index(prompt: &str, index: &ScreenIndex) -> bool {
     })
 }
 
+/// Returns `true` when the user prompt requests an interactive GUI action (typing, clicking,
+/// filling, submitting, dragging, or interacting with the active screen/web composer).
+pub fn is_gui_action_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    requests_text_entry(prompt)
+        || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "кликни" | "нажми" | "отправь" | "выбери" | "перетащи" | "сюда" | "туда"
+                    | "click" | "press" | "send" | "submit" | "drag" | "select"
+            )
+        })
+}
+
+pub fn requests_text_entry(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    if lower.contains("спроси здесь") || lower.contains("спроси сюда")
+        || lower.contains("спроси в ") || lower.contains("ask here")
+        || lower.contains("ask in ") {
+        return true;
+    }
+    let mut words = lower.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty());
+    let mut verb = words.next();
+    if matches!(verb, Some("can" | "could" | "will" | "would")) && words.next() == Some("you") {
+        verb = words.next();
+    }
+    if verb == Some("please") {
+        verb = words.next();
+    }
+    matches!(verb, Some("type" | "write" | "enter" | "fill"))
+        || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+            matches!(word, "напечатай" | "напечатать" | "напиши" | "введи" | "ввести" | "заполни")
+        })
+}
+
+/// Returns `true` for short affirmative voice/text follow-ups (`"да"`, `"давай"`, `"ок"`, `"yes"`)
+/// that confirm or continue an immediately preceding screen/action turn.
+pub fn is_short_affirmative_followup(prompt: &str) -> bool {
+    let norm = prompt
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '…'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    matches!(
+        norm.as_str(),
+        "да" | "да да"
+            | "давай"
+            | "ок"
+            | "окей"
+            | "ага"
+            | "угу"
+            | "хорошо"
+            | "ладно"
+            | "сделай"
+            | "делай"
+            | "жми"
+            | "yes"
+            | "yeah"
+            | "yep"
+            | "ok"
+            | "okay"
+            | "sure"
+            | "go ahead"
+            | "do it"
+    )
+}
+
 /// Smart privacy & token-savings gate determining whether a finalized user prompt actually
 /// needs on-screen context (`ScreenIndex`) attached to the Anthropic request.
 ///
 /// Pre-staging stays strictly local in RAM until this returns `true`; non-screen queries
 /// (weather, timers, math, general knowledge, unrelated reminders) return `false` so private
 /// screen text is never sent to Claude and zero extra tokens are spent.
+#[cfg(test)]
 pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -> bool {
+    should_attach_screen_context_with_history(prompt, frontmost_app, false)
+}
+
+pub fn should_attach_screen_context_with_history(
+    prompt: &str,
+    frontmost_app: Option<&str>,
+    prev_turn_used_screen: bool,
+) -> bool {
     let lower = prompt.trim().to_lowercase();
     if lower.is_empty() {
         return false;
     }
 
+    // 0. Short affirmative follow-up right after a screen/action turn MUST keep fresh screen context.
+    if prev_turn_used_screen && is_short_affirmative_followup(prompt) {
+        return true;
+    }
+
     // 1. Explicit pointing / highlight / overlay requests ALWAYS need screen context.
     if is_pointing_or_highlight_query(prompt) {
+        return true;
+    }
+
+    // 1b. Explicit GUI interaction / typing / clicking requests ALWAYS need screen context.
+    if is_gui_action_prompt(prompt) {
         return true;
     }
 
@@ -839,6 +931,7 @@ pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -
     const SCREEN_UI_ACTION_CUES: &[&str] = &[
         "нажми",
         "кликни",
+        "спроси",
         "открой",
         "прочитай",
         "просканируй",
@@ -1209,11 +1302,32 @@ pub fn encode_cursor_micro_crop_jpeg(
 ///   2. The query asks about visual/non-text content (photos, charts, layouts, colors, icons), OR
 ///   3. The user asks to point out / highlight a control (`покажи / где / подсвети / where is`)
 ///      that does NOT text-match any live `ScreenIndex` node (e.g. an icon-only magnifying glass).
+#[cfg(test)]
 pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAttachDecision {
+    decide_visual_attachment_with_history(prompt, index, false)
+}
+
+pub fn decide_visual_attachment_with_history(
+    prompt: &str,
+    index: &ScreenIndex,
+    prev_turn_used_screen: bool,
+) -> VisualAttachDecision {
     let lower = prompt.to_lowercase();
 
-    // 0. Deictic cursor query ("что это", "тут", "this", "here") over a non-text area (icon/chart/photo)
-    //    -> fast compact 300x300 RAM micro-crop centered on the cursor!
+    // 0. Vision-on-Action: ANY GUI interaction (typing, clicking, filling, submitting) or short
+    //    affirmative follow-up right after a screen turn IMMEDIATELY attaches the tight <= 960px
+    //    active-window JPEG alongside ScreenIndex on Round 1 so web contenteditable composers and
+    //    custom controls are always visible without an extra capture_screen round!
+    if is_gui_action_prompt(prompt)
+        || (prev_turn_used_screen && is_short_affirmative_followup(prompt))
+    {
+        return VisualAttachDecision::AttachLatestCrop {
+            reason: "vision_on_action",
+        };
+    }
+
+    // 0b. Deictic cursor query ("что это", "тут", "this", "here") over a non-text area (icon/chart/photo)
+    //     -> fast compact 300x300 RAM micro-crop centered on the cursor!
     if is_deictic_cursor_query(prompt) && index.hovered_node_id.is_none() {
         if let Some(cur) = index.cursor {
             if index.display.bounds.contains_point(cur) {
@@ -1279,61 +1393,6 @@ pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAtta
     }
 
     VisualAttachDecision::TextOnly
-}
-
-/// Returns `true` for fast interactive Companion queries (point, highlight, explain on-screen
-/// state, quick UI help) that can run on the fast Claude model tier (`Model::Haiku`), while
-/// complex multi-step workflows / `scan_scroll_ocr` / coding tasks remain on the primary/escalation path.
-pub fn is_fast_interactive_companion_query(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    const COMPLEX_WORKFLOW_MARKERS: &[&str] = &[
-        "собери",
-        "сохрани в файл",
-        "выгрузи",
-        "пролистай",
-        "прокрути",
-        "всю историю",
-        "вишлист",
-        "wishlist",
-        "collect all",
-        "save to file",
-        "export",
-        "scroll through",
-        "refactor",
-        "implement",
-        "write a script",
-        "напиши скрипт",
-    ];
-    if COMPLEX_WORKFLOW_MARKERS.iter().any(|m| lower.contains(m)) {
-        return false;
-    }
-
-    const INTERACTIVE_COMPANION_CUES: &[&str] = &[
-        "подсвети",
-        "покажи где",
-        "где кнопка",
-        "куда нажать",
-        "куда кликнуть",
-        "что это за ошибка",
-        "что на экране",
-        "что тут",
-        "объясни экран",
-        "highlight",
-        "point to",
-        "where is the",
-        "which button",
-        "what's this error",
-        "what is on my screen",
-        "explain this error",
-        "show me where",
-        "clear overlay",
-        "убери подсветку",
-    ];
-    if is_pointing_or_highlight_query(prompt) {
-        return true;
-    }
-
-    INTERACTIVE_COMPANION_CUES.iter().any(|c| lower.contains(c))
 }
 
 /// Builds a fresh `ScreenIndex` from a [`LiveFrame`] using parallel Vision OCR + <=40ms AX enrichment.
@@ -1886,5 +1945,66 @@ mod tests {
         let res = ax::query_interactive_elements_budgeted(0, AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS);
         assert!(res.elapsed_ms <= AX_ENRICHMENT_BUDGET_MS);
         assert!(res.elements.is_empty());
+    }
+
+    #[test]
+    fn vision_on_action_attaches_screen_and_crop_for_gui_actions_and_post_screen_affirmatives() {
+        let idx = ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Dia".into(),
+            pid: 42,
+            window_title: "Gemini".into(),
+            display: sample_display(),
+            window_rect: LogicalRect::new(0.0, 25.0, 1512.0, 957.0),
+            frame_fingerprint: 1,
+            nodes: (1..=20)
+                .map(|id| ScreenNode {
+                    id,
+                    role: "text".into(),
+                    text: format!("Node {id}"),
+                    rect: LogicalRect::new(100.0, 100.0 + id as f64 * 25.0, 200.0, 20.0),
+                    source: NodeSource::Ocr,
+                })
+                .collect(),
+            ax_elapsed_ms: 10,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 35,
+            delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: Some("https://gemini.google.com/app".into()),
+            open_windows: vec![],
+        };
+
+        // GUI actions MUST attach screen context AND a tight window Vision crop on Round 1,
+        // even when ScreenIndex has 20+ dense nodes (prevents blind AX-only misses on contenteditable).
+        for prompt in [
+            "Можешь напечатать сюда привет?",
+            "Напиши сюда, что делать дальше",
+            "Кликни по кнопке отправки",
+            "Type hello in the prompt box",
+        ] {
+            assert!(
+                should_attach_screen_context_with_history(prompt, Some("Dia"), false),
+                "expected screen context for {prompt:?}"
+            );
+            assert!(
+                matches!(
+                    decide_visual_attachment_with_history(prompt, &idx, false),
+                    VisualAttachDecision::AttachLatestCrop { .. }
+                ),
+                "expected AttachLatestCrop on Round 1 for GUI action {prompt:?}"
+            );
+        }
+
+        // Post-screen affirmative ("Да.") inherits screen context + Vision crop on Round 1,
+        // whereas standalone "Да." without prior screen context does NOT.
+        assert!(should_attach_screen_context_with_history("Да.", Some("Dia"), true));
+        assert!(matches!(
+            decide_visual_attachment_with_history("Да.", &idx, true),
+            VisualAttachDecision::AttachLatestCrop { .. }
+        ));
+        assert!(!should_attach_screen_context_with_history("Да.", Some("Dia"), false));
     }
 }

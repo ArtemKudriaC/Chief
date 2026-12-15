@@ -84,14 +84,7 @@ pub struct BudgetConfig {
 pub struct BrainConfig {
     pub primary: crate::brain::Model,
     pub escalation: crate::brain::Model,
-    /// Optional fast Claude tier for interactive Companion mode turns (defaults to Haiku with
-    /// graceful fallback to `primary`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub companion_fast: Option<crate::brain::Model>,
     pub web_search: bool,
-    /// Launch cancellable speculative fast-tier Anthropic requests on brief voice pauses
-    /// (`160–180ms`) with Strict Safety Hold on any non-overlay tool calls.
-    pub speculative_dispatch: bool,
 }
 
 impl Default for BrainConfig {
@@ -99,9 +92,7 @@ impl Default for BrainConfig {
         Self {
             primary: crate::brain::Model::Haiku,
             escalation: crate::brain::Model::Sonnet,
-            companion_fast: None,
             web_search: true,
-            speculative_dispatch: true,
         }
     }
 }

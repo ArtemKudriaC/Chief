@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use enigo::{Enigo, Mouse, Settings};
 use std::sync::OnceLock;
 
-use super::{InputControl, ScreenCapture};
+use super::InputControl;
 
 static MAIN_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -38,21 +38,6 @@ pub fn with_input<T: Send + 'static>(
     }
     let mut input = NativeInput::new()?;
     f(&mut input)
-}
-
-pub struct Desktop;
-
-impl ScreenCapture for Desktop {
-    fn capture_main(&self) -> Result<(u32, u32, Vec<u8>)> {
-        let monitor = xcap::Monitor::all()?
-            .into_iter()
-            .find(|monitor| monitor.is_primary().unwrap_or(false))
-            .context("No primary display is available")?;
-        let image = monitor
-            .capture_image()
-            .context("Cannot capture the primary display")?;
-        Ok((image.width(), image.height(), image.into_raw()))
-    }
 }
 
 pub struct NativeInput(pub Enigo);

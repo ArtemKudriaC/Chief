@@ -200,13 +200,11 @@ impl PointerSafetyState {
 }
 
 type DoubleEscCallback = Arc<dyn Fn() + Send + Sync + 'static>;
-type LeftClickCallback = Arc<dyn Fn(f64, f64) + Send + Sync + 'static>;
 
 struct SharedGuardRuntime {
     state: Mutex<PointerSafetyState>,
     active_sessions: Mutex<usize>,
     double_esc_cb: Mutex<Option<DoubleEscCallback>>,
-    left_click_cb: Mutex<Option<LeftClickCallback>>,
     #[cfg(target_os = "macos")]
     tap_handle: Mutex<Option<macos_tap::TapThread>>,
 }
@@ -217,7 +215,6 @@ impl SharedGuardRuntime {
             state: Mutex::new(PointerSafetyState::new()),
             active_sessions: Mutex::new(0),
             double_esc_cb: Mutex::new(None),
-            left_click_cb: Mutex::new(None),
             #[cfg(target_os = "macos")]
             tap_handle: Mutex::new(None),
         }
@@ -236,15 +233,6 @@ pub fn set_double_esc_handler(cb: impl Fn() + Send + Sync + 'static) {
         .double_esc_cb
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
-}
-
-/// Registers or clears a passive left-click observer (`kCGEventLeftMouseDown`, global logical `(x, y)`)
-/// used by the self-regrounding `overlay_steps` coach without consuming or delaying user clicks.
-pub fn set_left_click_handler(cb: Option<Arc<dyn Fn(f64, f64) + Send + Sync + 'static>>) {
-    *runtime()
-        .left_click_cb
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = cb;
 }
 
 pub fn note_user_approval() {
@@ -373,7 +361,6 @@ mod macos_tap {
     // Accessibility permission (`AXIsProcessTrusted`) and does NOT trigger Input Monitoring TCC.
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
 
-    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
     const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
@@ -401,13 +388,6 @@ mod macos_tap {
         fn AXIsProcessTrusted() -> bool;
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGEventTapCreate(
@@ -419,7 +399,6 @@ mod macos_tap {
             user_info: *mut c_void,
         ) -> CFMachPortRef;
         fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
-        fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
         fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     }
@@ -467,22 +446,6 @@ mod macos_tap {
         }
 
         let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
-        if event_type == K_CG_EVENT_LEFT_MOUSE_DOWN {
-            if user_data != CHIEF_EVENT_TAG {
-                let cb = runtime()
-                    .left_click_cb
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                if let Some(cb) = cb {
-                    let loc = unsafe { CGEventGetLocation(event) };
-                    if loc.x.is_finite() && loc.y.is_finite() {
-                        std::thread::spawn(move || cb(loc.x, loc.y));
-                    }
-                }
-            }
-            return event;
-        }
         let kind = match event_type {
             K_CG_EVENT_MOUSE_MOVED => TapEventKind::MouseMoved {
                 delta_x: unsafe { CGEventGetDoubleValueField(event, K_CG_MOUSE_EVENT_DELTA_X) },
@@ -556,14 +519,12 @@ mod macos_tap {
             let handle = std::thread::Builder::new()
                 .name("chief-pointer-guard".into())
                 .spawn(move || {
-                    let full_mask: u64 = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
-                        | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+                    let full_mask: u64 = 1u64 << K_CG_EVENT_MOUSE_MOVED
                         | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
                         | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
                         | (1u64 << K_CG_EVENT_SCROLL_WHEEL)
                         | (1u64 << K_CG_EVENT_KEY_DOWN);
-                    let mouse_only_mask: u64 = (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
-                        | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+                    let mouse_only_mask: u64 = 1u64 << K_CG_EVENT_MOUSE_MOVED
                         | (1u64 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
                         | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED)
                         | (1u64 << K_CG_EVENT_SCROLL_WHEEL);

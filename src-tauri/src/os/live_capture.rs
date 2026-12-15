@@ -8,7 +8,9 @@
 //!   screen-recording indicator, zero idle battery/DRM impact).
 
 use anyhow::{bail, Result};
+#[cfg(test)]
 use base64::{engine::general_purpose::STANDARD, Engine};
+#[cfg(test)]
 use image::{
     codecs::jpeg::JpegEncoder,
     imageops::{self, FilterType},
@@ -81,7 +83,7 @@ pub fn bgra_luma_fingerprint(
 
 /// Encodes a [`LiveFrame`] (optionally cropped to a global [`LogicalRect`]) directly from RAM into
 /// a compressed base64 JPEG for on-demand multimodal inspection.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn encode_frame_jpeg(
     frame: &LiveFrame,
     crop_logical: Option<LogicalRect>,
@@ -419,7 +421,7 @@ pub fn compute_scan_pane_source_rect_with_split(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn compute_scan_pane_source_rect(window: LogicalRect, is_messaging: bool) -> LogicalRect {
     compute_scan_pane_source_rect_with_split(window, is_messaging, None)
 }

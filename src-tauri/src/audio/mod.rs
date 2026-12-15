@@ -1610,9 +1610,7 @@ fn transcribe(
                     if !cleaned.is_empty() {
                         hud::emit_partial_transcript(&app, cleaned.to_owned());
                         if !crate::brain::steer::handle_partial_transcript_reflex(&app, cleaned) {
-                            crate::brain::steer::observe_partial_for_fast_path_and_speculation(
-                                &app, cleaned,
-                            );
+                            crate::brain::steer::observe_partial_for_fast_path(&app, cleaned);
                         }
                     }
                 }

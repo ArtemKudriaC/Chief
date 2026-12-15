@@ -41,6 +41,16 @@ pub enum FastPathPlan {
     },
 }
 
+impl FastPathPlan {
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Self::ClearOverlay | Self::Highlight { .. } => "overlay",
+            Self::SwitchApp { .. } => "open_app",
+            Self::InvokeMenu { .. } => "ui_act",
+        }
+    }
+}
+
 const COMPOUND_BLOCKERS: &[&str] = &[
     " и ",
     " потом ",
@@ -104,17 +114,23 @@ const UI_SYNONYMS: &[(&str, &[&str])] = &[
 ];
 
 const APP_ALIASES: &[(&str, &[&str])] = &[
-    ("telegram", &["телеграм", "телеграмм", "телегу", "телеге", "тг", "tg"]),
+    (
+        "telegram",
+        &["телеграм", "телеграмм", "телегу", "телеге", "телега", "тг", "tg"],
+    ),
     ("google chrome", &["chrome", "хром", "хроме", "гугл хром"]),
-    ("dia", &["диа", "браузер"]),
+    (
+        "dia",
+        &["диа", "дия", "дія", "d.u.", "d.u", "du", "diyu", "diu", "браузер"],
+    ),
     ("safari", &["сафари"]),
     ("arc", &["арк"]),
-    ("slack", &["слак", "слаке"]),
-    ("terminal", &["терминал", "консоль"]),
+    ("slack", &["слак", "слаке", "слэк", "слэке"]),
+    ("terminal", &["терминал", "терминале", "консоль"]),
     ("iterm", &["айтерм", "iterm2"]),
     ("finder", &["файндер"]),
     ("visual studio code", &["vscode", "vs code", "вс код", "код"]),
-    ("cursor", &["курсор"]),
+    ("cursor", &["курсор", "курсоре"]),
     ("intellij idea", &["idea", "intellij", "идея", "идею"]),
     ("notion", &["ноушн", "ноушен"]),
     ("mail", &["почта", "почту", "мейл"]),
@@ -205,43 +221,6 @@ fn strip_leading_fillers(raw: &str) -> String {
         }
     }
     cur
-}
-
-/// Extracts expanded RU↔EN target query terms from a pointing/highlighting prompt (used both by
-/// `ScreenIndex` Fast-Path and by ANE `VNFeaturePrint` local icon memory lookup).
-pub fn extract_highlight_query_terms(prompt: &str) -> Option<Vec<String>> {
-    let norm = clean_prompt(prompt);
-    if norm.is_empty() || is_compound_or_long(&norm, 8) {
-        return None;
-    }
-    const HIGHLIGHT_PREFIXES: &[&str] = &[
-        "подсвети ",
-        "покажи где тут ",
-        "покажи где здесь ",
-        "покажи где ",
-        "покажи ",
-        "где тут ",
-        "где здесь ",
-        "где кнопка ",
-        "где ",
-        "найди на экране ",
-        "where is the ",
-        "where is ",
-        "where's the ",
-        "where's ",
-        "highlight the ",
-        "highlight ",
-        "point to the ",
-        "point to ",
-        "show me where ",
-        "show me ",
-    ];
-    let raw_target = extract_after_prefix(&norm, HIGHLIGHT_PREFIXES)?;
-    let target = strip_leading_fillers(raw_target);
-    if target.chars().count() < 2 || target.split_whitespace().count() > 4 {
-        return None;
-    }
-    Some(expand_query_terms(&target))
 }
 
 fn expand_query_terms(target: &str) -> Vec<String> {
@@ -500,13 +479,18 @@ pub fn match_fast_path_with_running(
         }
     }
 
-    // 3. Direct App / Window switch ("переключись в Telegram", "открой Chrome", "switch to Dia").
+    // 3. Direct App / Window switch ("переключись в Telegram", "открой Дія", "перейдёшь в D.U.").
     const SWITCH_PREFIXES: &[&str] = &[
         "переключись в ",
         "переключись на ",
         "переключи в ",
         "переключи на ",
         "перейди в ",
+        "перейди на ",
+        "перейдёшь в ",
+        "перейдешь в ",
+        "перейдёшь на ",
+        "перейдешь на ",
         "открой ",
         "switch to ",
         "focus ",
@@ -658,7 +642,7 @@ pub fn match_partial_fast_path_safe(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn match_fast_path(
     prompt: &str,
     index: Option<&ScreenIndex>,
@@ -705,7 +689,11 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
                 node_id,
                 label = %label,
                 score,
-                "Rust Fast-Path executing local overlay_highlight (0 tokens)"
+                x = rect.x,
+                y = rect.y,
+                width = rect.width,
+                height = rect.height,
+                "Rust Fast-Path executing local overlay (0 tokens)"
             );
             let _ = overlay::show_highlight(
                 app,
@@ -930,14 +918,25 @@ mod tests {
                 from_background_apps: true,
             })
         );
-        assert_eq!(
-            match_fast_path_with_running("Switch to браузер", None, &[], &running),
-            Some(FastPathPlan::SwitchApp {
-                pid: 39575,
-                app_name: "Dia".into(),
-                from_background_apps: true,
-            })
-        );
+        for prompt in [
+            "Переключись в Дія",
+            "Переключись в Дия",
+            "Переключись в Диа",
+            "Перейди в D.U.",
+            "Перейди в D.U",
+            "Switch to diyu",
+            "Switch to браузер",
+        ] {
+            assert_eq!(
+                match_fast_path_with_running(prompt, None, &[], &running),
+                Some(FastPathPlan::SwitchApp {
+                    pid: 39575,
+                    app_name: "Dia".into(),
+                    from_background_apps: true,
+                }),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]

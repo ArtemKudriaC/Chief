@@ -1,13 +1,10 @@
 use anyhow::{bail, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
 
+#[cfg(test)]
 pub const MAX_AX_OUTPUT_BYTES: usize = 16 * 1024;
-pub const DEFAULT_MAX_NODES: usize = 180;
 pub const MAX_NODES_CAP: usize = 320;
-pub const ACCESSIBILITY_SETTINGS_URL: &str =
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 #[derive(Debug)]
 pub struct AccessibilityDenied {
@@ -72,15 +69,6 @@ pub struct AxSnapshot {
     pub truncated: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AxActionKind {
-    Press,
-    SetValue,
-    Focus,
-    Confirm,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct InteractiveAxElement {
     pub role: String,
@@ -132,12 +120,6 @@ pub fn query_interactive_elements_budgeted(
         let _ = (pid, budget_ms, max_depth, max_elements);
         InteractiveAxQueryResult::default()
     }
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct AxActionResult {
-    pub accepted: bool,
-    pub detail: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -403,25 +385,6 @@ pub fn resolve_safe_scroll_points(
     }
 }
 
-/// Splits a total vertical CoreGraphics wheel delta (`> 0` up / earlier, `< 0` down / newer)
-/// into smooth chunked increments so Qt/Electron/AppKit scroll panes process every tick cleanly.
-pub fn chunk_scroll_delta(total_wheel_delta: i32, max_chunk: i32) -> Vec<i32> {
-    if total_wheel_delta == 0 {
-        return Vec::new();
-    }
-    let step = max_chunk.abs().max(1);
-    let sign = total_wheel_delta.signum();
-    let mut remaining = total_wheel_delta.abs();
-    let mut chunks = Vec::new();
-    while remaining > 0 {
-        let part = remaining.min(step);
-        chunks.push(sign * part);
-        remaining -= part;
-    }
-    chunks
-}
-
-/// Accessibility metadata for the currently focused UI element (`AXFocusedUIElement`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FocusedElementInfo {
     pub role: String,
@@ -432,6 +395,7 @@ pub struct FocusedElementInfo {
 }
 
 /// Returns `true` when `app_name` refers to Telegram Desktop / Telegram Lite on macOS.
+#[cfg(test)]
 pub fn is_telegram_app(app_name: &str) -> bool {
     app_name.trim().to_lowercase().contains("telegram")
 }
@@ -461,6 +425,7 @@ pub fn is_messaging_app(app_name: &str) -> bool {
 ///
 /// Safety invariant: vision-guided clicks MUST NEVER land inside the message history pane
 /// (where hyperlinks and media live) or the message composer.
+#[cfg(test)]
 pub fn is_in_protected_message_pane(point: (i32, i32), window: ScreenRect) -> bool {
     if !window.is_valid() {
         return true;
@@ -473,6 +438,7 @@ pub fn is_in_protected_message_pane(point: (i32, i32), window: ScreenRect) -> bo
 /// Returns `true` when a logical screen point is strictly inside the left-hand sidebar
 /// (`x < 40%` window width: chat list / search bar / folder rail) of a two-pane messaging app
 /// window — strictly outside the right-hand message history pane (`x >= 45%`) and composer.
+#[cfg(test)]
 pub fn is_safe_sidebar_navigation_point(point: (i32, i32), window: ScreenRect) -> bool {
     if !window.is_valid() {
         return false;
@@ -485,20 +451,10 @@ pub fn is_safe_sidebar_navigation_point(point: (i32, i32), window: ScreenRect) -
         && fy <= window.bottom() - 8.0
 }
 
-/// Returns `true` when a logical screen point falls strictly inside the top-left search bar
-/// region of a two-pane messaging app window (`rel_x < window.width * 0.45` and `rel_y < 90.0`).
-pub fn is_top_left_search_bar_point(point: (i32, i32), window: ScreenRect) -> bool {
-    if !window.is_valid() {
-        return false;
-    }
-    let rel_x = f64::from(point.0) - window.x;
-    let rel_y = f64::from(point.1) - window.y;
-    rel_x >= 4.0 && rel_x < window.width * 0.45 && (4.0..90.0).contains(&rel_y)
-}
-
 /// Extracts a safe `tg://resolve?domain=<handle>` deep link when `target_chat` contains a
 /// Telegram username (`@handle`), `t.me/<handle>` / `t.me/s/<handle>` URL, or `tg://resolve?domain=`.
 /// Returns `None` for plain display names or any handle containing invalid characters.
+#[cfg(test)]
 pub fn telegram_resolve_url(target_chat: &str) -> Option<String> {
     let trimmed = target_chat.trim();
     if trimmed.is_empty() {
@@ -539,6 +495,7 @@ pub fn telegram_resolve_url(target_chat: &str) -> Option<String> {
 
 /// Returns the center of an AX-discovered top-left sidebar search field when available.
 /// Returns `None` when AX does not expose the search field — never falls back to guessed pixels.
+#[cfg(test)]
 pub fn verified_sidebar_search_point(
     window: ScreenRect,
     ax_search_rect: Option<ScreenRect>,
@@ -554,6 +511,7 @@ pub fn verified_sidebar_search_point(
 /// Validates an AX-discovered left-sidebar search result row coordinate.
 /// Returns `None` when AX does not expose a matching result row — NEVER falls back to hardcoded
 /// guessed pixels like `(window.x + 145, window.y + 118)`.
+#[cfg(test)]
 pub fn verified_sidebar_result_point(
     window: ScreenRect,
     ax_result_pt: Option<(i32, i32)>,
@@ -669,20 +627,6 @@ pub trait AppAutomation {
         bail!("Background app UI inspection is available on macOS")
     }
 
-    fn cached_node(&self, _app_name: &str, _element_id: usize) -> Option<AxNode> {
-        None
-    }
-
-    fn ax_action(
-        &self,
-        _app_name: &str,
-        _element_id: usize,
-        _action: AxActionKind,
-        _value: Option<&str>,
-    ) -> Result<AxActionResult> {
-        bail!("Background app actions are available on macOS")
-    }
-
     fn frontmost_app(&self) -> Option<(i32, String)> {
         None
     }
@@ -703,27 +647,11 @@ pub trait AppAutomation {
         None
     }
 
-    fn content_pane_target_for_pid(&self, _pid: i32) -> Option<PaneTarget> {
-        None
-    }
-
-    fn frontmost_content_pane_target(&self) -> Option<PaneTarget> {
-        None
-    }
-
     fn window_bounds_for_pid(&self, _pid: i32) -> Option<ScreenRect> {
         None
     }
 
     fn focused_element_for_pid(&self, _pid: i32) -> Option<FocusedElementInfo> {
-        None
-    }
-
-    fn focus_sidebar_search_field_for_pid(&self, _pid: i32) -> Option<ScreenRect> {
-        None
-    }
-
-    fn find_sidebar_result_point_for_pid(&self, _pid: i32, _target_chat: &str) -> Option<(i32, i32)> {
         None
     }
 
@@ -831,6 +759,7 @@ pub fn match_running_app<'a>(
 }
 
 /// Formats an `AxSnapshot` into a compact, token-efficient numbered list capped to `max_bytes`.
+#[cfg(test)]
 pub fn format_snapshot(snapshot: &AxSnapshot, max_bytes: usize) -> String {
     let mut state_flags = Vec::new();
     if snapshot.hidden {
@@ -886,60 +815,9 @@ pub fn format_snapshot(snapshot: &AxSnapshot, max_bytes: usize) -> String {
     out
 }
 
+#[cfg(test)]
 pub fn short_role(role: &str) -> &str {
     role.strip_prefix("AX").unwrap_or(role)
-}
-
-/// Returns `true` when an AX element looks destructive or commits an external action
-/// (e.g., Send, Delete, Submit, Pay) and should require user confirmation.
-pub fn is_destructive_ax_element(node: &AxNode, action: AxActionKind) -> bool {
-    if matches!(action, AxActionKind::Focus) {
-        return false;
-    }
-    let combined = format!(
-        "{} {}",
-        node.label.to_lowercase(),
-        node.value.as_deref().unwrap_or("").to_lowercase()
-    );
-    if matches!(action, AxActionKind::Confirm) {
-        let is_search = node.role == "AXSearchField"
-            || combined.contains("search")
-            || combined.contains("find")
-            || combined.contains("поиск");
-        return !is_search;
-    }
-    const DANGEROUS: &[&str] = &[
-        "send",
-        "delete",
-        "remove",
-        "trash",
-        "erase",
-        "submit",
-        "pay",
-        "purchase",
-        "buy",
-        "checkout",
-        "order",
-        "transfer",
-        "confirm",
-        "publish",
-        "post",
-        "merge",
-        "deploy",
-        "отправить",
-        "удалить",
-        "очистить",
-        "оплатить",
-        "купить",
-        "подтвердить",
-        "опубликовать",
-    ];
-    for word in combined.split(|c: char| !c.is_alphanumeric()) {
-        if !word.is_empty() && DANGEROUS.contains(&word) {
-            return true;
-        }
-    }
-    false
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -989,6 +867,7 @@ pub fn normalize_chat_label(raw: &str) -> String {
 /// Returns `None` for Telegram Desktop/Lite because `Cmd+K` in Telegram is hyperlink formatting
 /// (NOT chat search) and `Cmd+F` searches inside the currently open chat — Telegram MUST use
 /// verified sidebar search activation instead of a blind shortcut.
+#[cfg(test)]
 pub fn default_chat_search_shortcut(app_name: &str) -> Option<&'static str> {
     if is_telegram_app(app_name) {
         return None;
@@ -1078,7 +957,7 @@ pub fn active_chat_matches_target_with_headers(
 /// Returns `true` when the active window title or active pane heading clearly matches `target_chat`.
 /// Intentionally ignores sidebar list rows (`AXRow`, `AXOutlineRow`, `AXCell`) so merely having a
 /// chat visible in the sidebar does not suppress switching into it.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn active_chat_matches_target(
     window_title: &str,
     snapshot: &AxSnapshot,
@@ -1220,7 +1099,7 @@ pub fn decide_target_chat_scroll_gate(
 
 /// Mandatory post-switch verification gate executed before any scrolling occurs.
 /// Fails closed if the active chat header/window title does not match `target_chat`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn verify_post_switch_target(
     app_name: &str,
     window_title: &str,
@@ -1241,6 +1120,7 @@ pub fn verify_post_switch_target(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum ChatSwitchPlan {
     AlreadyOnTarget {
         matched_target: String,
@@ -1266,7 +1146,7 @@ pub enum ChatSwitchPlan {
 
 /// Decides whether we are already viewing `target_chat`, can open it directly via `tg://resolve`,
 /// should use AX-verified sidebar search (Telegram), or verified quick-search shortcut.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn plan_chat_switch(
     app_name: &str,
     window_title: &str,
@@ -1277,6 +1157,7 @@ pub fn plan_chat_switch(
     plan_chat_switch_with_headers(app_name, window_title, &[], snapshot, target_chat, shortcut_override)
 }
 
+#[cfg(test)]
 pub fn plan_chat_switch_with_headers(
     app_name: &str,
     window_title: &str,
@@ -1316,28 +1197,6 @@ pub fn plan_chat_switch_with_headers(
     }
 }
 
-/// Computes a deterministic 64-bit FNV-1a fingerprint of the snapshot's visible UI tree content.
-/// Used to detect unchanged UI state across consecutive scroll steps and stop early.
-pub fn snapshot_content_fingerprint(snapshot: &AxSnapshot) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for node in &snapshot.nodes {
-        mix(node.role.as_bytes());
-        mix(node.label.as_bytes());
-        if let Some(val) = node.value.as_deref() {
-            mix(val.as_bytes());
-        }
-    }
-    hash
-}
-
 /// Combines distinct non-empty Accessibility label attributes (`AXTitle`, `AXDescription`,
 /// `AXHelp`, `AXPlaceholderValue`) without discarding `AXDescription` when `AXTitle` is present.
 pub fn combine_ax_label_parts(
@@ -1363,200 +1222,6 @@ pub fn combine_ax_label_parts(
         }
     }
     parts.join(" — ")
-}
-
-/// Extracts readable text lines from an `AxSnapshot` for deduplicated multi-step scroll collection.
-/// Splits multiline message bodies (`\n` / `\r`) and inspects both `label` and `value` fields.
-pub fn extract_snapshot_text_lines(snapshot: &AxSnapshot) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut lines = Vec::new();
-    for node in &snapshot.nodes {
-        for raw in [Some(node.label.as_str()), node.value.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            for segment in raw.split(['\n', '\r']) {
-                let compact = segment.split_whitespace().collect::<Vec<_>>().join(" ");
-                if compact.chars().count() >= 3 && seen.insert(compact.clone()) {
-                    lines.push(compact);
-                }
-            }
-        }
-    }
-    lines
-}
-
-fn is_ui_chrome_line(line: &str, app_name: &str) -> bool {
-    let lower = line.trim().to_lowercase();
-    if lower.is_empty() || lower == app_name.trim().to_lowercase() {
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "close"
-            | "minimize"
-            | "zoom"
-            | "full screen"
-            | "search"
-            | "find"
-            | "back"
-            | "forward"
-            | "send"
-            | "mute"
-            | "unmute"
-            | "call"
-            | "video call"
-            | "attach"
-            | "emoji"
-            | "stickers"
-            | "menu"
-            | "settings"
-            | "chats"
-            | "contacts"
-            | "calls"
-            | "поиск"
-            | "назад"
-            | "отправить"
-            | "меню"
-            | "настройки"
-            | "чаты"
-            | "контакты"
-            | "звонки"
-            | "закрыть"
-            | "свернуть"
-            | "позвонить"
-    )
-}
-
-/// Returns `true` when AX text extraction produced empty or sparse message-body text (e.g.,
-/// Qt/Telegram Desktop exposing only window chrome or sidebar stubs without post bodies),
-/// indicating that visual window checkpoints should be captured during scrolling.
-pub fn is_sparse_message_text(snapshot: &AxSnapshot, lines: &[String]) -> bool {
-    if snapshot.nodes.is_empty() || lines.is_empty() {
-        return true;
-    }
-    let mut substantial_lines = 0usize;
-    let mut non_chrome_chars = 0usize;
-    let mut has_message_role_text = false;
-    for node in &snapshot.nodes {
-        if matches!(
-            node.role.as_str(),
-            "AXStaticText" | "AXTextArea" | "AXWebArea" | "AXGroup" | "AXCell" | "AXUnknown"
-        ) {
-            for raw in [Some(node.label.as_str()), node.value.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-                if compact.chars().count() >= 18 && !is_ui_chrome_line(&compact, &snapshot.app_name) {
-                    has_message_role_text = true;
-                }
-            }
-        }
-    }
-    for line in lines {
-        if is_ui_chrome_line(line, &snapshot.app_name) {
-            continue;
-        }
-        let char_len = line.chars().count();
-        non_chrome_chars += char_len;
-        if char_len >= 18 {
-            substantial_lines += 1;
-        }
-    }
-    !has_message_role_text || substantial_lines < 2 || non_chrome_chars < 70
-}
-
-/// Chooses 0-based scroll step indices at which to capture visual checkpoints when AX text is
-/// sparse/empty, distributing captures evenly across `total_steps` and always including the final step.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn select_visual_checkpoint_steps(total_steps: usize, max_checkpoints: usize) -> Vec<usize> {
-    if total_steps == 0 || max_checkpoints == 0 {
-        return Vec::new();
-    }
-    if total_steps <= max_checkpoints {
-        return (0..total_steps).collect();
-    }
-    if max_checkpoints == 1 {
-        return vec![total_steps - 1];
-    }
-    let mut steps = Vec::with_capacity(max_checkpoints);
-    for i in 0..max_checkpoints {
-        let idx = i * (total_steps - 1) / (max_checkpoints - 1);
-        if steps.last() != Some(&idx) {
-            steps.push(idx);
-        }
-    }
-    if steps.last() != Some(&(total_steps - 1)) {
-        steps.push(total_steps - 1);
-    }
-    steps
-}
-
-/// Tracks scroll progress across consecutive steps and stops early when the UI tree content
-/// stops changing (e.g., top/bottom reached or background container ignored scroll input).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScrollProgressTracker {
-    last_fingerprint: u64,
-    max_unchanged: usize,
-    pub steps_attempted: usize,
-    pub steps_changed: usize,
-    pub consecutive_unchanged: usize,
-    pub stopped_early: bool,
-}
-
-impl ScrollProgressTracker {
-    pub fn new(initial_fingerprint: u64, max_unchanged: usize) -> Self {
-        Self {
-            last_fingerprint: initial_fingerprint,
-            max_unchanged: max_unchanged.max(1),
-            steps_attempted: 0,
-            steps_changed: 0,
-            consecutive_unchanged: 0,
-            stopped_early: false,
-        }
-    }
-
-    /// Records the UI tree fingerprint after a scroll step.
-    /// Returns `true` if scrolling should continue, or `false` to stop early.
-    pub fn record_step(&mut self, fingerprint: u64) -> bool {
-        self.steps_attempted += 1;
-        if fingerprint != self.last_fingerprint {
-            self.last_fingerprint = fingerprint;
-            self.steps_changed += 1;
-            self.consecutive_unchanged = 0;
-            true
-        } else {
-            self.consecutive_unchanged += 1;
-            if self.consecutive_unchanged >= self.max_unchanged {
-                self.stopped_early = true;
-                false
-            } else {
-                true
-            }
-        }
-    }
-
-    pub fn summary(&self, direction: &str, requested_steps: usize) -> String {
-        if self.stopped_early {
-            if self.steps_changed == 0 {
-                format!(
-                    "Scroll {direction} stopped early after {}/{} steps: UI tree content did not change (already at boundary or scroll target did not move).",
-                    self.steps_attempted, requested_steps
-                )
-            } else {
-                format!(
-                    "Scrolled {direction} {}/{} steps ({} loaded new content; stopped early after {} consecutive unchanged steps — likely reached boundary).",
-                    self.steps_attempted, requested_steps, self.steps_changed, self.consecutive_unchanged
-                )
-            }
-        } else {
-            format!(
-                "Scrolled {direction} {}/{} steps ({} loaded new content; more history may remain if you need earlier entries).",
-                self.steps_attempted, requested_steps, self.steps_changed
-            )
-        }
-    }
 }
 
 /// Compact on-screen window entry from `CGWindowListCopyWindowInfo` (<2ms, zero permissions).
@@ -1772,19 +1437,6 @@ pub fn mark_enhanced_ax_pid_once(seen: &mut std::collections::HashSet<i32>, pid:
     seen.insert(pid)
 }
 
-/// Returns the macOS bundle identifier for `pid` (e.g. `company.thebrowser.dia`), if available.
-pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_impl::bundle_id_for_pid(pid)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
 /// Fast (<= 25ms wall-clock cap) Accessibility probe locating the left `x` edge of the
 /// right-hand message/content pane (`AXSplitter` right edge or rightmost wide `AXScrollArea`).
 pub fn query_right_pane_left_edge_for_pid(pid: i32, window_rect: ScreenRect) -> Option<f64> {
@@ -1927,13 +1579,18 @@ pub fn hit_test_accepts_ax_candidate(
     if hit_is_same_or_related {
         return true;
     }
-    let Some(hr) = hit_rect.filter(ScreenRect::is_valid) else {
+    let Some(hr) = hit_rect.filter(|rect| {
+        [rect.x, rect.y, rect.width, rect.height].into_iter().all(f64::is_finite)
+            && rect.width > 0.0 && rect.height > 0.0
+    }) else {
         return false;
     };
     if screen_rect_iou(candidate_rect, hr) >= 0.30 {
         return true;
     }
-    // Inner icon/text child sitting cleanly inside the candidate button rect.
+    // Inner icon/text/paragraph child sitting cleanly inside the candidate control or text composer
+    // (e.g. `<p>` / placeholder `AXStaticText` inside a web `AXTextArea` / `AXTextField` /
+    // `contenteditable` box).
     let hr_cx = hr.x + hr.width * 0.5;
     let hr_cy = hr.y + hr.height * 0.5;
     let hit_inside_candidate = hr_cx >= candidate_rect.x - 4.0
@@ -1941,7 +1598,11 @@ pub fn hit_test_accepts_ax_candidate(
         && hr_cy >= candidate_rect.y - 4.0
         && hr_cy <= candidate_rect.bottom() + 4.0
         && hr.width <= candidate_rect.width + 14.0
-        && hr.height <= candidate_rect.height + 14.0;
+        && hr.height <= candidate_rect.height + 14.0
+        && hr.x >= candidate_rect.x - 10.0
+        && hr.y >= candidate_rect.y - 10.0
+        && hr.right() <= candidate_rect.right() + 10.0
+        && hr.bottom() <= candidate_rect.bottom() + 10.0;
     if hit_inside_candidate {
         return true;
     }
@@ -1978,39 +1639,6 @@ pub fn ax_press_at_point(x: f64, y: f64) -> bool {
     {
         let _ = (x, y);
         false
-    }
-}
-
-/// Reads the live `AXValue` (string or numeric `CFNumber`) of the control at global logical `(x, y)`
-/// for closed-loop slider/scrubber dragging (`drag_to_value`).
-pub fn ax_read_value_at_point(x: f64, y: f64) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_impl::ax_read_value_at_point(x, y)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (x, y);
-        None
-    }
-}
-
-/// Checks within a tight wall-clock budget (`budget_ms`) whether an interactive AX control matching
-/// `text_query` inside `pid`'s front window is currently enabled (`AXEnabled == true`), returning
-/// its `LogicalRect` if found and enabled.
-pub fn ax_is_control_enabled_matching(
-    pid: i32,
-    text_query: &str,
-    budget_ms: u64,
-) -> Option<crate::os::coords::LogicalRect> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_impl::ax_is_control_enabled_matching(pid, text_query, budget_ms)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, text_query, budget_ms);
-        None
     }
 }
 
@@ -2063,44 +1691,21 @@ pub mod macos_impl {
         SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
     }
 
-    pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
-        if pid <= 0 {
-            return None;
-        }
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let app: *mut AnyObject = msg_send![
-                class!(NSRunningApplication),
-                runningApplicationWithProcessIdentifier: pid
-            ];
-            if app.is_null() {
-                return None;
-            }
-            let bundle: *mut NSString = msg_send![app, bundleIdentifier];
-            if bundle.is_null() {
-                None
-            } else {
-                let s = (*bundle).to_string();
-                (!s.is_empty()).then_some(s)
-            }
-        })
-    }
-
     unsafe fn ensure_enhanced_ax_for_pid(pid: i32, app_el: CFTypeRef) {
-        let bid = bundle_id_for_pid(pid);
-        let app_name = objc2::rc::autoreleasepool(|_| {
+        let (app_name, bid) = objc2::rc::autoreleasepool(|_| {
             let app: *mut AnyObject = msg_send![
                 class!(NSRunningApplication),
                 runningApplicationWithProcessIdentifier: pid
             ];
             if app.is_null() {
-                return String::new();
+                return (String::new(), None);
             }
             let name: *mut NSString = msg_send![app, localizedName];
-            if name.is_null() {
-                String::new()
-            } else {
-                (*name).to_string()
-            }
+            let bundle: *mut NSString = msg_send![app, bundleIdentifier];
+            (
+                name.as_ref().map(ToString::to_string).unwrap_or_default(),
+                bundle.as_ref().map(ToString::to_string),
+            )
         });
         let mode = classify_enhanced_ax_mode(bid.as_deref(), &app_name);
         if mode == EnhancedAxMode::None {
@@ -2142,7 +1747,6 @@ pub mod macos_impl {
     const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
     const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
-    const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
     const K_CG_HID_EVENT_TAP: u32 = 0;
@@ -2411,16 +2015,6 @@ pub mod macos_impl {
             }
         }
         result
-    }
-
-    struct CachedApp {
-        app_name: String,
-        elements: HashMap<usize, (AxNode, CfRef)>,
-    }
-
-    fn cache() -> &'static Mutex<HashMap<i32, CachedApp>> {
-        static CACHE: OnceLock<Mutex<HashMap<i32, CachedApp>>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     pub fn frontmost_app() -> Option<(i32, String)> {
@@ -3141,181 +2735,6 @@ pub mod macos_impl {
         }
     }
 
-    /// Locates the upper-left sidebar search field in `pid` via AX, attempts to focus it
-    /// (`AXFocused = true`), and returns its screen bounding rect if found.
-    pub fn focus_sidebar_search_field_for_pid(pid: i32) -> Option<ScreenRect> {
-        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
-            return None;
-        }
-        let window_rect = window_bounds_for_pid(pid)?;
-        unsafe {
-            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
-            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.5);
-            let manual_key = cf_str("AXManualAccessibility");
-            let _ = AXUIElementSetAttributeValue(
-                app_el.as_ptr(),
-                manual_key.as_ptr(),
-                kCFBooleanTrue,
-            );
-            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
-                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
-                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
-                    || CFArrayGetCount(arr.as_ptr()) <= 0
-                {
-                    return None;
-                }
-                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
-            })?;
-
-            let ax_type_id = AXUIElementGetTypeID();
-            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
-            queue.push_back((win, 0));
-            let mut visited = 0usize;
-            while let Some((node, depth)) = queue.pop_front() {
-                visited += 1;
-                if visited > 600 {
-                    break;
-                }
-                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
-                let subrole = ax_string_attr(node.as_ptr(), "AXSubrole").unwrap_or_default();
-                if matches!(role.as_str(), "AXSearchField" | "AXTextField" | "AXComboBox")
-                    || subrole == "AXSearchField"
-                {
-                    let title = ax_string_attr(node.as_ptr(), "AXTitle");
-                    let desc = ax_string_attr(node.as_ptr(), "AXDescription");
-                    let help = ax_string_attr(node.as_ptr(), "AXHelp");
-                    let placeholder = ax_string_attr(node.as_ptr(), "AXPlaceholderValue");
-                    let value = ax_string_attr(node.as_ptr(), "AXValue");
-                    let label = combine_ax_label_parts(
-                        title.as_deref(),
-                        desc.as_deref(),
-                        help.as_deref(),
-                        placeholder.as_deref(),
-                    );
-                    let rect = ax_element_rect(node.as_ptr());
-                    let info = FocusedElementInfo {
-                        role,
-                        subrole,
-                        label,
-                        value,
-                        rect,
-                    };
-                    if is_verified_search_input(&info, window_rect, true) {
-                        let attr = cf_str("AXFocused");
-                        let _ = AXUIElementSetAttributeValue(
-                            node.as_ptr(),
-                            attr.as_ptr(),
-                            kCFBooleanTrue,
-                        );
-                        return rect;
-                    }
-                }
-                if depth < 14 {
-                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
-                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
-                            let count = CFArrayGetCount(children.as_ptr()).min(80);
-                            for i in 0..count {
-                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
-                                if !child.is_null() && CFGetTypeID(child) == ax_type_id {
-                                    if let Some(retained) = CfRef::retain(child) {
-                                        queue.push_back((retained, depth + 1));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            None
-        }
-    }
-
-    /// Finds a clickable search result row/cell/button in the left sidebar matching `target_chat`.
-    pub fn find_sidebar_result_point_for_pid(pid: i32, target_chat: &str) -> Option<(i32, i32)> {
-        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
-            return None;
-        }
-        let norm_target = normalize_chat_label(target_chat);
-        if norm_target.is_empty() {
-            return None;
-        }
-        let window_rect = window_bounds_for_pid(pid)?;
-        unsafe {
-            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
-            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.5);
-            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
-                let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
-                if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
-                    || CFArrayGetCount(arr.as_ptr()) <= 0
-                {
-                    return None;
-                }
-                CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
-            })?;
-
-            let ax_type_id = AXUIElementGetTypeID();
-            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
-            queue.push_back((win, 0));
-            let mut visited = 0usize;
-            while let Some((node, depth)) = queue.pop_front() {
-                visited += 1;
-                if visited > 900 {
-                    break;
-                }
-                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
-                if matches!(
-                    role.as_str(),
-                    "AXRow" | "AXOutlineRow" | "AXCell" | "AXButton" | "AXStaticText" | "AXGroup"
-                ) {
-                    if let Some(rect) = ax_element_rect(node.as_ptr()) {
-                        let in_sidebar_results = rect.center_x() <= window_rect.x + window_rect.width * 0.45
-                            && rect.center_y() >= window_rect.y + 72.0
-                            && rect.center_y() <= window_rect.bottom() - 20.0
-                            && rect.height <= 140.0;
-                        if in_sidebar_results {
-                            let title = ax_string_attr(node.as_ptr(), "AXTitle");
-                            let desc = ax_string_attr(node.as_ptr(), "AXDescription");
-                            let val = ax_string_attr(node.as_ptr(), "AXValue");
-                            let combined = combine_ax_label_parts(
-                                title.as_deref(),
-                                desc.as_deref(),
-                                val.as_deref(),
-                                None,
-                            );
-                            let norm = normalize_chat_label(&combined);
-                            if !norm.is_empty()
-                                && (norm == norm_target
-                                    || (norm_target.chars().count() >= 3
-                                        && norm.contains(&norm_target)))
-                            {
-                                return Some((
-                                    rect.center_x().round() as i32,
-                                    rect.center_y().round() as i32,
-                                ));
-                            }
-                        }
-                    }
-                }
-                if depth < 16 {
-                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
-                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
-                            let count = CFArrayGetCount(children.as_ptr()).min(80);
-                            for i in 0..count {
-                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
-                                if !child.is_null() && CFGetTypeID(child) == ax_type_id {
-                                    if let Some(retained) = CfRef::retain(child) {
-                                        queue.push_back((retained, depth + 1));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            None
-        }
-    }
-
     /// Reads visible header labels strictly in the top header bar of the right-hand chat pane
     /// (excluding left sidebar list rows and search inputs) to verify the currently open chat.
     pub fn active_chat_header_texts_for_pid(pid: i32) -> Vec<String> {
@@ -3398,36 +2817,6 @@ pub mod macos_impl {
             }
             headers
         }
-    }
-
-    pub fn content_pane_target_for_pid(pid: i32) -> Option<PaneTarget> {
-        let cg_rect = cg_window_bounds_for_pid(
-            pid,
-            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-        )
-        .or_else(|| {
-            cg_window_bounds_for_pid(
-                pid,
-                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-            )
-        });
-        let (ax_rect, scroll_areas) = ax_window_and_scroll_areas(pid);
-        let window_rect = cg_rect.or(ax_rect)?;
-        Some(resolve_content_pane_target(window_rect, &scroll_areas))
-    }
-
-    pub fn frontmost_content_pane_target() -> Option<PaneTarget> {
-        let self_pid = std::process::id() as i32;
-        if let Some((pid, _)) = frontmost_app().filter(|(pid, _)| *pid > 0 && *pid != self_pid) {
-            if let Some(target) = content_pane_target_for_pid(pid) {
-                return Some(target);
-            }
-        }
-        let ordered = on_screen_windows_ordered().ok()?;
-        let top = ordered
-            .iter()
-            .find(|w| w.pid != self_pid && w.has_window && !w.hidden)?;
-        content_pane_target_for_pid(top.pid)
     }
 
     /// Reads the live macOS pointer location directly via `CGEventGetLocation`.
@@ -3553,45 +2942,7 @@ pub mod macos_impl {
         Ok(final_pos)
     }
 
-    /// Posts smooth/chunked CoreGraphics vertical scroll-wheel events at exact screen coordinates.
-    /// `total_wheel_delta > 0` scrolls UP (earlier history); `< 0` scrolls DOWN (newer history).
-    pub fn post_chunked_scroll_wheel(point: (i32, i32), total_wheel_delta: i32) -> Result<()> {
-        let chunks = chunk_scroll_delta(total_wheel_delta, 6);
-        if chunks.is_empty() {
-            return Ok(());
-        }
-        let loc = CGPoint {
-            x: f64::from(point.0),
-            y: f64::from(point.1),
-        };
-        for (idx, delta) in chunks.iter().enumerate() {
-            unsafe {
-                let raw = CGEventCreateScrollWheelEvent2(
-                    ptr::null(),
-                    K_CG_SCROLL_EVENT_UNIT_LINE,
-                    1,
-                    *delta,
-                    0,
-                    0,
-                );
-                let event = CfRef::wrap_owned(raw)
-                    .context("Failed to create macOS CGEvent scroll wheel event")?;
-                CGEventSetIntegerValueField(
-                    event.as_ptr(),
-                    K_CG_EVENT_SOURCE_USER_DATA,
-                    CHIEF_SYNTHETIC_EVENT_USER_DATA,
-                );
-                CGEventSetLocation(event.as_ptr(), loc);
-                CGEventPost(K_CG_HID_EVENT_TAP, event.as_ptr());
-            }
-            if idx + 1 < chunks.len() {
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
-        }
-        Ok(())
-    }
-
-    /// Posts smooth pixel-unit CoreGraphics 2D scroll-wheel events (`kCGScrollEventUnitPixel`)
+        /// Posts smooth pixel-unit CoreGraphics 2D scroll-wheel events (`kCGScrollEventUnitPixel`)
     /// at exact screen coordinates. `total_dy_px > 0` scrolls UP (earlier history); `< 0` scrolls
     /// DOWN (newer history). Tagged with `CHIEF_SYNTHETIC_EVENT_USER_DATA`.
     pub fn post_pixel_scroll_wheel_xy(
@@ -3940,110 +3291,6 @@ pub mod macos_impl {
             }
             let action = cf_str("AXPress");
             AXUIElementPerformAction(el.as_ptr(), action.as_ptr()) == K_AX_ERROR_SUCCESS
-        }
-    }
-
-    pub fn ax_read_value_at_point(x: f64, y: f64) -> Option<String> {
-        if !x.is_finite() || !y.is_finite() || !unsafe { AXIsProcessTrusted() } {
-            return None;
-        }
-        unsafe {
-            let sys = CfRef::wrap_owned(AXUIElementCreateSystemWide())?;
-            AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.08);
-            let mut hit: CFTypeRef = ptr::null();
-            if AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut hit)
-                != K_AX_ERROR_SUCCESS
-                || hit.is_null()
-            {
-                return None;
-            }
-            let el = CfRef::wrap_owned(hit)?;
-            if let Some(val_ref) = ax_copy_attr(el.as_ptr(), "AXValue") {
-                if let Some(s) = cf_to_string(val_ref.as_ptr()) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        return Some(trimmed.to_owned());
-                    }
-                }
-                if let Some(num) = cf_to_f64(val_ref.as_ptr()) {
-                    return Some(format!("{num:.3}"));
-                }
-            }
-            ax_string_attr(el.as_ptr(), "AXValueDescription")
-        }
-    }
-
-    pub fn ax_is_control_enabled_matching(
-        pid: i32,
-        text_query: &str,
-        budget_ms: u64,
-    ) -> Option<crate::os::coords::LogicalRect> {
-        let needle = text_query.trim().to_lowercase();
-        if pid <= 0 || needle.is_empty() || !unsafe { AXIsProcessTrusted() } {
-            return None;
-        }
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_millis(budget_ms.clamp(15, 120));
-        unsafe {
-            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
-            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.05);
-            ensure_enhanced_ax_for_pid(pid, app_el.as_ptr());
-            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow")
-                .or_else(|| ax_copy_attr(app_el.as_ptr(), "AXMainWindow"))?;
-            let mut stack: Vec<(CfRef, usize)> = vec![(win, 0)];
-            let mut visited = 0usize;
-            while let Some((el, depth)) = stack.pop() {
-                if std::time::Instant::now() >= deadline || visited >= 320 {
-                    break;
-                }
-                visited += 1;
-                let role = ax_string_attr(el.as_ptr(), "AXRole").unwrap_or_default();
-                if matches!(
-                    role.as_str(),
-                    "AXButton"
-                        | "AXMenuItem"
-                        | "AXCheckBox"
-                        | "AXRadioButton"
-                        | "AXPopUpButton"
-                        | "AXTab"
-                        | "AXLink"
-                        | "AXTextField"
-                        | "AXSearchField"
-                ) {
-                    let label = ax_string_attr(el.as_ptr(), "AXTitle")
-                        .or_else(|| ax_string_attr(el.as_ptr(), "AXDescription"))
-                        .or_else(|| ax_string_attr(el.as_ptr(), "AXHelp"))
-                        .unwrap_or_default()
-                        .to_lowercase();
-                    if !label.is_empty() && label.contains(&needle) {
-                        let enabled = ax_copy_attr(el.as_ptr(), "AXEnabled")
-                            .map(|b| b.as_ptr() == kCFBooleanTrue)
-                            .unwrap_or(true);
-                        if enabled {
-                            if let Some(frame) = ax_element_rect(el.as_ptr()) {
-                                return Some(frame.into());
-                            }
-                        }
-                    }
-                }
-                if depth < 8 {
-                    if let Some(children) = ax_copy_attr(el.as_ptr(), "AXChildren") {
-                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
-                            let count = CFArrayGetCount(children.as_ptr()).min(32);
-                            for i in (0..count).rev() {
-                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
-                                if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID()
-                                {
-                                    if let Some(retained) = CfRef::retain(child) {
-                                        stack.push((retained, depth + 1));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            None
         }
     }
 
@@ -4400,7 +3647,6 @@ pub mod macos_impl {
             }
 
             let mut nodes = Vec::new();
-            let mut cached = HashMap::new();
             let mut visited = 0usize;
             let mut truncated = false;
             const MAX_VISITED: usize = 4000;
@@ -4441,9 +3687,6 @@ pub mod macos_impl {
                         value: value.map(|v| truncate_chars(&v, 480)),
                         actions,
                     };
-                    if let Some(retained) = CfRef::retain(el.as_ptr()) {
-                        cached.insert(id, (node.clone(), retained));
-                    }
                     nodes.push(node);
                     if nodes.len() >= limit {
                         truncated = true;
@@ -4465,14 +3708,6 @@ pub mod macos_impl {
                 }
             }
 
-            let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(
-                pid,
-                CachedApp {
-                    app_name: resolved_name.clone(),
-                    elements: cached,
-                },
-            );
             Ok(AxSnapshot {
                 app_name: resolved_name,
                 pid,
@@ -4482,104 +3717,6 @@ pub mod macos_impl {
                 nodes,
                 truncated,
             })
-        }
-    }
-
-    pub fn cached_node(app_name: &str, element_id: usize) -> Option<AxNode> {
-        let needle = app_name.trim().to_lowercase();
-        let map = cache().lock().unwrap_or_else(|e| e.into_inner());
-        map.values()
-            .find(|app| {
-                let lower = app.app_name.to_lowercase();
-                lower == needle || lower.contains(&needle)
-            })
-            .and_then(|app| app.elements.get(&element_id))
-            .map(|(node, _)| node.clone())
-    }
-
-    pub fn ax_action(
-        app_name: &str,
-        element_id: usize,
-        action: AxActionKind,
-        value: Option<&str>,
-    ) -> Result<AxActionResult> {
-        let needle = app_name.trim().to_lowercase();
-        let retained = {
-            let map = cache().lock().unwrap_or_else(|e| e.into_inner());
-            let app = map
-                .values()
-                .find(|app| {
-                    let lower = app.app_name.to_lowercase();
-                    lower == needle || lower.contains(&needle)
-                })
-                .with_context(|| {
-                    format!(
-                        "No cached UI snapshot for “{app_name}”. Call inspect_app_ui first."
-                    )
-                })?;
-            let (node, el) = app.elements.get(&element_id).with_context(|| {
-                format!("Element #{element_id} not found in latest snapshot for “{}”", app.app_name)
-            })?;
-            let handle = unsafe { CfRef::retain(el.as_ptr()) }
-                .context("Cached AX handle was null")?;
-            (app.app_name.clone(), node.clone(), handle)
-        };
-        let (resolved_name, node, el) = retained;
-
-        unsafe {
-            let _ = AXUIElementSetMessagingTimeout(el.as_ptr(), 1.5);
-            let err = match action {
-                AxActionKind::Press => {
-                    let act = cf_str("AXPress");
-                    AXUIElementPerformAction(el.as_ptr(), act.as_ptr())
-                }
-                AxActionKind::Confirm => {
-                    let act = cf_str("AXConfirm");
-                    AXUIElementPerformAction(el.as_ptr(), act.as_ptr())
-                }
-                AxActionKind::Focus => {
-                    let attr = cf_str("AXFocused");
-                    AXUIElementSetAttributeValue(el.as_ptr(), attr.as_ptr(), kCFBooleanTrue)
-                }
-                AxActionKind::SetValue => {
-                    let text = value.context("Provide a text value for set_value")?;
-                    let attr = cf_str("AXValue");
-                    let val = cf_str(text);
-                    AXUIElementSetAttributeValue(el.as_ptr(), attr.as_ptr(), val.as_ptr())
-                }
-            };
-            if err == K_AX_ERROR_SUCCESS {
-                let mut detail = format!(
-                    "Background {:?} accepted by {} on #{} [{}] {:?}",
-                    action,
-                    resolved_name,
-                    node.id,
-                    short_role(&node.role),
-                    node.label
-                );
-                if matches!(action, AxActionKind::SetValue) {
-                    detail.push_str(
-                        ". Note: dynamic buttons (such as a Send button) may now be visible — call inspect_app_ui to find and press them in the background.",
-                    );
-                }
-                Ok(AxActionResult {
-                    accepted: true,
-                    detail,
-                })
-            } else {
-                Ok(AxActionResult {
-                    accepted: false,
-                    detail: format!(
-                        "{} ignored/rejected background {:?} on #{} [{}] {:?} (AXError {}). The app may require capture_window or borrow_focus_read.",
-                        resolved_name,
-                        action,
-                        node.id,
-                        short_role(&node.role),
-                        node.label,
-                        err
-                    ),
-                })
-            }
         }
     }
 
@@ -4615,92 +3752,6 @@ pub mod macos_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn formats_ax_nodes_compactly_and_truncates_at_byte_cap() {
-        let nodes: Vec<AxNode> = (1..=80)
-            .map(|id| AxNode {
-                id,
-                role: if id % 2 == 0 {
-                    "AXButton".into()
-                } else {
-                    "AXStaticText".into()
-                },
-                label: format!("Message item number {id} with enough text to test truncation cleanly"),
-                value: None,
-                actions: vec!["AXPress".into()],
-            })
-            .collect();
-        let snap = AxSnapshot {
-            app_name: "Slack".into(),
-            pid: 4242,
-            hidden: false,
-            has_window: true,
-            on_current_space: true,
-            nodes,
-            truncated: false,
-        };
-        let full = format_snapshot(&snap, MAX_AX_OUTPUT_BYTES);
-        assert!(full.contains("App: Slack (pid 4242)"));
-        assert!(full.contains("#1 [StaticText]"));
-        assert!(full.contains("#2 [Button]"));
-        assert!(full.len() <= MAX_AX_OUTPUT_BYTES);
-
-        let small = format_snapshot(&snap, 300);
-        assert!(small.ends_with("...truncated"));
-        assert!(small.len() <= 300);
-    }
-
-    #[test]
-    fn destructive_ax_detection_gates_send_delete_pay_but_allows_search_and_navigation() {
-        let send = AxNode {
-            id: 1,
-            role: "AXButton".into(),
-            label: "Send message".into(),
-            value: None,
-            actions: vec!["AXPress".into()],
-        };
-        assert!(is_destructive_ax_element(&send, AxActionKind::Press));
-        assert!(!is_destructive_ax_element(&send, AxActionKind::Focus));
-
-        let ru_del = AxNode {
-            id: 2,
-            role: "AXButton".into(),
-            label: "Удалить чат".into(),
-            value: None,
-            actions: vec!["AXPress".into()],
-        };
-        assert!(is_destructive_ax_element(&ru_del, AxActionKind::Press));
-
-        let search = AxNode {
-            id: 3,
-            role: "AXSearchField".into(),
-            label: "Search".into(),
-            value: None,
-            actions: vec![],
-        };
-        assert!(!is_destructive_ax_element(&search, AxActionKind::SetValue));
-
-        let chat = AxNode {
-            id: 4,
-            role: "AXRow".into(),
-            label: "Alice".into(),
-            value: None,
-            actions: vec!["AXPress".into()],
-        };
-        assert!(!is_destructive_ax_element(&chat, AxActionKind::Press));
-
-        // AXConfirm is non-destructive on search fields, but gated on message inputs
-        assert!(!is_destructive_ax_element(&search, AxActionKind::Confirm));
-        let msg_input = AxNode {
-            id: 5,
-            role: "AXTextArea".into(),
-            label: "Write a message".into(),
-            value: None,
-            actions: vec!["AXConfirm".into()],
-        };
-        assert!(is_destructive_ax_element(&msg_input, AxActionKind::Confirm));
-    }
 
     #[test]
     fn merges_apps_across_spaces_hidden_and_windowless_states() {
@@ -4908,45 +3959,6 @@ mod tests {
     }
 
     #[test]
-    fn scroll_progress_tracker_stops_early_when_ui_tree_is_unchanged() {
-        let make_snap = |msg: &str| AxSnapshot {
-            app_name: "Telegram".into(),
-            pid: 200,
-            hidden: false,
-            has_window: true,
-            on_current_space: true,
-            nodes: vec![AxNode {
-                id: 1,
-                role: "AXStaticText".into(),
-                label: msg.into(),
-                value: None,
-                actions: vec![],
-            }],
-            truncated: false,
-        };
-
-        let fp0 = snapshot_content_fingerprint(&make_snap("Today 18:00: latest post"));
-        let fp1 = snapshot_content_fingerprint(&make_snap("Yesterday 21:10: earlier post"));
-        let fp2 = snapshot_content_fingerprint(&make_snap("Yesterday 09:00: morning post"));
-        assert_ne!(fp0, fp1);
-        assert_ne!(fp1, fp2);
-
-        let mut tracker = ScrollProgressTracker::new(fp0, 2);
-        assert!(tracker.record_step(fp1));
-        assert!(tracker.record_step(fp2));
-        // Two consecutive unchanged steps stop the loop early instead of spinning.
-        assert!(tracker.record_step(fp2));
-        assert!(!tracker.record_step(fp2));
-        assert!(tracker.stopped_early);
-        assert_eq!(tracker.steps_attempted, 4);
-        assert_eq!(tracker.steps_changed, 2);
-        let summary = tracker.summary("up", 8);
-        assert!(summary.contains("4/8"));
-        assert!(summary.contains("2 loaded new content"));
-        assert!(summary.contains("stopped early"));
-    }
-
-    #[test]
     fn content_pane_resolution_always_targets_right_pane_ge_55pct_with_zero_clicks() {
         let telegram_window = ScreenRect {
             x: 100.0,
@@ -5009,100 +4021,6 @@ mod tests {
         assert!(single.scroll_point.0 >= min_right_x);
 
         // 5. Smooth chunking splits wheel deltas cleanly while preserving sign and total.
-        assert_eq!(chunk_scroll_delta(24, 6), vec![6, 6, 6, 6]);
-        assert_eq!(chunk_scroll_delta(-20, 6), vec![-6, -6, -6, -2]);
-        assert!(chunk_scroll_delta(0, 6).is_empty());
-    }
-
-    #[test]
-    fn deeper_ax_text_extraction_preserves_descriptions_multiline_bodies_and_detects_sparsity() {
-        // Combining AXTitle + AXDescription + AXHelp must NOT discard description when title exists.
-        let combined = combine_ax_label_parts(
-            Some("Alisa"),
-            Some("14 сен: Хочу наушники Sony WH-1000XM5 и книгу про дизайн"),
-            Some("Message bubble"),
-            None,
-        );
-        assert!(combined.contains("Alisa"));
-        assert!(combined.contains("Sony WH-1000XM5"));
-        assert!(combined.contains("Message bubble"));
-
-        // Subsumed duplicate strings are collapsed cleanly.
-        assert_eq!(
-            combine_ax_label_parts(Some("Search"), Some("Search chats"), None, Some("Search")),
-            "Search chats"
-        );
-
-        // Chrome-only Qt/Telegram snapshot is flagged as sparse so visual checkpoints activate.
-        let sparse_qt = AxSnapshot {
-            app_name: "Telegram".into(),
-            pid: 200,
-            hidden: false,
-            has_window: true,
-            on_current_space: true,
-            nodes: vec![
-                AxNode {
-                    id: 1,
-                    role: "AXWindow".into(),
-                    label: "Telegram".into(),
-                    value: None,
-                    actions: vec![],
-                },
-                AxNode {
-                    id: 2,
-                    role: "AXButton".into(),
-                    label: "Search".into(),
-                    value: None,
-                    actions: vec!["AXPress".into()],
-                },
-                AxNode {
-                    id: 3,
-                    role: "AXButton".into(),
-                    label: "Close".into(),
-                    value: None,
-                    actions: vec!["AXPress".into()],
-                },
-            ],
-            truncated: false,
-        };
-        let sparse_lines = extract_snapshot_text_lines(&sparse_qt);
-        assert!(is_sparse_message_text(&sparse_qt, &sparse_lines));
-
-        // Nested multiline message bodies extract cleanly and are classified as non-sparse.
-        let rich_chat = AxSnapshot {
-            app_name: "Telegram".into(),
-            pid: 200,
-            hidden: false,
-            has_window: true,
-            on_current_space: true,
-            nodes: vec![
-                AxNode {
-                    id: 1,
-                    role: "AXGroup".into(),
-                    label: "Алиса — 18 сентября\nХочу новый термос Stanley розового цвета".into(),
-                    value: None,
-                    actions: vec![],
-                },
-                AxNode {
-                    id: 2,
-                    role: "AXUnknown".into(),
-                    label: "Пост".into(),
-                    value: Some("24 сентября\nЕще очень хочется пленочный фотоаппарат Olympus".into()),
-                    actions: vec![],
-                },
-            ],
-            truncated: false,
-        };
-        let rich_lines = extract_snapshot_text_lines(&rich_chat);
-        assert!(rich_lines.iter().any(|l| l.contains("термос Stanley")));
-        assert!(rich_lines.iter().any(|l| l.contains("фотоаппарат Olympus")));
-        assert!(!is_sparse_message_text(&rich_chat, &rich_lines));
-
-        // Visual checkpoint selector spreads captures evenly and always includes the final step.
-        assert_eq!(select_visual_checkpoint_steps(3, 3), vec![0, 1, 2]);
-        assert_eq!(select_visual_checkpoint_steps(6, 3), vec![0, 2, 5]);
-        assert_eq!(select_visual_checkpoint_steps(8, 3), vec![0, 3, 7]);
-        assert_eq!(select_visual_checkpoint_steps(1, 3), vec![0]);
     }
 
     #[test]
@@ -5592,6 +4510,27 @@ mod tests {
             hidden_btn,
             Some(covering_logo),
             Some(unrelated_panel),
+            false,
+        ));
+
+        // Inner <p> / AXStaticText child inside a wide AXTextArea / contenteditable editor
+        // MUST be accepted so Gemini/web prompt boxes are never falsely treated as occluded!
+        let prompt_editor = ScreenRect {
+            x: 340.0,
+            y: 720.0,
+            width: 760.0,
+            height: 92.0,
+        };
+        let inner_p_child = ScreenRect {
+            x: 360.0,
+            y: 742.0,
+            width: 310.0,
+            height: 14.0,
+        };
+        assert!(hit_test_accepts_ax_candidate(
+            prompt_editor,
+            Some(inner_p_child),
+            None,
             false,
         ));
     }

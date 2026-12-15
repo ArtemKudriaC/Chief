@@ -33,12 +33,6 @@ pub trait WindowOverlay {
     }
 }
 
-/// Screen capture for `see_screen` / CUA (Phase 2, backed by `xcap`).
-pub trait ScreenCapture {
-    /// Returns an RGBA frame of the main display.
-    fn capture_main(&self) -> anyhow::Result<(u32, u32, Vec<u8>)>;
-}
-
 /// Synthetic input for the CUA loop (Phase 2, backed by `enigo`).
 pub trait InputControl {
     fn cursor_position(&self) -> anyhow::Result<(i32, i32)>;
@@ -87,20 +81,6 @@ impl ax::AppAutomation for macos::MacOs {
         ax::macos_impl::inspect_app_ui(app_name, max_nodes)
     }
 
-    fn cached_node(&self, app_name: &str, element_id: usize) -> Option<ax::AxNode> {
-        ax::macos_impl::cached_node(app_name, element_id)
-    }
-
-    fn ax_action(
-        &self,
-        app_name: &str,
-        element_id: usize,
-        action: ax::AxActionKind,
-        value: Option<&str>,
-    ) -> anyhow::Result<ax::AxActionResult> {
-        ax::macos_impl::ax_action(app_name, element_id, action, value)
-    }
-
     fn frontmost_app(&self) -> Option<(i32, String)> {
         ax::macos_impl::frontmost_app()
     }
@@ -121,28 +101,12 @@ impl ax::AppAutomation for macos::MacOs {
         ax::macos_impl::active_window_url(pid)
     }
 
-    fn content_pane_target_for_pid(&self, pid: i32) -> Option<ax::PaneTarget> {
-        ax::macos_impl::content_pane_target_for_pid(pid)
-    }
-
-    fn frontmost_content_pane_target(&self) -> Option<ax::PaneTarget> {
-        ax::macos_impl::frontmost_content_pane_target()
-    }
-
     fn window_bounds_for_pid(&self, pid: i32) -> Option<ax::ScreenRect> {
         ax::macos_impl::window_bounds_for_pid(pid)
     }
 
     fn focused_element_for_pid(&self, pid: i32) -> Option<ax::FocusedElementInfo> {
         ax::macos_impl::focused_element_for_pid(pid)
-    }
-
-    fn focus_sidebar_search_field_for_pid(&self, pid: i32) -> Option<ax::ScreenRect> {
-        ax::macos_impl::focus_sidebar_search_field_for_pid(pid)
-    }
-
-    fn find_sidebar_result_point_for_pid(&self, pid: i32, target_chat: &str) -> Option<(i32, i32)> {
-        ax::macos_impl::find_sidebar_result_point_for_pid(pid, target_chat)
     }
 
     fn active_chat_header_texts_for_pid(&self, pid: i32) -> Vec<String> {

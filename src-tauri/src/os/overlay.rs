@@ -4,15 +4,13 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::os::coords::{
-    DisplayGeometry, DisplayLocalRect, LogicalPoint, LogicalRect, NormalizedTopLeftRect,
+    DisplayGeometry, DisplayLocalRect, LogicalPoint, LogicalRect,
 };
-use crate::os::pointer_guard::{self, PointerGuardHandle};
-use crate::tools::screen_index::ScreenIndex;
 
 pub const OVERLAY_LABEL: &str = "overlay";
 pub const OVERLAY_EVENT: &str = "chief:overlay";
@@ -37,237 +35,8 @@ struct OverlayRuntimeState {
     ready: AtomicBool,
     pending: Mutex<Vec<OverlayCommand>>,
     active_highlights: Mutex<Vec<ActiveHighlightTarget>>,
-    step_coach: Mutex<Option<StepCoachSession>>,
 }
 
-/// One step in a self-regrounding interactive `overlay_steps` walkthrough.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CoachStepSpec {
-    pub instruction: String,
-    #[serde(default)]
-    pub node_id: Option<usize>,
-    #[serde(default)]
-    pub text_query: Option<String>,
-    #[serde(default)]
-    pub ax_role: Option<String>,
-    #[serde(default)]
-    pub rect_norm: Option<NormalizedTopLeftRect>,
-    #[serde(skip)]
-    pub resolved_rect: Option<LogicalRect>,
-}
-
-struct StepCoachSession {
-    steps: Vec<CoachStepSpec>,
-    current_index: usize,
-    display: DisplayGeometry,
-    color: String,
-    _guard: PointerGuardHandle,
-}
-
-/// Forgiving hit test for interactive walkthrough clicks (`14pt` outer padding around the step box).
-pub fn step_hit_test(step_rect: LogicalRect, click: LogicalPoint) -> bool {
-    let pad = 14.0;
-    click.x >= step_rect.x - pad
-        && click.x <= step_rect.right() + pad
-        && click.y >= step_rect.y - pad
-        && click.y <= step_rect.bottom() + pad
-}
-
-/// Locally re-grounds a walkthrough step against a freshly captured `ScreenIndex` (0 cloud tokens)
-/// preferring semantic `text_query` (+ optional `ax_role`), then `node_id`, then `rect_norm`.
-pub fn reground_step_against_index(
-    step: &CoachStepSpec,
-    index: &ScreenIndex,
-) -> Option<LogicalRect> {
-    if let Some(q) = step.text_query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(role) = step.ax_role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let role_low = role.to_lowercase();
-            let q_low = q.to_lowercase();
-            if let Some(node) = index.nodes.iter().find(|n| {
-                n.role.to_lowercase().contains(&role_low)
-                    && n.text.to_lowercase().contains(&q_low)
-            }) {
-                return Some(node.rect);
-            }
-        }
-        if let Some(node) = index.fuzzy_find_node(q) {
-            return Some(node.rect);
-        }
-    }
-    if let Some(id) = step.node_id {
-        if let Some(node) = index.node_by_id(id) {
-            return Some(node.rect);
-        }
-    }
-    if let Some(norm) = step.rect_norm {
-        let base = if index.window_rect.is_valid() {
-            index.window_rect
-        } else {
-            index.display.bounds
-        };
-        let rect = norm.to_logical_in(base);
-        if rect.is_valid() {
-            return Some(rect);
-        }
-    }
-    step.resolved_rect
-}
-
-fn build_step_pins(
-    steps: &[CoachStepSpec],
-    current_index: usize,
-    display: &DisplayGeometry,
-) -> Vec<OverlayStepPin> {
-    steps
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| {
-            let rect = s.resolved_rect?;
-            Some(OverlayStepPin {
-                index: i,
-                rect: rect.to_display_local(display),
-                instruction: s.instruction.clone(),
-                active: i == current_index,
-                completed: i < current_index,
-            })
-        })
-        .collect()
-}
-
-/// Starts a self-regrounding interactive `overlay_steps` walkthrough coach:
-/// - Draws numbered pins + soft dimmed spotlight around step 1 on `ChiefOverlayPanel`.
-/// - Monitors real user left-clicks passively via `pointer_guard` (no Input Monitoring prompt).
-/// - When the user clicks the active step's rect, advances immediately (~10ms), waits 150ms for
-///   the UI to settle, locally refreshes `ScreenIndex` (0 cloud tokens), semantically re-grounds
-///   the next step, and updates the spotlight until all steps finish (or `Esc × 2` clears it).
-pub fn start_steps_coach(
-    app: &AppHandle,
-    mut steps: Vec<CoachStepSpec>,
-    initial_index: &ScreenIndex,
-    color: Option<&str>,
-) -> Result<usize> {
-    if steps.is_empty() {
-        anyhow::bail!("overlay_steps requires at least one step");
-    }
-    stop_steps_coach();
-
-    for step in &mut steps {
-        step.resolved_rect = reground_step_against_index(step, initial_index);
-    }
-    let resolved_count = steps.iter().filter(|s| s.resolved_rect.is_some()).count();
-    if steps[0].resolved_rect.is_none() {
-        anyhow::bail!("Could not resolve screen bounds for step 1 of overlay_steps");
-    }
-
-    let display = initial_index.display;
-    let accent = sanitize_overlay_color(color);
-    let pins = build_step_pins(&steps, 0, &display);
-    show_steps_coach(app, display, pins, 0, Some(&accent))?;
-
-    let guard = PointerGuardHandle::acquire(false);
-    *overlay_state()
-        .step_coach
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(StepCoachSession {
-        steps,
-        current_index: 0,
-        display,
-        color: accent,
-        _guard: guard,
-    });
-
-    let app_for_click = app.clone();
-    pointer_guard::set_left_click_handler(Some(Arc::new(move |x, y| {
-        let click = LogicalPoint::new(x, y);
-        let (advanced_to, display, color, pins_now, done) = {
-            let mut slot = overlay_state()
-                .step_coach
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(session) = slot.as_mut() else {
-                return;
-            };
-            let Some(cur_rect) = session
-                .steps
-                .get(session.current_index)
-                .and_then(|s| s.resolved_rect)
-            else {
-                return;
-            };
-            if !step_hit_test(cur_rect, click) {
-                return;
-            }
-            session.current_index += 1;
-            if session.current_index >= session.steps.len() {
-                (session.current_index, session.display, session.color.clone(), Vec::new(), true)
-            } else {
-                let pins = build_step_pins(&session.steps, session.current_index, &session.display);
-                (session.current_index, session.display, session.color.clone(), pins, false)
-            }
-        };
-
-        if done {
-            tracing::info!("overlay_steps walkthrough completed by user click — clearing overlay");
-            clear_overlay(&app_for_click);
-            return;
-        }
-
-        // Immediate ~10ms visual advance so the user gets instant feedback.
-        if !pins_now.is_empty() {
-            let _ = show_steps_coach(&app_for_click, display, pins_now, advanced_to, Some(&color));
-        }
-
-        // 150ms UI settle + local zero-token ScreenIndex refresh + semantic re-grounding!
-        let app_reground = app_for_click.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let Ok(staged) = crate::tools::screen_index::prestage_one_shot(&app_reground).await
-            else {
-                return;
-            };
-            let fresh_idx = staged.index;
-            let next_render = {
-                let mut slot = overlay_state()
-                    .step_coach
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let Some(session) = slot.as_mut() else {
-                    return;
-                };
-                if session.current_index != advanced_to {
-                    return;
-                }
-                session.display = fresh_idx.display;
-                for s in session.steps.iter_mut().skip(session.current_index) {
-                    if let Some(regrounded) = reground_step_against_index(s, &fresh_idx) {
-                        s.resolved_rect = Some(regrounded);
-                    }
-                }
-                let pins = build_step_pins(&session.steps, session.current_index, &session.display);
-                Some((session.display, pins, session.current_index, session.color.clone()))
-            };
-            if let Some((disp, pins, cur, col)) = next_render {
-                if !pins.is_empty() {
-                    let _ = show_steps_coach(&app_reground, disp, pins, cur, Some(&col));
-                }
-            }
-        });
-    })));
-
-    Ok(resolved_count)
-}
-
-/// Tears down any active `overlay_steps` coach session and removes its passive left-click observer.
-pub fn stop_steps_coach() {
-    pointer_guard::set_left_click_handler(None);
-    *overlay_state()
-        .step_coach
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-/// Returns the active highlight target ONLY when **exactly one** unexpired highlight is currently
-/// visible on screen (preventing ambiguous clicks for `"жми туда"` / `"click it"`).
 pub fn single_active_highlight() -> Option<ActiveHighlightTarget> {
     let now = Instant::now();
     let mut guard = overlay_state()
@@ -314,15 +83,6 @@ pub struct DisplayLocalPoint {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct OverlayStepPin {
-    pub index: usize,
-    pub rect: DisplayLocalRect,
-    pub instruction: String,
-    pub active: bool,
-    pub completed: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum OverlayCommand {
     Highlight {
@@ -351,11 +111,6 @@ pub enum OverlayCommand {
         label: Option<String>,
         color: String,
         ttl_ms: u64,
-    },
-    Steps {
-        steps: Vec<OverlayStepPin>,
-        current_index: usize,
-        color: String,
     },
     Clear,
 }
@@ -578,23 +333,6 @@ pub fn show_action_preview<R: Runtime>(
     Ok(id)
 }
 
-/// Renders an interactive multi-step walkthrough with numbered pins and a soft spotlight around
-/// the active step (`current_index`).
-pub fn show_steps_coach<R: Runtime>(
-    app: &AppHandle<R>,
-    display: DisplayGeometry,
-    pins: Vec<OverlayStepPin>,
-    current_index: usize,
-    color: Option<&str>,
-) -> Result<()> {
-    let cmd = OverlayCommand::Steps {
-        steps: pins,
-        current_index,
-        color: sanitize_overlay_color(color),
-    };
-    dispatch_to_overlay(app, display, cmd)
-}
-
 /// Shows a directional pointer/callout badge anchored cleanly outside `rect` without covering it.
 pub fn show_callout<R: Runtime>(
     app: &AppHandle<R>,
@@ -619,7 +357,6 @@ pub fn show_callout<R: Runtime>(
 
 /// Immediately clears all active overlay annotations and hides the overlay window.
 pub fn clear_overlay<R: Runtime>(app: &AppHandle<R>) {
-    stop_steps_coach();
     overlay_state()
         .pending
         .lock()
@@ -758,18 +495,6 @@ fn dispatch_to_overlay<R: Runtime>(
                 "Dispatched overlay ActionPreview"
             );
         }
-        OverlayCommand::Steps {
-            steps,
-            current_index,
-            ..
-        } => {
-            tracing::info!(
-                step_count = steps.len(),
-                current_index = *current_index,
-                panel_visible,
-                "Dispatched overlay_steps coach"
-            );
-        }
         OverlayCommand::Clear => {}
     }
 
@@ -794,53 +519,4 @@ mod tests {
         assert_eq!(clamp_ttl_ms(Some(999_999)), MAX_OVERLAY_TTL_MS);
     }
 
-    #[test]
-    fn step_coach_hit_test_and_semantic_regrounding_track_shifted_ui() {
-        use crate::tools::screen_index::{NodeSource, ScreenDelta, ScreenNode};
-
-        let target_rect = LogicalRect::new(200.0, 120.0, 110.0, 32.0);
-        // Inside rect and within 14pt outer padding -> hits!
-        assert!(step_hit_test(target_rect, LogicalPoint::new(255.0, 136.0)));
-        assert!(step_hit_test(target_rect, LogicalPoint::new(190.0, 115.0)));
-        // Far outside -> does not prematurely advance!
-        assert!(!step_hit_test(target_rect, LogicalPoint::new(600.0, 500.0)));
-
-        // Semantic re-grounding after UI opens a modal/dropdown at a new location (0 cloud tokens).
-        let step = CoachStepSpec {
-            instruction: "Click Export PDF".into(),
-            node_id: Some(99), // stale old node_id
-            text_query: Some("Export PDF".into()),
-            ax_role: Some("button".into()),
-            rect_norm: None,
-            resolved_rect: Some(LogicalRect::new(100.0, 100.0, 80.0, 24.0)),
-        };
-        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0);
-        let fresh_idx = ScreenIndex {
-            captured_at: Instant::now(),
-            app_name: "Preview".into(),
-            pid: 777,
-            window_title: "Export".into(),
-            display,
-            window_rect: LogicalRect::new(100.0, 80.0, 900.0, 600.0),
-            frame_fingerprint: 5,
-            nodes: vec![ScreenNode {
-                id: 14,
-                role: "button".into(),
-                text: "Export PDF".into(),
-                rect: LogicalRect::new(520.0, 440.0, 120.0, 30.0),
-                source: NodeSource::Merged,
-            }],
-            ax_elapsed_ms: 6,
-            ax_timed_out: false,
-            ocr_elapsed_ms: 35,
-            delta: ScreenDelta::default(),
-            cursor: None,
-            hovered_node_id: None,
-            selected_text: None,
-            active_url: None,
-            open_windows: Vec::new(),
-        };
-        let regrounded = reground_step_against_index(&step, &fresh_idx).unwrap();
-        assert_eq!(regrounded, LogicalRect::new(520.0, 440.0, 120.0, 30.0));
-    }
 }

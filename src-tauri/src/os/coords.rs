@@ -64,6 +64,18 @@ impl ImageFrameGeometry {
         self.container.is_valid() && self.image_width > 0 && self.image_height > 0
     }
 
+    pub fn image_point_to_logical(&self, point: ImagePoint) -> Option<LogicalPoint> {
+        let width = f64::from(self.image_width);
+        let height = f64::from(self.image_height);
+        if !self.is_valid() || !(0.0..width).contains(&point.x) || !(0.0..height).contains(&point.y) {
+            return None;
+        }
+        Some(LogicalPoint::new(
+            self.container.x + point.x / width * self.container.width,
+            self.container.y + point.y / height * self.container.height,
+        ))
+    }
+
     /// Projects a pixel point `(x, y)` inside the attached screenshot into a crisp centered
     /// logical rectangle (default `44×44` logical px) in global CoreGraphics coordinates.
     pub fn project_image_point(&self, pt: ImagePoint, box_logical_size: f64) -> Option<LogicalRect> {

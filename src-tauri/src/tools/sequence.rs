@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 
 use crate::os::ax::{self, AppAutomation, FocusedElementInfo};
-use crate::os::coords::{DisplayGeometry, ImageFrameGeometry, LogicalPoint, LogicalRect, NormalizedTopLeftRect};
+use crate::os::coords::{
+    DisplayGeometry, ImageFrameGeometry, ImagePoint, LogicalPoint, LogicalRect,
+    NormalizedTopLeftRect,
+};
 use crate::os::live_capture::{self, LiveFrame};
 use crate::os::overlay;
 use crate::tools::screen_index::{self, ScreenIndex, ScreenNode, SomTag};
@@ -93,6 +96,8 @@ pub struct StepTarget {
     pub som_tag: Option<usize>,
     #[serde(default)]
     pub text_query: Option<String>,
+    #[serde(default)]
+    pub image_point: Option<ImagePoint>,
     #[serde(default)]
     pub x: Option<f64>,
     #[serde(default)]
@@ -181,22 +186,19 @@ impl StepTarget {
 #[derive(Clone, Debug)]
 pub struct ResolvedStepPoint {
     pub point: LogicalPoint,
-    #[allow(dead_code)]
-    pub rect: Option<LogicalRect>,
     pub expected_node: Option<ScreenNode>,
 }
 
-/// Resolves a [`StepTarget`] against the live `ScreenIndex` and optional OCR-subtracted SoM tags.
-pub fn resolve_step_target(
+pub fn resolve_step_target_with_frame(
     target: &StepTarget,
     index: Option<&ScreenIndex>,
     som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
 ) -> Result<ResolvedStepPoint> {
     if let Some(tag_id) = target.som_tag {
         if let Some(tag) = som_tags.iter().find(|t| t.id == tag_id) {
             return Ok(ResolvedStepPoint {
                 point: tag.rect.center(),
-                rect: Some(tag.rect),
                 expected_node: None,
             });
         }
@@ -207,11 +209,9 @@ pub fn resolve_step_target(
         if let Some(node) = idx.node_by_id(id) {
             return Ok(ResolvedStepPoint {
                 point: node.rect.center(),
-                rect: Some(node.rect),
                 expected_node: Some(node.clone()),
             });
         }
-        bail!("node_id #{id} was not found in the live ScreenIndex");
     }
 
     if let (Some(q), Some(idx)) = (
@@ -221,26 +221,30 @@ pub fn resolve_step_target(
         if let Some(node) = idx.fuzzy_find_node(q) {
             return Ok(ResolvedStepPoint {
                 point: node.rect.center(),
-                rect: Some(node.rect),
                 expected_node: Some(node.clone()),
             });
         }
-        bail!("Could not resolve text_query \"{q}\" in live ScreenIndex");
     }
 
-    if let (Some(norm), Some(idx)) = (target.rect_norm, index) {
-        let base = if idx.window_rect.is_valid() {
-            idx.window_rect
-        } else {
-            idx.display.bounds
-        };
+    if let Some(ip) = target.image_point.or_else(|| {
+        let (x, y) = (target.x?, target.y?);
+        attached_frame.map(|_| ImagePoint::new(x, y))
+    }) {
+        let frame = attached_frame.context("No screenshot frame for pixel coordinates")?;
+        let point = frame.image_point_to_logical(ip)
+            .context("Pixel coordinates are outside the attached screenshot")?;
+        return Ok(ResolvedStepPoint { point, expected_node: None });
+    }
+
+    if let Some(norm) = target.rect_norm {
+        let base = attached_frame.map(|frame| frame.container).or_else(|| {
+            index.map(|idx| {
+                if idx.window_rect.is_valid() { idx.window_rect } else { idx.display.bounds }
+            })
+        }).context("No screen context for rect_norm")?;
         let rect = norm.to_logical_in(base);
         if rect.is_valid() {
-            return Ok(ResolvedStepPoint {
-                point: rect.center(),
-                rect: Some(rect),
-                expected_node: None,
-            });
+            return Ok(ResolvedStepPoint { point: rect.center(), expected_node: None });
         }
     }
 
@@ -248,13 +252,12 @@ pub fn resolve_step_target(
         if x.is_finite() && y.is_finite() {
             return Ok(ResolvedStepPoint {
                 point: LogicalPoint::new(x, y),
-                rect: None,
                 expected_node: None,
             });
         }
     }
 
-    bail!("Step target must specify node_id, som_tag, text_query, rect_norm, or (x, y)")
+    bail!("Step target must specify node_id, som_tag, text_query, image_point, rect_norm, or (x, y)")
 }
 
 // ---------------------------------------------------------------- Safety classification
@@ -267,20 +270,60 @@ pub fn resolve_step_target(
 ///   `< 40%` messaging click, safe read-only hotkey/menu) return `ActionClass::ReadNavigation`.
 /// - Any drag, type_text (outside armed top-left sidebar search), mutating click, or mutating
 ///   hotkey requires `ActionClass::MutatingExternal` confirmation.
-pub fn classify_sequence_safety(
+fn is_destructive_ui_label(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    const RISKY_KEYWORDS: &[&str] = &[
+        "delete",
+        "remove",
+        "trash",
+        "erase",
+        "wipe",
+        "destroy",
+        "pay ",
+        "pay now",
+        "buy ",
+        "buy now",
+        "purchase",
+        "checkout",
+        "place order",
+        "confirm order",
+        "transfer",
+        "publish",
+        "deploy",
+        "send email",
+        "send message",
+        "отправить сообщение",
+        "удали",
+        "удалить",
+        "очистить",
+        "оплат",
+        "купи",
+        "оформить заказ",
+        "перевести",
+        "опубликовать",
+        "отправить письмо",
+    ];
+    matches!(low.as_str(), "pay" | "buy") || RISKY_KEYWORDS.iter().any(|k| low.contains(k))
+}
+
+pub fn classify_sequence_safety_with_frame(
     steps: &[UiStep],
     index: Option<&ScreenIndex>,
     som_tags: &[SomTag],
-    armed_sidebar_search_target: Option<&str>,
+    attached_frame: Option<&ImageFrameGeometry>,
+    user_requested_text_entry: bool,
 ) -> Result<ActionClass> {
     if steps.is_empty() || steps.len() > MAX_SEQUENCE_STEPS {
-        bail!("ui_act_sequence requires between 1 and {MAX_SEQUENCE_STEPS} steps");
+        bail!("ui_act requires between 1 and {MAX_SEQUENCE_STEPS} steps");
     }
 
     let is_messaging = index.is_some_and(|i| ax::is_messaging_app(&i.app_name));
     let win_rect = index.map(|i| i.window_rect).filter(|r| r.is_valid());
     let mut class = ActionClass::ReadNavigation;
-    let mut saw_sidebar_search_click = armed_sidebar_search_target.is_some();
+    let direct_text_entry = user_requested_text_entry && index.is_some() && !is_messaging;
 
     let check_messaging_point = |pt: LogicalPoint, is_scroll: bool| -> Result<bool> {
         if !is_messaging {
@@ -290,7 +333,7 @@ pub fn classify_sequence_safety(
             return Ok(false);
         };
         if !win.contains_point(pt) {
-            return Ok(false);
+            bail!("Messaging app actions must stay inside the captured window");
         }
         let rel_x = (pt.x - win.x) / win.width.max(1.0);
         let rel_y = pt.y - win.y;
@@ -313,30 +356,31 @@ pub fn classify_sequence_safety(
         match step {
             UiStep::WaitSettled { .. } => {}
             UiStep::Hover { target } => {
-                let _ = resolve_step_target(target, index, som_tags)?;
+                let _ = resolve_step_target_with_frame(target, index, som_tags, attached_frame)?;
             }
             UiStep::ScrollAt { target, .. } => {
-                let resolved = resolve_step_target(target, index, som_tags)?;
+                let resolved =
+                    resolve_step_target_with_frame(target, index, som_tags, attached_frame)?;
                 let _ = check_messaging_point(resolved.point, true)?;
             }
             UiStep::Click { target } | UiStep::DoubleClick { target } => {
-                let resolved = resolve_step_target(target, index, som_tags)?;
+                let resolved =
+                    resolve_step_target_with_frame(target, index, som_tags, attached_frame)?;
                 let is_safe_sidebar = check_messaging_point(resolved.point, false)?;
-                if is_messaging && is_safe_sidebar {
-                    if let Some(win) = win_rect {
-                        if (resolved.point.x - win.x) / win.width.max(1.0) < 0.45
-                            && (resolved.point.y - win.y) < 90.0
-                        {
-                            saw_sidebar_search_click = true;
-                        }
-                    }
-                } else {
+                let risky_label = resolved.expected_node.as_ref()
+                    .is_some_and(|node| is_destructive_ui_label(&node.text))
+                    || target.text_query.as_deref().is_some_and(is_destructive_ui_label)
+                    || index.is_some_and(|idx| idx.nodes.iter().any(|node| {
+                        node.rect.contains_point(resolved.point) && is_destructive_ui_label(&node.text)
+                    }));
+                if risky_label || (is_messaging && !is_safe_sidebar) || index.is_none() {
                     class = ActionClass::MutatingExternal;
                 }
             }
             UiStep::Drag { from, to, .. } => {
-                let r_from = resolve_step_target(from, index, som_tags)?;
-                let r_to = resolve_step_target(to, index, som_tags)?;
+                let r_from =
+                    resolve_step_target_with_frame(from, index, som_tags, attached_frame)?;
+                let r_to = resolve_step_target_with_frame(to, index, som_tags, attached_frame)?;
                 let _ = check_messaging_point(r_from.point, false)?;
                 let _ = check_messaging_point(r_to.point, false)?;
                 class = ActionClass::MutatingExternal;
@@ -344,14 +388,19 @@ pub fn classify_sequence_safety(
             UiStep::Hotkey { keys } => {
                 let _ = ax::parse_ansi_hotkey(keys)?;
                 let norm = keys.trim().to_ascii_lowercase();
+                if is_messaging && norm == "cmd+k" {
+                    bail!("Blocked Cmd+K in messaging app (hyperlink shortcut in Telegram)");
+                }
                 let safe_read_hotkey = matches!(
                     norm.as_str(),
                     "escape" | "esc" | "cmd+f" | "pageup" | "pagedown" | "home" | "end" | "tab"
                 );
-                if !safe_read_hotkey || (is_messaging && norm == "cmd+k") {
-                    if is_messaging && norm == "cmd+k" {
-                        bail!("Blocked Cmd+K in messaging app (hyperlink shortcut in Telegram)");
-                    }
+                let safe_non_messaging_submit = direct_text_entry
+                    && matches!(
+                        norm.as_str(),
+                        "return" | "enter" | "cmd+return" | "cmd+enter" | "cmd+a" | "cmd+c"
+                    );
+                if !safe_read_hotkey && !safe_non_messaging_submit {
                     class = ActionClass::MutatingExternal;
                 }
             }
@@ -359,13 +408,7 @@ pub fn classify_sequence_safety(
                 if text.trim().is_empty() {
                     bail!("type_text step cannot be empty");
                 }
-                let allowed_armed_search = saw_sidebar_search_click
-                    && armed_sidebar_search_target.is_some_and(|expected| {
-                        !text.contains('\n')
-                            && !text.contains('\r')
-                            && text.trim().eq_ignore_ascii_case(expected.trim())
-                    });
-                if !allowed_armed_search {
+                if !direct_text_entry {
                     class = ActionClass::MutatingExternal;
                 }
             }
@@ -607,10 +650,6 @@ fn post_tagged_drag(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> R
 
 pub struct SequenceRunOutcome {
     pub output: Output,
-    #[allow(dead_code)]
-    pub steps_completed: usize,
-    #[allow(dead_code)]
-    pub total_steps: usize,
     pub paused_by_speech: bool,
     pub settle_ms: u64,
 }
@@ -622,10 +661,12 @@ pub struct SequenceRunOutcome {
 /// - Pre-Click Drift Guard (`target_shifted` early abort)
 /// - Local Effect Guard (`step_no_effect` early abort before dependent `type_text`)
 /// - `LastActionJournal` recording for instant `Cmd+Z` undo.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_ui_act_sequence(
     steps: Vec<UiStep>,
     index: Option<ScreenIndex>,
     som_tags: Vec<SomTag>,
+    attached_frame: Option<ImageFrameGeometry>,
     action_class: ActionClass,
     app: Option<&AppHandle>,
     cancel: &AtomicBool,
@@ -633,8 +674,17 @@ pub async fn run_ui_act_sequence(
 ) -> Result<SequenceRunOutcome> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (steps, index, som_tags, action_class, app, cancel, speech_freeze_flag);
-        bail!("ui_act_sequence is available on macOS");
+        let _ = (
+            steps,
+            index,
+            som_tags,
+            attached_frame,
+            action_class,
+            app,
+            cancel,
+            speech_freeze_flag,
+        );
+        bail!("ui_act is available on macOS");
     }
 
     #[cfg(target_os = "macos")]
@@ -649,7 +699,11 @@ pub async fn run_ui_act_sequence(
             .as_ref()
             .map(|i| i.window_rect)
             .unwrap_or(display.bounds);
-        let prev_pid = crate::os::current().frontmost_app().map(|(p, _)| p);
+        let frontmost = crate::os::current().frontmost_app();
+        let prev_pid = frontmost.as_ref().map(|(pid, _)| *pid);
+        if index.is_none() && frontmost.as_ref().is_some_and(|(_, app)| ax::is_messaging_app(app)) {
+            bail!("Capture the messaging window before using ui_act");
+        }
         let target_pid = index
             .as_ref()
             .map(|i| i.pid)
@@ -661,6 +715,7 @@ pub async fn run_ui_act_sequence(
             .map(|i| i.app_name.clone())
             .unwrap_or_else(|| "Desktop".into());
 
+        let messaging = ax::is_messaging_app(&target_app);
         let pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
         let mut completed_log: Vec<String> = Vec::with_capacity(total_steps);
         let mut total_settle_ms: u64 = 0;
@@ -670,6 +725,9 @@ pub async fn run_ui_act_sequence(
                 bail!("Turn stopped");
             }
             pointer_guard.check()?;
+            if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
+                bail!("The active app changed after capture. Capture it again before using ui_act.");
+            }
 
             // Speech-Onset Freeze: stop immediately BEFORE executing the next atomic step if the
             // user started speaking so zero stray clicks fire during the VAD silence tail!
@@ -680,13 +738,11 @@ pub async fn run_ui_act_sequence(
                     .collect();
                 return Ok(SequenceRunOutcome {
                     output: Output::text(format!(
-                        "ui_act_sequence paused by user speech after {}/{total_steps} step(s).\nCompleted: {}\nRemaining: {}",
+                        "ui_act paused by user speech after {}/{total_steps} step(s).\nCompleted: {}\nRemaining: {}",
                         completed_log.len(),
                         if completed_log.is_empty() { "none".into() } else { completed_log.join(" -> ") },
                         remaining.join(" -> ")
                     )),
-                    steps_completed: completed_log.len(),
-                    total_steps,
                     paused_by_speech: true,
                     settle_ms: total_settle_ms,
                 });
@@ -698,7 +754,12 @@ pub async fn run_ui_act_sequence(
             match step {
                 UiStep::Click { target } | UiStep::DoubleClick { target } => {
                     let is_double = matches!(step, UiStep::DoubleClick { .. });
-                    let mut resolved = resolve_step_target(target, index.as_ref(), &som_tags)?;
+                    let mut resolved = resolve_step_target_with_frame(
+                        target,
+                        index.as_ref(),
+                        &som_tags,
+                        attached_frame.as_ref(),
+                    )?;
 
                     // 1. Pre-Click Drift Guard (~10–15ms) when targeting a ScreenIndex node_id.
                     if let Some(ref expected_node) = resolved.expected_node {
@@ -734,15 +795,13 @@ pub async fn run_ui_act_sequence(
                             } else {
                                 return Ok(SequenceRunOutcome {
                                     output: Output::text(format!(
-                                        "target_shifted: Aborted ui_act_sequence before step {} ({label}) because live AX element at ({:.0},{:.0}) is now “{observed_label}” instead of “{}”. Completed so far: {}/{total_steps}.",
+                                        "target_shifted: Aborted ui_act before step {} ({label}) because live AX element at ({:.0},{:.0}) is now “{observed_label}” instead of “{}”. Completed so far: {}/{total_steps}.",
                                         step_idx + 1,
                                         pt.x,
                                         pt.y,
                                         expected_clone.text,
                                         completed_log.len()
                                     )),
-                                    steps_completed: completed_log.len(),
-                                    total_steps,
                                     paused_by_speech: false,
                                     settle_ms: total_settle_ms,
                                 });
@@ -754,7 +813,9 @@ pub async fn run_ui_act_sequence(
                     //    - ReadNavigation: instant 0ms ripple (non-blocking)
                     //    - MutatingExternal: clear targeting reticle shown 200ms before click
                     if let Some(app_h) = app {
-                        let (kind, color, ttl) = if action_class == ActionClass::ReadNavigation {
+                        let show_reticle_preview =
+                            action_class != ActionClass::ReadNavigation || next_is_type_text;
+                        let (kind, color, ttl) = if !show_reticle_preview {
                             ("ripple", "#38BDF8", 450)
                         } else {
                             ("reticle", "#F59E0B", 520)
@@ -769,18 +830,16 @@ pub async fn run_ui_act_sequence(
                             Some(color),
                             ttl,
                         );
-                        if action_class != ActionClass::ReadNavigation {
+                        if show_reticle_preview {
                             tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
                             pointer_guard.check()?;
                             if speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                                 return Ok(SequenceRunOutcome {
                                     output: Output::text(format!(
-                                        "ui_act_sequence paused by user speech during action preview before step {} ({label}). Completed: {}/{total_steps}.",
+                                        "ui_act paused by user speech during action preview before step {} ({label}). Completed: {}/{total_steps}.",
                                         step_idx + 1,
                                         completed_log.len()
                                     )),
-                                    steps_completed: completed_log.len(),
-                                    total_steps,
                                     paused_by_speech: true,
                                     settle_ms: total_settle_ms,
                                 });
@@ -823,14 +882,12 @@ pub async fn run_ui_act_sequence(
                             if !detect_local_effect(&before, &after) {
                                 return Ok(SequenceRunOutcome {
                                     output: Output::text(format!(
-                                        "step_no_effect: Aborted ui_act_sequence after step {} ({label}) because clicking ({:.0},{:.0}) produced zero local visual or focus change before dependent type_text. Refusing to type blindly. Completed: {}/{total_steps}.",
+                                        "step_no_effect: Aborted ui_act after step {} ({label}) because clicking ({:.0},{:.0}) produced zero local visual or focus change before dependent type_text. Refusing to type blindly. Completed: {}/{total_steps}.",
                                         step_idx + 1,
                                         pt.x,
                                         pt.y,
                                         completed_log.len()
                                     )),
-                                    steps_completed: completed_log.len(),
-                                    total_steps,
                                     paused_by_speech: false,
                                     settle_ms: total_settle_ms,
                                 });
@@ -845,8 +902,18 @@ pub async fn run_ui_act_sequence(
                     to,
                     duration_ms,
                 } => {
-                    let r_from = resolve_step_target(from, index.as_ref(), &som_tags)?;
-                    let r_to = resolve_step_target(to, index.as_ref(), &som_tags)?;
+                    let r_from = resolve_step_target_with_frame(
+                        from,
+                        index.as_ref(),
+                        &som_tags,
+                        attached_frame.as_ref(),
+                    )?;
+                    let r_to = resolve_step_target_with_frame(
+                        to,
+                        index.as_ref(),
+                        &som_tags,
+                        attached_frame.as_ref(),
+                    )?;
                     if let Some(app_h) = app {
                         let _ = overlay::show_action_preview(
                             app_h,
@@ -869,7 +936,12 @@ pub async fn run_ui_act_sequence(
                 }
 
                 UiStep::Hover { target } => {
-                    let resolved = resolve_step_target(target, index.as_ref(), &som_tags)?;
+                    let resolved = resolve_step_target_with_frame(
+                        target,
+                        index.as_ref(),
+                        &som_tags,
+                        attached_frame.as_ref(),
+                    )?;
                     let coords = (
                         resolved.point.x.round() as i32,
                         resolved.point.y.round() as i32,
@@ -886,7 +958,12 @@ pub async fn run_ui_act_sequence(
                     delta_x,
                     delta_y,
                 } => {
-                    let resolved = resolve_step_target(target, index.as_ref(), &som_tags)?;
+                    let resolved = resolve_step_target_with_frame(
+                        target,
+                        index.as_ref(),
+                        &som_tags,
+                        attached_frame.as_ref(),
+                    )?;
                     let coords = (
                         resolved.point.x.round() as i32,
                         resolved.point.y.round() as i32,
@@ -928,11 +1005,9 @@ pub async fn run_ui_act_sequence(
                             if !detect_local_effect(&before, &after) {
                                 return Ok(SequenceRunOutcome {
                                     output: Output::text(format!(
-                                        "step_no_effect: Aborted ui_act_sequence after hotkey({keys}) because zero focus/UI change occurred before dependent type_text. Completed: {}/{total_steps}.",
+                                        "step_no_effect: Aborted ui_act after hotkey({keys}) because zero focus/UI change occurred before dependent type_text. Completed: {}/{total_steps}.",
                                         completed_log.len()
                                     )),
-                                    steps_completed: completed_log.len(),
-                                    total_steps,
                                     paused_by_speech: false,
                                     settle_ms: total_settle_ms,
                                 });
@@ -943,8 +1018,44 @@ pub async fn run_ui_act_sequence(
                 }
 
                 UiStep::TypeText { text } => {
+                    if let Some(app_h) = app.filter(|_| step_idx == 0 || !matches!(
+                        steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
+                    )) {
+                        let point = ax::macos_impl::current_cg_cursor_location()
+                            .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)))
+                            .unwrap_or_else(|| win_rect.center());
+                        let _ = overlay::show_action_preview(
+                            app_h, display, "reticle", point, None,
+                            Some("Type text".into()), Some("#F59E0B"), 520,
+                        );
+                        tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
+                        pointer_guard.check()?;
+                        if cancel.load(Ordering::SeqCst) {
+                            bail!("Turn stopped");
+                        }
+                        if speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                            return Ok(SequenceRunOutcome {
+                                output: Output::text("ui_act paused by user speech before typing."),
+                                paused_by_speech: true,
+                                settle_ms: total_settle_ms,
+                            });
+                        }
+                    }
                     let payload = text.clone();
-                    tokio::task::spawn_blocking(move || ax::pasteboard_type_text(&payload)).await??;
+                    tokio::task::spawn_blocking(move || {
+                        if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
+                            bail!("The active app changed before typing");
+                        }
+                        if messaging {
+                            let focused = crate::os::current().focused_element_for_pid(target_pid);
+                            if !focused.as_ref().is_some_and(|field| {
+                                ax::is_verified_search_input(field, win_rect.into(), true)
+                            }) {
+                                bail!("The messaging app's sidebar search field is not focused");
+                            }
+                        }
+                        ax::pasteboard_type_text(&payload)
+                    }).await??;
                     completed_log.push(label);
                 }
 
@@ -979,16 +1090,14 @@ pub async fn run_ui_act_sequence(
             total_steps,
             settle_ms = total_settle_ms,
             elapsed_ms,
-            "ui_act_sequence completed"
+            "ui_act completed"
         );
 
         Ok(SequenceRunOutcome {
             output: Output::text(format!(
-                "ui_act_sequence completed {}/{total_steps} step(s) in {target_app} ({elapsed_ms}ms): {summary}",
+                "ui_act completed {}/{total_steps} step(s) in {target_app} ({elapsed_ms}ms): {summary}",
                 completed_log.len()
             )),
-            steps_completed: completed_log.len(),
-            total_steps,
             paused_by_speech: false,
             settle_ms: total_settle_ms,
         })
@@ -1034,7 +1143,7 @@ pub async fn inspect_region(
     .context("Failed to encode 2× Retina region crop")?;
 
     let mut text = format!(
-        "2× Retina inspect_region crop ({img_w}x{img_h} px) covering logical ({:.0},{:.0} {:.0}x{:.0}). Use image_point/image_rect or som_tag:[n] directly.",
+        "2× Retina inspect_region crop ({img_w}x{img_h} px) covering logical ({:.0},{:.0} {:.0}x{:.0}). Use screenshot x/y, image_point, or som_tag directly.",
         region.x, region.y, region.width, region.height
     );
     if !som_tags.is_empty() {
@@ -1218,13 +1327,14 @@ mod tests {
                 node_id: Some(2),
                 som_tag: None,
                 text_query: None,
+                image_point: None,
                 x: None,
                 y: None,
                 rect_norm: None,
             },
         }];
         assert_eq!(
-            classify_sequence_safety(&sidebar_steps, Some(&tg), &[], None).unwrap(),
+            classify_sequence_safety_with_frame(&sidebar_steps, Some(&tg), &[], None, false).unwrap(),
             ActionClass::ReadNavigation
         );
 
@@ -1234,16 +1344,17 @@ mod tests {
                 node_id: Some(3),
                 som_tag: None,
                 text_query: None,
+                image_point: None,
                 x: None,
                 y: None,
                 rect_norm: None,
             },
         }];
-        assert!(classify_sequence_safety(&pane_steps, Some(&tg), &[], None).is_err());
+        assert!(classify_sequence_safety_with_frame(&pane_steps, Some(&tg), &[], None, false).is_err());
 
         // 3. Cmd+K in Telegram MUST be strictly rejected!
         let cmd_k_steps = vec![UiStep::Hotkey { keys: "Cmd+K".into() }];
-        assert!(classify_sequence_safety(&cmd_k_steps, Some(&tg), &[], None).is_err());
+        assert!(classify_sequence_safety_with_frame(&cmd_k_steps, Some(&tg), &[], None, false).is_err());
 
         // 4. Drag in any app requires MutatingExternal confirmation.
         let ide = make_index("Visual Studio Code", vec![]);
@@ -1252,6 +1363,7 @@ mod tests {
                 node_id: None,
                 som_tag: None,
                 text_query: None,
+                image_point: None,
                 x: Some(200.0),
                 y: Some(200.0),
                 rect_norm: None,
@@ -1260,6 +1372,7 @@ mod tests {
                 node_id: None,
                 som_tag: None,
                 text_query: None,
+                image_point: None,
                 x: Some(400.0),
                 y: Some(400.0),
                 rect_norm: None,
@@ -1267,7 +1380,7 @@ mod tests {
             duration_ms: Some(240),
         }];
         assert_eq!(
-            classify_sequence_safety(&drag_steps, Some(&ide), &[], None).unwrap(),
+            classify_sequence_safety_with_frame(&drag_steps, Some(&ide), &[], None, false).unwrap(),
             ActionClass::MutatingExternal
         );
     }

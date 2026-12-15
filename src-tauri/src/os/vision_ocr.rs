@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use crate::tools::screen::PixelCropRect;
 
 /// One visual line of OCR text ordered top-to-bottom in normalized pane coordinates (`0.0..=1.0`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct OcrLine {
     pub text: String,
@@ -31,7 +31,7 @@ pub struct RawOcrBox {
 
 /// Sorts Vision observations top-to-bottom (`y_top`) and groups fragments sitting on the same
 /// visual row left-to-right (`x_left`), joining same-row segments with a single space.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn sort_and_group_ocr_lines(boxes: Vec<RawOcrBox>) -> Vec<OcrLine> {
     let mut cleaned: Vec<RawOcrBox> = boxes
         .into_iter()
@@ -117,7 +117,9 @@ pub fn sort_and_group_ocr_lines(boxes: Vec<RawOcrBox>) -> Vec<OcrLine> {
 #[cfg(target_os = "macos")]
 mod macos_ffi {
     use super::*;
-    use std::ffi::{c_char, c_int, CStr};
+    use std::ffi::{c_char, CStr};
+    #[cfg(test)]
+    use std::ffi::c_int;
 
     #[repr(C)]
     struct ChiefOcrObservation {
@@ -165,26 +167,8 @@ mod macos_ffi {
             out_bytes: *mut *mut u8,
             out_len: *mut usize,
         ) -> c_int;
+        #[cfg(test)]
         fn chief_free_bytes(ptr: *mut u8);
-        fn chief_vision_feature_print_bgra(
-            bgra_bytes: *const u8,
-            width: u32,
-            height: u32,
-            bytes_per_row: u32,
-            crop_x: u32,
-            crop_y: u32,
-            crop_w: u32,
-            crop_h: u32,
-            out_bytes: *mut *mut u8,
-            out_len: *mut usize,
-        ) -> c_int;
-        fn chief_vision_feature_print_distance(
-            a_bytes: *const u8,
-            a_len: usize,
-            b_bytes: *const u8,
-            b_len: usize,
-            out_distance: *mut f32,
-        ) -> c_int;
     }
 
     fn unpack_result(raw: ChiefOcrResult) -> Result<Vec<RawOcrBox>> {
@@ -260,68 +244,6 @@ mod macos_ffi {
         unpack_result(raw)
     }
 
-    pub fn feature_print_bgra(
-        bgra_bytes: &[u8],
-        width: u32,
-        height: u32,
-        crop: Option<PixelCropRect>,
-    ) -> Result<Vec<u8>> {
-        let bytes_per_row = width.saturating_mul(4);
-        let required = (bytes_per_row as usize).saturating_mul(height as usize);
-        if bgra_bytes.len() < required || width == 0 || height == 0 {
-            bail!("Invalid BGRA frame buffer for VNFeaturePrint");
-        }
-        let (cx, cy, cw, ch) = match crop {
-            Some(r) => (r.x, r.y, r.width, r.height),
-            None => (0, 0, 0, 0),
-        };
-        let mut out_ptr: *mut u8 = std::ptr::null_mut();
-        let mut out_len: usize = 0;
-        let rc = unsafe {
-            chief_vision_feature_print_bgra(
-                bgra_bytes.as_ptr(),
-                width,
-                height,
-                bytes_per_row,
-                cx,
-                cy,
-                cw,
-                ch,
-                &mut out_ptr,
-                &mut out_len,
-            )
-        };
-        if rc != 0 || out_ptr.is_null() || out_len == 0 {
-            if !out_ptr.is_null() {
-                unsafe { chief_free_bytes(out_ptr) };
-            }
-            bail!("VNGenerateImageFeaturePrintRequest failed (rc={rc})");
-        }
-        let vec = unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() };
-        unsafe { chief_free_bytes(out_ptr) };
-        Ok(vec)
-    }
-
-    pub fn feature_print_distance(a: &[u8], b: &[u8]) -> Result<f32> {
-        if a.is_empty() || b.is_empty() {
-            bail!("Empty feature print passed to computeDistance");
-        }
-        let mut dist: f32 = 0.0;
-        let rc = unsafe {
-            chief_vision_feature_print_distance(
-                a.as_ptr(),
-                a.len(),
-                b.as_ptr(),
-                b.len(),
-                &mut dist,
-            )
-        };
-        if rc != 0 || !dist.is_finite() {
-            bail!("VNFeaturePrintObservation.computeDistance failed (rc={rc})");
-        }
-        Ok(dist)
-    }
-
     #[cfg(test)]
     pub fn render_synthetic_text_png(lines: &[&str], width: u32, height: u32) -> Result<Vec<u8>> {
         use std::ffi::CString;
@@ -362,38 +284,6 @@ pub fn ocr_png_bytes(png_bytes: &[u8], crop: Option<PixelCropRect>) -> Result<Ve
     {
         let _ = (png_bytes, crop);
         bail!("Native Vision OCR is available on macOS")
-    }
-}
-
-/// Computes an Apple Neural Engine `VNFeaturePrintObservation` (archived bytes) directly from a
-/// cropped 32-bit BGRA patch in RAM (~3–5 ms on Apple Silicon).
-pub fn feature_print_bgra(
-    bgra_bytes: &[u8],
-    width: u32,
-    height: u32,
-    crop: Option<PixelCropRect>,
-) -> Result<Vec<u8>> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ffi::feature_print_bgra(bgra_bytes, width, height, crop)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (bgra_bytes, width, height, crop);
-        bail!("Native Vision VNFeaturePrint is available on macOS")
-    }
-}
-
-/// Computes Euclidean feature-print distance between two archived `VNFeaturePrintObservation` blobs.
-pub fn feature_print_distance(a: &[u8], b: &[u8]) -> Result<f32> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_ffi::feature_print_distance(a, b)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (a, b);
-        bail!("Native Vision VNFeaturePrint is available on macOS")
     }
 }
 
