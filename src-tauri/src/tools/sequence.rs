@@ -89,6 +89,17 @@ fn action_journal() -> &'static Mutex<LastActionJournal> {
     JOURNAL.get_or_init(|| Mutex::new(LastActionJournal::default()))
 }
 
+/// A content-free identity for the last edit used by debug eval telemetry.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub(crate) fn journal_entry_stamp() -> Option<Instant> {
+    action_journal()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .0
+        .as_ref()
+        .map(|entry| entry.recorded_at)
+}
+
 /// Undo the most recent verified text edit, only in its original field.
 pub fn undo_last_action() -> Result<String> {
     let mut journal = action_journal().lock().unwrap_or_else(|e| e.into_inner());
@@ -1321,6 +1332,22 @@ pub async fn inspect_region(
         geom,
         som_tags,
     ))
+}
+
+#[cfg(test)]
+pub(crate) fn replay_verified_undo_edit(rect: ax::ScreenRect, text: &str) -> (i32, String, String) {
+    let before = ax::FocusedTextEdit {
+        role: "AXTextArea".into(),
+        rect,
+        value: String::new(),
+        selection: None,
+    };
+    let after = ax::FocusedTextEdit { value: text.into(), ..before.clone() };
+    let mut journal = LastActionJournal::default();
+    journal.record_verified_edit(1, "Dia", Some(before), Some(after), "type_text", Some(text)).unwrap();
+    let entry = journal.recent(Instant::now()).expect("verified edit available for undo");
+    assert!(matches!(entry.strategy, UndoStrategy::CommandZ));
+    (entry.target_pid, entry.before.value.clone(), entry.after.value.clone())
 }
 
 #[cfg(test)]

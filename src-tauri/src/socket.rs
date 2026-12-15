@@ -30,9 +30,11 @@ pub fn cli() -> Option<Result<()>> {
     let verb = args.next()?;
     Some(match verb.to_str() {
         Some("--help" | "-h") => {
-            println!("chief              Start the HUD\nchief send PROMPT  Send a text turn to the running HUD");
+            println!("chief              Start the HUD\nchief send PROMPT  Send a text turn to the running HUD\nchief eval         Verify the running app with live macOS oracles");
             Ok(())
         }
+        Some("eval") if args.next().is_none() => eval(),
+        Some("eval") => Err(anyhow::anyhow!("Usage: chief eval")),
         Some("send") => match (args.next(), args.next()) {
             (Some(prompt), None) => prompt
                 .to_str()
@@ -42,6 +44,35 @@ pub fn cli() -> Option<Result<()>> {
         },
         _ => Err(anyhow::anyhow!("Unknown command. Run chief --help.")),
     })
+}
+
+#[cfg(target_os = "macos")]
+fn eval() -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut runner = Command::new("/usr/bin/swift")
+        .args(["-", "eval"])
+        .arg(crate::config::Config::chief_dir())
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("Start the Chief eval runner (requires macOS Swift command-line tools)")?;
+    let input = runner.stdin.take().context("Open Chief eval runner input");
+    let written = input.and_then(|mut input| {
+        input.write_all(include_bytes!("../../scripts/eval/runner.swift"))?;
+        Ok(())
+    });
+    let status = runner.wait()?;
+    written?;
+    if !status.success() {
+        bail!("Chief eval failed ({status})");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn eval() -> Result<()> {
+    bail!("chief eval requires macOS Accessibility")
 }
 
 #[cfg(unix)]

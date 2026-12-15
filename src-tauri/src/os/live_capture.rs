@@ -246,6 +246,10 @@ mod macos_sc {
         shared.notify.notify_waiters();
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) static ACTIVE_PANE_STREAMS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
     pub struct NativePaneStream {
         raw: *mut std::ffi::c_void,
         shared_ptr: *mut PaneStreamShared,
@@ -299,6 +303,8 @@ mod macos_sc {
             if !err_ptr.is_null() {
                 unsafe { chief_sc_free_error(err_ptr) };
             }
+            #[cfg(debug_assertions)]
+            ACTIVE_PANE_STREAMS.fetch_add(1, Ordering::Relaxed);
             Ok(Self { raw, shared_ptr })
         }
 
@@ -312,6 +318,8 @@ mod macos_sc {
             if !self.raw.is_null() {
                 unsafe { chief_sc_stop_pane_stream(self.raw) };
                 self.raw = std::ptr::null_mut();
+                #[cfg(debug_assertions)]
+                ACTIVE_PANE_STREAMS.fetch_sub(1, Ordering::Relaxed);
             }
             if !self.shared_ptr.is_null() {
                 unsafe {
@@ -424,6 +432,12 @@ pub fn compute_scan_pane_source_rect_with_split(
 #[cfg(test)]
 pub fn compute_scan_pane_source_rect(window: LogicalRect, is_messaging: bool) -> LogicalRect {
     compute_scan_pane_source_rect_with_split(window, is_messaging, None)
+}
+
+/// Native pane capture handles still owned by the app after the stop bridge returns.
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub(crate) fn active_scan_pane_streams() -> usize {
+    macos_sc::ACTIVE_PANE_STREAMS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Task-scoped temporary `SCStream` opened ONLY inside `scan_scroll_ocr` at 30 FPS cropped to

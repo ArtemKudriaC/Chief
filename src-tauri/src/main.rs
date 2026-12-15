@@ -4,6 +4,9 @@
 mod audio;
 mod brain;
 mod config;
+#[cfg(test)]
+#[path = "../tests/golden_replay.rs"]
+mod golden_replay;
 mod hud;
 mod memory;
 mod models;

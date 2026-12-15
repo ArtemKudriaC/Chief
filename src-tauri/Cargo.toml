@@ -3,6 +3,8 @@ name = "chief"
 version = "0.1.0"
 description = "Chief — minimal native voice & computer-use assistant"
 edition = "2021"
+# Golden replay lives in tests/ and is compiled into the binary's unit-test target.
+autotests = false
 rust-version = "1.92"
 license = "MIT"
 

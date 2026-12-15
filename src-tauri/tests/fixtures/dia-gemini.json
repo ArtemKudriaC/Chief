@@ -1,0 +1,659 @@
+{
+  "active_url" : "https:\/\/gemini.google.com\/",
+  "app_name" : "Dia",
+  "display" : {
+    "bounds" : {
+      "height" : 1117,
+      "width" : 1728,
+      "x" : 0,
+      "y" : 0
+    },
+    "id" : 1,
+    "scale" : 2
+  },
+  "nodes" : [
+    {
+      "depth" : 1,
+      "id" : 1,
+      "rect" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 17,
+        "y" : 51
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 1,
+      "id" : 2,
+      "rect" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 40,
+        "y" : 51
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 1,
+      "id" : 3,
+      "rect" : {
+        "height" : 16,
+        "width" : 16,
+        "x" : 63,
+        "y" : 51
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 1,
+      "id" : 4,
+      "rect" : {
+        "height" : 36,
+        "width" : 36,
+        "x" : 87,
+        "y" : 41
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 2,
+      "id" : 5,
+      "rect" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 126,
+        "y" : 44
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : "Go back"
+    },
+    {
+      "depth" : 2,
+      "id" : 6,
+      "rect" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 161,
+        "y" : 44
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : "Go forward"
+    },
+    {
+      "depth" : 2,
+      "id" : 7,
+      "rect" : {
+        "height" : 32,
+        "width" : 32,
+        "x" : 196,
+        "y" : 44
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 2,
+      "id" : 8,
+      "rect" : {
+        "height" : 30,
+        "width" : 74,
+        "x" : 1643,
+        "y" : 45
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 9,
+      "rect" : {
+        "height" : 18,
+        "width" : 18,
+        "x" : 1453,
+        "y" : 51
+      },
+      "role" : "AXImage",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 10,
+      "rect" : {
+        "height" : 18,
+        "width" : 18,
+        "x" : 1485.5,
+        "y" : 51
+      },
+      "role" : "AXImage",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 11,
+      "rect" : {
+        "height" : 18,
+        "width" : 18,
+        "x" : 1518,
+        "y" : 51
+      },
+      "role" : "AXImage",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 12,
+      "rect" : {
+        "height" : 18,
+        "width" : 18,
+        "x" : 1550,
+        "y" : 51
+      },
+      "role" : "AXImage",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 13,
+      "rect" : {
+        "height" : 18,
+        "width" : 18,
+        "x" : 1582.5,
+        "y" : 51
+      },
+      "role" : "AXImage",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 14,
+      "rect" : {
+        "height" : 18,
+        "width" : 18,
+        "x" : 1615,
+        "y" : 51
+      },
+      "role" : "AXImage",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 5,
+      "id" : 15,
+      "rect" : {
+        "height" : 30,
+        "width" : 1198,
+        "x" : 240,
+        "y" : 45
+      },
+      "role" : "AXTextArea",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 9,
+      "id" : 16,
+      "rect" : {
+        "height" : 32,
+        "width" : 246,
+        "x" : 6,
+        "y" : 421
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 9,
+      "id" : 17,
+      "rect" : {
+        "height" : 20,
+        "width" : 175,
+        "x" : 52,
+        "y" : 1012
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 9,
+      "id" : 18,
+      "rect" : {
+        "height" : 36,
+        "width" : 36,
+        "x" : 1674,
+        "y" : 95
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 10,
+      "id" : 19,
+      "rect" : {
+        "height" : 36,
+        "width" : 36,
+        "x" : 208,
+        "y" : 89
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : "Search chats"
+    },
+    {
+      "depth" : 10,
+      "id" : 20,
+      "rect" : {
+        "height" : 36,
+        "width" : 36,
+        "x" : 244,
+        "y" : 89
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 10,
+      "id" : 21,
+      "rect" : {
+        "height" : 32,
+        "width" : 272,
+        "x" : 6,
+        "y" : 345
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 10,
+      "id" : 22,
+      "rect" : {
+        "height" : 32,
+        "width" : 276,
+        "x" : 12,
+        "y" : 976
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 10,
+      "id" : 23,
+      "rect" : {
+        "height" : 24,
+        "width" : 24,
+        "x" : 258,
+        "y" : 1019
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 11,
+      "id" : 24,
+      "rect" : {
+        "height" : 32,
+        "width" : 276,
+        "x" : 12,
+        "y" : 141
+      },
+      "role" : "AXLink",
+      "source" : "ax",
+      "text" : "New chat"
+    },
+    {
+      "depth" : 11,
+      "id" : 25,
+      "rect" : {
+        "height" : 36,
+        "width" : 36,
+        "x" : 250,
+        "y" : 1061
+      },
+      "role" : "AXPopUpButton",
+      "source" : "ax",
+      "text" : "Settings"
+    },
+    {
+      "depth" : 14,
+      "id" : 26,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 27,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 28,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 29,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 30,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 31,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 32,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 33,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 34,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 35,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 36,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 37,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 38,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 39,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 40,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 41,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 42,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 558,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 43,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 44,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 45,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 46,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1270,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 14,
+      "id" : 47,
+      "rect" : {
+        "height" : 1,
+        "width" : 36,
+        "x" : 1306,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    },
+    {
+      "depth" : 15,
+      "id" : 48,
+      "rect" : {
+        "height" : 1,
+        "width" : 112,
+        "x" : 1250,
+        "y" : 81
+      },
+      "role" : "AXButton",
+      "source" : "ax",
+      "text" : ""
+    }
+  ],
+  "open_windows" : [
+    {
+      "app_name" : "Dia",
+      "rect" : {
+        "height" : 1084,
+        "width" : 1728,
+        "x" : 0,
+        "y" : 33
+      },
+      "title" : "Dia"
+    }
+  ],
+  "window_rect" : {
+    "height" : 1084,
+    "width" : 1728,
+    "x" : 0,
+    "y" : 33
+  },
+  "window_title" : "Gemini"
+}

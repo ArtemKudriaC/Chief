@@ -34,12 +34,14 @@ const MAX_TURNS: usize = 8;
 const STALE_TOOL_RESULT_BYTES: usize = 1024;
 
 #[derive(Clone, Debug)]
-struct TurnRecord {
-    messages: Vec<Value>,
+pub(crate) struct TurnRecord {
+    pub(crate) messages: Vec<Value>,
 }
 
 struct TurnTelemetry<'a> {
     started: std::time::Instant,
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    journal_entry: Option<std::time::Instant>,
     transcript: String,
     saved: &'a AtomicBool,
     model: &'static str,
@@ -56,6 +58,12 @@ struct TurnTelemetry<'a> {
 
 impl Drop for TurnTelemetry<'_> {
     fn drop(&mut self) {
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        tracing::info!(
+            journal_unchanged = self.journal_entry == crate::tools::sequence::journal_entry_stamp(),
+            active_scan_pane_streams = crate::os::live_capture::active_scan_pane_streams(),
+            "Debug eval state"
+        );
         tracing::info!(
             final_transcript = %self.transcript,
             model = self.model,
@@ -427,6 +435,8 @@ impl Brain {
     ) -> Result<String> {
         let voice_mode = speech.is_some();
         let mut telemetry = TurnTelemetry {
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            journal_entry: crate::tools::sequence::journal_entry_stamp(),
             started: std::time::Instant::now(),
             transcript: truncate_log_transcript(prompt),
             saved: turn_saved,
@@ -1474,7 +1484,7 @@ impl Brain {
 
 const ROUND_ONE_CROP_EDGE: u32 = 960;
 
-async fn register_round_one_crop(
+pub(crate) async fn register_round_one_crop(
     tools: &mut ToolSession,
     frame: crate::os::live_capture::LiveFrame,
     crop: crate::os::coords::LogicalRect,
@@ -1497,7 +1507,7 @@ async fn register_round_one_crop(
 ///   turn route directly to `config.brain.escalation` (`Sonnet`) on Round 1.
 /// - Pure Q&A, conversation, info queries, and fast pointing/highlight turns use `config.brain.primary`
 ///   (`Haiku`).
-fn select_initial_model(
+pub(crate) fn select_initial_model(
     config: &Config,
     prompt: &str,
     prev_turn_used_screen: bool,
@@ -1530,7 +1540,7 @@ fn previous_user_requested_text_entry(history: &VecDeque<TurnRecord>) -> bool {
         .is_some_and(|prompt| crate::tools::screen_index::requests_text_entry(&prompt))
 }
 
-fn last_turn_involved_screen(history: &VecDeque<TurnRecord>) -> bool {
+pub(crate) fn last_turn_involved_screen(history: &VecDeque<TurnRecord>) -> bool {
     let Some(last) = history.back() else {
         return false;
     };
