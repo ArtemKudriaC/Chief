@@ -2217,6 +2217,12 @@ fn push_turn_history(history: &mut VecDeque<TurnRecord>, mut latest: TurnRecord)
     }
 }
 
+fn is_stale_screen_context_block(text: &str) -> bool {
+    text.starts_with("[Screen context] ")
+        || text.starts_with("[Live ScreenIndex]")
+        || text.contains("[Live ScreenIndex] App:")
+}
+
 fn sanitize_turn_for_history(turn: &mut TurnRecord, compact_tool_results: bool) {
     for msg in &mut turn.messages {
         let role = msg["role"].as_str().unwrap_or_default().to_owned();
@@ -2230,6 +2236,16 @@ fn sanitize_turn_for_history(turn: &mut TurnRecord, compact_tool_results: bool) 
                 match block["type"].as_str() {
                     Some("image") => {
                         *block = json!({"type": "text", "text": "[previous image omitted]"});
+                    }
+                    Some("text") if role == "user" => {
+                        if let Some(t) = block["text"].as_str() {
+                            if is_stale_screen_context_block(t) {
+                                *block = json!({
+                                    "type": "text",
+                                    "text": "[prior screen snapshot omitted]"
+                                });
+                            }
+                        }
                     }
                     Some("tool_result") => {
                         if let Some(parts) = block["content"].as_array_mut() {
@@ -3474,5 +3490,68 @@ mod tests {
             try_pure_overlay_short_circuit(&mixed, "", "Просканируй Wishes"),
             None
         );
+    }
+
+    #[test]
+    fn history_compaction_strips_prior_screen_index_and_images_while_preserving_active_turn() {
+        let mut history = VecDeque::new();
+        let big_screen_ctx = format!(
+            "[Live ScreenIndex] App: Dia | Nodes: 120\n{}",
+            "#1 [button] Search chats (208,89 36x36)\n".repeat(80)
+        );
+        let turn1_user = build_user_message_with_context(
+            "Опиши центр экрана",
+            Some("AAAA_HUGE_BASE64_SCREENSHOT_PAYLOAD"),
+            Some(&big_screen_ctx),
+        );
+        let turn1_assistant = json!({"role": "assistant", "content": [{"type": "text", "text": "В центре открыт Gemini."}]});
+        push_turn_history(
+            &mut history,
+            TurnRecord {
+                messages: vec![turn1_user, turn1_assistant],
+            },
+        );
+
+        let flattened = flatten_history(&history);
+        let serialized_hist = serde_json::to_string(&flattened).unwrap();
+        // Prior turn's base64 screenshot AND full ScreenIndex dump must be stripped!
+        assert!(!serialized_hist.contains("AAAA_HUGE_BASE64_SCREENSHOT_PAYLOAD"));
+        assert!(!serialized_hist.contains("[Live ScreenIndex] App: Dia"));
+        assert!(serialized_hist.contains("[prior screen snapshot omitted]"));
+        // Conversational prompt & assistant reply MUST stay intact!
+        assert!(serialized_hist.contains("Опиши центр экрана"));
+        assert!(serialized_hist.contains("В центре открыт Gemini."));
+
+        // Active turn's fresh ScreenIndex and active tool-loop image (e.g. capture_filmstrip)
+        // are NOT sanitized until the turn finishes and is saved to history!
+        let mut active_messages = flattened;
+        let current_user = build_user_message_with_context(
+            "Что на экране сейчас?",
+            Some("BBBB_CURRENT_TURN_IMAGE"),
+            Some(&big_screen_ctx),
+        );
+        active_messages.push(current_user);
+        active_messages.push(json!({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    {"type": "text", "text": "Captured filmstrip"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "CCCC_ACTIVE_FILMSTRIP"}}
+                ]
+            }]
+        }));
+        let active_str = serde_json::to_string(&active_messages).unwrap();
+        assert!(active_str.contains("BBBB_CURRENT_TURN_IMAGE"));
+        assert!(active_str.contains("CCCC_ACTIVE_FILMSTRIP"));
+        assert!(active_str.contains("[Live ScreenIndex] App: Dia"));
+
+        // Verify static prompt-cache prefix remains 100% byte-identical across turns.
+        let tools = vec![json!({"name": "overlay_highlight"})];
+        let req1 = anthropic::request_body(crate::brain::Model::Haiku, &active_messages[..2], tools.clone(), "", false);
+        let req2 = anthropic::request_body(crate::brain::Model::Haiku, &active_messages, tools, "", false);
+        assert_eq!(req1["tools"], req2["tools"]);
+        assert_eq!(req1["system"][0], req2["system"][0]);
     }
 }

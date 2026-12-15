@@ -19,6 +19,8 @@ pub enum FastPathPlan {
     ClearOverlay,
     Highlight {
         node_id: usize,
+        pid: i32,
+        from_ax: bool,
         label: String,
         rect: LogicalRect,
         display: DisplayGeometry,
@@ -256,7 +258,33 @@ fn expand_query_terms(target: &str) -> Vec<String> {
     out
 }
 
-fn score_node_against_terms(node_text: &str, source: NodeSource, terms: &[String]) -> f64 {
+fn is_tier1_interactive_ui_control(
+    node: &crate::tools::screen_index::ScreenNode,
+    window_rect: LogicalRect,
+) -> bool {
+    if node.source == NodeSource::Ocr {
+        return false;
+    }
+    match node.role.as_str() {
+        "button" | "input" | "menu" | "tab" | "dropdown" | "checkbox" | "radio" => true,
+        "link" => {
+            if !window_rect.is_valid() {
+                return true;
+            }
+            let in_header = node.rect.y <= window_rect.y + 150.0;
+            let in_sidebar = node.rect.x <= window_rect.x + window_rect.width * 0.28;
+            (in_header || in_sidebar) && node.text.chars().count() <= 48
+        }
+        _ => false,
+    }
+}
+
+fn score_node_against_terms(
+    node_text: &str,
+    node_role: &str,
+    source: NodeSource,
+    terms: &[String],
+) -> f64 {
     let norm_node = node_text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -293,7 +321,12 @@ fn score_node_against_terms(node_text: &str, source: NodeSource, terms: &[String
         };
         if base > 0.0 {
             let interactive_bonus = if source != NodeSource::Ocr { 3.0 } else { 0.0 };
-            best = best.max(base + interactive_bonus - synonym_penalty);
+            let control_bonus = if matches!(node_role, "button" | "input" | "menu" | "tab") {
+                6.0
+            } else {
+                0.0
+            };
+            best = best.max(base + interactive_bonus + control_bonus - synonym_penalty);
         }
     }
     best
@@ -539,11 +572,46 @@ pub fn match_fast_path_with_running(
     }
     let terms = expand_query_terms(&target);
 
+    // Two-tier highlight matching:
+    // Tier 1: Verified interactive UI controls ONLY (`button`, `input`, `menu`, `tab`, `dropdown`,
+    //         chrome/sidebar `link`) — ignores document/chat body text mentioning the same word!
+    let mut tier1: Vec<(&crate::tools::screen_index::ScreenNode, f64)> = idx
+        .nodes
+        .iter()
+        .filter(|node| is_tier1_interactive_ui_control(node, idx.window_rect))
+        .filter_map(|node| {
+            let s = score_node_against_terms(&node.text, &node.role, node.source, &terms);
+            (s > 0.0).then_some((node, s))
+        })
+        .collect();
+    tier1.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    if !tier1.is_empty() {
+        let (winner, top_score) = tier1[0];
+        let runner_up_score = tier1.get(1).map(|(_, s)| *s).unwrap_or(0.0);
+        let clear_winner = top_score >= 82.0
+            && (tier1.len() == 1 || (top_score - runner_up_score) >= 12.0);
+        if clear_winner {
+            return Some(FastPathPlan::Highlight {
+                node_id: winner.id,
+                pid: idx.pid,
+                from_ax: true,
+                label: winner.text.clone(),
+                rect: winner.rect,
+                display: idx.display,
+                score: top_score,
+            });
+        }
+        // Multiple competing interactive UI controls -> let Claude disambiguate cleanly.
+        return None;
+    }
+
+    // Tier 2: General visible ScreenIndex fallback (ONLY when Tier 1 has zero interactive matches).
     let mut scored: Vec<(&crate::tools::screen_index::ScreenNode, f64)> = idx
         .nodes
         .iter()
         .filter_map(|node| {
-            let s = score_node_against_terms(&node.text, node.source, &terms);
+            let s = score_node_against_terms(&node.text, &node.role, node.source, &terms);
             (s > 0.0).then_some((node, s))
         })
         .collect();
@@ -555,8 +623,6 @@ pub fn match_fast_path_with_running(
     let (winner, top_score) = scored[0];
     let runner_up_score = scored.get(1).map(|(_, s)| *s).unwrap_or(0.0);
 
-    // Require high confidence (>= 82) and clear winner margin (>= 12 over #2, or distinct non-identical
-    // high-confidence single match) so ambiguous screens fall through cleanly to Claude.
     let clear_winner = top_score >= 82.0
         && (scored.len() == 1 || (top_score - runner_up_score) >= 12.0);
     if !clear_winner {
@@ -565,6 +631,8 @@ pub fn match_fast_path_with_running(
 
     Some(FastPathPlan::Highlight {
         node_id: winner.id,
+        pid: idx.pid,
+        from_ax: winner.source != NodeSource::Ocr,
         label: winner.text.clone(),
         rect: winner.rect,
         display: idx.display,
@@ -610,11 +678,29 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
         }
         FastPathPlan::Highlight {
             node_id,
+            pid,
+            from_ax,
             label,
             rect,
             display,
             score,
         } => {
+            if from_ax && pid > 0 {
+                let check_rect = rect.into();
+                let not_occluded = tokio::task::spawn_blocking(move || {
+                    ax::verify_ax_point_not_occluded(pid, check_rect)
+                })
+                .await
+                .unwrap_or(true);
+                if !not_occluded {
+                    tracing::warn!(
+                        node_id,
+                        label = %label,
+                        "Fast-Path highlight aborted: Web-AX candidate failed hit-test occlusion check"
+                    );
+                    return Ok(None);
+                }
+            }
             tracing::info!(
                 node_id,
                 label = %label,
@@ -865,5 +951,73 @@ mod tests {
             match_fast_path("Открой настройки", Some(&idx), &[]),
             Some(FastPathPlan::InvokeMenu { pid: 555, .. })
         ));
+    }
+
+    #[test]
+    fn tier1_interactive_role_priority_highlights_search_button_despite_body_text_matches() {
+        let idx = sample_index(
+            vec![
+                ScreenNode {
+                    id: 1,
+                    role: "link".into(),
+                    text: "Gemini – new chat".into(),
+                    rect: LogicalRect::new(20.0, 93.0, 96.0, 32.0),
+                    source: NodeSource::Merged,
+                },
+                ScreenNode {
+                    id: 2,
+                    role: "button".into(),
+                    text: "Search chats".into(),
+                    rect: LogicalRect::new(208.0, 89.0, 36.0, 36.0),
+                    source: NodeSource::Ax,
+                },
+                // Multiple document body text nodes mentioning "поиск" / "Search" must NOT block Tier 1!
+                ScreenNode {
+                    id: 3,
+                    role: "text".into(),
+                    text: "Где тут поиск?".into(),
+                    rect: LogicalRect::new(520.0, 320.0, 260.0, 22.0),
+                    source: NodeSource::Ocr,
+                },
+                ScreenNode {
+                    id: 4,
+                    role: "text".into(),
+                    text: "Подсвети поиск".into(),
+                    rect: LogicalRect::new(520.0, 380.0, 240.0, 22.0),
+                    source: NodeSource::Ocr,
+                },
+                ScreenNode {
+                    id: 5,
+                    role: "text".into(),
+                    text: "Поиск".into(),
+                    rect: LogicalRect::new(520.0, 440.0, 90.0, 22.0),
+                    source: NodeSource::Ocr,
+                },
+            ],
+            vec![],
+        );
+
+        match match_fast_path("Подсвети поиск", Some(&idx), &[]) {
+            Some(FastPathPlan::Highlight {
+                node_id,
+                label,
+                rect,
+                ..
+            }) => {
+                assert_eq!(node_id, 2);
+                assert_eq!(label, "Search chats");
+                assert!((rect.x - 208.0).abs() < 1e-6);
+                assert!((rect.y - 89.0).abs() < 1e-6);
+            }
+            other => panic!("expected Tier-1 Highlight for Search chats button, got {other:?}"),
+        }
+
+        match match_fast_path("Где тут поиск?", Some(&idx), &[]) {
+            Some(FastPathPlan::Highlight { node_id, label, .. }) => {
+                assert_eq!(node_id, 2);
+                assert_eq!(label, "Search chats");
+            }
+            other => panic!("expected Tier-1 Highlight for Search chats on Где тут поиск?, got {other:?}"),
+        }
     }
 }

@@ -1051,6 +1051,43 @@ pub async fn run_drag_to_value(
     ))
 }
 
+/// Builds structured telemetry metadata for `capture_filmstrip`, explicitly distinguishing a
+/// static ScreenCaptureKit window (`frames_received <= 1` over `elapsed_ms >= 500` => `0` pixel
+/// updates) from an animated window.
+pub fn build_filmstrip_metadata(
+    app_name: &str,
+    frames_received: usize,
+    elapsed_ms: u64,
+    timestamps: &[String],
+    sheet_width: u32,
+    sheet_height: u32,
+) -> serde_json::Value {
+    let pixel_updates = frames_received.saturating_sub(1);
+    let screen_static = frames_received <= 1 && elapsed_ms >= 500;
+    let summary = if screen_static {
+        format!(
+            "ScreenCaptureKit delivered 0 pixel-change updates over {elapsed_ms}ms — the captured {app_name} window was completely static with zero visual movement."
+        )
+    } else {
+        format!(
+            "Captured {elapsed_ms}ms filmstrip of {app_name} ({frames_received} frames, {pixel_updates} pixel updates -> {} highest-delta keyframes: {}; {sheet_width}x{sheet_height} 2x2 contact sheet).",
+            timestamps.len(),
+            timestamps.join(", ")
+        )
+    };
+    json!({
+        "app_name": app_name,
+        "frames_received": frames_received,
+        "pixel_updates": pixel_updates,
+        "elapsed_ms": elapsed_ms,
+        "screen_static": screen_static,
+        "keyframes": timestamps,
+        "sheet_width": sheet_width,
+        "sheet_height": sheet_height,
+        "summary": summary,
+    })
+}
+
 /// `capture_filmstrip` (`ActionClass::ReadNavigation`): opens a task-scoped `ScanPaneStream`
 /// for `duration_ms` (`400..=4000ms`), selects up to `4` highest-delta keyframes, tears down the
 /// stream unconditionally on drop, and returns a `2×2` JPEG contact sheet with burned-in timestamps.
@@ -1097,29 +1134,33 @@ pub async fn run_capture_filmstrip(
             });
         }
     }
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
     // Unconditional RAII stream teardown before compositing!
     drop(stream);
 
     if samples.is_empty() {
         bail!("capture_filmstrip received zero frames from {app_name}");
     }
+    let frames_received = samples.len();
     let keyframes = select_filmstrip_keyframes(&samples, max_frames);
     let timestamps: Vec<String> = keyframes
         .iter()
         .map(|k| format!("t={:.1}s", k.offset_ms as f64 / 1000.0))
         .collect();
-    let total_samples = samples.len();
     let (b64, w, h) =
         tokio::task::spawn_blocking(move || composite_filmstrip_2x2_jpeg(&keyframes)).await??;
 
-    let summary = format!(
-        "Captured {duration_ms}ms filmstrip of {app_name} ({total_samples} raw frames -> {} highest-delta keyframes: {}; {w}x{h} 2x2 contact sheet).",
-        timestamps.len(),
-        timestamps.join(", ")
+    let meta = build_filmstrip_metadata(
+        &app_name,
+        frames_received,
+        elapsed_ms,
+        &timestamps,
+        w,
+        h,
     );
     Ok(Output {
         content: vec![
-            json!({"type": "text", "text": summary}),
+            json!({"type": "text", "text": meta.to_string()}),
             json!({
                 "type": "image",
                 "source": {
@@ -1243,5 +1284,33 @@ mod tests {
         assert!((360..=644).contains(&h));
         let decoded = base64::engine::general_purpose::STANDARD.decode(&b64).unwrap();
         assert_eq!(&decoded[0..2], &[0xFF, 0xD8], "valid JPEG SOI header");
+    }
+
+    #[test]
+    fn capture_filmstrip_reports_screen_static_and_zero_pixel_updates_on_single_frame() {
+        let meta = build_filmstrip_metadata("Telegram", 1, 2005, &["t=0.0s".into()], 480, 300);
+        assert_eq!(meta["screen_static"], true);
+        assert_eq!(meta["pixel_updates"], 0);
+        assert_eq!(meta["frames_received"], 1);
+        assert!(meta["summary"]
+            .as_str()
+            .unwrap()
+            .contains("0 pixel-change updates over 2005ms"));
+        assert!(meta["summary"]
+            .as_str()
+            .unwrap()
+            .contains("completely static"));
+
+        // Multiple frames -> NOT static.
+        let moving = build_filmstrip_metadata(
+            "Dia",
+            12,
+            2000,
+            &["t=0.0s".into(), "t=0.6s".into(), "t=1.4s".into(), "t=2.0s".into()],
+            964,
+            604,
+        );
+        assert_eq!(moving["screen_static"], false);
+        assert_eq!(moving["pixel_updates"], 11);
     }
 }

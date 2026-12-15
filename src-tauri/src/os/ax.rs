@@ -1852,6 +1852,122 @@ pub fn ax_element_at_point(x: f64, y: f64) -> Option<FocusedElementInfo> {
     }
 }
 
+/// Pure visibility & clipping check for Web-AX / desktop AX candidates:
+/// rejects hidden, zero-area, `1×1` sr-only, off-screen, or scrolled-out rects (`< 35%` visible
+/// inside the active window / ancestor `AXScrollArea` / `AXWebArea` bounds).
+pub fn is_visible_ax_candidate_rect(
+    rect: ScreenRect,
+    clip_bounds: Option<ScreenRect>,
+) -> bool {
+    if !rect.is_valid() || rect.width < 8.0 || rect.height < 8.0 {
+        return false;
+    }
+    let Some(clip) = clip_bounds.filter(ScreenRect::is_valid) else {
+        return true;
+    };
+    let Some(inter) = intersect_screen_rects(rect, clip) else {
+        return false;
+    };
+    if inter.width < 6.0 || inter.height < 6.0 {
+        return false;
+    }
+    let orig_area = rect.width * rect.height;
+    let vis_area = inter.width * inter.height;
+    orig_area > 0.0 && (vis_area / orig_area) >= 0.35
+}
+
+/// Computes the visible intersection of two `ScreenRect`s, or `None` if disjoint.
+pub fn intersect_screen_rects(a: ScreenRect, b: ScreenRect) -> Option<ScreenRect> {
+    if !a.is_valid() || !b.is_valid() {
+        return None;
+    }
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = a.right().min(b.right());
+    let y2 = a.bottom().min(b.bottom());
+    let w = x2 - x1;
+    let h = y2 - y1;
+    if w > 0.0 && h > 0.0 {
+        Some(ScreenRect {
+            x: x1,
+            y: y1,
+            width: w,
+            height: h,
+        })
+    } else {
+        None
+    }
+}
+
+fn screen_rect_iou(a: ScreenRect, b: ScreenRect) -> f64 {
+    let Some(inter) = intersect_screen_rects(a, b) else {
+        return 0.0;
+    };
+    let inter_area = inter.width * inter.height;
+    let union = a.width * a.height + b.width * b.height - inter_area;
+    if union <= 0.0 {
+        0.0
+    } else {
+        (inter_area / union).clamp(0.0, 1.0)
+    }
+}
+
+/// Pure hit-test occlusion check for Web-AX candidates verified via
+/// `AXUIElementCopyElementAtPosition(app_el, cx, cy)`.
+/// Accepts when the topmost element at `(cx, cy)` is the candidate itself, a direct parent/child
+/// sharing the same control bounds (e.g. `AXImage`/`AXStaticText` inside an `AXButton`), or has
+/// strong bounding-box overlap (`IoU >= 0.30`). Rejects when `(cx, cy)` hits a different covering
+/// element (such as a logo, modal, or non-matching control occluding a collapsed sidebar item).
+pub fn hit_test_accepts_ax_candidate(
+    candidate_rect: ScreenRect,
+    hit_rect: Option<ScreenRect>,
+    hit_parent_rect: Option<ScreenRect>,
+    hit_is_same_or_related: bool,
+) -> bool {
+    if hit_is_same_or_related {
+        return true;
+    }
+    let Some(hr) = hit_rect.filter(ScreenRect::is_valid) else {
+        return false;
+    };
+    if screen_rect_iou(candidate_rect, hr) >= 0.30 {
+        return true;
+    }
+    // Inner icon/text child sitting cleanly inside the candidate button rect.
+    let hr_cx = hr.x + hr.width * 0.5;
+    let hr_cy = hr.y + hr.height * 0.5;
+    let hit_inside_candidate = hr_cx >= candidate_rect.x - 4.0
+        && hr_cx <= candidate_rect.right() + 4.0
+        && hr_cy >= candidate_rect.y - 4.0
+        && hr_cy <= candidate_rect.bottom() + 4.0
+        && hr.width <= candidate_rect.width + 14.0
+        && hr.height <= candidate_rect.height + 14.0;
+    if hit_inside_candidate {
+        return true;
+    }
+    if let Some(pr) = hit_parent_rect.filter(ScreenRect::is_valid) {
+        if screen_rect_iou(candidate_rect, pr) >= 0.35 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifies via `AXUIElementCopyElementAtPosition` that the element at `candidate_rect`'s center
+/// inside `pid` is NOT occluded by a different covering element. Used by `fast_path.rs` before
+/// committing a direct Tier-1 highlight.
+pub fn verify_ax_point_not_occluded(pid: i32, candidate_rect: ScreenRect) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::verify_ax_point_not_occluded(pid, candidate_rect)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, candidate_rect);
+        true
+    }
+}
+
 /// Attempts native `AXPress` on the element at global logical `(x, y)` before falling back to CGEvent.
 pub fn ax_press_at_point(x: f64, y: f64) -> bool {
     #[cfg(target_os = "macos")]
@@ -2058,6 +2174,7 @@ pub mod macos_impl {
         static kCFTypeDictionaryValueCallBacks: c_void;
         fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
         fn CFRelease(cf: CFTypeRef);
+        fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> bool;
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFURLGetTypeID() -> usize;
@@ -2719,41 +2836,79 @@ pub mod macos_impl {
             out.window_rect = ax_element_rect(win.as_ptr());
 
             let ax_type_id = AXUIElementGetTypeID();
-            let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
-            queue.push_back((win, 0));
+            let mut queue: VecDeque<(CfRef, usize, Option<ScreenRect>)> = VecDeque::new();
+            queue.push_back((win, 0, out.window_rect));
             let mut visited = 0usize;
-            let depth_cap = max_depth.min(9);
+            let depth_cap = max_depth.min(16);
             let elem_cap = max_elements.min(120);
+            let check_hit_test = enhanced_ax_pids()
+                .lock()
+                .map(|s| s.contains(&pid))
+                .unwrap_or(false);
 
-            while let Some((node, depth)) = queue.pop_front() {
+            while let Some((node, depth, clip_rect)) = queue.pop_front() {
                 if Instant::now() >= deadline {
                     out.timed_out = true;
                     break;
                 }
                 visited += 1;
-                if visited > 320 || out.elements.len() >= elem_cap {
+                if visited > 700 || out.elements.len() >= elem_cap {
                     break;
                 }
 
+                // Skip hidden subtrees (`AXHidden == true`) immediately so collapsed drawers or
+                // hidden DOM layers never waste BFS budget or pollute ScreenIndex.
+                if let Some(hidden) = ax_copy_attr(node.as_ptr(), "AXHidden") {
+                    if hidden.as_ptr() == kCFBooleanTrue {
+                        continue;
+                    }
+                }
+
                 let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                let mut child_clip = clip_rect;
+                if matches!(role.as_str(), "AXScrollArea" | "AXWebArea") {
+                    if let Some(area_rect) = ax_element_rect(node.as_ptr()) {
+                        child_clip = match child_clip {
+                            Some(prev) => intersect_screen_rects(prev, area_rect).or(Some(prev)),
+                            None => Some(area_rect),
+                        };
+                    }
+                }
+
                 if is_companion_interactive_role(&role) {
                     if let Some(rect) = ax_element_rect_min(node.as_ptr(), 8.0) {
-                        let title = ax_string_attr(node.as_ptr(), "AXTitle");
-                        let desc = ax_string_attr(node.as_ptr(), "AXDescription");
-                        let help = ax_string_attr(node.as_ptr(), "AXHelp");
-                        let placeholder = ax_string_attr(node.as_ptr(), "AXPlaceholderValue");
-                        let combined = combine_ax_label_parts(
-                            desc.as_deref(),
-                            title.as_deref(),
-                            placeholder.as_deref(),
-                            help.as_deref(),
-                        );
-                        let label = if combined.is_empty() {
-                            role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
-                        } else {
-                            combined
-                        };
-                        out.elements.push(InteractiveAxElement { role, label, rect });
+                        if is_visible_ax_candidate_rect(rect, clip_rect) {
+                            let not_occluded = if check_hit_test
+                                && deadline.saturating_duration_since(Instant::now())
+                                    >= std::time::Duration::from_millis(4)
+                            {
+                                verify_ax_node_not_occluded_raw(
+                                    app_el.as_ptr(),
+                                    node.as_ptr(),
+                                    rect,
+                                )
+                            } else {
+                                true
+                            };
+                            if not_occluded {
+                                let title = ax_string_attr(node.as_ptr(), "AXTitle");
+                                let desc = ax_string_attr(node.as_ptr(), "AXDescription");
+                                let help = ax_string_attr(node.as_ptr(), "AXHelp");
+                                let placeholder = ax_string_attr(node.as_ptr(), "AXPlaceholderValue");
+                                let combined = combine_ax_label_parts(
+                                    desc.as_deref(),
+                                    title.as_deref(),
+                                    placeholder.as_deref(),
+                                    help.as_deref(),
+                                );
+                                let label = if combined.is_empty() {
+                                    role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
+                                } else {
+                                    combined
+                                };
+                                out.elements.push(InteractiveAxElement { role, label, rect });
+                            }
+                        }
                     }
                 }
 
@@ -2773,7 +2928,7 @@ pub mod macos_impl {
                                 let child_ptr = CFArrayGetValueAtIndex(children.as_ptr(), i);
                                 if !child_ptr.is_null() && CFGetTypeID(child_ptr) == ax_type_id {
                                     if let Some(child_ref) = CfRef::retain(child_ptr) {
-                                        queue.push_back((child_ref, depth + 1));
+                                        queue.push_back((child_ref, depth + 1, child_clip));
                                     }
                                 }
                             }
@@ -2785,6 +2940,81 @@ pub mod macos_impl {
 
         out.elapsed_ms = started.elapsed().as_millis() as u64;
         out
+    }
+
+    unsafe fn verify_ax_node_not_occluded_raw(
+        app_el: CFTypeRef,
+        candidate_node: CFTypeRef,
+        candidate_rect: ScreenRect,
+    ) -> bool {
+        let cx = (candidate_rect.x + candidate_rect.width * 0.5) as f32;
+        let cy = (candidate_rect.y + candidate_rect.height * 0.5) as f32;
+        let mut hit: CFTypeRef = ptr::null();
+        if AXUIElementCopyElementAtPosition(app_el, cx, cy, &mut hit) != K_AX_ERROR_SUCCESS
+            || hit.is_null()
+        {
+            return true;
+        }
+        let Some(hit_ref) = CfRef::wrap_owned(hit) else {
+            return true;
+        };
+        let hit_role = ax_string_attr(hit_ref.as_ptr(), "AXRole").unwrap_or_default();
+        // If another window/menu bar is currently over this app during background capture, do not
+        // falsely mark the app's own controls as occluded.
+        if hit_role == "AXMenuBar" || hit_role == "AXMenuBarItem" {
+            return true;
+        }
+        let mut same_or_related = CFEqual(hit_ref.as_ptr(), candidate_node);
+        let hit_parent = ax_copy_attr(hit_ref.as_ptr(), "AXParent");
+        if !same_or_related {
+            if let Some(ref parent) = hit_parent {
+                if CFEqual(parent.as_ptr(), candidate_node) {
+                    same_or_related = true;
+                }
+            }
+        }
+        if !same_or_related {
+            if let Some(cand_parent) = ax_copy_attr(candidate_node, "AXParent") {
+                if CFEqual(cand_parent.as_ptr(), hit_ref.as_ptr()) {
+                    same_or_related = true;
+                }
+            }
+        }
+        let hit_rect = ax_element_rect(hit_ref.as_ptr());
+        let hit_parent_rect = hit_parent.as_ref().and_then(|p| ax_element_rect(p.as_ptr()));
+        hit_test_accepts_ax_candidate(candidate_rect, hit_rect, hit_parent_rect, same_or_related)
+    }
+
+    pub fn verify_ax_point_not_occluded(pid: i32, candidate_rect: ScreenRect) -> bool {
+        if pid <= 0 || !candidate_rect.is_valid() || !unsafe { AXIsProcessTrusted() } {
+            return true;
+        }
+        unsafe {
+            let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
+                return true;
+            };
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.025);
+            let cx = (candidate_rect.x + candidate_rect.width * 0.5) as f32;
+            let cy = (candidate_rect.y + candidate_rect.height * 0.5) as f32;
+            let mut hit: CFTypeRef = ptr::null();
+            if AXUIElementCopyElementAtPosition(app_el.as_ptr(), cx, cy, &mut hit)
+                != K_AX_ERROR_SUCCESS
+                || hit.is_null()
+            {
+                return true;
+            }
+            let Some(hit_ref) = CfRef::wrap_owned(hit) else {
+                return true;
+            };
+            let hit_role = ax_string_attr(hit_ref.as_ptr(), "AXRole").unwrap_or_default();
+            if hit_role == "AXMenuBar" || hit_role == "AXMenuBarItem" {
+                return true;
+            }
+            let hit_rect = ax_element_rect(hit_ref.as_ptr());
+            let hit_parent_rect = ax_copy_attr(hit_ref.as_ptr(), "AXParent")
+                .and_then(|p| ax_element_rect(p.as_ptr()));
+            hit_test_accepts_ax_candidate(candidate_rect, hit_rect, hit_parent_rect, false)
+        }
     }
 
     fn ax_window_and_scroll_areas(pid: i32) -> (Option<ScreenRect>, Vec<ScreenRect>) {
@@ -5288,5 +5518,81 @@ mod tests {
         );
         assert!(mark_enhanced_ax_pid_once(&mut seen, 40001));
         assert!(!mark_enhanced_ax_pid_once(&mut seen, 0));
+    }
+
+    #[test]
+    fn web_ax_visibility_and_hit_test_reject_occluded_zero_area_and_sr_only_nodes() {
+        let win = ScreenRect {
+            x: 0.0,
+            y: 33.0,
+            width: 1728.0,
+            height: 1084.0,
+        };
+        let web_area = ScreenRect {
+            x: 6.0,
+            y: 81.0,
+            width: 1716.0,
+            height: 1030.0,
+        };
+        let clip = intersect_screen_rects(win, web_area);
+
+        // Zero-height clipped sidebar link (like 270x0) and 1x1 sr-only nodes are rejected.
+        assert!(!is_visible_ax_candidate_rect(
+            ScreenRect { x: 12.0, y: 976.0, width: 270.0, height: 0.0 },
+            clip,
+        ));
+        assert!(!is_visible_ax_candidate_rect(
+            ScreenRect { x: 6.0, y: 81.0, width: 1.0, height: 1.0 },
+            clip,
+        ));
+        // Off-screen collapsed drawer control (negative x) is rejected.
+        assert!(!is_visible_ax_candidate_rect(
+            ScreenRect { x: -240.0, y: 90.0, width: 36.0, height: 36.0 },
+            clip,
+        ));
+        // Real visible Search button at (208, 89, 36x36) passes cleanly.
+        let search_btn = ScreenRect {
+            x: 208.0,
+            y: 89.0,
+            width: 36.0,
+            height: 36.0,
+        };
+        assert!(is_visible_ax_candidate_rect(search_btn, clip));
+
+        // Hit-test accepting exact button or child icon inside button.
+        assert!(hit_test_accepts_ax_candidate(search_btn, Some(search_btn), None, true));
+        assert!(hit_test_accepts_ax_candidate(
+            ScreenRect { x: 87.0, y: 41.0, width: 36.0, height: 36.0 },
+            Some(ScreenRect { x: 87.0, y: 44.0, width: 36.0, height: 31.0 }),
+            None,
+            false,
+        ));
+
+        // Occluded hidden button behind a different covering element (e.g. Gemini logo or wide
+        // unrelated overlay container) is strictly REJECTED!
+        let hidden_btn = ScreenRect {
+            x: 20.0,
+            y: 93.0,
+            width: 36.0,
+            height: 32.0,
+        };
+        let covering_logo = ScreenRect {
+            x: 12.0,
+            y: 88.0,
+            width: 140.0,
+            height: 44.0,
+        };
+        let unrelated_panel = ScreenRect {
+            x: 6.0,
+            y: 81.0,
+            width: 288.0,
+            height: 1030.0,
+        };
+        assert!(!hit_test_accepts_ax_candidate(
+            hidden_btn,
+            Some(covering_logo),
+            Some(unrelated_panel),
+            false,
+        ));
     }
 }

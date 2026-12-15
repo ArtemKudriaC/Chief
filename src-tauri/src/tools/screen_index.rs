@@ -24,8 +24,8 @@ use crate::tools::screen::PixelCropRect;
 
 /// Hard wall-clock cap (ms) for secondary AX enrichment so heavy Electron/Qt/Chrome trees never hang.
 pub const AX_ENRICHMENT_BUDGET_MS: u64 = 45;
-/// Maximum BFS depth for secondary AX interactive control discovery (deep enough for Chromium AXWebArea).
-pub const AX_MAX_DEPTH: usize = 9;
+/// Maximum BFS depth for secondary AX interactive control discovery (deep enough for Chromium/Angular/React AXWebArea buttons at depth 10–14).
+pub const AX_MAX_DEPTH: usize = 16;
 /// Maximum AX elements gathered per enrichment pass.
 pub const AX_MAX_ELEMENTS: usize = 80;
 /// Maximum merged nodes stored in a single `ScreenIndex` (keeps prompt ~300–900 tokens).
@@ -276,20 +276,44 @@ pub fn merge_and_deduplicate_nodes(
 
         if let Some(idx) = merged_into {
             let target = &mut nodes[idx];
-            target.role = ax_role;
-            target.source = NodeSource::Merged;
-            // Prefer the richer label when AX carries a descriptive name and OCR had a short glyph.
-            if !ax_label.is_empty() && (target.text.len() < 2 || ax_label.len() > target.text.len() + 4) {
-                target.text = ax_label;
-            }
-            // When OCR text sits cleanly inside a reasonable-sized interactive AX control container
-            // (AXTextField/AXSearchField/AXButton/AXPopUpButton/AXTab, <=600x120pt), preserve the
-            // full AX container rect so highlighting frames the whole pill/control cleanly.
-            if is_control_container
-                || (ax_rect.area() <= target.rect.area() * 4.5
-                    && ax_rect.width <= container.width * 0.85)
-            {
-                target.rect = ax_rect;
+            // Prevent OCR/AX label contamination: only merge a broader AX container's label onto
+            // an OCR box when their geometries tightly correspond or the AX label genuinely
+            // refines the OCR text — never attach an unrelated container's description onto a
+            // small overlapping logo or sibling text.
+            let tight_geo = target.rect.iou(ax_rect) >= 0.35
+                || ax_rect.area() <= target.rect.area() * 3.5;
+            let text_related = !ax_label.is_empty()
+                && (ax_label.to_lowercase().contains(&target.text.to_lowercase())
+                    || target.text.to_lowercase().contains(&ax_label.to_lowercase()));
+            if tight_geo || text_related {
+                target.role = ax_role;
+                target.source = NodeSource::Merged;
+                if !ax_label.is_empty()
+                    && (target.text.len() < 2
+                        || (ax_label.len() > target.text.len() + 4 && (tight_geo || text_related)))
+                {
+                    target.text = ax_label;
+                }
+                if is_control_container
+                    || (ax_rect.area() <= target.rect.area() * 4.5
+                        && ax_rect.width <= container.width * 0.85)
+                {
+                    target.rect = ax_rect;
+                }
+            } else {
+                // Keep both distinct: preserve the OCR text node as-is and add the AX control
+                // separately so neither contaminates the other's label or role.
+                nodes.push(ScreenNode {
+                    id: 0,
+                    role: ax_role,
+                    text: if ax_label.is_empty() {
+                        compact_ax_role(&ax_el.role)
+                    } else {
+                        ax_label
+                    },
+                    rect: ax_rect,
+                    source: NodeSource::Ax,
+                });
             }
         } else {
             // Avoid adding duplicate AX controls that occupy the exact same rect.
