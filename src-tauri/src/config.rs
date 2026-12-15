@@ -47,6 +47,7 @@ pub enum TtsProvider {
     Qwen,
     Edge,
     Piper,
+    Macos,
     Off,
 }
 
@@ -70,7 +71,17 @@ pub struct AudioConfig {
     pub english_voice: String,
     pub min_silence_duration_ms: u32,
     pub whisper_mode_rms_threshold: f32,
+    /// Opt-in macOS VoiceProcessingIO (AEC) capture. Off by default: clean cpal 16 kHz mono
+    /// capture is more reliable on many Macs; while TTS plays, input is muted automatically.
+    pub voice_processing: bool,
+    /// Active ASR backend: `whisper` (large-v3-turbo when installed) or `sherpa-onnx`.
+    pub asr_backend: String,
+    /// Optional absolute or `~/` Whisper model path; empty uses `~/.chief/models/<WHISPER>`.
+    #[serde(default, alias = "whisper_model")]
+    pub whisper_model_path: Option<String>,
     pub inactive_models: Vec<String>,
+    #[serde(skip)]
+    pub tts_voice_replies: bool,
     #[serde(skip)]
     pub tts_temperature: f32,
     #[serde(skip)]
@@ -92,6 +103,9 @@ pub struct TtsConfig {
     pub provider: Option<TtsProvider>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    /// Speak replies aloud. Off by default: pure action turns show the HUD pill + caption only;
+    /// spoken questions and answers still speak when a voice turn asks for one.
+    pub voice_replies: bool,
     pub temperature: f32,
     pub top_p: f32,
     pub repetition_penalty: f32,
@@ -105,6 +119,7 @@ impl Default for TtsConfig {
         Self {
             provider: None,
             voice: None,
+            voice_replies: false,
             temperature: crate::audio::qwen_tts::DEFAULT_TEMPERATURE,
             top_p: crate::audio::qwen_tts::DEFAULT_TOP_P,
             repetition_penalty: crate::audio::qwen_tts::DEFAULT_REPETITION_PENALTY,
@@ -189,7 +204,11 @@ impl Default for AudioConfig {
             english_voice: crate::models::ENGLISH_VOICE.into(),
             min_silence_duration_ms: 700,
             whisper_mode_rms_threshold: crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD,
+            voice_processing: false,
+            asr_backend: "whisper".into(),
+            whisper_model_path: None,
             inactive_models: Vec::new(),
+            tts_voice_replies: false,
             tts_temperature: crate::audio::qwen_tts::DEFAULT_TEMPERATURE,
             tts_top_p: crate::audio::qwen_tts::DEFAULT_TOP_P,
             tts_repetition_penalty: crate::audio::qwen_tts::DEFAULT_REPETITION_PENALTY,
@@ -247,6 +266,25 @@ impl Config {
         } else {
             crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD
         };
+        cfg.audio.asr_backend = match cfg.audio.asr_backend.trim().to_ascii_lowercase().as_str() {
+            "sherpa" | "sherpa-onnx" | "sherpa_onnx" => "sherpa-onnx".into(),
+            _ => "whisper".into(),
+        };
+        cfg.audio.whisper_model_path = cfg
+            .audio
+            .whisper_model_path
+            .take()
+            .map(|path| path.trim().to_owned())
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                if let Some(rest) = path.strip_prefix("~/") {
+                    dirs::home_dir()
+                        .map(|home| home.join(rest).display().to_string())
+                        .unwrap_or(path)
+                } else {
+                    path
+                }
+            });
         if let Some(provider) = cfg.tts.provider {
             cfg.audio.tts_provider = provider;
         }
@@ -291,7 +329,30 @@ impl Config {
         cfg.audio.tts_instruct = cfg.tts.instruct.clone();
         cfg.audio.tts_fallback_provider = cfg.tts.fallback_provider.clone();
         cfg.audio.tts_fallback_voice = cfg.tts.fallback_voice.clone();
+        cfg.sync_tts_mirrors();
         Ok(cfg)
+    }
+
+    /// Keeps the derived `AudioConfig` TTS mirrors in step with `[tts]` after settings edits.
+    pub fn sync_tts_mirrors(&mut self) {
+        self.audio.tts_voice_replies = self.tts.voice_replies;
+        self.audio.tts_temperature = self.tts.temperature;
+        self.audio.tts_top_p = self.tts.top_p;
+        self.audio.tts_repetition_penalty = self.tts.repetition_penalty;
+        self.audio.tts_instruct = self.tts.instruct.clone();
+        self.audio.tts_fallback_provider = self.tts.fallback_provider.clone();
+        self.audio.tts_fallback_voice = self.tts.fallback_voice.clone();
+    }
+
+    /// Resolves the configured Whisper model path (or the default location).
+    pub fn whisper_model_path(&self) -> PathBuf {
+        self.audio
+            .whisper_model_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Self::chief_dir().join("models").join(crate::models::WHISPER))
     }
 }
 
@@ -308,19 +369,70 @@ impl LiveConfig {
     }
 
     pub fn edit(&self, edit: impl FnOnce(&mut Config)) -> anyhow::Result<()> {
-        use std::io::Write;
         let mut config = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let mut next = config.clone();
         edit(&mut next);
-        let dir = Config::chief_dir();
-        std::fs::create_dir_all(&dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        file.write_all(toml::to_string_pretty(&next)?.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(Config::path())?;
+        next.sync_tts_mirrors();
+        write_config_atomic(&Config::path(), &next)?;
         *config = next;
         Ok(())
     }
+}
+
+fn merge_toml(dst: &mut toml::Table, src: toml::Table) {
+    for (key, value) in src {
+        match (dst.get_mut(&key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
+                merge_toml(existing, incoming)
+            }
+            (_, value) => {
+                dst.insert(key, value);
+            }
+        }
+    }
+}
+
+/// Serializes `config` into `existing` TOML, overwriting only managed keys and preserving
+/// unrelated sections/keys already present in `~/.chief/config.toml`.
+pub fn merge_config_preserving(existing: toml::Table, config: &Config) -> anyhow::Result<toml::Table> {
+    let mut table = existing;
+    let serialized = toml::Value::try_from(config)?.as_table().cloned().unwrap_or_default();
+    merge_toml(&mut table, serialized);
+    if config.audio.whisper_model_path.is_none() {
+        if let Some(audio) = table.get_mut("audio").and_then(toml::Value::as_table_mut) {
+            audio.remove("whisper_model_path");
+            audio.remove("whisper_model");
+        }
+    }
+    if config.tts.provider.is_none() {
+        if let Some(tts) = table.get_mut("tts").and_then(toml::Value::as_table_mut) {
+            tts.remove("provider");
+        }
+    }
+    if config.tts.voice.is_none() {
+        if let Some(tts) = table.get_mut("tts").and_then(toml::Value::as_table_mut) {
+            tts.remove("voice");
+        }
+    }
+    Ok(table)
+}
+
+/// Atomically writes `config` to `path` while preserving unrelated keys in any existing file.
+pub fn write_config_atomic(path: &std::path::Path, config: &Config) -> anyhow::Result<()> {
+    use std::io::Write;
+    let existing = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+        .unwrap_or_default();
+    let merged = merge_config_preserving(existing, config)?;
+    let body = toml::to_string_pretty(&merged)?;
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(body.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -335,6 +447,10 @@ mod tests {
         assert_eq!(cfg.audio.qwen_voice, crate::audio::qwen_tts::DEFAULT_QWEN_VOICE);
         assert_eq!(cfg.audio.tts_idle_unload_secs, 180);
         assert!((cfg.audio.whisper_mode_rms_threshold - 0.0045).abs() < 1e-6);
+        assert!(!cfg.audio.voice_processing, "VPIO must be opt-in");
+        assert!(cfg.audio.whisper_model_path.is_none());
+        assert_eq!(cfg.audio.asr_backend, "whisper");
+        assert!(!cfg.tts.voice_replies, "voice replies must be silent-by-default on actions");
 
         let disabled = Config::parse("[audio]\nwhisper_mode_rms_threshold = 0.0\n").unwrap();
         assert_eq!(disabled.audio.whisper_mode_rms_threshold, 0.0);
@@ -351,6 +467,49 @@ mod tests {
         assert_eq!(cfg.hud.margin_top, 10.0);
         assert_eq!(cfg.shortcuts, ShortcutConfig::default());
         assert_eq!(cfg.budget.monthly_cap_usd, 100.0);
+    }
+
+    #[test]
+    fn parses_voice_processing_whisper_model_voice_replies_and_macos_provider() {
+        let cfg = Config::parse(
+            "[audio]\nvoice_processing = true\nwhisper_model = \"/tmp/custom-ggml.bin\"\n[tts]\nprovider = \"macos\"\nvoice_replies = true\n",
+        )
+        .unwrap();
+        assert!(cfg.audio.voice_processing);
+        assert_eq!(cfg.audio.whisper_model_path.as_deref(), Some("/tmp/custom-ggml.bin"));
+        assert!(cfg.tts.voice_replies);
+        assert!(cfg.audio.tts_voice_replies);
+        assert_eq!(cfg.tts.provider, Some(TtsProvider::Macos));
+        assert_eq!(cfg.audio.tts_provider, TtsProvider::Macos);
+
+        let expanded = Config::parse("[audio]\nwhisper_model = \"~/models/whisper.bin\"\n").unwrap();
+        let expected = dirs::home_dir().unwrap().join("models/whisper.bin").display().to_string();
+        assert_eq!(expanded.audio.whisper_model_path.as_deref(), Some(expected.as_str()));
+
+        let legacy = Config::parse("[audio]\nwhisper_model = \"/tmp/legacy.bin\"\nasr_backend = \"sherpa-onnx\"\n").unwrap();
+        assert_eq!(legacy.audio.whisper_model_path.as_deref(), Some("/tmp/legacy.bin"));
+        assert_eq!(legacy.audio.asr_backend, "sherpa-onnx");
+
+        // Atomic config update preserves unrelated keys and removes cleared optional paths.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "custom_top = \"keep\"\n[audio]\npreferred_input = \"Old\"\ncustom_audio = 42\nwhisper_model_path = \"/old.bin\"\n[tts]\nvoice_replies = true\n[unrelated]\nflag = true\n",
+        ).unwrap();
+        let mut next = Config::parse("").unwrap();
+        next.audio.preferred_input = "New Mic".into();
+        next.tts.voice_replies = false;
+        next.audio.whisper_model_path = None;
+        write_config_atomic(&path, &next).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(table["custom_top"].as_str(), Some("keep"));
+        assert_eq!(table["unrelated"]["flag"].as_bool(), Some(true));
+        assert_eq!(table["audio"]["custom_audio"].as_integer(), Some(42));
+        assert_eq!(table["audio"]["preferred_input"].as_str(), Some("New Mic"));
+        assert!(table["audio"].get("whisper_model_path").is_none());
+        assert_eq!(table["tts"]["voice_replies"].as_bool(), Some(false));
     }
 
     #[test]

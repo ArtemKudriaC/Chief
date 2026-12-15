@@ -5,7 +5,9 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::{
-    audio::{self, RuntimeAudio},
+    audio::{
+        self, model_manager::WhisperModelManager, model_manager::WhisperModelStatus, RuntimeAudio,
+    },
     brain::Brain,
     config::{BrainConfig, BudgetConfig, Config, LiveConfig, TtsProvider},
     memory::{self, PlaybookEntry},
@@ -23,13 +25,29 @@ pub fn open(app: &AppHandle) -> Result<WebviewWindow> {
     }
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("settings.html".into()))
         .title("Chief Settings")
-        .inner_size(720.0, 520.0)
-        .min_inner_size(620.0, 440.0)
+        .inner_size(760.0, 560.0)
+        .min_inner_size(660.0, 460.0)
         .center()
         .focusable(true)
         .build()?;
     window.set_focus()?;
     Ok(window)
+}
+
+/// Registers the standard macOS Settings shortcut (`Cmd+,`).
+pub fn register_settings_shortcut(app: &AppHandle) -> Result<()> {
+    let shortcut: Shortcut = "CommandOrControl+Comma"
+        .parse()
+        .context("Invalid Settings shortcut")?;
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _, event| {
+            if event.state() == ShortcutState::Pressed {
+                if let Err(error) = open(app) {
+                    tracing::warn!(%error, "Cannot open Chief Settings");
+                }
+            }
+        })?;
+    Ok(())
 }
 
 pub fn require_settings(window: &WebviewWindow) -> Result<()> {
@@ -88,6 +106,9 @@ pub struct SettingsView {
     key_status: &'static str,
     launch_at_login: bool,
     qwen_status: audio::qwen_tts::QwenStatus,
+    whisper: WhisperModelStatus,
+    input_devices: Vec<String>,
+    metal_whisper_active: bool,
 }
 
 #[tauri::command]
@@ -105,13 +126,252 @@ pub async fn settings_view(window: WebviewWindow) -> Result<SettingsView, String
     let qwen_status = tokio::task::spawn_blocking(audio::qwen_tts::status)
         .await
         .map_err(ui_error)?;
+    let whisper_manager = window.state::<WhisperModelManager>();
+    let whisper = whisper_manager.status(&config.whisper_model_path());
+    let metal_whisper_active = config.audio.asr_backend != "sherpa-onnx"
+        && whisper.status == "installed";
+    let input_devices = tokio::task::spawn_blocking(audio::capture::input_device_names)
+        .await
+        .unwrap_or_default();
     Ok(SettingsView {
         config,
         models,
         key_status,
         launch_at_login,
         qwen_status,
+        whisper,
+        input_devices,
+        metal_whisper_active,
     })
+}
+
+fn reload_audio(window: &WebviewWindow) -> Result<(), String> {
+    let config = window.state::<LiveConfig>().get();
+    window
+        .state::<RuntimeAudio>()
+        .reload(window.app_handle(), config.audio)
+        .map_err(ui_error)
+}
+
+#[tauri::command]
+pub fn settings_save_asr(
+    window: WebviewWindow,
+    backend: String,
+    whisper_model_path: Option<String>,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let backend = match backend.trim().to_ascii_lowercase().as_str() {
+        "sherpa" | "sherpa-onnx" | "sherpa_onnx" => "sherpa-onnx".to_owned(),
+        "whisper" | "whisper-rs" | "" => "whisper".to_owned(),
+        other => return Err(format!("Unknown ASR backend: {other}")),
+    };
+    window
+        .state::<LiveConfig>()
+        .edit(|config| {
+            config.audio.asr_backend = backend;
+            if let Some(path) = whisper_model_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                config.audio.whisper_model_path = Some(path.to_owned());
+            }
+        })
+        .map_err(ui_error)?;
+    reload_audio(&window)
+}
+
+#[tauri::command]
+pub fn settings_save_microphone(
+    window: WebviewWindow,
+    preferred_input: String,
+    voice_processing: bool,
+    min_silence_duration_ms: u32,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    window
+        .state::<LiveConfig>()
+        .edit(|config| {
+            config.audio.preferred_input = preferred_input.trim().chars().take(120).collect();
+            config.audio.voice_processing = voice_processing;
+            config.audio.min_silence_duration_ms = min_silence_duration_ms.clamp(400, 1500);
+        })
+        .map_err(ui_error)?;
+    reload_audio(&window)
+}
+
+fn parse_tts_provider(provider: &str) -> Result<TtsProvider, String> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "qwen" => Ok(TtsProvider::Qwen),
+        "macos" | "system" | "say" => Ok(TtsProvider::Macos),
+        "edge" => Ok(TtsProvider::Edge),
+        "piper" => Ok(TtsProvider::Piper),
+        "off" => Ok(TtsProvider::Off),
+        other => Err(format!("Unknown TTS provider: {other}")),
+    }
+}
+
+#[tauri::command]
+pub fn settings_save_tts(
+    window: WebviewWindow,
+    voice_replies: bool,
+    provider: String,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let provider = parse_tts_provider(&provider)?;
+    window
+        .state::<LiveConfig>()
+        .edit(|config| {
+            config.tts.voice_replies = voice_replies;
+            config.tts.provider = Some(provider);
+            config.audio.tts_provider = provider;
+        })
+        .map_err(ui_error)?;
+    reload_audio(&window)
+}
+
+#[tauri::command]
+pub async fn settings_test_tts(window: WebviewWindow) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    let audio_cfg = window.state::<LiveConfig>().get().audio;
+    audio::test_voice(window.app_handle().clone(), audio_cfg, "Готово.")
+        .await
+        .map_err(ui_error)
+}
+
+#[tauri::command]
+pub fn settings_whisper_status(window: WebviewWindow) -> Result<WhisperModelStatus, String> {
+    require_settings(&window).map_err(ui_error)?;
+    let config = window.state::<LiveConfig>().get();
+    let manager = window.state::<WhisperModelManager>();
+    Ok(manager.status(&config.whisper_model_path()))
+}
+
+#[tauri::command]
+pub async fn settings_download_whisper(window: WebviewWindow) -> Result<WhisperModelStatus, String> {
+    require_settings(&window).map_err(ui_error)?;
+    let app = window.app_handle().clone();
+    let manager = window.state::<WhisperModelManager>().inner().clone();
+    let dest = window.state::<LiveConfig>().get().whisper_model_path();
+    let config = window.state::<LiveConfig>();
+    audio::model_manager::download_whisper(&app, &manager, &dest, &config)
+        .await
+        .map_err(ui_error)?;
+    reload_audio(&window)?;
+    Ok(manager.status(&dest))
+}
+
+#[tauri::command]
+pub fn settings_cancel_whisper(window: WebviewWindow) -> Result<bool, String> {
+    require_settings(&window).map_err(ui_error)?;
+    Ok(window.state::<WhisperModelManager>().cancel())
+}
+
+#[tauri::command]
+pub fn settings_remove_whisper(window: WebviewWindow) -> Result<WhisperModelStatus, String> {
+    require_settings(&window).map_err(ui_error)?;
+    let manager = window.state::<WhisperModelManager>().inner().clone();
+    if manager.is_downloading() {
+        return Err("Cancel the active Whisper download before removing the model".into());
+    }
+    let path = window.state::<LiveConfig>().get().whisper_model_path();
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.is_file() || meta.file_type().is_symlink() {
+            std::fs::remove_file(&path).map_err(ui_error)?;
+        }
+    }
+    let _ = std::fs::remove_file(format!("{}.part", path.display()));
+    window
+        .state::<LiveConfig>()
+        .edit(|config| {
+            config.audio.whisper_model_path = None;
+        })
+        .map_err(ui_error)?;
+    reload_audio(&window)?;
+    let config = window.state::<LiveConfig>().get();
+    Ok(manager.status(&config.whisper_model_path()))
+}
+
+#[derive(Serialize, Clone)]
+pub struct MicLevel {
+    pub level: f64,
+    pub rms: f32,
+}
+
+static MIC_METER: std::sync::Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    std::sync::Mutex::new(None);
+
+fn stop_mic_meter_thread() {
+    if let Some(flag) = MIC_METER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[tauri::command]
+pub fn settings_mic_meter_start(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    stop_mic_meter_thread();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *MIC_METER.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop.clone());
+    let preferred = window.state::<LiveConfig>().get().audio.preferred_input;
+    std::thread::Builder::new()
+        .name("chief-settings-mic-meter".into())
+        .spawn(move || {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::sync::Arc;
+            let (frames_tx, frames_rx) = crossbeam_channel::bounded(32);
+            let (errors_tx, _errors_rx) = crossbeam_channel::bounded::<String>(4);
+            let sequence = Arc::new(AtomicU64::new(0));
+            let Ok(_stream) = audio::capture::start(&preferred, frames_tx, errors_tx, sequence)
+            else {
+                let _ = app.emit_to(
+                    LABEL,
+                    "chief:settings-mic-level",
+                    MicLevel { level: 0.0, rms: 0.0 },
+                );
+                return;
+            };
+            let mut smoothed = 0.0_f64;
+            let mut last_window_check = std::time::Instant::now();
+            while !stop.load(Ordering::Acquire) {
+                if app.get_webview_window(LABEL).is_none() {
+                    break;
+                }
+                if last_window_check.elapsed() >= std::time::Duration::from_millis(250) {
+                    last_window_check = std::time::Instant::now();
+                }
+                match frames_rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                    Ok(frame) => {
+                        let rms = audio::capture::rms(&frame.samples);
+                        let db = 20.0 * f64::from(rms.max(1e-5)).log10();
+                        let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+                        smoothed = smoothed * 0.6 + level * 0.4;
+                        let _ = app.emit_to(
+                            LABEL,
+                            "chief:settings-mic-level",
+                            MicLevel {
+                                level: smoothed,
+                                rms,
+                            },
+                        );
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(ui_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn settings_mic_meter_stop(window: WebviewWindow) -> Result<(), String> {
+    require_settings(&window).map_err(ui_error)?;
+    stop_mic_meter_thread();
+    Ok(())
 }
 
 #[tauri::command]

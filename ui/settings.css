@@ -597,6 +597,42 @@ button:disabled { opacity: 0.45; cursor: default; }
   color: var(--ink-2);
 }
 
+/* ---- Voice & Audio controls ---- */
+.meter-control {
+  gap: 10px;
+  min-width: 210px;
+}
+.meter-track {
+  flex: 1;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--control-bg);
+  overflow: hidden;
+}
+.meter-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: var(--r-pill);
+  background: var(--green);
+  transition: width 80ms linear;
+}
+.meter-label {
+  min-width: 68px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.range-control {
+  width: 150px;
+  accent-color: var(--accent);
+}
+.range-control:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-ctrl);
+}
+
 /* ---- Memory editor & lists ---- */
 .memory-group {
   display: flex;

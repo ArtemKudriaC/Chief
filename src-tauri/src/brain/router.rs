@@ -230,6 +230,12 @@ impl Brain {
 
         let state = app.state::<AppState>();
         let voice = guard.is_some();
+        let voice_replies = app
+            .state::<crate::config::LiveConfig>()
+            .get()
+            .tts
+            .voice_replies;
+        let silent_action = action_turn_is_silent(voice_replies, prompt);
         let (enable_tts, enable_followup) = turn_audio_policy_for(voice, whisper_mode);
         let speech = if enable_tts { speech } else { None };
         hud::emit(
@@ -307,7 +313,14 @@ impl Brain {
             }
             result = tokio::time::timeout(Duration::from_secs(350), async {
                 let response = self
-                    .run(app, prompt, speech.as_ref(), image_base64.as_deref(), &turn_saved)
+                    .run(
+                        app,
+                        prompt,
+                        speech.as_ref(),
+                        image_base64.as_deref(),
+                        &turn_saved,
+                        silent_action,
+                    )
                     .await?;
                 if let Some(speech) = &speech {
                     speech.finish().await;
@@ -432,6 +445,7 @@ impl Brain {
         speech: Option<&SpeechTurn>,
         image_base64: Option<&str>,
         turn_saved: &AtomicBool,
+        silent_action: bool,
     ) -> Result<String> {
         let voice_mode = speech.is_some();
         let mut telemetry = TurnTelemetry {
@@ -458,8 +472,10 @@ impl Brain {
         if voice_mode && image_base64.is_none() {
             if let Some(reply) = crate::brain::steer::consume_matching_partial_fast_path(prompt) {
                 telemetry.fast_path_ms = Some(0);
-                if let Some(speech) = speech {
-                    speech.sentence(&reply);
+                if !silent_action {
+                    if let Some(speech) = speech {
+                        speech.sentence(&reply);
+                    }
                 }
                 let mut history = self.history.lock().await;
                 push_turn_history(
@@ -517,8 +533,10 @@ impl Brain {
                             reset: false,
                         },
                     );
-                    if let Some(speech) = speech {
-                        speech.sentence(&reply);
+                    if !silent_action {
+                        if let Some(speech) = speech {
+                            speech.sentence(&reply);
+                        }
                     }
                     let mut history = self.history.lock().await;
                     push_turn_history(
@@ -622,8 +640,10 @@ impl Brain {
                                     reset: false,
                                 },
                             );
-                            if let Some(speech) = speech {
-                                speech.sentence(&reply);
+                            if !silent_action {
+                                if let Some(speech) = speech {
+                                    speech.sentence(&reply);
+                                }
                             }
                             let mut h = self.history.lock().await;
                             push_turn_history(
@@ -934,11 +954,13 @@ impl Brain {
                             set_phase(app, Phase::Speaking);
                         }
                         round_text.push_str(delta);
-                        if let Some(speech) = speech {
-                            stream_sentences.push(delta, |sentence| {
-                                streamed_any_sentence = true;
-                                speech.sentence(&sentence);
-                            });
+                        if !silent_action {
+                            if let Some(speech) = speech {
+                                stream_sentences.push(delta, |sentence| {
+                                    streamed_any_sentence = true;
+                                    speech.sentence(&sentence);
+                                });
+                            }
                         }
                         hud::emit(
                             app,
@@ -1144,8 +1166,10 @@ impl Brain {
                     }
                     hud::emit(app, ChiefEvent::Progress { text: String::new() });
                     // Flush any trailing partial sentence into pipelined TTS.
-                    if let Some(speech) = speech {
-                        stream_sentences.flush(|sentence| speech.sentence(&sentence));
+                    if !silent_action {
+                        if let Some(speech) = speech {
+                            stream_sentences.flush(|sentence| speech.sentence(&sentence));
+                        }
                     }
 
                     // Persist the full turn (including tool_use/tool_result blocks) into history,
@@ -1449,7 +1473,12 @@ impl Brain {
                     &round_text,
                     prompt,
                 ) {
-                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    hud::emit(
+                        app,
+                        ChiefEvent::Progress {
+                            text: if silent_action { short_reply.clone() } else { String::new() },
+                        },
+                    );
                     hud::emit(
                         app,
                         ChiefEvent::Assistant {
@@ -1457,8 +1486,10 @@ impl Brain {
                             reset: true,
                         },
                     );
-                    if let Some(speech) = speech {
-                        speech.sentence(&short_reply);
+                    if !silent_action {
+                        if let Some(speech) = speech {
+                            speech.sentence(&short_reply);
+                        }
                     }
                     let mut turn_messages = messages[turn_start..].to_vec();
                     turn_messages.push(json!({"role": "user", "content": results}));
@@ -1475,7 +1506,12 @@ impl Brain {
                     prompt,
                     any_pending_confirmation,
                 ) {
-                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    hud::emit(
+                        app,
+                        ChiefEvent::Progress {
+                            text: if silent_action { short_reply.clone() } else { String::new() },
+                        },
+                    );
                     hud::emit(
                         app,
                         ChiefEvent::Assistant {
@@ -1483,8 +1519,10 @@ impl Brain {
                             reset: true,
                         },
                     );
-                    if let Some(speech) = speech {
-                        speech.sentence(&short_reply);
+                    if !silent_action {
+                        if let Some(speech) = speech {
+                            speech.sentence(&short_reply);
+                        }
                     }
                     let mut turn_messages = messages[turn_start..].to_vec();
                     turn_messages.push(json!({"role": "user", "content": results}));
@@ -1789,10 +1827,34 @@ fn is_direct_action_prompt(prompt: &str) -> bool {
         "scroll",
         "hotkey",
         "type_text",
+        "открой",
+        "открыть",
+        "запусти",
+        "запустить",
+        "закрой",
+        "закрыть",
+        "переключись",
+        "переключи",
+        "подсвети",
+        "подсветить",
+        "убери",
+        "open",
+        "launch",
+        "switch",
+        "focus",
+        "close",
+        "highlight",
+        "clear",
     ];
     IMPERATIVE_ACTIONS
         .iter()
         .any(|cue| prompt_contains_word(&lower, cue))
+}
+
+/// Silent-by-default on pure action turns when `[tts] voice_replies = false`: skip TTS and
+/// show the HUD status pill + caption instead. Spoken questions/answers still speak.
+fn action_turn_is_silent(voice_replies: bool, prompt: &str) -> bool {
+    !voice_replies && is_direct_action_prompt(prompt)
 }
 
 /// Action Short-Circuit decision for clean, self-contained Round-1 `ui_act` batches.
@@ -3409,6 +3471,15 @@ mod tests {
             try_action_short_circuit(&mixed, "Напиши привет", false),
             None
         );
+
+        // Silent-by-default on actions: voice_replies=false mutes action turns; questions still speak.
+        assert!(action_turn_is_silent(false, "Напиши привет"));
+        assert!(action_turn_is_silent(false, "Открой Dia"));
+        assert!(action_turn_is_silent(false, "Подсвети кнопку поиска"));
+        assert!(!action_turn_is_silent(false, "Что на экране?"));
+        assert!(!action_turn_is_silent(false, "Где тут поиск?"));
+        assert!(!action_turn_is_silent(true, "Напиши привет"));
+        assert!(!action_turn_is_silent(true, "Открой Dia"));
 
         // Information-seeking / read questions never short-circuit even with a successful ui_act.
         for question in [

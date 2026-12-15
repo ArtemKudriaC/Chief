@@ -16,6 +16,25 @@ pub struct Frame {
     pub samples: [f32; FRAME],
 }
 
+/// Lists available input device names for the Settings microphone picker.
+pub fn input_device_names() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    let Ok(devices) = host.input_devices() else {
+        return names;
+    };
+    for device in devices {
+        let Ok(description) = device.description() else {
+            continue;
+        };
+        let name = description.name().trim().to_owned();
+        if !name.is_empty() && !names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 pub fn start(
     preferred: &str,
     frames: Sender<Frame>,

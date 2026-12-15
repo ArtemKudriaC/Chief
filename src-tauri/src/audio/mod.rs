@@ -1,10 +1,11 @@
 mod barge_in;
-mod capture;
+pub mod capture;
 pub mod duplex;
 pub mod edge_tts;
 pub mod hotwords;
 mod kws_vad;
 pub mod metrics;
+pub mod model_manager;
 pub mod qwen_tts;
 pub mod sentence_stream;
 mod stt;
@@ -26,7 +27,7 @@ use crate::{
     brain::Brain,
     config::AudioConfig,
     hud::{self, ChiefEvent, Confirmations},
-    models::{Models, KWS, VAD, WHISPER},
+    models::{whisper_model_path, Models, KWS, VAD, WHISPER},
     state::{AppState, Phase},
 };
 
@@ -228,6 +229,8 @@ impl Audio {
         let worker_app = app.clone();
         let worker_models = models.clone();
         let prompt = config.initial_prompt.clone();
+        let worker_whisper_model = config.whisper_model_path.clone();
+        let worker_asr_backend = config.asr_backend.clone();
         let worker_in_flight = partial_in_flight.clone();
         let worker_generation = partial_generation.clone();
         let worker_mic = mic.clone();
@@ -238,6 +241,8 @@ impl Audio {
                 transcribe(
                     worker_app,
                     worker_models,
+                    worker_whisper_model,
+                    worker_asr_backend,
                     prompt,
                     speech,
                     partials_rx,
@@ -459,6 +464,16 @@ impl FollowUpSession {
     }
 }
 
+/// When VPIO is disabled, mute mic capture while TTS plays so speaker output never feeds
+/// wake-word/VAD/partial-STT loops. Manual push-to-talk (`capturing`) stays live.
+fn capture_muted_while_speaking(
+    voice_processing: bool,
+    is_speaking: bool,
+    capturing: bool,
+) -> bool {
+    !voice_processing && is_speaking && !capturing
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     app: AppHandle,
@@ -498,7 +513,7 @@ fn capture_loop(
                          vpio_mic_tx: &Sender<[f32; FRAME]>,
                          vpio_mic_rx: &Receiver<[f32; FRAME]>,
                          frames_rx: &Receiver<capture::Frame>| {
-        if duplex.is_some() {
+        if !config.voice_processing || duplex.is_some() {
             return;
         }
         // Drop the idle cpal input stream BEFORE opening VoiceProcessingIO so CoreAudio HAL
@@ -537,7 +552,6 @@ fn capture_loop(
         if state.mic_enabled() && duplex.is_none() && cpal_stream.is_none() {
             let mut open = || -> Result<_> {
                 if detectors.is_none() {
-                    models.file(WHISPER)?;
                     detectors = Some((
                         Wake::open(&models)?,
                         Endpoint::open(&models, config.min_silence_duration_ms)?,
@@ -1196,6 +1210,13 @@ fn capture_loop(
                 if !state.mic_enabled() || cpal_stream.is_none() || duplex.is_some() {
                     continue;
                 }
+                if capture_muted_while_speaking(
+                    config.voice_processing,
+                    playback.is_speaking(),
+                    target.is_some() || held.is_some(),
+                ) {
+                    continue;
+                }
                 let Some((wake, endpoint)) = &mut detectors else { continue };
                 tracing::trace!(target: "chief::audio::capture", rms = capture::rms(&frame.samples), "Microphone frame");
                 // Only reset wake-word detector on dropped idle frames; never abort an active follow-up!
@@ -1555,6 +1576,8 @@ enum SttWork {
 fn transcribe(
     app: AppHandle,
     models: Models,
+    whisper_model: Option<String>,
+    asr_backend: String,
     prompt: String,
     recordings: Receiver<Recording>,
     partials: Receiver<PartialRequest>,
@@ -1605,8 +1628,13 @@ fn transcribe(
                 {
                     continue;
                 }
+                if asr_backend == "sherpa-onnx" {
+                    continue;
+                }
                 if whisper.is_none() {
-                    match models.file(WHISPER).and_then(|path| stt::Whisper::open(&path)) {
+                    match whisper_model_path(&models, whisper_model.as_deref())
+                        .and_then(|path| stt::Whisper::open(&path))
+                    {
                         Ok(w) => whisper = Some(w),
                         Err(error) => {
                             tracing::debug!(%error, "Whisper unavailable for partial");
@@ -1676,8 +1704,17 @@ fn transcribe(
                     recording.ptt_active_rms,
                 );
                 let mut run = || -> Result<String> {
+                    if asr_backend == "sherpa-onnx" {
+                        let fallback = stt::SherpaFallback::open(&models)?;
+                        return Ok(fallback.transcribe(
+                            &prepared_samples,
+                            &hotwords::live_hotwords_payload(),
+                        ));
+                    }
                     if whisper.is_none() {
-                        match models.file(WHISPER).and_then(|path| stt::Whisper::open(&path)) {
+                        match whisper_model_path(&models, whisper_model.as_deref())
+                            .and_then(|path| stt::Whisper::open(&path))
+                        {
                             Ok(w) => whisper = Some(w),
                             Err(error) => {
                                 tracing::warn!(%error, "Whisper unavailable; falling back to sherpa-onnx");

@@ -57,6 +57,7 @@ pub(crate) enum VoiceRoute {
     Qwen { voice: String, fallback_piper: String },
     Edge { voice: String, fallback_piper: String },
     Piper { voice: String },
+    Macos { fallback_piper: String },
 }
 
 pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute {
@@ -68,6 +69,9 @@ pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute
     match config.tts_provider {
         TtsProviderKind::Off => VoiceRoute::Off,
         TtsProviderKind::Piper => VoiceRoute::Piper { voice: piper_id },
+        TtsProviderKind::Macos => VoiceRoute::Macos {
+            fallback_piper: piper_id,
+        },
         TtsProviderKind::Qwen => VoiceRoute::Qwen {
             voice: qwen_tts::normalize_speaker(&config.qwen_voice).to_owned(),
             fallback_piper: piper_id,
@@ -1417,7 +1421,7 @@ async fn playback_actor(
                     let handle = tokio::spawn(async move { edge_tts::prewarm_ws(ttfb).await });
                     prewarm_slot = Some((ticket, handle));
                 }
-                TtsProviderKind::Piper | TtsProviderKind::Off => {}
+                TtsProviderKind::Piper | TtsProviderKind::Macos | TtsProviderKind::Off => {}
             },
             Job::Prewarm(_) => {}
             Job::Speak(ticket, text) if !ticket.cancelled() => {
@@ -1662,6 +1666,59 @@ async fn playback_actor(
                             )
                             .await;
                         }
+                    }
+                    VoiceRoute::Macos { fallback_piper } => {
+                        let mac_config = config.clone();
+                        let synth_text = text.clone();
+                        let synth_ticket = ticket.clone();
+                        let item_token = CancellationToken::new();
+                        let token = item_token.clone();
+                        let handle = tokio::spawn(async move {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            let cancel_watch = cancel.clone();
+                            let watch_token = token.clone();
+                            let watch_ticket = synth_ticket.clone();
+                            let watcher = tokio::spawn(async move {
+                                while !watch_token.is_cancelled() {
+                                    if watch_ticket.cancelled() {
+                                        cancel_watch.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                }
+                            });
+                            let res = run_say_fallback(
+                                &synth_text,
+                                &mac_config,
+                                language(&synth_text),
+                                cancel,
+                            )
+                            .await;
+                            watcher.abort();
+                            res?.context("macOS speech synthesis produced no audio")
+                        });
+                        queue.push_back(SynthItem::Buffered {
+                            ticket,
+                            text,
+                            fallback_piper,
+                            provider_label: "macos",
+                            cooperative_cancel: false,
+                            item_token,
+                            handle,
+                        });
+                        drain_completed(
+                            &mut queue,
+                            &mut active_output,
+                            &models,
+                            &config,
+                            &target_gain,
+                            &duplex_bus,
+                            &piper_cache,
+                            &speaking,
+                            &qwen_notice_shown,
+                            None,
+                        )
+                        .await;
                     }
                 }
             }
@@ -2178,6 +2235,28 @@ pub(super) async fn preview(
                 out.finish_to_silence();
                 Ok(())
             }
+            VoiceRoute::Macos { .. } => {
+                let pcm = run_say_fallback(
+                    &text,
+                    &config,
+                    language(&text),
+                    ticket.cancel.clone(),
+                )
+                .await?
+                .context("macOS speech synthesis is unavailable")?;
+                let mut out = TurnOutput::open_or_attach(
+                    ticket,
+                    target_gain,
+                    &Arc::new(Mutex::new(None)),
+                )?;
+                out.queue_pcm(&pcm, &text);
+                out.wait_drained().await;
+                if out.failed() {
+                    bail!("Playback device did not finish the voice sample");
+                }
+                out.finish_to_silence();
+                Ok(())
+            }
             VoiceRoute::Piper { voice } => {
                 let models = Models::from_config();
                 let piper_cache = Arc::new(Mutex::new((None, None)));
@@ -2447,6 +2526,20 @@ mod tests {
             select_voice_route(&cfg, "Привет"),
             VoiceRoute::Piper {
                 voice: crate::models::RUSSIAN_VOICE.into(),
+            }
+        );
+
+        cfg.tts_provider = TtsProviderKind::Macos;
+        assert_eq!(
+            select_voice_route(&cfg, "Привет"),
+            VoiceRoute::Macos {
+                fallback_piper: crate::models::RUSSIAN_VOICE.into(),
+            }
+        );
+        assert_eq!(
+            select_voice_route(&cfg, "Hello"),
+            VoiceRoute::Macos {
+                fallback_piper: crate::models::ENGLISH_VOICE.into(),
             }
         );
 

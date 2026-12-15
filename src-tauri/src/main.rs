@@ -626,12 +626,19 @@ fn main() {
         .init();
 
     let cfg = Config::load();
-    let models = models::Models::from_config();
-    let whisper_present = models.file(models::WHISPER).is_ok();
+    let whisper_path = cfg
+        .audio
+        .whisper_model_path
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Config::chief_dir().join("models").join(models::WHISPER));
+    let whisper_present = whisper_path.is_file();
     tracing::info!(
-        asr_backend = if whisper_present { "whisper" } else { "sherpa-onnx" },
-        whisper_model = %Config::chief_dir().join("models").join(models::WHISPER).display(),
+        asr_backend = if cfg.audio.asr_backend == "sherpa-onnx" { "sherpa-onnx" } else if whisper_present { "whisper" } else { "sherpa-onnx" },
+        whisper_model = %whisper_path.display(),
         whisper_present,
+        voice_processing = cfg.audio.voice_processing,
+        voice_replies = cfg.tts.voice_replies,
         initial_prompt_chars = cfg.audio.initial_prompt.chars().count(),
         hangover_ms = cfg.audio.min_silence_duration_ms,
         "Voice ASR backend status"
@@ -650,6 +657,7 @@ fn main() {
         .manage(config::LiveConfig::new(cfg.clone()))
         .manage(audio::RuntimeAudio::new(cfg.audio.enabled))
         .manage(models::ModelManager::default())
+        .manage(audio::model_manager::WhisperModelManager::default())
         .manage(onboarding::OnboardingDownloads::default())
         .manage(Confirmations::default())
         .manage(CardActions::default())
@@ -691,6 +699,16 @@ fn main() {
             settings::settings_delete_tool,
             settings::settings_open_chief_dir,
             settings::settings_open_onboarding,
+            settings::settings_save_asr,
+            settings::settings_save_microphone,
+            settings::settings_save_tts,
+            settings::settings_test_tts,
+            settings::settings_whisper_status,
+            settings::settings_download_whisper,
+            settings::settings_cancel_whisper,
+            settings::settings_remove_whisper,
+            settings::settings_mic_meter_start,
+            settings::settings_mic_meter_stop,
             onboarding::onboarding_state,
             onboarding::onboarding_verify_key,
             onboarding::check_permissions,
@@ -724,6 +742,9 @@ fn main() {
             });
             tray::build(app.handle())?;
             app.state::<audio::RuntimeAudio>().reload(app.handle(), cfg.audio.clone())?;
+            if let Err(error) = settings::register_settings_shortcut(app.handle()) {
+                tracing::warn!(%error, "Settings shortcut (Cmd+,) is unavailable");
+            }
             if let Err(error) = settings::register_ptt(app.handle(), &cfg.shortcuts.push_to_talk) {
                 tracing::warn!(%error, "Push-to-talk shortcut is unavailable");
             }

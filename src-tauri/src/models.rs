@@ -50,6 +50,23 @@ impl Models {
     }
 }
 
+/// Resolves the Whisper model path from `[audio] whisper_model_path` when configured, else the
+/// default `~/.chief/models/<WHISPER>` file. Missing configured files error so callers can
+/// fall back cleanly to sherpa-onnx.
+pub fn whisper_model_path(models: &Models, configured: Option<&str>) -> Result<PathBuf> {
+    let Some(path) = configured.map(str::trim).filter(|path| !path.is_empty()) else {
+        return models.file(WHISPER);
+    };
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        bail!(
+            "Configured Whisper model file is missing at {}",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
 pub fn model_path(path: PathBuf) -> Result<String> {
     path.into_os_string()
         .into_string()
@@ -499,5 +516,35 @@ struct PartialFile(PathBuf);
 impl Drop for PartialFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whisper_model_path_uses_configured_file_and_falls_back_to_default_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models(dir.path().to_path_buf());
+        let default_file = dir.path().join(WHISPER);
+        std::fs::write(&default_file, b"model").unwrap();
+        assert_eq!(
+            whisper_model_path(&models, None).unwrap(),
+            default_file,
+            "empty config uses ~/.chief/models/<WHISPER>"
+        );
+        assert_eq!(
+            whisper_model_path(&models, Some("   ")).unwrap(),
+            default_file
+        );
+
+        let custom = dir.path().join("custom-whisper.bin");
+        std::fs::write(&custom, b"model").unwrap();
+        assert_eq!(
+            whisper_model_path(&models, Some(custom.to_str().unwrap())).unwrap(),
+            custom
+        );
+        assert!(whisper_model_path(&models, Some("/missing/whisper.bin")).is_err());
     }
 }

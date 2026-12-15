@@ -19,7 +19,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let hud = MenuItem::with_id(app, "hud", "Hide HUD", true, None::<&str>)?;
     let mic = MenuItem::with_id(app, "mic", "Mute Mic", true, None::<&str>)?;
     let samples = MenuItem::with_id(app, "samples", "Show Sample Cards", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings...", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings...", true, Some("CmdOrCtrl+,"))?;
     let quit = MenuItem::with_id(app, "quit", "Quit Chief", true, Some("CmdOrCtrl+Q"))?;
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(app, &[&status, &sep()?, &hud, &mic, &samples, &sep()?, &settings, &quit])?;

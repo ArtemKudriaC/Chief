@@ -144,9 +144,21 @@ enabled = true
 preferred_input = "MacBook Pro Microphone"
 russian_voice = "vits-piper-ru_RU-irina-medium"
 english_voice = "vits-piper-en_US-lessac-medium"
-min_silence_duration_ms = 1100
-# Optional Whisper vocabulary hint:
+min_silence_duration_ms = 700
+voice_processing = false         # opt-in VoiceProcessingIO AEC; default uses clean cpal 16 kHz capture
+# whisper_model_path = "~/models/ggml-large-v3-turbo-q5_0.bin"   # optional custom Whisper path
+# Optional Whisper vocabulary hint (merged with running apps and memory.md terms):
 # initial_prompt = "Русский и English. Terminal, Git, Cargo, Rust, Tauri, API."
+
+[tts]
+# provider = "qwen"              # qwen | edge | piper | macos | off
+voice_replies = false            # false: pure action turns stay silent (HUD pill + caption)
+temperature = 0.3
+top_p = 0.75
+repetition_penalty = 1.12
+instruct = "Speak calmly, evenly, and neutrally in a clear matter-of-fact tone without sighs, gasps, breathiness, or dramatic emotion."
+fallback_provider = "piper"      # piper | say | off
+fallback_voice = "Milena"
 
 [brain]
 primary = "claude-haiku-5-5"

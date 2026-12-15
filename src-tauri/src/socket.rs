@@ -52,7 +52,12 @@ fn doctor() -> Result<()> {
     let cfg = crate::config::Config::load();
     let models = crate::models::Models::from_config();
     let model_dir = crate::config::Config::chief_dir().join("models");
-    let whisper_path = model_dir.join(crate::models::WHISPER);
+    let whisper_path = cfg
+        .audio
+        .whisper_model_path
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| model_dir.join(crate::models::WHISPER));
     let whisper_present = whisper_path.is_file();
     let kws_present = models.file(crate::models::KWS).is_ok();
     let vad_present = models.file(crate::models::VAD).is_ok();
@@ -77,12 +82,19 @@ fn doctor() -> Result<()> {
         if vad_present { "found" } else { "missing" }
     );
     println!(
-        "Mic: enabled={} preferred_input={:?} pre_roll_ms=300 hangover_ms={}",
-        cfg.audio.enabled, cfg.audio.preferred_input, cfg.audio.min_silence_duration_ms
+        "Mic: enabled={} preferred_input={:?} pre_roll_ms=300 hangover_ms={} voice_processing={}",
+        cfg.audio.enabled,
+        cfg.audio.preferred_input,
+        cfg.audio.min_silence_duration_ms,
+        cfg.audio.voice_processing
     );
     println!(
-        "TTS: provider={:?} voice={} fallback={} ({})",
-        cfg.audio.tts_provider, cfg.audio.qwen_voice, cfg.audio.tts_fallback_provider, cfg.audio.tts_fallback_voice
+        "TTS: provider={:?} voice={} fallback={} ({}) voice_replies={}",
+        cfg.audio.tts_provider,
+        cfg.audio.qwen_voice,
+        cfg.audio.tts_fallback_provider,
+        cfg.audio.tts_fallback_voice,
+        cfg.tts.voice_replies
     );
     let timing = crate::config::Config::chief_dir().join("voice-timing.log");
     let last_capture = std::fs::read_to_string(&timing).ok().and_then(|text| {

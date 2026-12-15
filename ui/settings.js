@@ -248,6 +248,7 @@ const PROVIDER_DESCS = {
   qwen: "Local Qwen3-TTS 0.6B on Apple Silicon Metal (~30 ms streaming TTFA, auto-unloads when idle)",
   edge: "Cloud Edge Neural TTS with optional offline Piper fallback",
   piper: "Lightweight offline VITS neural voices stored in ~/.chief/models",
+  macos: "Built-in macOS system voice via /usr/bin/say, no downloads",
   off: "Voice replies disabled; responses appear silently in the HUD",
 };
 
@@ -355,12 +356,13 @@ function syncVoiceUI() {
   const isQwen = provider === "qwen";
   const isEdge = provider === "edge";
   const isPiper = provider === "piper";
+  const isMacos = provider === "macos";
 
   $("#tts-provider-desc").textContent = PROVIDER_DESCS[provider] || PROVIDER_DESCS.qwen;
   $("#row-qwen-voice").hidden = !isQwen;
   $("#row-qwen-status").hidden = !isQwen;
-  $("#row-voice-ru").hidden = isOff || isQwen;
-  $("#row-voice-en").hidden = isOff || isQwen;
+  $("#row-voice-ru").hidden = isOff || isQwen || isMacos;
+  $("#row-voice-en").hidden = isOff || isQwen || isMacos;
   $("#row-voice-speed").hidden = isOff;
   $("#tts-rate-wrap").hidden = !isEdge;
   $("#voice-speed-label").textContent = isEdge ? "Speech speed" : "Voice preview";
@@ -798,6 +800,286 @@ $("#login").addEventListener("change", () => {
   saveGeneral(null, prevLogin);
 });
 
+// ---------------------------------------------------------------- Voice & Audio (ASR, Mic, TTS)
+
+const audioView = {
+  whisper: null,
+  devices: [],
+  metalActive: false,
+  downloading: false,
+  backend: "whisper",
+};
+
+const ASR_BACKEND_DESCS = {
+  whisper: "Whisper large-v3-turbo quantized (RU/EN) on Apple Silicon Metal",
+  "sherpa-onnx": "Lightweight sherpa-onnx transducer fallback",
+};
+
+const REPLY_PROVIDER_DESCS = {
+  macos: "Built-in macOS system voice, no downloads required",
+  qwen: "Local Qwen3-TTS 0.6B on Apple Silicon Metal",
+};
+
+function renderWhisperState() {
+  const whisper = audioView.whisper;
+  const pill = $("#whisper-status-pill");
+  const label = $("#whisper-status-label");
+  const dot = $("#whisper-status-dot");
+  const desc = $("#whisper-model-desc");
+  const downloadBtn = $("#btn-whisper-download");
+  const cancelBtn = $("#btn-whisper-cancel");
+  const removeBtn = $("#btn-whisper-remove");
+  const progressRow = $("#whisper-progress-row");
+  const fill = $("#whisper-progress-fill");
+  const progressLabel = $("#whisper-progress-label");
+
+  const status = whisper?.status || "not_installed";
+  const downloading = status === "downloading" || audioView.downloading;
+  pill.classList.toggle("is-active", status === "installed" && !downloading);
+  dot.hidden = status !== "installed" && !downloading;
+  downloadBtn.hidden = downloading || status === "installed";
+  cancelBtn.hidden = !downloading;
+  removeBtn.hidden = downloading || status === "not_installed";
+  progressRow.hidden = !downloading;
+
+  if (downloading) {
+    label.textContent = `Downloading ${whisper?.percent || 0}%`;
+    fill.style.width = `${Math.max(0, Math.min(100, whisper?.percent || 0))}%`;
+    const got = (whisper?.bytes_downloaded || 0) / 1e6;
+    const total = (whisper?.total_bytes || 574041195) / 1e6;
+    progressLabel.textContent = `${got.toFixed(0)} MB of ${total.toFixed(0)} MB`;
+    desc.textContent = whisper?.path || "ggml-large-v3-turbo-q5_0.bin";
+  } else if (status === "installed") {
+    label.textContent = "Installed";
+    desc.textContent = `${whisper.path} · ${formatSize(whisper.bytes || whisper.expected_bytes)}`;
+  } else if (status === "size_mismatch") {
+    label.textContent = "Corrupted";
+    desc.textContent = `Size mismatch (${formatSize(whisper.bytes || 0)} of ${formatSize(whisper.expected_bytes)}); download again`;
+  } else if (status === "corrupted") {
+    label.textContent = "Corrupted";
+    desc.textContent = whisper.state?.detail || "Model file is unreadable";
+  } else {
+    label.textContent = "Not installed";
+    desc.textContent = `ggml-large-v3-turbo-q5_0.bin · ${formatSize(whisper?.expected_bytes || 574041195)}`;
+  }
+  renderEngineState();
+}
+
+function renderEngineState() {
+  const pill = $("#asr-engine-pill");
+  const label = $("#asr-engine-label");
+  const desc = $("#asr-engine-desc");
+  const backend = $("#asr-backend").value;
+  const installed = audioView.whisper?.status === "installed";
+  pill.classList.toggle("is-active", backend === "whisper" && installed && audioView.metalActive);
+  if (backend === "sherpa-onnx") {
+    label.textContent = "sherpa-onnx";
+    desc.textContent = "sherpa-onnx fallback is active for transcription";
+  } else if (installed) {
+    label.textContent = "Whisper Metal active";
+    desc.textContent = "Whisper large-v3-turbo runs locally on Apple Silicon Metal";
+  } else {
+    label.textContent = "Needs model";
+    desc.textContent = "Download the Whisper model or switch the backend to sherpa-onnx";
+  }
+}
+
+async function saveAsr() {
+  try {
+    await invoke("settings_save_asr", {
+      backend: $("#asr-backend").value,
+      whisperModelPath: null,
+    });
+    audioView.backend = $("#asr-backend").value;
+    $("#asr-backend-desc").textContent = ASR_BACKEND_DESCS[audioView.backend];
+    renderEngineState();
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+  }
+}
+
+let micSaveTimer = 0;
+async function saveMicrophone() {
+  clearTimeout(micSaveTimer);
+  const ms = Number($("#vad-hangover").value) || 700;
+  try {
+    await invoke("settings_save_microphone", {
+      preferredInput: $("#mic-device").value,
+      voiceProcessing: $("#voice-processing").checked,
+      minSilenceDurationMs: ms,
+    });
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+  }
+}
+
+function scheduleMicrophoneSave() {
+  clearTimeout(micSaveTimer);
+  micSaveTimer = setTimeout(saveMicrophone, 300);
+}
+
+async function saveReplyVoice() {
+  try {
+    await invoke("settings_save_tts", {
+      voiceReplies: $("#voice-replies").checked,
+      provider: $("#voice-reply-provider").value,
+    });
+    $("#voice-reply-provider-desc").textContent =
+      REPLY_PROVIDER_DESCS[$("#voice-reply-provider").value] || REPLY_PROVIDER_DESCS.macos;
+    announce("Saved");
+  } catch (error) {
+    announce(String(error), true);
+  }
+}
+
+$("#asr-backend").addEventListener("change", saveAsr);
+
+$("#btn-whisper-download").addEventListener("click", async () => {
+  if (audioView.downloading) return;
+  audioView.downloading = true;
+  renderWhisperState();
+  try {
+    const whisper = await invoke("settings_download_whisper");
+    audioView.whisper = whisper;
+    announce("Whisper model installed");
+  } catch (error) {
+    const message = String(error);
+    announce(message.includes("cancelled") ? "Download cancelled" : message, !message.includes("cancelled"));
+  } finally {
+    audioView.downloading = false;
+    refresh(true).catch((error) => announce(String(error), true));
+  }
+});
+
+$("#btn-whisper-cancel").addEventListener("click", async () => {
+  try {
+    await invoke("settings_cancel_whisper");
+  } catch (error) {
+    announce(String(error), true);
+  }
+});
+
+$("#btn-whisper-remove").addEventListener("click", async () => {
+  if (!window.confirm("Remove the downloaded Whisper model from disk?")) return;
+  try {
+    audioView.whisper = await invoke("settings_remove_whisper");
+    announce("Whisper model removed");
+  } catch (error) {
+    announce(String(error), true);
+  } finally {
+    refresh(true).catch((error) => announce(String(error), true));
+  }
+});
+
+$("#mic-device").addEventListener("change", saveMicrophone);
+$("#voice-processing").addEventListener("change", saveMicrophone);
+$("#vad-hangover").addEventListener("input", () => {
+  $("#vad-hangover-value").textContent = $("#vad-hangover").value;
+  scheduleMicrophoneSave();
+});
+$("#voice-replies").addEventListener("change", saveReplyVoice);
+$("#voice-reply-provider").addEventListener("change", saveReplyVoice);
+
+$("#btn-test-reply-voice").addEventListener("click", async () => {
+  const btn = $("#btn-test-reply-voice");
+  const prev = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Playing…";
+  try {
+    await invoke("settings_test_tts");
+  } catch (error) {
+    announce(String(error), true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prev;
+  }
+});
+
+listen("chief:whisper-progress", ({ payload }) => {
+  if (!payload) return;
+  if (audioView.whisper) {
+    audioView.whisper.status = "downloading";
+    audioView.whisper.percent = payload.percent || 0;
+    audioView.whisper.bytes_downloaded = payload.bytes_downloaded || 0;
+    audioView.whisper.total_bytes = payload.total_bytes || 574041195;
+    if (audioView.whisper.state) {
+      audioView.whisper.state = {
+        downloading: {
+          bytes_downloaded: audioView.whisper.bytes_downloaded,
+          total_bytes: audioView.whisper.total_bytes,
+          percent: audioView.whisper.percent,
+        },
+      };
+    }
+  }
+  renderWhisperState();
+});
+
+let micMeterRunning = false;
+async function startMicMeter() {
+  if (micMeterRunning || document.hidden) return;
+  micMeterRunning = true;
+  try {
+    await invoke("settings_mic_meter_start");
+  } catch (error) {
+    micMeterRunning = false;
+  }
+}
+function stopMicMeter() {
+  if (!micMeterRunning) return;
+  micMeterRunning = false;
+  invoke("settings_mic_meter_stop").catch(() => {});
+  $("#mic-level-fill").style.width = "0%";
+  $("#mic-level-label").textContent = "Idle";
+}
+listen("chief:settings-mic-level", ({ payload }) => {
+  const level = Math.max(0, Math.min(1, Number(payload?.level) || 0));
+  $("#mic-level-fill").style.width = `${Math.round(level * 100)}%`;
+  const rms = Number(payload?.rms) || 0;
+  $("#mic-level-label").textContent = rms < 0.0005 ? "Silent" : `${Math.round(level * 100)}%`;
+}).catch(() => {});
+window.addEventListener("pagehide", stopMicMeter);
+window.addEventListener("beforeunload", stopMicMeter);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopMicMeter();
+  else startMicMeter();
+});
+
+function renderAudioView(view) {
+  const { config } = view;
+  audioView.whisper = view.whisper;
+  audioView.devices = view.input_devices || [];
+  audioView.metalActive = Boolean(view.metal_whisper_active);
+  audioView.backend = config.audio.asr_backend === "sherpa-onnx" ? "sherpa-onnx" : "whisper";
+  $("#asr-backend").value = audioView.backend;
+  $("#asr-backend-desc").textContent = ASR_BACKEND_DESCS[audioView.backend];
+
+  const deviceSelect = $("#mic-device");
+  deviceSelect.replaceChildren();
+  const devices = [...audioView.devices];
+  const configured = config.audio.preferred_input || "";
+  if (configured && !devices.some((d) => d.toLowerCase() === configured.toLowerCase())) {
+    devices.unshift(configured);
+  }
+  if (!devices.length) devices.push(configured || "MacBook Pro Microphone");
+  for (const name of devices) deviceSelect.add(new Option(name, name));
+  deviceSelect.value = devices.find((d) => d.toLowerCase() === configured.toLowerCase()) || devices[0];
+
+  $("#voice-processing").checked = Boolean(config.audio.voice_processing);
+  const pause = Math.max(400, Math.min(1500, Number(config.audio.min_silence_duration_ms) || 700));
+  $("#vad-hangover").value = String(pause);
+  $("#vad-hangover-value").textContent = String(pause);
+
+  $("#voice-replies").checked = Boolean(config.tts?.voice_replies);
+  const provider = config.audio.tts_provider === "macos" ? "macos" : "qwen";
+  $("#voice-reply-provider").value = provider;
+  $("#voice-reply-provider-desc").textContent = REPLY_PROVIDER_DESCS[provider];
+  renderWhisperState();
+  startMicMeter();
+}
+
 // ---------------------------------------------------------------- memory, playbooks & tools
 
 function syncMemoryEditorState() {
@@ -991,6 +1273,9 @@ async function refresh(catalogOnly = false) {
   if (view.qwen_status) {
     qwenStatus = view.qwen_status;
   }
+  if (view.whisper) {
+    renderAudioView(view);
+  }
   if (catalogOnly) {
     syncVoiceUI();
     return;
@@ -1004,6 +1289,7 @@ async function refresh(catalogOnly = false) {
   $("#web-search").checked = config.brain.web_search;
 
   voiceState.provider = config.audio.tts_provider || "qwen";
+  renderAudioView(view);
   voiceState.qwenVoice = config.audio.qwen_voice || "ryan";
   voiceState.idleUnloadSecs = Number.isFinite(config.audio.tts_idle_unload_secs)
     ? config.audio.tts_idle_unload_secs
