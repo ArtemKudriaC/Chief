@@ -1656,7 +1656,8 @@ impl FocusedTextEdit {
     pub fn same_editor(&self, other: &Self) -> bool {
         self.role == other.role
             && (self.rect.x - other.rect.x).abs() <= 16.0
-            && (self.rect.y - other.rect.y).abs() <= 16.0
+            && ((self.rect.y - other.rect.y).abs() <= 16.0
+                || (self.rect.bottom() - other.rect.bottom()).abs() <= 16.0)
     }
 
     pub fn has_full_selection(&self) -> bool {
@@ -2769,20 +2770,38 @@ pub mod macos_impl {
             let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
             let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.015);
             let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
-            let role = ax_string_attr(focused.as_ptr(), "AXRole")?;
+            let names = [
+                "AXRole", "AXPosition", "AXSize", "AXValue", "AXSelectedText", "AXSelectedTextRange",
+            ].map(cf_str);
+            let name_refs = names.each_ref().map(CfRef::as_ptr);
+            let attrs = CfRef::wrap_owned(CFArrayCreate(
+                ptr::null(), name_refs.as_ptr(), name_refs.len() as isize, &kCFTypeArrayCallBacks,
+            ))?;
+            let mut values: CFArrayRef = ptr::null();
+            if AXUIElementCopyMultipleAttributeValues(focused.as_ptr(), attrs.as_ptr(), 0, &mut values)
+                != K_AX_ERROR_SUCCESS
+            {
+                return None;
+            }
+            let values = CfRef::wrap_owned(values)?;
+            if CFArrayGetCount(values.as_ptr()) != name_refs.len() as isize {
+                return None;
+            }
+            let attr = |idx| CFArrayGetValueAtIndex(values.as_ptr(), idx);
+            let role = cf_to_string(attr(0))?;
             if !matches!(role.as_str(), "AXTextArea" | "AXTextField" | "AXSearchField" | "AXComboBox") {
                 return None;
             }
-            let value = ax_copy_attr(focused.as_ptr(), "AXValue")?;
-            let value = cf_to_string(value.as_ptr())?;
-            let selection = ax_string_attr(focused.as_ptr(), "AXSelectedText").or_else(|| {
-                let range = ax_copy_attr(focused.as_ptr(), "AXSelectedTextRange")?;
-                if CFGetTypeID(range.as_ptr()) != AXValueGetTypeID() {
+            let rect = decode_ax_rect(attr(1), attr(2), 1.0)?;
+            let value = cf_to_string(attr(3))?;
+            let selection = cf_to_string(attr(4)).filter(|text| !text.is_empty()).or_else(|| {
+                let range = attr(5);
+                if range.is_null() || CFGetTypeID(range) != AXValueGetTypeID() {
                     return None;
                 }
                 let mut bounds = [0isize; 2];
                 const AX_VALUE_CF_RANGE: u32 = 4;
-                if !AXValueGetValue(range.as_ptr(), AX_VALUE_CF_RANGE, bounds.as_mut_ptr().cast()) {
+                if !AXValueGetValue(range, AX_VALUE_CF_RANGE, bounds.as_mut_ptr().cast()) {
                     return None;
                 }
                 let start = usize::try_from(bounds[0]).ok()?;
@@ -2795,7 +2814,7 @@ pub mod macos_impl {
             });
             Some(FocusedTextEdit {
                 role,
-                rect: ax_element_rect_min(focused.as_ptr(), 1.0)?,
+                rect,
                 value,
                 selection,
             })

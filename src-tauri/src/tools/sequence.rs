@@ -781,6 +781,27 @@ fn verify_text_effect(
     Ok(())
 }
 
+#[cfg(any(test, target_os = "macos"))]
+async fn wait_for_text_effect(
+    before: Option<&ax::FocusedTextEdit>,
+    key: &str,
+    pasted: Option<&str>,
+    mut read_focused: impl FnMut() -> Option<ax::FocusedTextEdit>,
+    check_ready: impl Fn() -> Result<()>,
+) -> Result<Option<ax::FocusedTextEdit>> {
+    // The Chromium renderer and its AX tree can update after the key event returns.
+    let deadline = Instant::now() + Duration::from_millis(350);
+    loop {
+        check_ready()?;
+        let after = read_focused();
+        match verify_text_effect(before, after.as_ref(), key, pasted) {
+            Ok(()) => return Ok(after),
+            Err(error) if Instant::now() >= deadline => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(15)).await,
+        }
+    }
+}
+
 /// Executes a validated `ui_act_sequence` (2–6 atomic steps in one LLM turn) with:
 /// - Hardware-delta `PointerGuardHandle` (`Esc × 2` + real trackpad takeover)
 /// - Speech-Onset Freeze (`freeze_flag` checked before every atomic step -> pauses cleanly!)
@@ -1104,12 +1125,11 @@ pub async fn run_ui_act_sequence(
                         let keys_to_post = keys.clone();
                         tokio::task::spawn_blocking(move || ax::post_ansi_hotkey(&keys_to_post)).await??;
                         if let Some(combo) = edit_key {
-                            tokio::time::sleep(Duration::from_millis(28)).await;
-                            check_ready()?;
-                            let after = ax::focused_text_edit(target_pid);
-                            if combo == "cmd+z" {
-                                verify_text_effect(before_edit.as_ref(), after.as_ref(), combo, None)?;
-                            } else {
+                            let after = wait_for_text_effect(
+                                before_edit.as_ref(), combo, None,
+                                || ax::focused_text_edit(target_pid), check_ready,
+                            ).await?;
+                            if combo != "cmd+z" {
                                 action_journal().lock().unwrap_or_else(|e| e.into_inner())
                                     .record_verified_edit(target_pid, &target_app, before_edit, after, combo, None)?;
                             }
@@ -1160,7 +1180,10 @@ pub async fn run_ui_act_sequence(
                             }
                             ax::pasteboard_type_text(&payload)
                         }).await??;
-                        let after = ax::focused_text_edit(target_pid);
+                        let after = wait_for_text_effect(
+                            before.as_ref(), "type_text", Some(text),
+                            || ax::focused_text_edit(target_pid), check_ready,
+                        ).await?;
                         action_journal().lock().unwrap_or_else(|e| e.into_inner())
                             .record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
                         completed_log.push(label);
@@ -1324,6 +1347,18 @@ mod tests {
         assert_eq!(entry.after, after);
         let expiry = entry.recorded_at + UNDO_TTL;
         assert!(journal.recent(expiry).is_none());
+    }
+
+    #[tokio::test]
+    async fn paste_verification_waits_for_the_accessibility_tree_to_update() {
+        let before = editor("Ask Gemini", None);
+        let after = editor("что делать дальше", None);
+        let mut snapshots = [before.clone(), before.clone(), after.clone()].into_iter();
+        let observed = wait_for_text_effect(
+            Some(&before), "type_text", Some(&after.value),
+            || snapshots.next(), || Ok(()),
+        ).await.unwrap();
+        assert_eq!(observed, Some(after));
     }
 
     #[test]
