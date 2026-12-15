@@ -232,11 +232,6 @@ fn debug_push_samples(app: AppHandle) {
 }
 
 #[tauri::command]
-fn companion_toggle(app: AppHandle) -> Result<bool, String> {
-    toggle_companion(&app).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn overlay_ready(app: AppHandle) {
     os::overlay::mark_overlay_ready(&app);
 }
@@ -247,38 +242,7 @@ fn hud_ready(app: AppHandle) {
     let st = app.state::<AppState>();
     hud::emit_state(&app, st.phase());
     hud::emit(&app, ChiefEvent::Mic { enabled: st.mic_enabled() });
-    let companion_active = app
-        .try_state::<os::live_capture::LiveCaptureService>()
-        .is_some_and(|svc| svc.is_enabled());
-    hud::emit(&app, ChiefEvent::CompanionMode { active: companion_active });
     hud::emit(&app, ChiefEvent::Spend { today_cents: st.spend_today_cents() });
-}
-
-pub fn toggle_companion(app: &AppHandle) -> anyhow::Result<bool> {
-    let svc = app.state::<os::live_capture::LiveCaptureService>();
-    let want = !svc.is_enabled();
-    match svc.set_enabled(want) {
-        Ok(active) => {
-            if !active {
-                app.state::<tools::screen_index::ScreenIndexStore>().clear();
-                os::overlay::clear_overlay(app);
-            }
-            hud::emit(app, ChiefEvent::CompanionMode { active });
-            Ok(active)
-        }
-        Err(err) => {
-            hud::emit(app, ChiefEvent::CompanionMode { active: false });
-            if !tools::screen::has_screen_recording_permission() {
-                hud::emit(
-                    app,
-                    ChiefEvent::Card {
-                        card: Box::new(tools::screen::screen_permission_card()),
-                    },
-                );
-            }
-            Err(err)
-        }
-    }
 }
 
 // ---------------------------------------------------------------- actions (shared by ui / tray / shortcuts)
@@ -507,8 +471,7 @@ fn shortcut_plugin(cfg: &Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
     };
     let kill = parse(&cfg.shortcuts.kill_switch);
     let debug = parse(&cfg.shortcuts.debug_cards);
-    let companion = parse(&cfg.shortcuts.companion);
-    let all: Vec<Shortcut> = [kill, debug, companion].into_iter().flatten().collect();
+    let all: Vec<Shortcut> = [kill, debug].into_iter().flatten().collect();
 
     let builder = tauri_plugin_global_shortcut::Builder::new().with_handler(move |app, sc, ev| {
         if ev.state() != ShortcutState::Pressed {
@@ -518,10 +481,6 @@ fn shortcut_plugin(cfg: &Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
             kill_switch(app);
         } else if Some(*sc) == debug {
             push_samples(app);
-        } else if Some(*sc) == companion {
-            if let Err(err) = toggle_companion(app) {
-                tracing::warn!(%err, "Companion shortcut toggle failed");
-            }
         }
     });
     match builder.with_shortcuts(all) {
@@ -567,7 +526,6 @@ fn main() {
         .manage(CardActions::default())
         .manage(region::RegionStore::default())
         .manage(TextInputState::default())
-        .manage(os::live_capture::LiveCaptureService::new())
         .manage(tools::screen_index::ScreenIndexStore::default())
         .invoke_handler(tauri::generate_handler![
             hud_resize,
@@ -575,7 +533,6 @@ fn main() {
             card_dismissed,
             stop,
             mic_toggle,
-            companion_toggle,
             overlay_ready,
             hud_hide,
             hud_toggle_input,
@@ -681,9 +638,6 @@ fn main() {
                     api.prevent_exit();
                 }
                 tauri::RunEvent::Exit => {
-                    if let Some(capture) = app.try_state::<os::live_capture::LiveCaptureService>() {
-                        capture.shutdown();
-                    }
                     os::pointer_guard::shutdown();
                     os::overlay::clear_overlay(app);
                     if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {

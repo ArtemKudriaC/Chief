@@ -18,7 +18,7 @@ use crate::os::coords::{
     DisplayGeometry, ImageFrameGeometry, ImagePoint, ImageRect, LogicalRect, NormalizedTopLeftRect,
     DEFAULT_POINT_HIGHLIGHT_LOGICAL_PX,
 };
-use crate::os::live_capture::{LiveCaptureService, LiveFrame};
+use crate::os::live_capture::{self, LiveFrame};
 use crate::os::vision_ocr::{self, RawOcrBox};
 use crate::tools::screen::PixelCropRect;
 
@@ -30,10 +30,14 @@ pub const AX_MAX_DEPTH: usize = 5;
 pub const AX_MAX_ELEMENTS: usize = 80;
 /// Maximum merged nodes stored in a single `ScreenIndex` (keeps prompt ~300–900 tokens).
 pub const MAX_INDEX_NODES: usize = 160;
-/// Minimum nodes for text-first Companion turns without uploading a base64 screenshot.
+/// Minimum nodes for text-first screen turns without uploading a base64 screenshot.
 pub const TEXT_FIRST_MIN_NODES: usize = 8;
 /// Maximum age (ms) for a Speech-Onset pre-staged `ScreenIndex` to be reused directly.
 pub const PRESTAGE_FRESH_MAX_AGE_MS: u64 = 3500;
+/// Maximum width (logical pt) for preserving an AX control container rect around inner OCR text.
+pub const MAX_AX_CONTROL_WIDTH: f64 = 600.0;
+/// Maximum height (logical pt) for preserving an AX control container rect around inner OCR text.
+pub const MAX_AX_CONTROL_HEIGHT: f64 = 120.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,44 +101,68 @@ pub struct ResolvedTarget {
 pub enum VisualAttachDecision {
     /// Text-first: `ScreenIndex` has sufficient structure and query doesn't require raw pixels.
     TextOnly,
-    /// Attach compressed JPEG crop from the latest live `SCStream` frame.
+    /// Attach compressed JPEG crop from the one-shot RAM frame.
     AttachLatestCrop { reason: &'static str },
-    /// Attach a historical keyframe from the `SCStream` visual ring buffer.
-    AttachRingKeyframe { secs_ago: u64 },
 }
 
-/// Shared Tauri-managed store holding the latest live `ScreenIndex` (and prior snapshot for diffs).
+/// Pre-staged local RAM snapshot combining the structured `ScreenIndex` and optional ephemeral
+/// BGRA frame (dropped immediately when a turn does not need screen context).
+#[derive(Clone, Debug)]
+pub struct PreStagedScreen {
+    pub index: ScreenIndex,
+    pub frame: Option<LiveFrame>,
+}
+
+/// Shared Tauri-managed store holding the latest locally pre-staged `ScreenIndex` + ephemeral RAM frame.
 #[derive(Default)]
 pub struct ScreenIndexStore {
-    latest: Mutex<Option<ScreenIndex>>,
+    latest: Mutex<Option<PreStagedScreen>>,
 }
 
 impl ScreenIndexStore {
-    pub fn update(&self, index: ScreenIndex) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(index);
+    pub fn update(&self, index: ScreenIndex, frame: Option<LiveFrame>) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreStagedScreen { index, frame });
     }
 
     pub fn latest(&self) -> Option<ScreenIndex> {
         self.latest
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .as_ref()
+            .map(|p| p.index.clone())
     }
 
-    pub fn latest_fresh(&self, max_age_ms: u64) -> Option<ScreenIndex> {
+    pub fn latest_fresh_staged(&self, max_age_ms: u64) -> Option<PreStagedScreen> {
         let guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().and_then(|idx| {
-            if idx.captured_at.elapsed() <= Duration::from_millis(max_age_ms) {
-                Some(idx.clone())
+        guard.as_ref().and_then(|staged| {
+            if staged.index.captured_at.elapsed() <= Duration::from_millis(max_age_ms) {
+                Some(staged.clone())
             } else {
                 None
             }
         })
     }
 
-    pub fn clear(&self) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Drops any unused pre-staged RAM frame immediately (privacy & memory hygiene for non-screen turns).
+    pub fn discard_unused_frame(&self) {
+        let mut guard = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(staged) = guard.as_mut() {
+            staged.frame = None;
+        }
     }
+}
+
+fn is_ax_control_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXSearchField" | "AXButton" | "AXPopUpButton" | "AXTab" | "AXComboBox"
+    )
+}
+
+fn is_reasonable_ax_control_rect(rect: LogicalRect) -> bool {
+    rect.is_valid()
+        && rect.width <= MAX_AX_CONTROL_WIDTH
+        && rect.height <= MAX_AX_CONTROL_HEIGHT
 }
 
 /// Short, token-friendly role label from an Accessibility role name.
@@ -195,17 +223,29 @@ pub fn merge_and_deduplicate_nodes(
         let ax_role = compact_ax_role(&ax_el.role);
         let ax_label = normalize_space(&ax_el.label);
 
+        let is_control_container =
+            is_ax_control_container_role(&ax_el.role) && is_reasonable_ax_control_rect(ax_rect);
+
         let mut merged_into: Option<usize> = None;
         let mut best_score = 0.0f64;
         for (idx, existing) in nodes.iter().enumerate() {
             let iou = existing.rect.iou(ax_rect);
+            let ocr_inside_ax = ax_rect.contains_point(existing.rect.center())
+                && existing.rect.x >= ax_rect.x - 6.0
+                && existing.rect.right() <= ax_rect.right() + 6.0
+                && existing.rect.y >= ax_rect.y - 6.0
+                && existing.rect.bottom() <= ax_rect.bottom() + 6.0;
             let center_in = ax_rect.contains_point(existing.rect.center())
                 || existing.rect.contains_point(ax_rect.center());
             let same_text = !ax_label.is_empty()
                 && existing.text.eq_ignore_ascii_case(&ax_label);
-            let overlap_match = iou >= 0.30 || (center_in && (iou >= 0.12 || same_text));
+            let overlap_match = iou >= 0.30
+                || (is_control_container && ocr_inside_ax)
+                || (center_in && (iou >= 0.12 || same_text));
             if overlap_match {
-                let score = iou + if same_text { 0.5 } else { 0.0 };
+                let score = iou
+                    + if same_text { 0.5 } else { 0.0 }
+                    + if is_control_container && ocr_inside_ax { 0.35 } else { 0.0 };
                 if score > best_score {
                     best_score = score;
                     merged_into = Some(idx);
@@ -221,8 +261,13 @@ pub fn merge_and_deduplicate_nodes(
             if !ax_label.is_empty() && (target.text.len() < 2 || ax_label.len() > target.text.len() + 4) {
                 target.text = ax_label;
             }
-            // Prefer AX bounds when reasonable (often tightly wraps the clickable button/input).
-            if ax_rect.area() <= target.rect.area() * 4.5 && ax_rect.width <= container.width * 0.85 {
+            // When OCR text sits cleanly inside a reasonable-sized interactive AX control container
+            // (AXTextField/AXSearchField/AXButton/AXPopUpButton/AXTab, <=600x120pt), preserve the
+            // full AX container rect so highlighting frames the whole pill/control cleanly.
+            if is_control_container
+                || (ax_rect.area() <= target.rect.area() * 4.5
+                    && ax_rect.width <= container.width * 0.85)
+            {
                 target.rect = ax_rect;
             }
         } else {
@@ -676,46 +721,149 @@ pub fn pointing_query_matches_index(prompt: &str, index: &ScreenIndex) -> bool {
     })
 }
 
-/// Companion mode Text-First / Image-On-Demand gating policy:
+/// Smart privacy & token-savings gate determining whether a finalized user prompt actually
+/// needs on-screen context (`ScreenIndex`) attached to the Anthropic request.
+///
+/// Pre-staging stays strictly local in RAM until this returns `true`; non-screen queries
+/// (weather, timers, math, general knowledge, unrelated reminders) return `false` so private
+/// screen text is never sent to Claude and zero extra tokens are spent.
+pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -> bool {
+    let lower = prompt.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    // 1. Explicit pointing / highlight / overlay requests ALWAYS need screen context.
+    if is_pointing_or_highlight_query(prompt) {
+        return true;
+    }
+
+    // 2. Explicit visual screen triggers from `tools::screen`.
+    if crate::tools::screen::should_preattach_screen(prompt) {
+        return true;
+    }
+
+    // 3. Explicit screen / UI / action / deictic phrases (RU & EN).
+    const SCREEN_UI_ACTION_CUES: &[&str] = &[
+        "нажми",
+        "кликни",
+        "открой",
+        "прочитай",
+        "просканируй",
+        "прокрути",
+        "пролистай",
+        "экран",
+        "на экране",
+        "в окне",
+        "тут",
+        "здесь",
+        "ошибк",
+        "кнопк",
+        "вкладк",
+        "объясни это",
+        "объясни этот",
+        "объясни эту",
+        "переведи",
+        "что не так",
+        "исправь",
+        "что это",
+        "что написано",
+        "убери подсветку",
+        "удали подсветку",
+        "click",
+        "press",
+        "scroll",
+        "scan",
+        "screen",
+        "on screen",
+        "in this window",
+        "here",
+        "this page",
+        "this error",
+        "this button",
+        "explain this",
+        "translate this",
+        "what's wrong",
+        "what is wrong",
+        "fix this",
+        "clear overlay",
+        "clear highlight",
+    ];
+    if SCREEN_UI_ACTION_CUES.iter().any(|cue| lower.contains(cue)) {
+        return true;
+    }
+
+    // 4. Short standalone deictic follow-ups (e.g. "объясни", "что тут?", "summarize this").
+    let word_count = lower.split_whitespace().count();
+    if word_count <= 4 {
+        const SHORT_DEICTICS: &[&str] = &[
+            "объясни",
+            "переведи",
+            "исправь",
+            "подскажи",
+            "explain",
+            "translate",
+            "summarize",
+            "fix it",
+            "what is this",
+            "what's this",
+        ];
+        if SHORT_DEICTICS.iter().any(|d| lower.contains(d)) {
+            return true;
+        }
+    }
+
+    // 5. Reference to the currently frontmost application name (including common RU transliterations).
+    if let Some(app) = frontmost_app.map(str::trim).filter(|a| !a.is_empty()) {
+        let app_lower = app.to_lowercase();
+        if app_lower.len() >= 3 && lower.contains(&app_lower) {
+            return true;
+        }
+        const APP_ALIASES: &[(&str, &[&str])] = &[
+            ("telegram", &["телеграм", "телеге", "телегу", "тг"]),
+            ("slack", &["слак", "слаке"]),
+            ("chrome", &["хром", "хроме", "браузер"]),
+            ("dia", &["диа", "браузер"]),
+            ("safari", &["сафари", "браузер"]),
+            ("arc", &["арк", "браузер"]),
+            ("terminal", &["терминал", "консол"]),
+            ("iterm", &["терминал", "консол"]),
+            ("code", &["vs code", "вс код", "редактор"]),
+            ("cursor", &["курсор", "редактор"]),
+            ("idea", &["идея", "intellij", "редактор"]),
+            ("notion", &["ноушн", "ноушен"]),
+            ("finder", &["файндер"]),
+            ("mail", &["почт"]),
+        ];
+        for (en_key, aliases) in APP_ALIASES {
+            if app_lower.contains(en_key) && aliases.iter().any(|a| lower.contains(a)) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Text-First / Image-On-Demand gating policy (once `should_attach_screen_context` is true):
 /// - Skips uploading heavy base64 screenshots when `ScreenIndex` already has `>= 8` nodes and
 ///   the user asks about text, errors, controls, navigation, or highlighting a known text node.
-/// - Attaches a compressed JPEG crop when:
-///   1. The user recalls a recent visual moment from the ring buffer,
-///   2. `ScreenIndex` is sparse (`< 8` nodes),
-///   3. The query asks about visual/non-text content (photos, charts, layouts, colors, icons), OR
-///   4. The user asks to point out / highlight a control (`покажи / где / подсвети / where is`)
+/// - Attaches a compressed JPEG crop from the one-shot RAM frame ONLY when:
+///   1. `ScreenIndex` is sparse (`< 8` nodes),
+///   2. The query asks about visual/non-text content (photos, charts, layouts, colors, icons), OR
+///   3. The user asks to point out / highlight a control (`покажи / где / подсвети / where is`)
 ///      that does NOT text-match any live `ScreenIndex` node (e.g. an icon-only magnifying glass).
 pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAttachDecision {
     let lower = prompt.to_lowercase();
 
-    // 1. Temporal ring-buffer recall ("what just flashed?", "что только что мелькнуло?", "5 seconds ago").
-    const RECALL_MARKERS: &[&str] = &[
-        "just flashed",
-        "flashed on screen",
-        "a second ago",
-        "seconds ago",
-        "moment ago",
-        "just disappeared",
-        "что мелькнуло",
-        "только что мелькнул",
-        "только что пропал",
-        "секунд назад",
-        "секунду назад",
-        "момент назад",
-        "до этого было на экране",
-    ];
-    if RECALL_MARKERS.iter().any(|m| lower.contains(m)) {
-        return VisualAttachDecision::AttachRingKeyframe { secs_ago: 4 };
-    }
-
-    // 2. Sparse spatial DOM fallback (< 8 nodes -> likely image/canvas/video/game/photo viewer).
+    // 1. Sparse spatial DOM fallback (< 8 nodes -> likely image/canvas/video/game/photo viewer).
     if index.nodes.len() < TEXT_FIRST_MIN_NODES {
         return VisualAttachDecision::AttachLatestCrop {
             reason: "sparse_screen_index",
         };
     }
 
-    // 3. Explicit visual/non-text cues (photos, charts, layouts, colors, icons, design review).
+    // 2. Explicit visual/non-text cues (photos, charts, layouts, colors, icons, design review).
     const VISUAL_NON_TEXT_CUES: &[&str] = &[
         "photo",
         "picture",
@@ -756,7 +904,7 @@ pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAtta
         };
     }
 
-    // 4. Pointing/highlighting query whose target is NOT found in live OCR/AX nodes
+    // 3. Pointing/highlighting query whose target is NOT found in live OCR/AX nodes
     //    (e.g. "Покажи, где здесь поиск" when the browser only shows a magnifying-glass icon).
     if is_pointing_or_highlight_query(prompt) && !pointing_query_matches_index(prompt, index) {
         return VisualAttachDecision::AttachLatestCrop {
@@ -920,58 +1068,49 @@ pub async fn build_screen_index_from_frame(
     })
 }
 
-/// Runs Speech-Onset Pre-Staging from the active `LiveCaptureService` buffer into `ScreenIndexStore`.
-pub async fn prestage_from_live_buffer(app: &tauri::AppHandle) -> Result<ScreenIndex> {
+/// Runs a one-shot `SCScreenshotManager` capture + parallel Vision OCR & `<= 40ms` AX enrichment,
+/// storing the resulting `(ScreenIndex, LiveFrame)` locally in RAM (`ScreenIndexStore`).
+pub async fn prestage_one_shot(app: &tauri::AppHandle) -> Result<PreStagedScreen> {
     use tauri::Manager;
-    let capture = app
-        .try_state::<LiveCaptureService>()
-        .ok_or_else(|| anyhow::anyhow!("LiveCaptureService not initialized"))?;
     let store = app
         .try_state::<ScreenIndexStore>()
         .ok_or_else(|| anyhow::anyhow!("ScreenIndexStore not initialized"))?;
 
-    let frame = match capture.latest_frame() {
-        Some(f) => f,
-        None => {
-            // Give SCStream a brief chance to deliver its initial frame right after toggle-on.
-            tokio::time::sleep(Duration::from_millis(260)).await;
-            capture
-                .latest_frame()
-                .ok_or_else(|| anyhow::anyhow!("No live ScreenCaptureKit frame available yet"))?
-        }
-    };
-
+    let frame = tokio::task::spawn_blocking(live_capture::capture_active_display_once).await??;
     let previous = store.latest();
-    // If the screen fingerprint is identical and the index is very recent, refresh timestamp only.
     if let Some(mut prev) = previous.clone() {
         if prev.frame_fingerprint == frame.fingerprint
             && prev.captured_at.elapsed() <= Duration::from_millis(1200)
         {
             prev.captured_at = Instant::now();
-            store.update(prev.clone());
-            return Ok(prev);
+            store.update(prev.clone(), Some(frame.clone()));
+            return Ok(PreStagedScreen {
+                index: prev,
+                frame: Some(frame),
+            });
         }
     }
-
-    let index = build_screen_index_from_frame(frame, previous).await?;
-    store.update(index.clone());
-    Ok(index)
+    let index = build_screen_index_from_frame(frame.clone(), previous).await?;
+    store.update(index.clone(), Some(frame.clone()));
+    Ok(PreStagedScreen {
+        index,
+        frame: Some(frame),
+    })
 }
 
-/// Returns a fresh pre-staged `ScreenIndex` (if within `PRESTAGE_FRESH_MAX_AGE_MS`) or builds
-/// a fresh one on demand from the live `SCStream` buffer.
-pub async fn get_or_build_live_index(app: &tauri::AppHandle) -> Result<ScreenIndex> {
+/// Returns a fresh Speech-Onset pre-staged `(ScreenIndex, LiveFrame)` (if within 3.5s) or runs
+/// a fast one-shot `SCScreenshotManager` capture on demand (e.g. for typed HUD queries).
+pub async fn get_or_capture_screen_context(app: &tauri::AppHandle) -> Result<PreStagedScreen> {
     use tauri::Manager;
     if let Some(store) = app.try_state::<ScreenIndexStore>() {
-        if let Some(fresh) = store.latest_fresh(PRESTAGE_FRESH_MAX_AGE_MS) {
+        if let Some(fresh) = store.latest_fresh_staged(PRESTAGE_FRESH_MAX_AGE_MS) {
             return Ok(fresh);
         }
     }
-    prestage_from_live_buffer(app).await
+    prestage_one_shot(app).await
 }
 
-/// Ensures a `ScreenIndex` exists for tools like `overlay_highlight` even if Companion mode is
-/// off (by using `SCStream` if enabled, or returning the latest cached index if available).
+/// Returns the latest cached `ScreenIndex` snapshot if available.
 pub fn latest_index_snapshot(app: &tauri::AppHandle) -> Result<ScreenIndex> {
     use tauri::Manager;
     let store = app
@@ -980,7 +1119,7 @@ pub fn latest_index_snapshot(app: &tauri::AppHandle) -> Result<ScreenIndex> {
     if let Some(idx) = store.latest() {
         return Ok(idx);
     }
-    bail!("No live ScreenIndex available yet. Enable Companion mode or capture the screen first.")
+    bail!("No ScreenIndex available yet.")
 }
 
 fn normalize_space(raw: &str) -> String {
@@ -1242,12 +1381,86 @@ mod tests {
                 reason: "sparse_screen_index"
             }
         );
+    }
 
-        // Temporal recall fetches a keyframe from the visual ring buffer!
-        assert_eq!(
-            decide_visual_attachment("Что только что мелькнуло на экране?", &rich),
-            VisualAttachDecision::AttachRingKeyframe { secs_ago: 4 }
-        );
+    #[test]
+    fn smart_screen_context_gating_attaches_for_screen_queries_and_skips_general_queries() {
+        // Screen / pointing / UI action / deictic / frontmost-app queries MUST attach ScreenIndex.
+        assert!(should_attach_screen_context("Покажи, где здесь поиск", Some("Dia")));
+        assert!(should_attach_screen_context("Where is the Deploy button?", Some("Google Chrome")));
+        assert!(should_attach_screen_context("Объясни это", Some("Visual Studio Code")));
+        assert!(should_attach_screen_context("Что не так?", Some("Terminal")));
+        assert!(should_attach_screen_context("Переведи", Some("Safari")));
+        assert!(should_attach_screen_context("Прочитай последнее сообщение в телеграме", Some("Telegram")));
+        assert!(should_attach_screen_context("Highlight the error in VS Code", Some("Code")));
+        assert!(should_attach_screen_context("Посмотри на график тут", Some("Dia")));
+
+        // General non-screen queries MUST NOT attach ScreenIndex (privacy + token savings).
+        assert!(!should_attach_screen_context("Какая сегодня погода?", Some("Telegram")));
+        assert!(!should_attach_screen_context("What's the weather in Warsaw?", Some("Dia")));
+        assert!(!should_attach_screen_context("Поставь таймер на 5 минут", Some("Visual Studio Code")));
+        assert!(!should_attach_screen_context("Сколько будет 17 умножить на 24?", Some("Terminal")));
+        assert!(!should_attach_screen_context("Who wrote War and Peace?", Some("Safari")));
+        assert!(!should_attach_screen_context("Напомни купить молоко завтра в 9", Some("Telegram")));
+    }
+
+    #[test]
+    fn ocr_inside_reasonable_ax_control_container_expands_to_full_control_rect_and_ignores_oversized() {
+        let container = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+
+        // Small OCR text "Search" (140, 66, 48x16) sitting cleanly inside a full AXSearchField pill
+        // (110, 56, 260x36) -> merged node MUST expand to the full 260x36 pill rect!
+        let ocr = vec![
+            RawOcrBox {
+                text: "Search".into(),
+                x_left: 140.0 / 1440.0,
+                y_top: 66.0 / 900.0,
+                width: 48.0 / 1440.0,
+                height: 16.0 / 900.0,
+            },
+            RawOcrBox {
+                text: "Heading".into(),
+                x_left: 500.0 / 1440.0,
+                y_top: 200.0 / 900.0,
+                width: 90.0 / 1440.0,
+                height: 22.0 / 900.0,
+            },
+        ];
+
+        let ax_elems = vec![
+            InteractiveAxElement {
+                role: "AXSearchField".into(),
+                label: "Search".into(),
+                rect: ScreenRect {
+                    x: 110.0,
+                    y: 56.0,
+                    width: 260.0,
+                    height: 36.0,
+                },
+            },
+            // Oversized AXButton container (900x400 > 600x120 cap) MUST NOT swallow/expand the OCR rect!
+            InteractiveAxElement {
+                role: "AXButton".into(),
+                label: "BigWrapper".into(),
+                rect: ScreenRect {
+                    x: 420.0,
+                    y: 120.0,
+                    width: 900.0,
+                    height: 400.0,
+                },
+            },
+        ];
+
+        let nodes = merge_and_deduplicate_nodes(&ocr, &ax_elems, container, 160);
+        let search = nodes.iter().find(|n| n.text == "Search").unwrap();
+        assert_eq!(search.source, NodeSource::Merged);
+        assert_eq!(search.role, "input");
+        assert_eq!(search.rect, LogicalRect::new(110.0, 56.0, 260.0, 36.0));
+
+        // Oversized AX container was NOT used to expand "Heading"'s tight OCR box.
+        let heading = nodes.iter().find(|n| n.text == "Heading").unwrap();
+        assert!((heading.rect.width - 90.0).abs() < 1e-6);
+        assert!((heading.rect.height - 22.0).abs() < 1e-6);
     }
 
     #[test]

@@ -260,12 +260,6 @@ button svg, summary svg { display: block; inline-size: 15px; block-size: 15px; f
   flex: none;
 }
 
-.icon.companion.is-live {
-  color: #38BDF8;
-  background: rgba(56, 189, 248, 0.16);
-  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.38) inset;
-}
-
 .vision-badge svg {
   inline-size: 11px;
   block-size: 11px;

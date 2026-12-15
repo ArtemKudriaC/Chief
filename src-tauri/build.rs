@@ -37,9 +37,6 @@ fn main() {
             "Foundation",
             "CoreText",
             "ScreenCaptureKit",
-            "CoreMedia",
-            "CoreVideo",
-            "IOSurface",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

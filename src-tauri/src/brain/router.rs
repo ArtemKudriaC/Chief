@@ -385,103 +385,88 @@ impl Brain {
         let user_save_requested = session_requests_file_save(prompt, &history);
         tools.set_user_requested_file_save(user_save_requested);
 
-        // Companion mode fast path: when Live Screen Companion is enabled (and no manual region
-        // was attached), reuse the Speech-Onset pre-staged ScreenIndex (text-first) and only attach
-        // a compressed JPEG crop from RAM when visual/non-text cues, sparse OCR, or ring-buffer
-        // recall require raw pixels.
+        // Always-on smart screen awareness: VAD speech-onset pre-stages a one-shot RAM ScreenIndex
+        // locally while the user speaks. Only attach it to Claude when `should_attach_screen_context`
+        // says the prompt actually needs screen context; drop any unused RAM frame immediately for
+        // non-screen queries (weather, timers, math, general Q&A) for privacy and token savings.
         let mut preattached_image: Option<String> = None;
         let mut preattached_context: Option<String> = None;
-        let mut companion_active_for_turn = false;
-        let companion_enabled = app
-            .try_state::<crate::os::live_capture::LiveCaptureService>()
-            .is_some_and(|svc| svc.is_enabled());
+        let mut screen_index_attached = false;
 
-        if image_base64.is_none() && companion_enabled {
-            match crate::tools::screen_index::get_or_build_live_index(app).await {
-                Ok(idx) => {
-                    companion_active_for_turn = true;
-                    let decision = crate::tools::screen_index::decide_visual_attachment(prompt, &idx);
-                    let mut badge_label = format!("Live · {}", idx.app_name);
+        let frontmost_app_name = {
+            use crate::os::ax::AppAutomation;
+            let own_pid = std::process::id() as i32;
+            crate::os::current()
+                .frontmost_app()
+                .filter(|(pid, _)| *pid != own_pid)
+                .map(|(_, name)| name)
+        };
+        let needs_screen = image_base64.is_none()
+            && crate::tools::screen_index::should_attach_screen_context(
+                prompt,
+                frontmost_app_name.as_deref(),
+            );
+
+        if !needs_screen {
+            if let Some(store) = app.try_state::<crate::tools::screen_index::ScreenIndexStore>() {
+                store.discard_unused_frame();
+            }
+        } else if crate::tools::screen::has_screen_recording_permission() {
+            match crate::tools::screen_index::get_or_capture_screen_context(app).await {
+                Ok(staged) => {
+                    screen_index_attached = true;
+                    let idx = staged.index;
+                    let decision =
+                        crate::tools::screen_index::decide_visual_attachment(prompt, &idx);
+                    let badge_label = idx.app_name.clone();
                     let mut context_text = idx.to_dense_prompt_text();
-                    match decision {
-                        crate::tools::screen_index::VisualAttachDecision::TextOnly => {}
-                        crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop { .. } => {
-                            if let Some(frame) = app
-                                .state::<crate::os::live_capture::LiveCaptureService>()
-                                .latest_frame()
+
+                    if let crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop {
+                        ..
+                    } = decision
+                    {
+                        if let Some(frame) = staged.frame {
+                            let crop = Some(idx.window_rect);
+                            if let Ok(Ok((b64, img_w, img_h))) =
+                                tokio::task::spawn_blocking(move || {
+                                    crate::os::live_capture::encode_frame_jpeg(
+                                        &frame, crop, 1440, 78,
+                                    )
+                                })
+                                .await
                             {
-                                let crop = Some(idx.window_rect);
-                                if let Ok(Ok((b64, img_w, img_h))) =
-                                    tokio::task::spawn_blocking(move || {
-                                        crate::os::live_capture::encode_frame_jpeg(
-                                            &frame, crop, 1440, 78,
-                                        )
-                                    })
-                                    .await
-                                {
-                                    tools.set_attached_image_frame(
-                                        crate::os::coords::ImageFrameGeometry {
-                                            container: idx.window_rect,
-                                            image_width: img_w,
-                                            image_height: img_h,
-                                            display: idx.display,
-                                        },
-                                    );
-                                    context_text.push_str(&format!(
-                                        "[Attached screenshot] {img_w}x{img_h} px mapped to window ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout.\n",
-                                        idx.window_rect.x,
-                                        idx.window_rect.y,
-                                        idx.window_rect.width,
-                                        idx.window_rect.height,
-                                        idx.display.bounds.x,
-                                        idx.display.bounds.y,
-                                        idx.display.bounds.width,
-                                        idx.display.bounds.height,
-                                        idx.display.backing_scale,
-                                    ));
-                                    preattached_image = Some(b64);
-                                    badge_label = format!("Live+Img · {}", idx.app_name);
-                                }
-                            }
-                        }
-                        crate::tools::screen_index::VisualAttachDecision::AttachRingKeyframe {
-                            secs_ago,
-                        } => {
-                            if let Some(frame) = app
-                                .state::<crate::os::live_capture::LiveCaptureService>()
-                                .keyframe_from_ago(secs_ago)
-                            {
-                                let frame_disp = frame.display;
-                                if let Ok(Ok((b64, img_w, img_h))) =
-                                    tokio::task::spawn_blocking(move || {
-                                        crate::os::live_capture::encode_frame_jpeg(
-                                            &frame, None, 1440, 78,
-                                        )
-                                    })
-                                    .await
-                                {
-                                    tools.set_attached_image_frame(
-                                        crate::os::coords::ImageFrameGeometry {
-                                            container: frame_disp.bounds,
-                                            image_width: img_w,
-                                            image_height: img_h,
-                                            display: frame_disp,
-                                        },
-                                    );
-                                    context_text.push_str(&format!(
-                                        "[Attached ring-buffer screenshot -{secs_ago}s] {img_w}x{img_h} px mapped to display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x).\n",
-                                        frame_disp.bounds.x,
-                                        frame_disp.bounds.y,
-                                        frame_disp.bounds.width,
-                                        frame_disp.bounds.height,
-                                        frame_disp.backing_scale,
-                                    ));
-                                    preattached_image = Some(b64);
-                                    badge_label = format!("Ring -{secs_ago}s");
-                                }
+                                tools.set_attached_image_frame(
+                                    crate::os::coords::ImageFrameGeometry {
+                                        container: idx.window_rect,
+                                        image_width: img_w,
+                                        image_height: img_h,
+                                        display: idx.display,
+                                    },
+                                );
+                                context_text.push_str(&format!(
+                                    "[Attached screenshot] {img_w}x{img_h} px mapped to window ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout.\n",
+                                    idx.window_rect.x,
+                                    idx.window_rect.y,
+                                    idx.window_rect.width,
+                                    idx.window_rect.height,
+                                    idx.display.bounds.x,
+                                    idx.display.bounds.y,
+                                    idx.display.bounds.width,
+                                    idx.display.bounds.height,
+                                    idx.display.backing_scale,
+                                ));
+                                preattached_image = Some(b64);
                             }
                         }
                     }
+
+                    // Release the raw BGRA buffer immediately after encoding/indexing.
+                    if let Some(store) =
+                        app.try_state::<crate::tools::screen_index::ScreenIndexStore>()
+                    {
+                        store.discard_unused_frame();
+                    }
+
                     preattached_context = Some(context_text);
                     tools.set_live_screen_index(idx);
                     tools.mark_app_grounded();
@@ -494,18 +479,15 @@ impl Brain {
                     );
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "Companion ScreenIndex unavailable for turn; falling back");
+                    tracing::debug!(%error, "One-shot ScreenIndex capture unavailable; falling back to capture_screen");
                 }
             }
-        }
 
-        // Standard on-demand fast path when Companion mode is off: capture the active non-Chief
-        // window once before the first Anthropic call when the user asks about what's on screen.
-        if image_base64.is_none()
-            && !companion_active_for_turn
-            && crate::tools::screen::should_preattach_screen(prompt)
-        {
-            if crate::tools::screen::has_screen_recording_permission() {
+            // Fallback to `capture_screen(FrontWindow)` if one-shot SCScreenshotManager was unavailable.
+            if !screen_index_attached
+                && (crate::tools::screen::should_preattach_screen(prompt)
+                    || crate::tools::screen_index::is_pointing_or_highlight_query(prompt))
+            {
                 match crate::tools::screen::capture_screen(
                     crate::tools::screen::ScreenTarget::FrontWindow,
                     Some(app),
@@ -546,16 +528,19 @@ impl Brain {
                         }
                     }
                 }
-            } else {
-                crate::os::permissions::prompt_screen_recording_once();
-                hud::emit(
-                    app,
-                    ChiefEvent::Card {
-                        card: Box::new(crate::tools::screen::screen_permission_card()),
-                    },
-                );
             }
+        } else if crate::tools::screen::should_preattach_screen(prompt)
+            || crate::tools::screen_index::is_pointing_or_highlight_query(prompt)
+        {
+            crate::os::permissions::prompt_screen_recording_once();
+            hud::emit(
+                app,
+                ChiefEvent::Card {
+                    card: Box::new(crate::tools::screen::screen_permission_card()),
+                },
+            );
         }
+
         let effective_image = image_base64.or(preattached_image.as_deref());
         messages.push(build_user_message_with_context(
             prompt,
@@ -563,11 +548,11 @@ impl Brain {
             preattached_context.as_deref(),
         ));
 
-        let mut model = select_initial_model(&config, companion_active_for_turn, prompt);
+        let mut model = select_initial_model(&config, screen_index_attached, prompt);
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
-        let pointing_has_screen = companion_active_for_turn || effective_image.is_some();
+        let pointing_has_screen = screen_index_attached || effective_image.is_some();
         let execution_hint = turn_execution_hint_with_pointing(
             prompt,
             !history.is_empty(),

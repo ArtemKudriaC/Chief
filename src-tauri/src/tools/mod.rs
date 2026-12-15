@@ -228,7 +228,7 @@ impl Registry {
             let idx = session
                 .live_screen_index
                 .clone()
-                .context("No live ScreenIndex available to resolve node_id; capture screen or enable Companion mode first")?;
+                .context("No ScreenIndex available to resolve node_id; capture the screen first")?;
             let node = idx
                 .node_by_id(node_id)
                 .with_context(|| format!("ScreenIndex node #{node_id} not found on current screen"))?
@@ -2276,15 +2276,15 @@ async fn resolve_index_for_overlay(
     if let Some(idx) = session.live_screen_index.clone() {
         return Ok(idx);
     }
-    if let Ok(idx) = screen_index::get_or_build_live_index(app).await {
-        session.set_live_screen_index(idx.clone());
-        return Ok(idx);
+    if let Ok(staged) = screen_index::get_or_capture_screen_context(app).await {
+        session.set_live_screen_index(staged.index.clone());
+        return Ok(staged.index);
     }
     if let Ok(idx) = screen_index::latest_index_snapshot(app) {
         session.set_live_screen_index(idx.clone());
         return Ok(idx);
     }
-    // Fallback empty display-level index so `rect_norm` annotations still work even without Companion mode.
+    // Fallback empty display-level index so `image_point`/`rect_norm` annotations still work.
     let display = crate::os::coords::primary_display();
     Ok(screen_index::ScreenIndex {
         captured_at: std::time::Instant::now(),
