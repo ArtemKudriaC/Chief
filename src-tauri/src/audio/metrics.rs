@@ -353,12 +353,19 @@ pub fn log_stt_capture_stats(
     } else {
         (sum_sq / samples.len() as f64).sqrt() as f32
     };
+    let audio_duration_ms = samples.len() as u64 * 1000 / 16_000;
+    let peak_dbfs = 20.0 * peak.max(1e-6).log10();
+    let rms_dbfs = 20.0 * rms_avg.max(1e-6).log10();
     tracing::info!(
         source,
         hw_rate,
         channels,
         format_flags,
         samples = samples.len(),
+        audio_duration_ms,
+        peak_dbfs = format!("{peak_dbfs:.1}"),
+        rms_dbfs = format!("{rms_dbfs:.1}"),
+        clipped_samples = clipped,
         rms_avg = format!("{rms_avg:.4}"),
         rms_peak = format!("{peak:.4}"),
         clipped,
@@ -369,7 +376,7 @@ pub fn log_stt_capture_stats(
         "stt_capture_diagnostics"
     );
     let line = format!(
-        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} rms_avg={rms_avg:.4} rms_peak={peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped} whisper_mode={whisper_mode} ptt_active_rms={ptt_active_rms:.4}",
+        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} audio_duration_ms={audio_duration_ms} peak_dbfs={peak_dbfs:.1} rms_dbfs={rms_dbfs:.1} clipped_samples={clipped} rms_avg={rms_avg:.4} rms_peak={peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped} whisper_mode={whisper_mode} ptt_active_rms={ptt_active_rms:.4}",
         samples.len()
     );
     append_log_line(&line);

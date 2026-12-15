@@ -4,6 +4,7 @@
 
 use super::tts::speech_text;
 
+const SHORT_REPLY_CHARS: usize = 160;
 const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "fig", "no",
     "т.е", "т.д", "т.п", "г", "гг", "ул", "д", "кв", "руб", "тыс", "млн", "млрд", "см", "стр",
@@ -16,6 +17,7 @@ pub struct IncrementalSentenceSplitter {
     buf: String,
     in_code_fence: bool,
     in_sources_footer: bool,
+    emitted_any: bool,
 }
 
 impl IncrementalSentenceSplitter {
@@ -41,6 +43,7 @@ impl IncrementalSentenceSplitter {
         if !self.in_code_fence {
             let tail = std::mem::take(&mut self.buf);
             if let Some(clean) = clean_speakable(&tail) {
+                self.emitted_any = true;
                 sink(clean);
             }
         } else {
@@ -52,6 +55,7 @@ impl IncrementalSentenceSplitter {
         self.buf.clear();
         self.in_code_fence = false;
         self.in_sources_footer = false;
+        self.emitted_any = false;
     }
 
     fn drain_ready(&mut self, sink: &mut impl FnMut(String)) {
@@ -104,12 +108,16 @@ impl IncrementalSentenceSplitter {
                 }
             }
 
+            if !self.emitted_any && self.buf.chars().count() <= SHORT_REPLY_CHARS {
+                return;
+            }
             let Some(split_end) = find_sentence_boundary(&self.buf) else {
                 return;
             };
             let segment = self.buf[..split_end].to_owned();
             self.buf.drain(..split_end);
             if let Some(clean) = clean_speakable(&segment) {
+                self.emitted_any = true;
                 sink(clean);
             }
         }
@@ -251,19 +259,21 @@ mod tests {
             "Версия **2.",
             "1** готова, см. https://example.",
             "com/docs и Dr. Smith сказал ",
-            "ок! Следующий шаг — ",
-            "открыть `Cargo.toml`? Да, т.е. прямо сейчас.",
+            "ок! Следующий шаг — открыть `Cargo.toml`? ",
+            "Это длинное продолжение ответа, чтобы общий текст превысил сто шестьдесят символов и предложения снова делились на части. ",
+            "Да, т.е. прямо сейчас.",
         ] {
             splitter.push(chunk, |s| out.push(s));
         }
         splitter.flush(|s| out.push(s));
 
-        assert_eq!(out.len(), 3, "got sentences: {out:?}");
+        assert_eq!(out.len(), 4, "got sentences: {out:?}");
         assert!(out[0].contains("2.1") && out[0].contains("Dr. Smith"));
         assert!(!out[0].contains("https://"));
         assert!(!out[0].contains("**"));
         assert_eq!(out[1], "Следующий шаг открыть Cargo.toml?");
-        assert_eq!(out[2], "Да, т.е. прямо сейчас.");
+        assert!(out[2].starts_with("Это длинное продолжение"));
+        assert_eq!(out[3], "Да, т.е. прямо сейчас.");
     }
 
     #[test]
@@ -284,22 +294,19 @@ mod tests {
     }
 
     #[test]
-    fn short_greeting_flushes_immediately_without_extra_buffering() {
-        // Streaming "Привет! Чем могу помочь?" flushes "Привет!" as soon as whitespace follows "!",
-        // and flushes "Чем могу помочь?" immediately on stream end with zero extra wait.
+    fn short_replies_stay_whole_instead_of_splitting_into_micro_chunks() {
         let mut splitter = IncrementalSentenceSplitter::new();
         let mut out = Vec::new();
         splitter.push("Привет!", |s| out.push(s));
         splitter.push(" Чем могу помочь?", |s| out.push(s));
-        assert_eq!(out, vec!["Привет!"], "first sentence must emit before stream end");
+        assert!(out.is_empty(), "short reply must not split before stream end");
         splitter.flush(|s| out.push(s));
-        assert_eq!(out, vec!["Привет!", "Чем могу помочь?"]);
+        assert_eq!(out, vec!["Привет! Чем могу помочь?"]);
 
-        // Single-sentence short greeting without trailing whitespace flushes immediately on end_turn.
         splitter.reset();
         out.clear();
-        splitter.push("Привет!", |s| out.push(s));
+        splitter.push("Готово. Открыл Dia.", |s| out.push(s));
         splitter.flush(|s| out.push(s));
-        assert_eq!(out, vec!["Привет!"]);
+        assert_eq!(out.len(), 1, "short multi-sentence reply must stay one chunk");
     }
 }

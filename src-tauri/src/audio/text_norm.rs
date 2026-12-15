@@ -7,14 +7,178 @@
 
 /// Normalizes `text` into natural spoken words for TTS in `lang` (`"ru"` or `"en"`).
 pub fn normalize_for_speech(text: &str, lang: &str) -> String {
-    if text.trim().is_empty() {
+    let cleaned = sanitize_speech_markup(text);
+    if cleaned.trim().is_empty() {
         return String::new();
     }
-    if lang.eq_ignore_ascii_case("ru") {
-        normalize_ru(text)
+    let normalized = if lang.eq_ignore_ascii_case("ru") {
+        normalize_ru(&cleaned)
     } else {
-        normalize_en(text)
+        normalize_en(&cleaned)
+    };
+    finalize_spoken_text(&normalized)
+}
+
+fn sanitize_speech_markup(text: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        loop {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('#') {
+                line = rest.trim_start_matches('#').trim_start();
+            } else if let Some(rest) = trimmed.strip_prefix('>') {
+                line = rest.trim_start();
+            } else {
+                break;
+            }
+        }
+        let cleaned: String = line
+            .chars()
+            .filter(|ch| !matches!(ch, '*' | '`'))
+            .collect();
+        if !cleaned.trim().is_empty() {
+            lines.push(cleaned.trim().to_owned());
+        }
     }
+    let joined = lines.join(" ");
+    let chars: Vec<char> = joined.chars().collect();
+    let mut out = String::with_capacity(joined.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\u{2026}' {
+            out.push('.');
+            index += 1;
+            continue;
+        }
+        if ch == '.' {
+            let mut end = index + 1;
+            while end < chars.len() && matches!(chars[end], '.' | '\u{2026}') {
+                end += 1;
+            }
+            out.push('.');
+            index = end;
+            continue;
+        }
+        if ch == '(' || ch == ')' {
+            out.push(',');
+            index += 1;
+            continue;
+        }
+        if ch == '\u{2014}' || ch == '\u{2013}' {
+            let previous = out.chars().rev().find(|c| !c.is_whitespace());
+            let next = chars[index + 1..].iter().copied().find(|c| !c.is_whitespace());
+            let numeric_range = previous.is_some_and(|c| c.is_ascii_digit())
+                && next.is_some_and(|c| c.is_ascii_digit());
+            if numeric_range {
+                out.push(ch);
+            } else {
+                out.push(',');
+            }
+            index += 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    normalize_speech_spacing(&out)
+}
+
+fn normalize_speech_spacing(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::new();
+    let mut pending_space = false;
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if ch == ',' {
+            pending_space = false;
+            if out.is_empty()
+                || matches!(out.chars().last(), Some(',' | '.' | '!' | '?' | ':' | ';'))
+            {
+                continue;
+            }
+            out.push(',');
+            continue;
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            let prev_digit = index > 0 && chars[index - 1].is_ascii_digit();
+            let next_digit = index + 1 < chars.len() && chars[index + 1].is_ascii_digit();
+            if ch == '.' && prev_digit && next_digit {
+                pending_space = false;
+                out.push('.');
+                continue;
+            }
+            pending_space = false;
+            while matches!(out.chars().last(), Some(' ' | ',')) {
+                out.pop();
+            }
+            if out.is_empty() && ch != '.' {
+                continue;
+            }
+            if out.ends_with(ch) {
+                continue;
+            }
+            out.push(ch);
+            continue;
+        }
+        let closing = matches!(ch, '\u{00BB}' | '\u{201D}' | '"' | ')' | ']');
+        let decimal_comma = ch.is_ascii_digit()
+            && index >= 2
+            && chars[index - 1] == ','
+            && chars[index - 2].is_ascii_digit();
+        let decimal_dot = ch.is_ascii_digit()
+            && index >= 2
+            && chars[index - 1] == '.'
+            && chars[index - 2].is_ascii_digit();
+        let last_out = out.chars().last();
+        let dot_inside_word = last_out == Some('.')
+            && index >= 2
+            && chars[index - 1] == '.'
+            && chars[index - 2].is_ascii_alphanumeric()
+            && ch.is_ascii_alphanumeric();
+        let after_sentence = matches!(last_out, Some('!' | '?'))
+            || (last_out == Some('.') && !dot_inside_word);
+        if !out.is_empty()
+            && !out.ends_with(' ')
+            && (pending_space || (after_sentence && !closing && !decimal_dot))
+            && !decimal_comma
+            && !decimal_dot
+            && !(after_sentence && closing)
+        {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    while matches!(out.chars().last(), Some(',' | ' ')) {
+        out.pop();
+    }
+    out.trim_start_matches([',', ' ']).to_owned()
+}
+
+fn finalize_spoken_text(text: &str) -> String {
+    let mut out = text.trim().to_owned();
+    while out
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, ' ' | ',' | ';' | ':' | '\u{2014}' | '\u{2013}' | '-'))
+    {
+        out.pop();
+    }
+    while out.ends_with("..") {
+        out.pop();
+    }
+    if out.is_empty() {
+        return out;
+    }
+    if !matches!(out.chars().last(), Some('.' | '!' | '?')) {
+        out.push('.');
+    }
+    out
 }
 
 // ============================================================================
@@ -1610,16 +1774,16 @@ mod tests {
 
     #[test]
     fn ru_cardinals_gender_and_plurals() {
-        assert_eq!(normalize_for_speech("0", "ru"), "ноль");
-        assert_eq!(normalize_for_speech("1000", "ru"), "одна тысяча");
-        assert_eq!(normalize_for_speech("2000", "ru"), "две тысячи");
-        assert_eq!(normalize_for_speech("5000", "ru"), "пять тысяч");
-        assert_eq!(normalize_for_speech("1000000", "ru"), "один миллион");
-        assert_eq!(normalize_for_speech("2000000", "ru"), "два миллиона");
-        assert_eq!(normalize_for_speech("5000000", "ru"), "пять миллионов");
+        assert_eq!(normalize_for_speech("0", "ru"), "ноль.");
+        assert_eq!(normalize_for_speech("1000", "ru"), "одна тысяча.");
+        assert_eq!(normalize_for_speech("2000", "ru"), "две тысячи.");
+        assert_eq!(normalize_for_speech("5000", "ru"), "пять тысяч.");
+        assert_eq!(normalize_for_speech("1000000", "ru"), "один миллион.");
+        assert_eq!(normalize_for_speech("2000000", "ru"), "два миллиона.");
+        assert_eq!(normalize_for_speech("5000000", "ru"), "пять миллионов.");
         assert_eq!(
             normalize_for_speech("1234567", "ru"),
-            "один миллион двести тридцать четыре тысячи пятьсот шестьдесят семь"
+            "один миллион двести тридцать четыре тысячи пятьсот шестьдесят семь."
         );
     }
 
@@ -1643,23 +1807,23 @@ mod tests {
         );
         assert_eq!(
             normalize_for_speech("+5°C", "ru"),
-            "плюс пять градусов"
+            "плюс пять градусов."
         );
         assert_eq!(
             normalize_for_speech("-12°C", "ru"),
-            "минус двенадцать градусов"
+            "минус двенадцать градусов."
         );
         assert_eq!(
             normalize_for_speech("+1°C и −2°C", "ru"),
-            "плюс один градус и минус два градуса"
+            "плюс один градус и минус два градуса."
         );
         assert_eq!(
             normalize_for_speech("0,5 и 3.14", "ru"),
-            "ноль целых пять десятых и три целых четырнадцать сотых"
+            "ноль целых пять десятых и три целых четырнадцать сотых."
         );
         assert_eq!(
             normalize_for_speech("1,1 и 2,2", "ru"),
-            "одна целая одна десятая и две целых две десятых"
+            "одна целая одна десятая и две целых две десятых."
         );
     }
 
@@ -1675,39 +1839,39 @@ mod tests {
 
         assert_eq!(
             normalize_for_speech("19 июля 2026", "ru"),
-            "девятнадцатого июля две тысячи двадцать шестого года"
+            "девятнадцатого июля две тысячи двадцать шестого года."
         );
         assert_eq!(
             normalize_for_speech("в 2026 году", "ru"),
-            "в две тысячи двадцать шестом году"
+            "в две тысячи двадцать шестом году."
         );
         assert_eq!(
             normalize_for_speech("2026 год", "ru"),
-            "две тысячи двадцать шестой год"
+            "две тысячи двадцать шестой год."
         );
         assert_eq!(
             normalize_for_speech("19.07.2026", "ru"),
-            "девятнадцатого июля две тысячи двадцать шестого года"
+            "девятнадцатого июля две тысячи двадцать шестого года."
         );
     }
 
     #[test]
     fn ru_hyphenated_ordinals() {
-        assert_eq!(normalize_for_speech("106-й этаж", "ru"), "сто шестой этаж");
-        assert_eq!(normalize_for_speech("на 5-й минуте", "ru"), "на пятой минуте");
-        assert_eq!(normalize_for_speech("5-й этаж", "ru"), "пятый этаж");
-        assert_eq!(normalize_for_speech("106-я строка", "ru"), "сто шестая строка");
-        assert_eq!(normalize_for_speech("106-е место", "ru"), "сто шестое место");
-        assert_eq!(normalize_for_speech("106-го игрока", "ru"), "сто шестого игрока");
-        assert_eq!(normalize_for_speech("в 106-м доме", "ru"), "в сто шестом доме");
-        assert_eq!(normalize_for_speech("в 20-х числах", "ru"), "в двадцатых числах");
+        assert_eq!(normalize_for_speech("106-й этаж", "ru"), "сто шестой этаж.");
+        assert_eq!(normalize_for_speech("на 5-й минуте", "ru"), "на пятой минуте.");
+        assert_eq!(normalize_for_speech("5-й этаж", "ru"), "пятый этаж.");
+        assert_eq!(normalize_for_speech("106-я строка", "ru"), "сто шестая строка.");
+        assert_eq!(normalize_for_speech("106-е место", "ru"), "сто шестое место.");
+        assert_eq!(normalize_for_speech("106-го игрока", "ru"), "сто шестого игрока.");
+        assert_eq!(normalize_for_speech("в 106-м доме", "ru"), "в сто шестом доме.");
+        assert_eq!(normalize_for_speech("в 20-х числах", "ru"), "в двадцатых числах.");
     }
 
     #[test]
     fn ru_time_scores_and_ranges() {
-        assert_eq!(normalize_for_speech("в 14:30", "ru"), "в четырнадцать тридцать");
-        assert_eq!(normalize_for_speech("в 09:05", "ru"), "в девять ноль пять");
-        assert_eq!(normalize_for_speech("счёт 2:1 и 3:2", "ru"), "счёт два один и три два");
+        assert_eq!(normalize_for_speech("в 14:30", "ru"), "в четырнадцать тридцать.");
+        assert_eq!(normalize_for_speech("в 09:05", "ru"), "в девять ноль пять.");
+        assert_eq!(normalize_for_speech("счёт 2:1 и 3:2", "ru"), "счёт два один и три два.");
         let range = normalize_for_speech("Температура 10–15 градусов, ждём 2-3 минуты.", "ru");
         assert_eq!(range, "Температура десять пятнадцать градусов, ждём два три минуты.");
         assert!(!range.contains("минус"), "range dash must never become 'минус'");
@@ -1722,7 +1886,7 @@ mod tests {
         );
         assert_eq!(
             normalize_for_speech("$50, 50$, €20, 100₽, 250 zł, 1 PLN", "ru"),
-            "пятьдесят долларов, пятьдесят долларов, двадцать евро, сто рублей, двести пятьдесят злотых, один злотый"
+            "пятьдесят долларов, пятьдесят долларов, двадцать евро, сто рублей, двести пятьдесят злотых, один злотый."
         );
         assert_eq!(
             normalize_for_speech("Ветер 5 м/с, скорость 120 км/ч, вес 2 кг, файл 28 МБ, модель 1,2 ГБ, 24 кГц, 45 мс.", "ru"),
@@ -1864,5 +2028,21 @@ mod tests {
         assert!(ttfa_ms < 250, "270-char stress TTFA should be <250ms, got {ttfa_ms}ms");
         assert!(rms > 0.01 && peak <= 1.0, "clean audio stats required");
         assert!(transcript.contains("2026") && transcript.contains("93") && transcript.contains("250"));
+    }
+
+    #[test]
+    fn strips_markdown_collapses_ellipses_and_cleans_dashes_and_parentheses() {
+        let out = normalize_for_speech("**Готово...** \u{2014} `файл` (черновик) #ok", "ru");
+        assert!(!out.contains('*'), "got {out}");
+        assert!(!out.contains('`'), "got {out}");
+        assert!(!out.contains('(') && !out.contains(')'), "got {out}");
+        assert!(!out.contains("..."), "got {out}");
+        assert!(!out.contains('\u{2014}'), "got {out}");
+        assert!(out.ends_with('.'), "got {out}");
+        assert_eq!(normalize_for_speech("# Заголовок\n> цитата", "ru"), "Заголовок цитата.");
+        assert_eq!(normalize_for_speech("Открыл Dia", "ru"), "Открыл Dia.");
+        assert_eq!(normalize_for_speech("Done", "en"), "Done.");
+        assert_eq!(normalize_for_speech("Готово!", "ru"), "Готово!");
+        assert_eq!(normalize_for_speech("Привет", "ru"), "Привет.");
     }
 }

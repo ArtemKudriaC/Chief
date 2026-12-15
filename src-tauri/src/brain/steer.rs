@@ -332,6 +332,18 @@ pub fn classify_partial_reflex(
     None
 }
 
+pub fn is_short_reflex_command(partial_text: &str) -> bool {
+    let has_highlight = overlay::single_active_highlight().is_some();
+    matches!(
+        classify_partial_reflex(partial_text, has_highlight),
+        Some(
+            PartialReflex::Abort
+                | PartialReflex::ClearOverlay
+                | PartialReflex::UndoLastAction
+        )
+    )
+}
+
 /// Executes a matched partial-STT reflex locally in `< 40ms` (`0` cloud tokens).
 /// Debounced per 900ms so repeated partial refreshes of the same word fire only once.
 pub fn handle_partial_transcript_reflex(app: &AppHandle, partial_text: &str) -> bool {

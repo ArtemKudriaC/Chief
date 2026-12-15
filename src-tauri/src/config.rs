@@ -10,6 +10,7 @@ pub struct Config {
     pub hud: HudConfig,
     pub shortcuts: ShortcutConfig,
     pub audio: AudioConfig,
+    pub tts: TtsConfig,
     pub budget: BudgetConfig,
     pub brain: BrainConfig,
     pub general: GeneralConfig,
@@ -70,6 +71,48 @@ pub struct AudioConfig {
     pub min_silence_duration_ms: u32,
     pub whisper_mode_rms_threshold: f32,
     pub inactive_models: Vec<String>,
+    #[serde(skip)]
+    pub tts_temperature: f32,
+    #[serde(skip)]
+    pub tts_top_p: f32,
+    #[serde(skip)]
+    pub tts_repetition_penalty: f32,
+    #[serde(skip)]
+    pub tts_instruct: String,
+    #[serde(skip)]
+    pub tts_fallback_provider: String,
+    #[serde(skip)]
+    pub tts_fallback_voice: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TtsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<TtsProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub repetition_penalty: f32,
+    pub instruct: String,
+    pub fallback_provider: String,
+    pub fallback_voice: String,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            voice: None,
+            temperature: crate::audio::qwen_tts::DEFAULT_TEMPERATURE,
+            top_p: crate::audio::qwen_tts::DEFAULT_TOP_P,
+            repetition_penalty: crate::audio::qwen_tts::DEFAULT_REPETITION_PENALTY,
+            instruct: crate::audio::qwen_tts::DEFAULT_NEUTRAL_INSTRUCT.into(),
+            fallback_provider: "piper".into(),
+            fallback_voice: "Milena".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -144,9 +187,15 @@ impl Default for AudioConfig {
             voice_followup_secs: 7,
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
-            min_silence_duration_ms: 1100,
+            min_silence_duration_ms: 700,
             whisper_mode_rms_threshold: crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD,
             inactive_models: Vec::new(),
+            tts_temperature: crate::audio::qwen_tts::DEFAULT_TEMPERATURE,
+            tts_top_p: crate::audio::qwen_tts::DEFAULT_TOP_P,
+            tts_repetition_penalty: crate::audio::qwen_tts::DEFAULT_REPETITION_PENALTY,
+            tts_instruct: crate::audio::qwen_tts::DEFAULT_NEUTRAL_INSTRUCT.into(),
+            tts_fallback_provider: "piper".into(),
+            tts_fallback_voice: "Milena".into(),
         }
     }
 }
@@ -198,6 +247,50 @@ impl Config {
         } else {
             crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD
         };
+        if let Some(provider) = cfg.tts.provider {
+            cfg.audio.tts_provider = provider;
+        }
+        if let Some(voice) = cfg.tts.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            cfg.audio.qwen_voice = crate::audio::qwen_tts::normalize_speaker(voice).to_owned();
+        }
+        cfg.tts.temperature = if cfg.tts.temperature.is_finite() {
+            cfg.tts.temperature.clamp(0.05, 2.0)
+        } else {
+            crate::audio::qwen_tts::DEFAULT_TEMPERATURE
+        };
+        cfg.tts.top_p = if cfg.tts.top_p.is_finite() {
+            cfg.tts.top_p.clamp(0.1, 1.0)
+        } else {
+            crate::audio::qwen_tts::DEFAULT_TOP_P
+        };
+        cfg.tts.repetition_penalty = if cfg.tts.repetition_penalty.is_finite() {
+            cfg.tts.repetition_penalty.clamp(1.0, 2.0)
+        } else {
+            crate::audio::qwen_tts::DEFAULT_REPETITION_PENALTY
+        };
+        cfg.tts.instruct = cfg
+            .tts
+            .instruct
+            .trim()
+            .chars()
+            .take(320)
+            .collect::<String>();
+        cfg.tts.fallback_provider = match cfg.tts.fallback_provider.trim().to_ascii_lowercase().as_str() {
+            "say" => "say",
+            "off" | "none" => "off",
+            _ => "piper",
+        }
+        .to_owned();
+        cfg.tts.fallback_voice = cfg.tts.fallback_voice.trim().chars().take(80).collect::<String>();
+        if cfg.tts.fallback_voice.is_empty() {
+            cfg.tts.fallback_voice = "Milena".into();
+        }
+        cfg.audio.tts_temperature = cfg.tts.temperature;
+        cfg.audio.tts_top_p = cfg.tts.top_p;
+        cfg.audio.tts_repetition_penalty = cfg.tts.repetition_penalty;
+        cfg.audio.tts_instruct = cfg.tts.instruct.clone();
+        cfg.audio.tts_fallback_provider = cfg.tts.fallback_provider.clone();
+        cfg.audio.tts_fallback_voice = cfg.tts.fallback_voice.clone();
         Ok(cfg)
     }
 }
@@ -239,7 +332,7 @@ mod tests {
         let cfg = Config::parse("").unwrap();
         assert_eq!(cfg, Config::default());
         assert_eq!(cfg.audio.tts_provider, TtsProvider::Qwen);
-        assert_eq!(cfg.audio.qwen_voice, "ryan");
+        assert_eq!(cfg.audio.qwen_voice, crate::audio::qwen_tts::DEFAULT_QWEN_VOICE);
         assert_eq!(cfg.audio.tts_idle_unload_secs, 180);
         assert!((cfg.audio.whisper_mode_rms_threshold - 0.0045).abs() < 1e-6);
 

@@ -658,6 +658,7 @@ pub fn trigger_speech_onset_prestage(app: &tauri::AppHandle) {
     }
 
     // 3. Never trigger a TCC permission prompt during passive voice onset.
+    crate::audio::hotwords::refresh_live_hotwords();
     if !crate::tools::screen::has_screen_recording_permission() {
         return;
     }

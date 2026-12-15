@@ -199,6 +199,29 @@ impl SpeechTracker {
         &self.speech_buf
     }
 
+    pub fn finish_now(&mut self) -> Utterance {
+        if !self.speech_started {
+            self.pre_roll.clear();
+            self.speech_buf.clear();
+            return Utterance::Empty;
+        }
+        self.speech_started = false;
+        self.frames = 0;
+        self.pre_roll.clear();
+        let mut audio = std::mem::take(&mut self.speech_buf);
+        let trailing_pad = ms_to_samples(TRAILING_PAD_MS);
+        let trim = self.silence_after_speech.saturating_sub(trailing_pad);
+        if trim > 0 && audio.len() > trim {
+            audio.truncate(audio.len() - trim);
+        }
+        self.silence_after_speech = 0;
+        if audio.is_empty() {
+            Utterance::Empty
+        } else {
+            Utterance::Speech(audio)
+        }
+    }
+
     pub fn push(&mut self, frame: &[f32], vad_detected: bool, vad_segment_ready: bool) -> Utterance {
         self.frames += frame.len();
         if !self.speech_started {
@@ -293,6 +316,11 @@ impl Endpoint {
     pub fn seed_preroll(&mut self, preroll: &[f32]) {
         self.vad.reset();
         self.tracker.seed_preroll(preroll);
+    }
+
+    pub fn finish_now(&mut self) -> Utterance {
+        self.vad.reset();
+        self.tracker.finish_now()
     }
 
     /// Lightweight VAD-only check used on AEC-cleaned mic frames during active TTS playback.
@@ -444,5 +472,56 @@ mod tests {
 
         let normal_voice = vec![0.25_f32; 512];
         assert!((boost_quiet_frame_for_vad(&normal_voice)[0] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pre_roll_ring_keeps_300ms_before_vad_onset_and_finish_now_bypasses_hangover() {
+        let mut tracker = SpeechTracker::new(700, DEFAULT_GRACE_MS);
+        let marker = vec![0.04_f32; 512];
+        let quiet = vec![0.0_f32; 512];
+        let speech = vec![0.2_f32; 512];
+        let marker_frames = (RATE as usize * 300 / 1000) / 512;
+        for _ in 0..marker_frames {
+            assert_eq!(tracker.push(&marker, false, false), Utterance::Waiting);
+        }
+        for _ in 0..3 {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        for _ in 0..6 {
+            assert_eq!(tracker.push(&speech, true, false), Utterance::Waiting);
+        }
+        assert!(tracker.speech_started());
+        let Utterance::Speech(audio) = tracker.finish_now() else {
+            panic!("finish_now must emit captured speech immediately");
+        };
+        let start = audio.iter().position(|&s| s == 0.04).expect("300ms pre-roll kept");
+        assert!(start < 512, "pre-roll must begin before VAD onset, got {start}");
+        assert!(audio.len() >= marker_frames * 512);
+    }
+
+    #[test]
+    fn hangover_default_700ms_completes_mid_sentence_pause_without_early_cut() {
+        let mut tracker = SpeechTracker::new(700, DEFAULT_GRACE_MS);
+        let block = vec![0.1_f32; 512];
+        let quiet = vec![0.0_f32; 512];
+        for _ in 0..10 {
+            let _ = tracker.push(&block, true, false);
+        }
+        for _ in 0..15 {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        for _ in 0..10 {
+            let _ = tracker.push(&block, true, false);
+        }
+        let quiet_needed = (RATE as usize * 700 / 1000) / 512;
+        for _ in 0..quiet_needed.saturating_sub(2) {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        for _ in 0..4 {
+            if matches!(tracker.push(&quiet, false, false), Utterance::Speech(_)) {
+                return;
+            }
+        }
+        panic!("700ms silence hangover must finish the utterance");
     }
 }

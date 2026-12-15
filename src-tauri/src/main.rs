@@ -626,6 +626,16 @@ fn main() {
         .init();
 
     let cfg = Config::load();
+    let models = models::Models::from_config();
+    let whisper_present = models.file(models::WHISPER).is_ok();
+    tracing::info!(
+        asr_backend = if whisper_present { "whisper" } else { "sherpa-onnx" },
+        whisper_model = %Config::chief_dir().join("models").join(models::WHISPER).display(),
+        whisper_present,
+        initial_prompt_chars = cfg.audio.initial_prompt.chars().count(),
+        hangover_ms = cfg.audio.min_silence_duration_ms,
+        "Voice ASR backend status"
+    );
     let shortcuts = shortcut_plugin(&cfg);
 
     let mut builder = tauri::Builder::default().plugin(shortcuts)

@@ -1212,6 +1212,8 @@ impl Brain {
                         is_clear: is_overlay_clear,
                         succeeded: true,
                         label: extract_overlay_arg_label(&name, &args),
+                        blocked: false,
+                        remaining_steps: 0,
                     });
                     if let Some(card) = pre_out.card {
                         hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
@@ -1387,6 +1389,8 @@ impl Brain {
                             is_clear: is_overlay_clear,
                             succeeded: true,
                             label: extract_overlay_arg_label(&name, &args),
+                            blocked: false,
+                            remaining_steps: 0,
                         });
                         if name == "scan_scroll_ocr" && tools.last_scan_scrolled() {
                             used_scroll_tool = true;
@@ -1404,14 +1408,30 @@ impl Brain {
                     }
                     Err(error) if error.is::<ConfirmationEnded>() => return Err(error),
                     Err(error) => {
+                        let blocked_payload = error
+                            .downcast_ref::<crate::tools::sequence::UiActBlocked>()
+                            .map(|blocked| blocked.payload());
+                        let blocked = blocked_payload.is_some();
+                        let remaining_steps = blocked_payload
+                            .as_ref()
+                            .map(|payload| {
+                                let unexecuted = payload["unexecuted_steps"]
+                                    .as_array()
+                                    .map_or(0, Vec::len);
+                                let unconfirmed = usize::from(!payload["unconfirmed_step"].is_null());
+                                (unexecuted + unconfirmed).max(1)
+                            })
+                            .unwrap_or(1);
                         round_tool_records.push(RoundOverlayOutcome {
                             tool_name: name.clone(),
                             is_clear: is_overlay_clear,
                             succeeded: false,
                             label: None,
+                            blocked,
+                            remaining_steps,
                         });
-                        let content = error.downcast_ref::<crate::tools::sequence::UiActBlocked>()
-                            .map(|blocked| blocked.payload().to_string())
+                        let content = blocked_payload
+                            .map(|payload| payload.to_string())
                             .unwrap_or_else(|| format!("{error:#}"));
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
@@ -1428,6 +1448,32 @@ impl Brain {
                     &round_tool_records,
                     &round_text,
                     prompt,
+                ) {
+                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    hud::emit(
+                        app,
+                        ChiefEvent::Assistant {
+                            delta: short_reply.clone(),
+                            reset: true,
+                        },
+                    );
+                    if let Some(speech) = speech {
+                        speech.sentence(&short_reply);
+                    }
+                    let mut turn_messages = messages[turn_start..].to_vec();
+                    turn_messages.push(json!({"role": "user", "content": results}));
+                    turn_messages.push(json!({"role": "assistant", "content": short_reply}));
+                    push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+                    *self.history.lock().await = history;
+                    turn_saved.store(true, Ordering::Release);
+                    return Ok(short_reply);
+                }
+                let any_pending_confirmation =
+                    app.state::<Confirmations>().any_pending();
+                if let Some(short_reply) = try_action_short_circuit(
+                    &round_tool_records,
+                    prompt,
+                    any_pending_confirmation,
                 ) {
                     hud::emit(app, ChiefEvent::Progress { text: String::new() });
                     hud::emit(
@@ -1588,6 +1634,8 @@ struct RoundOverlayOutcome {
     is_clear: bool,
     succeeded: bool,
     label: Option<String>,
+    blocked: bool,
+    remaining_steps: usize,
 }
 
 fn extract_overlay_arg_label(tool_name: &str, args: &Value) -> Option<String> {
@@ -1664,6 +1712,116 @@ fn try_pure_overlay_short_circuit(
         "Подсветил на экране.".into()
     } else {
         "Highlighted it on screen.".into()
+    })
+}
+
+fn prompt_contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.contains(' ') || needle.contains('_') {
+        haystack.contains(needle)
+    } else {
+        haystack
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == needle)
+    }
+}
+
+/// Returns `true` when the user turn is a direct imperative desktop action (type, click,
+/// hotkey, scroll, menu) rather than an information-seeking question or read request.
+fn is_direct_action_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    const INFO_SEEKING: &[&str] = &[
+        "что там",
+        "что на",
+        "что написано",
+        "прочитай",
+        "прочти",
+        "сколько",
+        "найди",
+        "покажи",
+        "объясни",
+        "расскажи",
+        "опиши",
+        "почему",
+        "зачем",
+        "what",
+        "read",
+        "check",
+        "how",
+        "why",
+        "where",
+        "find",
+        "show",
+        "explain",
+        "describe",
+        "summarize",
+        "list",
+    ];
+    if INFO_SEEKING
+        .iter()
+        .any(|cue| prompt_contains_word(&lower, cue))
+    {
+        return false;
+    }
+    const IMPERATIVE_ACTIONS: &[&str] = &[
+        "напечатай",
+        "напечатать",
+        "напиши",
+        "введи",
+        "ввести",
+        "заполни",
+        "кликни",
+        "нажми",
+        "отправь",
+        "выбери",
+        "перетащи",
+        "прокрути",
+        "пролистай",
+        "type",
+        "write",
+        "enter",
+        "fill",
+        "click",
+        "press",
+        "send",
+        "submit",
+        "drag",
+        "select",
+        "scroll",
+        "hotkey",
+        "type_text",
+    ];
+    IMPERATIVE_ACTIONS
+        .iter()
+        .any(|cue| prompt_contains_word(&lower, cue))
+}
+
+/// Action Short-Circuit decision for clean, self-contained Round-1 `ui_act` batches.
+/// Returns `Some(reply)` only when Round 1 had exactly one `ui_act` call that completed
+/// every step without blocking, remaining work, or a pending approval card, and the user
+/// turn is a direct imperative action rather than an information-seeking question.
+fn try_action_short_circuit(
+    outcomes: &[RoundOverlayOutcome],
+    user_prompt: &str,
+    any_pending_confirmation: bool,
+) -> Option<String> {
+    if outcomes.len() != 1 || any_pending_confirmation {
+        return None;
+    }
+    let outcome = &outcomes[0];
+    if outcome.tool_name != "ui_act"
+        || !outcome.succeeded
+        || outcome.blocked
+        || outcome.remaining_steps > 0
+    {
+        return None;
+    }
+    if !is_direct_action_prompt(user_prompt) {
+        return None;
+    }
+    Some(if is_russian_prompt(user_prompt) {
+        "Готово.".into()
+    } else {
+        "Done.".into()
     })
 }
 
@@ -3116,6 +3274,8 @@ mod tests {
             is_clear: false,
             succeeded: true,
             label: Some("Поиск".into()),
+            blocked: false,
+            remaining_steps: 0,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&ok_hl, "", "Где тут поиск?"),
@@ -3142,6 +3302,8 @@ mod tests {
             is_clear: true,
             succeeded: true,
             label: None,
+            blocked: false,
+            remaining_steps: 0,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&ok_clear, "", "Убери рамку"),
@@ -3154,6 +3316,8 @@ mod tests {
             is_clear: false,
             succeeded: false,
             label: Some("Поиск".into()),
+            blocked: false,
+            remaining_steps: 1,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&failed, "", "Где тут поиск?"),
@@ -3166,18 +3330,103 @@ mod tests {
                 is_clear: false,
                 succeeded: true,
                 label: Some("Wishes".into()),
+                blocked: false,
+                remaining_steps: 0,
             },
             RoundOverlayOutcome {
                 tool_name: "scan_scroll_ocr".into(),
                 is_clear: false,
                 succeeded: true,
                 label: None,
+                blocked: false,
+                remaining_steps: 0,
             },
         ];
         assert_eq!(
             try_pure_overlay_short_circuit(&mixed, "", "Просканируй Wishes"),
             None
         );
+    }
+
+    fn ui_act_outcome(succeeded: bool, blocked: bool, remaining_steps: usize) -> RoundOverlayOutcome {
+        RoundOverlayOutcome {
+            tool_name: "ui_act".into(),
+            is_clear: false,
+            succeeded,
+            label: None,
+            blocked,
+            remaining_steps,
+        }
+    }
+
+    #[test]
+    fn action_short_circuit_triggers_for_clean_ui_act_and_skips_blocked_or_questions() {
+        // Clean Round-1 ui_act batch such as steps: [click, type_text] on a direct imperative.
+        let clean = vec![ui_act_outcome(true, false, 0)];
+        for prompt in [
+            "Напиши в поле ввода Gemini текст «что делать дальше», но не отправляй и не нажимай Enter",
+            "В Dia напечатай «проверка раскладки» в адресной строке новой черновой вкладки: hotkey Cmd+T и type_text.",
+            "Click Deploy and type hello",
+            "Прокрути вниз",
+        ] {
+            assert_eq!(
+                try_action_short_circuit(&clean, prompt, false),
+                Some(if is_russian_prompt(prompt) { "Готово." } else { "Done." }.into()),
+                "expected short-circuit for {prompt:?}"
+            );
+        }
+
+        // Blocked ui_act, failed steps, or leftover steps must continue to Round 2.
+        for blocked in [
+            vec![ui_act_outcome(false, true, 2)],
+            vec![ui_act_outcome(true, true, 1)],
+            vec![ui_act_outcome(true, false, 1)],
+            vec![ui_act_outcome(false, false, 1)],
+        ] {
+            assert_eq!(
+                try_action_short_circuit(&blocked, "Напиши привет", false),
+                None
+            );
+        }
+
+        // Pending approval card or multiple/non-ui_act tools never short-circuit.
+        assert_eq!(
+            try_action_short_circuit(&clean, "Напиши привет", true),
+            None
+        );
+        let mixed = vec![
+            ui_act_outcome(true, false, 0),
+            RoundOverlayOutcome {
+                tool_name: "capture_screen".into(),
+                is_clear: false,
+                succeeded: true,
+                label: None,
+                blocked: false,
+                remaining_steps: 0,
+            },
+        ];
+        assert_eq!(
+            try_action_short_circuit(&mixed, "Напиши привет", false),
+            None
+        );
+
+        // Information-seeking / read questions never short-circuit even with a successful ui_act.
+        for question in [
+            "Что там на экране?",
+            "Прочитай сообщение",
+            "Сколько файлов на столе?",
+            "Найди кнопку поиска",
+            "Покажи где настройки",
+            "What is on screen?",
+            "Read the draft",
+            "Check the field",
+        ] {
+            assert_eq!(
+                try_action_short_circuit(&clean, question, false),
+                None,
+                "must not short-circuit question {question:?}"
+            );
+        }
     }
 
     #[test]

@@ -176,6 +176,89 @@ pub fn extract_stt_vocabulary(markdown: &str) -> String {
     out
 }
 
+pub fn hotword_candidates(markdown: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let cleaned = raw
+            .trim()
+            .trim_matches(['"', '\'', '`', '«', '»', '*', '_', '(', ')', '[', ']', ',', '.', ';'])
+            .trim();
+        if cleaned.chars().count() < 2
+            || cleaned.chars().count() > 32
+            || cleaned.contains("://")
+            || cleaned.starts_with('/')
+            || cleaned.starts_with("~/")
+        {
+            return;
+        }
+        if !terms.iter().any(|known| known.eq_ignore_ascii_case(cleaned)) {
+            terms.push(cleaned.to_owned());
+        }
+    };
+
+    for raw in markdown.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.trim_start_matches(['-', '*', '•']).trim();
+        if let Some((key, value)) = body.split_once(':') {
+            push(key);
+            for part in value.split([',', ';', '|', '\u{2014}', '\u{2013}']) {
+                let mut seg = part.trim();
+                if let (Some(open), Some(close)) = (seg.find('('), seg.rfind(')')) {
+                    if open < close {
+                        let mut stripped = seg[..open].trim().to_owned();
+                        stripped.push_str(seg[close + 1..].trim());
+                        let owned = stripped.trim().to_owned();
+                        let _ = &owned;
+                        seg = "";
+                        let candidate = owned.as_str();
+                        if !candidate.contains("://")
+                            && !candidate.starts_with('/')
+                            && !candidate.starts_with("~/")
+                        {
+                            if candidate.chars().count() <= 24 {
+                                push(candidate);
+                            } else {
+                                for tok in candidate.split_whitespace() {
+                                    let word = tok.trim_matches([
+                                        '"', '\'', '`', '«', '»', '(', ')', ',', '.', ';',
+                                    ]);
+                                    if word.chars().next().is_some_and(char::is_uppercase)
+                                        && !word.contains("://")
+                                        && !word.contains('/')
+                                    {
+                                        push(word);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if seg.contains("://") || seg.starts_with('/') || seg.starts_with("~/") {
+                    continue;
+                }
+                if seg.chars().count() <= 24 {
+                    push(seg);
+                } else {
+                    for tok in seg.split_whitespace() {
+                        let word = tok.trim_matches(['"', '\'', '`', '«', '»', '(', ')', ',', '.', ';']);
+                        if word.chars().next().is_some_and(char::is_uppercase)
+                            && !word.contains("://")
+                            && !word.contains('/')
+                        {
+                            push(word);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    terms
+}
+
 /// Extracts a saved home city / location from `memory.md` entries such as
 /// `- Home city: Wrocław`, `- Location: Warsaw`, `- Город: Вроцлав`, etc.
 pub fn extract_location_from_markdown(markdown: &str) -> Option<String> {

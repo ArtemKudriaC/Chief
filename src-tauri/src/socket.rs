@@ -30,9 +30,11 @@ pub fn cli() -> Option<Result<()>> {
     let verb = args.next()?;
     Some(match verb.to_str() {
         Some("--help" | "-h") => {
-            println!("chief              Start the HUD\nchief send PROMPT  Send a text turn to the running HUD\nchief eval         Verify the running app with live macOS oracles");
+            println!("chief              Start the HUD\nchief send PROMPT  Send a text turn to the running HUD\nchief doctor       Show ASR backend, model paths, and mic health\nchief eval         Verify the running app with live macOS oracles");
             Ok(())
         }
+        Some("doctor") if args.next().is_none() => doctor(),
+        Some("doctor") => Err(anyhow::anyhow!("Usage: chief doctor")),
         Some("eval") if args.next().is_none() => eval(),
         Some("eval") => Err(anyhow::anyhow!("Usage: chief eval")),
         Some("send") => match (args.next(), args.next()) {
@@ -44,6 +46,56 @@ pub fn cli() -> Option<Result<()>> {
         },
         _ => Err(anyhow::anyhow!("Unknown command. Run chief --help.")),
     })
+}
+
+fn doctor() -> Result<()> {
+    let cfg = crate::config::Config::load();
+    let models = crate::models::Models::from_config();
+    let model_dir = crate::config::Config::chief_dir().join("models");
+    let whisper_path = model_dir.join(crate::models::WHISPER);
+    let whisper_present = whisper_path.is_file();
+    let kws_present = models.file(crate::models::KWS).is_ok();
+    let vad_present = models.file(crate::models::VAD).is_ok();
+    println!("Chief doctor");
+    println!(
+        "ASR backend: {} (final pass: {}, partial: whisper-rs large-v3-turbo)",
+        if whisper_present { "whisper-rs Metal large-v3-turbo" } else { "sherpa-onnx fallback" },
+        if whisper_present { "Whisper" } else { "sherpa-onnx transducer fallback" }
+    );
+    println!(
+        "Whisper model: {} ({})",
+        whisper_path.display(),
+        if whisper_present {
+            format!("{} bytes", std::fs::metadata(&whisper_path).map(|m| m.len()).unwrap_or(0))
+        } else {
+            "missing".into()
+        }
+    );
+    println!(
+        "sherpa-onnx models: KWS={} VAD={}",
+        if kws_present { "found" } else { "missing" },
+        if vad_present { "found" } else { "missing" }
+    );
+    println!(
+        "Mic: enabled={} preferred_input={:?} pre_roll_ms=300 hangover_ms={}",
+        cfg.audio.enabled, cfg.audio.preferred_input, cfg.audio.min_silence_duration_ms
+    );
+    println!(
+        "TTS: provider={:?} voice={} fallback={} ({})",
+        cfg.audio.tts_provider, cfg.audio.qwen_voice, cfg.audio.tts_fallback_provider, cfg.audio.tts_fallback_voice
+    );
+    let timing = crate::config::Config::chief_dir().join("voice-timing.log");
+    let last_capture = std::fs::read_to_string(&timing).ok().and_then(|text| {
+        text.lines()
+            .rev()
+            .find(|line| line.contains("phase=stt_capture"))
+            .map(str::to_owned)
+    });
+    match last_capture {
+        Some(line) => println!("Mic RMS health (last capture): {}", line.trim()),
+        None => println!("Mic RMS health (last capture): no capture logged yet"),
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

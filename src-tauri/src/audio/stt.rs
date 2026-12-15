@@ -9,9 +9,12 @@ use std::{
         Arc,
     },
 };
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 use super::capture::{rms, RATE};
+use crate::models::{model_path, Models, KWS};
 
 const TARGET_PEAK: f32 = 0.70;
 const QUIET_PEAK_THRESHOLD: f32 = 0.30;
@@ -113,6 +116,133 @@ impl Whisper {
         }
         Ok(transcript.trim().to_owned())
     }
+}
+
+pub struct SherpaFallback {
+    recognizer: sherpa_onnx::OnlineRecognizer,
+    supports_hotwords: bool,
+}
+
+impl SherpaFallback {
+    pub fn open(models: &Models) -> Result<Self> {
+        let path = |file: &str| model_path(models.file(Path::new(KWS).join(file))?);
+        let mut config = sherpa_onnx::OnlineRecognizerConfig::default();
+        config.model_config.transducer.encoder =
+            Some(path("encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")?);
+        config.model_config.transducer.decoder =
+            Some(path("decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")?);
+        config.model_config.transducer.joiner =
+            Some(path("joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx")?);
+        config.model_config.tokens = Some(path("tokens.txt")?);
+        config.model_config.num_threads = 2;
+        config.decoding_method = Some("modified_beam_search".into());
+        config.max_active_paths = 4;
+        let recognizer = sherpa_onnx::OnlineRecognizer::create(&config)
+            .context("Could not load sherpa-onnx fallback recognizer")?;
+        Ok(Self {
+            recognizer,
+            supports_hotwords: false,
+        })
+    }
+
+    pub fn transcribe(&self, samples: &[f32], hotwords: &str) -> String {
+        let stream = super::hotwords::create_stream_with_dynamic_hotwords(
+            &self.recognizer,
+            hotwords,
+            self.supports_hotwords,
+        );
+        stream.accept_waveform(RATE as i32, samples);
+        stream.input_finished();
+        while self.recognizer.is_ready(&stream) {
+            self.recognizer.decode(&stream);
+        }
+        self.recognizer
+            .get_result(&stream)
+            .map(|result| result.text.trim().to_owned())
+            .unwrap_or_default()
+    }
+}
+
+static NEXT_UTTERANCE: AtomicU64 = AtomicU64::new(0);
+
+pub fn save_utterance_wav(dir: &Path, samples: &[f32]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let seq = NEXT_UTTERANCE.fetch_add(1, Ordering::Relaxed) % 1000;
+    let path = dir.join(format!("utterance-{millis:013}-{seq:03}.wav"));
+    write_wav_16k_mono(&path, samples)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "wav")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("utterance-"))
+        })
+        .collect();
+    entries.sort();
+    while entries.len() > 10 {
+        let oldest = entries.remove(0);
+        let _ = std::fs::remove_file(oldest);
+    }
+    Ok(path)
+}
+
+pub fn save_last_utterance(samples: &[f32]) -> Result<PathBuf> {
+    save_utterance_wav(
+        &crate::config::Config::chief_dir().join("last_utterances"),
+        samples,
+    )
+}
+
+#[cfg(test)]
+pub fn read_wav_mono(path: &Path) -> Result<(u32, Vec<f32>)> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        anyhow::bail!("Invalid WAV file");
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = RATE;
+    let mut channels = 1u16;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let end = (body_start + len).min(bytes.len());
+        if id == b"fmt " && len >= 16 {
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate = u32::from_le_bytes(
+                bytes[body_start + 4..body_start + 8].try_into().unwrap(),
+            );
+        } else if id == b"data" {
+            data = Some(&bytes[body_start..end]);
+        }
+        pos = body_start + len + (len & 1);
+    }
+    let data = data.context("Missing WAV data chunk")?;
+    let channel_count = usize::from(channels.max(1));
+    let frame_bytes = 2 * channel_count;
+    let mut samples = Vec::with_capacity(data.len() / frame_bytes.max(1));
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut sum = 0f32;
+        for channel in 0..channel_count {
+            let offset = channel * 2;
+            sum += f32::from(i16::from_le_bytes([frame[offset], frame[offset + 1]])) / 32768.0;
+        }
+        samples.push(sum / channel_count as f32);
+    }
+    Ok((sample_rate, samples))
 }
 
 /// Applies safe peak-limited gain normalization before STT when hardware AEC attenuates
@@ -238,5 +368,47 @@ mod tests {
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(&bytes[36..40], b"data");
         assert_eq!(bytes.len(), 44 + samples.len() * 2);
+    }
+
+    #[test]
+    fn saves_only_last_ten_private_utterance_wavs() {
+        let dir = tempfile::tempdir().unwrap();
+        let samples: Vec<f32> = (0..1600).map(|i| (i as f32 / 1600.0).sin() * 0.2).collect();
+        let mut last = PathBuf::new();
+        for _ in 0..12 {
+            last = save_utterance_wav(dir.path(), &samples).unwrap();
+        }
+        let files: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(files.len(), 10);
+        assert!(files.iter().any(|path| path == &last));
+        assert!(files.iter().all(|path| path.exists()));
+        let (rate, decoded) = read_wav_mono(&last).unwrap();
+        assert_eq!(rate, RATE);
+        assert_eq!(decoded.len(), samples.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&last).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn wav_fixture_replays_through_sherpa_fallback_when_installed() {
+        let models = Models::from_config();
+        let Ok(fallback) = SherpaFallback::open(&models) else {
+            return;
+        };
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let samples = vec![0.0_f32; RATE as usize / 4];
+        write_wav_16k_mono(tmp.path(), &samples).unwrap();
+        let (rate, decoded) = read_wav_mono(tmp.path()).unwrap();
+        assert_eq!(rate, RATE);
+        let text = fallback.transcribe(&decoded, "Dia\nTelegram");
+        assert!(text.len() < 1024);
     }
 }

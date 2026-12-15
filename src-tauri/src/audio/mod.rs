@@ -2,6 +2,7 @@ mod barge_in;
 mod capture;
 pub mod duplex;
 pub mod edge_tts;
+pub mod hotwords;
 mod kws_vad;
 pub mod metrics;
 pub mod qwen_tts;
@@ -221,6 +222,9 @@ impl Audio {
         let (partials_tx, partials_rx) = crossbeam_channel::bounded(1);
         let partial_in_flight = Arc::new(AtomicBool::new(false));
         let partial_generation = Arc::new(AtomicU64::new(0));
+        let reflex_finish = Arc::new(AtomicBool::new(false));
+        let worker_reflex_finish = reflex_finish.clone();
+        let capture_reflex_finish = reflex_finish.clone();
         let worker_app = app.clone();
         let worker_models = models.clone();
         let prompt = config.initial_prompt.clone();
@@ -241,6 +245,7 @@ impl Audio {
                     worker_generation,
                     playback,
                     worker_mic,
+                    worker_reflex_finish,
                 )
             })?;
         std::thread::Builder::new()
@@ -256,6 +261,7 @@ impl Audio {
                     partial_in_flight,
                     partial_generation,
                     capture_playback,
+                    capture_reflex_finish,
                 )
             })?;
         Ok(Self {
@@ -464,6 +470,7 @@ fn capture_loop(
     partial_in_flight: Arc<AtomicBool>,
     partial_generation: Arc<AtomicU64>,
     playback: Playback,
+    reflex_finish: Arc<AtomicBool>,
 ) {
     let state = app.state::<AppState>();
     let (frames_tx, frames_rx) = crossbeam_channel::bounded(32);
@@ -1073,6 +1080,14 @@ fn capture_loop(
                         crate::os::live_capture::trigger_speech_onset_prestage(&app);
                         maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
+                    let outcome = if reflex_finish.swap(false, Ordering::AcqRel)
+                        && matches!(target, Some(Target::Turn(_)))
+                        && endpoint.speech_started()
+                    {
+                        endpoint.finish_now()
+                    } else {
+                        outcome
+                    };
                     match outcome {
                         Utterance::Waiting => {}
                         Utterance::Empty => {
@@ -1291,6 +1306,14 @@ fn capture_loop(
                     continue;
                 };
 
+                let event = if reflex_finish.swap(false, Ordering::AcqRel)
+                    && matches!(target, Some(Target::Turn(_)))
+                    && endpoint.speech_started()
+                {
+                    endpoint.finish_now()
+                } else {
+                    event
+                };
                 match event {
                     Utterance::Waiting => {}
                     Utterance::Empty => {
@@ -1539,6 +1562,7 @@ fn transcribe(
     partial_generation: Arc<AtomicU64>,
     playback: Playback,
     mic_ctrl: Sender<Control>,
+    reflex_finish: Arc<AtomicBool>,
 ) {
     let mut whisper = None;
     loop {
@@ -1608,9 +1632,14 @@ fn transcribe(
                     }
                     let cleaned = clean_partial(&raw);
                     if !cleaned.is_empty() {
+                        tracing::info!(partial_transcript = %cleaned, "stt_partial_transcript");
                         hud::emit_partial_transcript(&app, cleaned.to_owned());
+                        let short_reflex = crate::brain::steer::is_short_reflex_command(cleaned);
                         if !crate::brain::steer::handle_partial_transcript_reflex(&app, cleaned) {
                             crate::brain::steer::observe_partial_for_fast_path(&app, cleaned);
+                        }
+                        if short_reflex {
+                            reflex_finish.store(true, Ordering::Release);
                         }
                     }
                 }
@@ -1631,7 +1660,11 @@ fn transcribe(
                     &dynamic_prompt
                 };
                 let prepared_samples = stt::prepare_stt_pcm(&recording.samples);
+                if let Err(error) = stt::save_last_utterance(&prepared_samples) {
+                    tracing::debug!(%error, "Could not rotate last utterance WAV");
+                }
                 let wav_dumped = stt::maybe_dump_stt_wav(&prepared_samples);
+                let _ = reflex_finish.swap(false, Ordering::AcqRel);
                 metrics::log_stt_capture_stats(
                     recording.meta.source,
                     recording.meta.hw_rate,
@@ -1644,7 +1677,17 @@ fn transcribe(
                 );
                 let mut run = || -> Result<String> {
                     if whisper.is_none() {
-                        whisper = Some(stt::Whisper::open(&models.file(WHISPER)?)?);
+                        match models.file(WHISPER).and_then(|path| stt::Whisper::open(&path)) {
+                            Ok(w) => whisper = Some(w),
+                            Err(error) => {
+                                tracing::warn!(%error, "Whisper unavailable; falling back to sherpa-onnx");
+                                let fallback = stt::SherpaFallback::open(&models)?;
+                                return Ok(fallback.transcribe(
+                                    &prepared_samples,
+                                    &hotwords::live_hotwords_payload(),
+                                ));
+                            }
+                        }
                     }
                     let whisper = whisper.as_ref().expect("Whisper initialized");
                     whisper.transcribe_prepared(&prepared_samples, decode_prompt, state.cancel.clone())
@@ -1674,6 +1717,7 @@ fn transcribe(
                 } else {
                     strip_wake_prefix(&text)
                 };
+                tracing::info!(final_transcript = %text, "stt_final_transcript");
                 if text.is_empty() {
                     finish_capture(&app, Some(recording.target), &mut dummy_meter);
                     if !is_confirm {
@@ -1713,7 +1757,7 @@ fn transcribe(
 }
 
 fn build_whisper_prompt(base: &str) -> String {
-    let hint = crate::memory::stt_vocabulary_hint();
+    let hint = hotwords::stt_prompt_hint();
     if hint.is_empty() {
         return base.to_owned();
     }

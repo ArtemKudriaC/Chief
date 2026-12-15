@@ -23,6 +23,21 @@ tauri_panel! {
     })
 }
 
+fn apply_panel_visibility<R: Runtime>(window: &WebviewWindow<R>) {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    if let Ok(ns_win) = window.ns_window() {
+        let obj = ns_win as *mut AnyObject;
+        if !obj.is_null() {
+            unsafe {
+                let _: () = msg_send![obj, setHidesOnDeactivate: Bool::NO];
+                let _: () = msg_send![obj, setLevel: 25_i64];
+                let _: () = msg_send![obj, setCollectionBehavior: 1_usize | (1 << 4) | (1 << 6) | (1 << 8)];
+            }
+        }
+    }
+}
+
 pub struct MacOs;
 
 impl WindowOverlay for MacOs {
@@ -31,7 +46,7 @@ impl WindowOverlay for MacOs {
             .map_err(|e| anyhow::anyhow!("vibrancy: {e}"))?;
 
         let panel = window.to_panel::<ChiefPanel<R>>()?;
-        panel.set_level(PanelLevel::Floating.value());
+        panel.set_level(PanelLevel::Status.value());
         panel.set_collection_behavior(
             CollectionBehavior::new()
                 .can_join_all_spaces()
@@ -47,11 +62,12 @@ impl WindowOverlay for MacOs {
         panel.set_becomes_key_only_if_needed(true);
         panel.set_hides_on_deactivate(false);
         panel.set_works_when_modal(true);
+        apply_panel_visibility(window);
         Ok(())
     }
 
     fn show<R: Runtime>(&self, window: &WebviewWindow<R>) {
-        // Only a configured NSPanel may be shown.
+        apply_panel_visibility(window);
         if let Ok(panel) = window.app_handle().get_webview_panel(window.label()) {
             panel.order_front_regardless();
         }

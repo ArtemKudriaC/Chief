@@ -159,8 +159,10 @@ pub fn settings_save_voice(
     let live = window.state::<LiveConfig>();
     live.edit(|config| {
         config.audio.tts_provider = provider;
+        config.tts.provider = Some(provider);
         if let Some(qwen) = qwen_voice.as_deref() {
             config.audio.qwen_voice = audio::qwen_tts::normalize_speaker(qwen).to_owned();
+            config.tts.voice = Some(config.audio.qwen_voice.clone());
         }
         if let Some(unload) = tts_idle_unload_secs {
             config.audio.tts_idle_unload_secs = unload.min(3600);

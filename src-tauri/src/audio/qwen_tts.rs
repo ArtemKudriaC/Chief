@@ -30,8 +30,15 @@ use crate::state::CancellationToken;
 pub const QWEN_MODEL_ID: &str = "qwen3-tts-0.6b";
 pub const QWEN_SAMPLE_RATE: u32 = 24_000;
 /// Default adult male speaker (matches active `~/.chief/config.toml` preference).
-pub const DEFAULT_QWEN_VOICE: &str = "ryan";
+pub const DEFAULT_QWEN_VOICE: &str = "uncle_fu";
+pub const DEFAULT_TEMPERATURE: f32 = 0.3;
+pub const DEFAULT_TOP_P: f32 = 0.75;
+pub const DEFAULT_REPETITION_PENALTY: f32 = 1.12;
+pub const DEFAULT_NEUTRAL_INSTRUCT: &str =
+    "Speak calmly, evenly, and neutrally in a clear matter-of-fact tone without sighs, gasps, breathiness, or dramatic emotion.";
 pub const DEFAULT_IDLE_UNLOAD_SECS: u64 = 180;
+const BREATH_DBFS: f32 = -38.0;
+const TAIL_HOLD_MS: u32 = 80;
 pub const QWEN_DOWNLOAD_SIZE_LABEL: &str = "~1.2 GB";
 
 pub const SPEECH_CPP_FALLBACK_TAG: &str = "v0.18.1";
@@ -441,6 +448,20 @@ struct WorkerOut {
     pcm: Option<String>,
     #[serde(default)]
     error: Option<WorkerError>,
+    #[serde(default)]
+    model: Option<WorkerModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerModel {
+    #[serde(default)]
+    options: Vec<WorkerOption>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerOption {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -456,6 +477,7 @@ struct WorkerSession {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     pid: u32,
+    supports_instructions: bool,
 }
 
 impl WorkerSession {
@@ -488,12 +510,17 @@ impl WorkerSession {
                 ready_line.trim()
             )
         })?;
+        let supports_instructions = msg
+            .model
+            .as_ref()
+            .is_some_and(|model| model.options.iter().any(|option| option.name == "instructions"));
         match msg.kind.as_str() {
             "ready" => Ok(Self {
                 child,
                 stdin,
                 stdout,
                 pid,
+                supports_instructions,
             }),
             "fatal" => {
                 let detail = msg
@@ -548,6 +575,10 @@ impl WorkerSession {
 struct QwenSidecarInner {
     binary_override: Option<PathBuf>,
     spawn_args: Vec<String>,
+    temperature: f32,
+    top_p: f32,
+    repetition_penalty: f32,
+    instruct: String,
     session: AsyncMutex<Option<WorkerSession>>,
     epoch: Instant,
     last_used_ms: AtomicU64,
@@ -727,6 +758,188 @@ impl Drop for QwenSidecarInner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn synthesize_request(
+    req_id: &str,
+    text: &str,
+    voice: &str,
+    lang_code: &str,
+    temperature: f32,
+    top_p: f32,
+    repetition_penalty: f32,
+    instruct: &str,
+    supports_instructions: bool,
+) -> serde_json::Value {
+    let mut req = serde_json::json!({
+        "type": "synthesize",
+        "id": req_id,
+        "text": text,
+        "voice": voice,
+        "language": lang_code,
+        "temperature": temperature,
+        "top_p": top_p,
+        "repetition_penalty": repetition_penalty,
+    });
+    let instruct = instruct.trim();
+    if supports_instructions && !instruct.is_empty() {
+        req["instructions"] = serde_json::Value::String(instruct.to_owned());
+    }
+    req
+}
+
+fn dbfs_amplitude(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+fn frame_rms(frame: &[f32]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let power: f32 = frame.iter().map(|s| s * s).sum();
+    (power / frame.len() as f32).sqrt()
+}
+
+fn clamp_trailing_spike(samples: &mut [f32], sample_rate: u32) {
+    let frame = (sample_rate / 50).max(1) as usize;
+    if samples.len() < frame * 4 {
+        return;
+    }
+    let body_end = (samples.len() * 85 / 100).max(frame);
+    let mut sum = 0f64;
+    let mut count = 0usize;
+    for chunk in samples[..body_end].chunks(frame) {
+        sum += f64::from(frame_rms(chunk));
+        count += 1;
+    }
+    let body_rms = (sum / count.max(1) as f64) as f32;
+    let ceiling = (body_rms * 4.0).clamp(0.2, 0.9);
+    let tail = frame * 20;
+    for sample in samples.iter_mut().rev().take(tail) {
+        *sample = sample.clamp(-ceiling, ceiling);
+    }
+}
+
+fn trim_trailing_tail(samples: &mut Vec<f32>, sample_rate: u32) {
+    let frame = (sample_rate / 50).max(1) as usize;
+    let threshold = dbfs_amplitude(BREATH_DBFS);
+    if samples.len() < frame {
+        if samples.iter().all(|s| s.abs() < threshold) {
+            samples.clear();
+        }
+        return;
+    }
+    let frames = samples.len() / frame;
+    let last = (0..frames)
+        .rev()
+        .find(|&index| frame_rms(&samples[index * frame..(index + 1) * frame]) >= threshold);
+    let Some(last) = last else {
+        samples.clear();
+        return;
+    };
+    samples.truncate(((last + 1) * frame).min(samples.len()));
+    clamp_trailing_spike(samples, sample_rate);
+}
+
+pub(crate) fn trim_pcm_artifacts(samples: &mut Vec<f32>, sample_rate: u32) {
+    let frame = (sample_rate / 50).max(1) as usize;
+    let threshold = dbfs_amplitude(BREATH_DBFS);
+    if samples.len() < frame {
+        if samples.iter().all(|s| s.abs() < threshold) {
+            samples.clear();
+        }
+        return;
+    }
+    let frames = samples.len() / frame;
+    let first = (0..frames)
+        .find(|&index| frame_rms(&samples[index * frame..(index + 1) * frame]) >= threshold);
+    let Some(first) = first else {
+        samples.clear();
+        return;
+    };
+    let start = first * frame;
+    samples.drain(..start);
+    trim_trailing_tail(samples, sample_rate);
+}
+
+struct PcmStreamFilter {
+    sample_rate: u32,
+    frame_len: usize,
+    threshold: f32,
+    lead: Vec<f32>,
+    started: bool,
+    pending: Vec<f32>,
+    tail_hold: usize,
+}
+
+impl PcmStreamFilter {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            frame_len: (sample_rate / 50).max(1) as usize,
+            threshold: dbfs_amplitude(BREATH_DBFS),
+            lead: Vec::new(),
+            started: false,
+            pending: Vec::new(),
+            tail_hold: (sample_rate as usize * TAIL_HOLD_MS as usize / 1000).max(1),
+        }
+    }
+
+    fn flush_ready(&mut self, emit: &mut impl FnMut(&[f32]) -> bool) -> bool {
+        if !self.started || self.pending.len() <= self.tail_hold {
+            return true;
+        }
+        let count = self.pending.len() - self.tail_hold;
+        let out: Vec<f32> = self.pending.drain(..count).collect();
+        emit(&out)
+    }
+
+    fn push(&mut self, chunk: &[f32], emit: &mut impl FnMut(&[f32]) -> bool) -> bool {
+        if chunk.is_empty() {
+            return true;
+        }
+        if !self.started {
+            self.lead.extend_from_slice(chunk);
+            let frames = self.lead.len() / self.frame_len;
+            for index in 0..frames {
+                let frame =
+                    &self.lead[index * self.frame_len..(index + 1) * self.frame_len];
+                if frame_rms(frame) >= self.threshold {
+                    let cut = index * self.frame_len;
+                    self.pending.extend_from_slice(&self.lead[cut..]);
+                    self.lead.clear();
+                    self.started = true;
+                    break;
+                }
+            }
+            if !self.started {
+                if frames >= 4 {
+                    let keep_from = (frames - 1) * self.frame_len;
+                    self.lead.drain(..keep_from);
+                }
+                return true;
+            }
+        } else {
+            self.pending.extend_from_slice(chunk);
+        }
+        self.flush_ready(emit)
+    }
+
+    fn finish(&mut self, emit: &mut impl FnMut(&[f32]) -> bool) -> bool {
+        if !self.started {
+            self.lead.clear();
+            self.pending.clear();
+            return true;
+        }
+        let mut tail = std::mem::take(&mut self.pending);
+        trim_trailing_tail(&mut tail, self.sample_rate);
+        if tail.is_empty() {
+            true
+        } else {
+            emit(&tail)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct QwenTtsProvider {
     inner: Arc<QwenSidecarInner>,
@@ -742,6 +955,10 @@ impl QwenTtsProvider {
                 QWEN_MODEL_ID.into(),
                 "--no-warmup".into(),
             ],
+            temperature: config.tts_temperature.clamp(0.05, 2.0),
+            top_p: config.tts_top_p.clamp(0.1, 1.0),
+            repetition_penalty: config.tts_repetition_penalty.clamp(1.0, 2.0),
+            instruct: config.tts_instruct.clone(),
             session: AsyncMutex::new(None),
             epoch: Instant::now(),
             last_used_ms: AtomicU64::new(0),
@@ -769,6 +986,10 @@ impl QwenTtsProvider {
         let inner = Arc::new(QwenSidecarInner {
             binary_override: Some(binary),
             spawn_args,
+            temperature: DEFAULT_TEMPERATURE,
+            top_p: DEFAULT_TOP_P,
+            repetition_penalty: DEFAULT_REPETITION_PENALTY,
+            instruct: DEFAULT_NEUTRAL_INSTRUCT.into(),
             session: AsyncMutex::new(None),
             epoch: Instant::now(),
             last_used_ms: AtomicU64::new(0),
@@ -891,13 +1112,17 @@ impl QwenTtsProvider {
 
         let spoken_text = super::text_norm::normalize_for_speech(text, lang_code);
         let req_id = format!("q-{}", self.inner.next_req_id.fetch_add(1, Ordering::Relaxed));
-        let req = serde_json::json!({
-            "type": "synthesize",
-            "id": req_id,
-            "text": spoken_text,
-            "voice": voice,
-            "language": lang_code,
-        });
+        let req = synthesize_request(
+            &req_id,
+            &spoken_text,
+            voice,
+            lang_code,
+            self.inner.temperature,
+            self.inner.top_p,
+            self.inner.repetition_penalty,
+            &self.inner.instruct,
+            worker.supports_instructions,
+        );
         if let Err(err) = worker.send_json(&req).await {
             self.drop_broken_worker(&mut guard).await;
             return Err(err).context("Failed writing synthesize request to speech worker");
@@ -907,6 +1132,17 @@ impl QwenTtsProvider {
         let mut first_emitted = false;
         let mut received_samples = 0usize;
         let mut pcm_f32: Vec<f32> = Vec::new();
+        let mut filter = PcmStreamFilter::new(QWEN_SAMPLE_RATE);
+        let mut emit_chunk = |chunk: &[f32]| -> bool {
+            if chunk.is_empty() {
+                return true;
+            }
+            if !first_emitted {
+                first_emitted = true;
+                on_first_chunk();
+            }
+            on_chunk(chunk)
+        };
 
         loop {
             let next_msg = tokio::select! {
@@ -943,11 +1179,7 @@ impl QwenTtsProvider {
                             }
                             if !pcm_f32.is_empty() {
                                 received_samples += pcm_f32.len();
-                                if !first_emitted {
-                                    first_emitted = true;
-                                    on_first_chunk();
-                                }
-                                if !on_chunk(&pcm_f32) {
+                                if !filter.push(&pcm_f32, &mut emit_chunk) {
                                     self.cancel_in_flight(&mut guard, &req_id).await;
                                     return Ok(());
                                 }
@@ -956,6 +1188,10 @@ impl QwenTtsProvider {
                         "progress" => {}
                         "end" => {
                             self.inner.touch();
+                            if !filter.finish(&mut emit_chunk) {
+                                self.cancel_in_flight(&mut guard, &req_id).await;
+                                return Ok(());
+                            }
                             if received_samples == 0 && !cancel.is_cancelled() {
                                 bail!("Qwen3-TTS returned empty audio");
                             }
@@ -1063,6 +1299,7 @@ impl TtsProvider for QwenTtsProvider {
                 },
             )
             .await?;
+            trim_pcm_artifacts(&mut samples, QWEN_SAMPLE_RATE);
             Ok(PcmAudio {
                 samples,
                 sample_rate: QWEN_SAMPLE_RATE,
@@ -1362,5 +1599,124 @@ for line in sys.stdin:
             let wer = word_error_rate(reference, &text);
             eprintln!("  {tag:12} | wer={wer:.2} | text={text:?}");
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local speech worker and Qwen3-TTS model"]
+    async fn qwen_live_three_short_clips_are_compact_and_clean() {
+        let provider = QwenTtsProvider::from_config(&Config::load().audio);
+        for (name, text) in [
+            ("gotovo", "Готово."),
+            ("otkryl-dia", "Открыл Dia."),
+            ("podsvetil", "Подсветил кнопку поиска."),
+        ] {
+            let pcm = provider
+                .synthesize(text, Language::Russian, 1.0, CancellationToken::new())
+                .await
+                .expect("synthesize");
+            let rate = pcm.sample_rate as usize;
+            let frame = rate / 50;
+            let duration = pcm.samples.len() as f32 / pcm.sample_rate as f32;
+            let peak = pcm.samples.iter().fold(0f32, |acc, &s| acc.max(s.abs()));
+            let head_rms = frame_rms(&pcm.samples[..frame.min(pcm.samples.len())]);
+            let tail_start = pcm.samples.len().saturating_sub(frame);
+            let tail_rms = frame_rms(&pcm.samples[tail_start..]);
+            eprintln!(
+                "clip {name}: {text} duration={duration:.2}s samples={} peak={peak:.3} head_rms={head_rms:.3} tail_rms={tail_rms:.3}",
+                pcm.samples.len()
+            );
+            assert!(!pcm.samples.is_empty());
+            assert!((0.45..=2.2).contains(&duration), "{name} duration {duration}");
+            assert!(head_rms >= dbfs_amplitude(BREATH_DBFS), "{name} leading breath not trimmed");
+            assert!(tail_rms >= dbfs_amplitude(BREATH_DBFS), "{name} trailing tail not trimmed");
+            assert!(peak <= 0.9, "{name} peak too high: {peak}");
+        }
+        provider.shutdown().await;
+    }
+
+    #[test]
+    fn synthesize_request_uses_neutral_sampling_and_conditional_instruct() {
+        let req = synthesize_request(
+            "q-1",
+            "Готово.",
+            "uncle_fu",
+            "ru",
+            DEFAULT_TEMPERATURE,
+            DEFAULT_TOP_P,
+            DEFAULT_REPETITION_PENALTY,
+            DEFAULT_NEUTRAL_INSTRUCT,
+            false,
+        );
+        assert_eq!(req["temperature"], DEFAULT_TEMPERATURE);
+        assert_eq!(req["top_p"], DEFAULT_TOP_P);
+        assert_eq!(req["repetition_penalty"], DEFAULT_REPETITION_PENALTY);
+        assert_eq!(req["voice"], "uncle_fu");
+        assert!(req.get("instructions").is_none());
+        assert!((DEFAULT_TEMPERATURE - 0.3).abs() < 1e-6);
+        assert!((DEFAULT_TOP_P - 0.75).abs() < 1e-6);
+        assert!((DEFAULT_REPETITION_PENALTY - 1.12).abs() < 1e-6);
+
+        let with_instruct = synthesize_request(
+            "q-2",
+            "Готово.",
+            "uncle_fu",
+            "ru",
+            DEFAULT_TEMPERATURE,
+            DEFAULT_TOP_P,
+            DEFAULT_REPETITION_PENALTY,
+            DEFAULT_NEUTRAL_INSTRUCT,
+            true,
+        );
+        assert_eq!(with_instruct["instructions"], DEFAULT_NEUTRAL_INSTRUCT);
+    }
+
+    #[test]
+    fn trims_leading_breath_and_clamps_abnormal_trailing_spike() {
+        let rate = QWEN_SAMPLE_RATE as usize;
+        let mut samples = vec![0.003_f32; rate * 240 / 1000];
+        let body_len = rate * 500 / 1000;
+        for i in 0..body_len {
+            let t = i as f32 / QWEN_SAMPLE_RATE as f32;
+            samples.push(0.2 * (2.0 * std::f32::consts::PI * 180.0 * t).sin());
+        }
+        samples.extend(std::iter::repeat_n(0.98_f32, rate * 40 / 1000));
+        let original_len = samples.len();
+        trim_pcm_artifacts(&mut samples, QWEN_SAMPLE_RATE);
+        assert!(samples.len() < original_len - rate * 200 / 1000);
+        let peak = samples.iter().fold(0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak < 0.95, "trailing spike must be clamped, got {peak}");
+        let expected_min = rate * 500 / 1000;
+        assert!(samples.len() >= expected_min / 2);
+    }
+
+    #[test]
+    fn streaming_filter_drops_breath_and_flushes_tail_without_spikes() {
+        let rate = QWEN_SAMPLE_RATE as usize;
+        let frame = rate / 50;
+        let mut filter = PcmStreamFilter::new(QWEN_SAMPLE_RATE);
+        let emitted = std::cell::RefCell::new(Vec::new());
+        let mut emit = |chunk: &[f32]| {
+            emitted.borrow_mut().extend_from_slice(chunk);
+            true
+        };
+        for _ in 0..8 {
+            assert!(filter.push(&vec![0.002_f32; frame], &mut emit));
+        }
+        assert!(emitted.borrow().is_empty(), "leading breath must be held then dropped");
+        for i in 0..40 {
+            let frame_samples: Vec<f32> = (0..frame)
+                .map(|j| {
+                    let t = (i * frame + j) as f32 / QWEN_SAMPLE_RATE as f32;
+                    0.18 * (2.0 * std::f32::consts::PI * 200.0 * t).sin()
+                })
+                .collect();
+            assert!(filter.push(&frame_samples, &mut emit));
+        }
+        let spike_frame = vec![0.97_f32; frame];
+        assert!(filter.push(&spike_frame, &mut emit));
+        assert!(filter.finish(&mut emit));
+        assert!(!emitted.borrow().is_empty());
+        let peak = emitted.borrow().iter().fold(0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak < 0.95, "stream tail spike must be clamped, got {peak}");
     }
 }

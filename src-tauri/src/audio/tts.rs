@@ -1198,6 +1198,131 @@ async fn run_piper_fallback(
     Ok(Some(pcm))
 }
 
+fn fallback_provider_label(config: &AudioConfig) -> &'static str {
+    if config.tts_fallback_provider.trim().eq_ignore_ascii_case("say") {
+        "say_fallback"
+    } else {
+        "piper_fallback"
+    }
+}
+
+fn decode_wav_pcm16(bytes: &[u8]) -> Result<PcmAudio> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        bail!("Invalid WAV output from native speech synthesizer");
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = 22_050u32;
+    let mut channels = 1u16;
+    let mut data: Option<&[u8]> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body_start = pos + 8;
+        let end = (body_start + len).min(bytes.len());
+        if id == b"fmt " && len >= 16 {
+            channels = u16::from_le_bytes([bytes[body_start + 2], bytes[body_start + 3]]);
+            sample_rate = u32::from_le_bytes(
+                bytes[body_start + 4..body_start + 8].try_into().unwrap(),
+            );
+        } else if id == b"data" {
+            data = Some(&bytes[body_start..end]);
+        }
+        pos = body_start + len + (len & 1);
+    }
+    let data = data.context("Missing WAV data chunk in native speech output")?;
+    let channel_count = channels.max(1) as usize;
+    let frame_bytes = 2 * channel_count;
+    let mut samples = Vec::with_capacity(data.len() / frame_bytes.max(1));
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut sum = 0f32;
+        for channel in 0..channel_count {
+            let offset = channel * 2;
+            sum += f32::from(i16::from_le_bytes([frame[offset], frame[offset + 1]])) / 32768.0;
+        }
+        samples.push(sum / channel_count as f32);
+    }
+    Ok(PcmAudio {
+        samples,
+        sample_rate,
+    })
+}
+
+async fn run_say_fallback(
+    text: &str,
+    config: &AudioConfig,
+    lang: Language,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<PcmAudio>> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text, config, lang, cancel);
+        Ok(None)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let configured = config.tts_fallback_voice.trim();
+        let voice = if configured.is_empty() {
+            match lang {
+                Language::Russian => "Milena",
+                Language::English => "Samantha",
+            }
+            .to_owned()
+        } else {
+            configured.to_owned()
+        };
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("chief-say.wav");
+        let rate = (180.0 * config.tts_rate.clamp(0.5, 2.0))
+            .round()
+            .clamp(90.0, 360.0) as u32;
+        let output = tokio::process::Command::new("/usr/bin/say")
+            .args([
+                "-v",
+                &voice,
+                "--file-format=WAVE",
+                "--data-format=LEI16@22050",
+                "-r",
+                &rate.to_string(),
+                "-o",
+            ])
+            .arg(&path)
+            .arg(text)
+            .output()
+            .await
+            .context("Could not run /usr/bin/say fallback")?;
+        if !output.status.success() {
+            bail!("say exited with {}", output.status);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let bytes = tokio::fs::read(&path).await?;
+        let pcm = decode_wav_pcm16(&bytes)?;
+        if pcm.samples.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(pcm))
+    }
+}
+
+async fn run_configured_fallback(
+    models: &Models,
+    config: &AudioConfig,
+    piper_cache: &Arc<Mutex<(Option<Piper>, Option<Piper>)>>,
+    fallback_piper: &str,
+    text: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<Option<PcmAudio>> {
+    match config.tts_fallback_provider.trim().to_ascii_lowercase().as_str() {
+        "say" => run_say_fallback(text, config, language(text), cancel).await,
+        "off" | "none" => Ok(None),
+        _ => run_piper_fallback(models, config, piper_cache, fallback_piper, text, cancel).await,
+    }
+}
+
 async fn playback_actor(
     mut receiver: mpsc::UnboundedReceiver<Job>,
     models: Models,
@@ -1837,7 +1962,7 @@ async fn drain_completed(
                                 },
                             );
                         }
-                        if let Ok(Some(pcm)) = run_piper_fallback(
+                        if let Ok(Some(pcm)) = run_configured_fallback(
                             models,
                             config,
                             piper_cache,
@@ -1847,7 +1972,7 @@ async fn drain_completed(
                         )
                         .await
                         {
-                            ticket.metrics.set_provider("piper_fallback");
+                            ticket.metrics.set_provider(fallback_provider_label(config));
                             if let Some(out) = ensure_turn_output(
                                 active_output,
                                 &ticket,
@@ -1908,7 +2033,7 @@ async fn drain_completed(
                                 },
                             );
                         }
-                        if let Ok(Some(pcm)) = run_piper_fallback(
+                        if let Ok(Some(pcm)) = run_configured_fallback(
                             models,
                             config,
                             piper_cache,
@@ -1918,7 +2043,7 @@ async fn drain_completed(
                         )
                         .await
                         {
-                            ticket.metrics.set_provider("piper_fallback");
+                            ticket.metrics.set_provider(fallback_provider_label(config));
                             if let Some(out) = ensure_turn_output(
                                 active_output,
                                 &ticket,
@@ -2111,7 +2236,7 @@ pub(super) async fn preview(
                     Err(edge_err) => {
                         let models = Models::from_config();
                         let piper_cache = Arc::new(Mutex::new((None, None)));
-                        if let Ok(Some(pcm)) = run_piper_fallback(
+                        if let Ok(Some(pcm)) = run_configured_fallback(
                             &models,
                             &config,
                             &piper_cache,
@@ -2121,7 +2246,7 @@ pub(super) async fn preview(
                         )
                         .await
                         {
-                            tracing::warn!(%edge_err, "Edge TTS preview fell back to Piper");
+                            tracing::warn!(%edge_err, "Edge TTS preview fell back to configured provider");
                             out.queue_pcm(&pcm, &text);
                             out.wait_drained().await;
                             out.finish_to_silence();

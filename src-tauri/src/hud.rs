@@ -468,6 +468,10 @@ impl Confirmations {
         self.lock().iter().any(|(id, _)| id == card_id)
     }
 
+    pub fn any_pending(&self) -> bool {
+        !self.lock().is_empty()
+    }
+
     /// Resolves the most recent pending confirmation (CLI path).
     pub fn resolve_latest(&self, approved: bool) -> Option<String> {
         let (id, tx) = self.lock().pop()?;
