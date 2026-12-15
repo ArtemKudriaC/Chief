@@ -96,6 +96,7 @@ pub struct AppState {
     /// Shared kill-switch: Stop button, wake word, TTS thread and GUI loop all observe it.
     pub cancel: Arc<AtomicBool>,
     pub mic_enabled: AtomicBool,
+    voice_turn_active: AtomicBool,
     /// Today's Anthropic spend in hundredths of a cent (fed by brain/budget.rs in Phase 2).
     spend_today_centi_cents: AtomicU64,
     pub config: Config,
@@ -112,6 +113,7 @@ impl AppState {
             stopped: Notify::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             mic_enabled: AtomicBool::new(config.audio.enabled),
+            voice_turn_active: AtomicBool::new(false),
             spend_today_centi_cents: AtomicU64::new(0),
             config,
         }
@@ -189,9 +191,18 @@ impl AppState {
     }
 
     /// Fires the kill-switch and forces Idle.
+    pub fn set_voice_turn_active(&self, active: bool) {
+        self.voice_turn_active.store(active, Ordering::Release);
+    }
+
+    pub fn voice_turn_active(&self) -> bool {
+        self.voice_turn_active.load(Ordering::Acquire)
+    }
+
     pub fn cancel_all(&self) -> u64 {
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         self.cancel.store(true, Ordering::SeqCst);
+        self.voice_turn_active.store(false, Ordering::Release);
         if let Some(token) = self
             .active_turn_token
             .lock()

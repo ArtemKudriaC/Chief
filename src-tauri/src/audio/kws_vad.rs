@@ -17,6 +17,7 @@ const WAKE_ENERGY: f32 = 0.0025;
 pub const DEFAULT_GRACE_MS: u32 = 2500;
 pub const FOLLOWUP_GRACE_MS: u32 = 7000;
 pub const PRE_SPEECH_MS: u32 = 300;
+pub const BARGE_IN_HANGOVER_MS: u32 = 280;
 const MIN_SPEECH_MS: u32 = 120;
 const VAD_THRESHOLD: f32 = 0.35;
 const TRAILING_PAD_MS: u32 = 250;
@@ -164,7 +165,7 @@ impl SpeechTracker {
             frames: 0,
             speech_started: false,
             silence_after_speech: 0,
-            min_silence_samples: ms_to_samples(min_silence_duration_ms.clamp(300, 4000)),
+            min_silence_samples: ms_to_samples(min_silence_duration_ms.clamp(250, 4000)),
             grace_samples: ms_to_samples(grace_ms),
         }
     }
@@ -178,6 +179,12 @@ impl SpeechTracker {
         self.grace_samples = ms_to_samples(grace_ms);
     }
 
+    #[cfg(test)]
+    pub fn reset_with_hangover(&mut self, grace_ms: u32, hangover_ms: u32) {
+        self.min_silence_samples = ms_to_samples(hangover_ms.clamp(250, 4000));
+        self.reset_with_grace(grace_ms);
+    }
+
     /// Seeds the speech buffer with a barge-in pre-roll (~500ms) so the first syllable
     /// of an interruption is never clipped when continuing live capture.
     pub fn seed_preroll(&mut self, preroll: &[f32]) {
@@ -188,6 +195,7 @@ impl SpeechTracker {
         self.speech_started = true;
         self.silence_after_speech = 0;
         self.grace_samples = ms_to_samples(DEFAULT_GRACE_MS);
+        self.min_silence_samples = ms_to_samples(BARGE_IN_HANGOVER_MS);
     }
 
     pub fn speech_started(&self) -> bool {
@@ -523,5 +531,42 @@ mod tests {
             }
         }
         panic!("700ms silence hangover must finish the utterance");
+    }
+
+    #[test]
+    fn barge_in_hangover_finishes_in_280ms_while_idle_hangover_waits_700ms() {
+        let block = vec![0.1_f32; 512];
+        let quiet = vec![0.0_f32; 512];
+
+        let mut idle = SpeechTracker::new(700, DEFAULT_GRACE_MS);
+        for _ in 0..10 {
+            let _ = idle.push(&block, true, false);
+        }
+        let mut barge = SpeechTracker::new(700, DEFAULT_GRACE_MS);
+        barge.reset_with_hangover(DEFAULT_GRACE_MS, BARGE_IN_HANGOVER_MS);
+        barge.seed_preroll(&block);
+        for _ in 0..10 {
+            let _ = barge.push(&block, true, false);
+        }
+        let mut idle_done_at = None;
+        let mut barge_done_at = None;
+        for block_idx in 1..=30 {
+            let i = idle.push(&quiet, false, false);
+            let b = barge.push(&quiet, false, false);
+            if idle_done_at.is_none() && matches!(i, Utterance::Speech(_)) {
+                idle_done_at = Some(block_idx * 32);
+            }
+            if barge_done_at.is_none() && matches!(b, Utterance::Speech(_)) {
+                barge_done_at = Some(block_idx * 32);
+            }
+        }
+        let idle_ms = idle_done_at.expect("idle hangover must finish the utterance");
+        let barge_ms = barge_done_at.expect("barge-in hangover must finish the utterance");
+        assert!(
+            (250..=300).contains(&barge_ms),
+            "barge-in hangover must be ~250-300ms, got {barge_ms}ms"
+        );
+        assert!(idle_ms >= 700, "idle hangover must stay ~700ms, got {idle_ms}ms");
+        assert!(barge_ms < idle_ms);
     }
 }

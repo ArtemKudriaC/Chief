@@ -145,18 +145,33 @@ impl Brain {
     ) -> Result<String> {
         if matches!(
             normalized_command(&input).as_str(),
-            "cancel" | "stop" | "отмена" | "стой"
+            "cancel" | "stop" | "отмена" | "стой" | "стоп" | "хватит" | "прекрати" | "abort"
         ) {
             crate::kill_switch(app);
-            return Ok("Stopped".into());
+            if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+                audio.halt_playback();
+            }
+            crate::brain::steer::clear_steer_waiter();
+            hud::emit(
+                app,
+                ChiefEvent::Progress {
+                    text: "Остановлено.".into(),
+                },
+            );
+            return Ok("Остановлено.".into());
         }
         let region = app.try_state::<RegionStore>().and_then(|store| store.take());
         if region.is_some() {
             hud::emit_region(app, None);
         }
         let (image_b64, _region_guard) = encode_attachment(region).await?;
-        self.route(app, input, Some(guard), speech, image_b64, whisper_mode)
-            .await
+        let state = app.state::<AppState>();
+        state.set_voice_turn_active(true);
+        let result = self
+            .route(app, input, Some(guard), speech, image_b64, whisper_mode)
+            .await;
+        state.set_voice_turn_active(false);
+        result
     }
 
     pub fn resolve_voice(app: &AppHandle, id: &str, text: &str) -> bool {
@@ -1248,7 +1263,9 @@ impl Brain {
                 set_phase(app, Phase::Acting);
                 let t_tool = std::time::Instant::now();
                 let mut paused_seq_report: Option<String> = None;
-                let result = async {
+                let mut paused_resume_steps: Vec<crate::tools::sequence::UiStep> = Vec::new();
+                let mut paused_action_class = crate::tools::ActionClass::ReadNavigation;
+                let mut result = async {
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
                         tool = %name,
@@ -1366,6 +1383,10 @@ impl Brain {
                         telemetry.settle_ms += outcome.settle_ms;
                         drop(freeze_guard);
                         if outcome.paused_by_speech {
+                            if let Err(blocked) = &outcome.output {
+                                paused_resume_steps = ui_steps_from_blocked(blocked);
+                            }
+                            paused_action_class = prepared_class;
                             paused_seq_report = outcome.output.as_ref().err()
                                 .map(|blocked| blocked.payload().to_string());
                         }
@@ -1375,7 +1396,7 @@ impl Brain {
                 }.await;
                 telemetry.tool_exec_ms += t_tool.elapsed().as_millis() as u64;
 
-                if let Some(report_text) = paused_seq_report {
+                while let Some(report_text) = paused_seq_report.take() {
                     let steer_rx = crate::brain::steer::register_steer_waiter();
                     match tokio::time::timeout(Duration::from_secs(7), steer_rx).await {
                         Ok(Ok(crate::brain::steer::SteerDecision::Correction { instruction })) => {
@@ -1394,9 +1415,57 @@ impl Brain {
                                     fresh_ctx.as_deref(),
                                 ),
                             );
+                            break;
+                        }
+                        Ok(Ok(crate::brain::steer::SteerDecision::Resume)) => {
+                            if paused_resume_steps.is_empty() {
+                                crate::brain::steer::clear_steer_waiter();
+                                break;
+                            }
+                            let freeze_guard =
+                                crate::brain::steer::SequenceFreezeGuard::enter();
+                            let app_state = app.state::<AppState>();
+                            let resumed = self
+                                .tools
+                                .run_ui_act(
+                                    std::mem::take(&mut paused_resume_steps),
+                                    paused_action_class,
+                                    Some(app),
+                                    &mut tools,
+                                    &app_state.cancel,
+                                    Some(freeze_guard.freeze_flag()),
+                                )
+                                .await;
+                            if let Ok(outcome) = &resumed {
+                                telemetry.settle_ms += outcome.settle_ms;
+                            }
+                            drop(freeze_guard);
+                            match resumed {
+                                Ok(outcome) => {
+                                    if outcome.paused_by_speech {
+                                        if let Err(blocked) = &outcome.output {
+                                            paused_resume_steps = ui_steps_from_blocked(blocked);
+                                        }
+                                        paused_seq_report = outcome
+                                            .output
+                                            .as_ref()
+                                            .err()
+                                            .map(|blocked| blocked.payload().to_string());
+                                    }
+                                    result = outcome.output.map_err(Into::into);
+                                    if paused_seq_report.is_none() {
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    result = Err(error);
+                                    break;
+                                }
+                            }
                         }
                         _ => {
                             crate::brain::steer::clear_steer_waiter();
+                            break;
                         }
                     }
                 }
@@ -2258,6 +2327,23 @@ async fn confirm(
         Ok(_) => Err(ConfirmationEnded::Declined),
         Err(_) => Err(ConfirmationEnded::TimedOut),
     }
+}
+
+fn ui_steps_from_blocked(
+    blocked: &crate::tools::sequence::UiActBlocked,
+) -> Vec<crate::tools::sequence::UiStep> {
+    let payload = blocked.payload();
+    let mut values = Vec::new();
+    if payload["unconfirmed_step"].is_object() {
+        values.push(payload["unconfirmed_step"].clone());
+    }
+    if let Some(rest) = payload["unexecuted_steps"].as_array() {
+        values.extend(rest.iter().cloned());
+    }
+    values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect()
 }
 
 fn normalized_command(text: &str) -> String {

@@ -257,6 +257,7 @@ fn hud_ready(app: AppHandle) {
 
 pub fn interrupt_turn(app: &AppHandle, reason: &str) -> u64 {
     let generation = app.state::<AppState>().interrupt_turn(reason);
+    brain::steer::clear_steer_waiter();
     for id in app.state::<Confirmations>().reject_all() {
         if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
             audio.stop_confirm_listen(id.clone());

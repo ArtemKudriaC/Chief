@@ -48,6 +48,8 @@ const PARTIAL_INTERVAL: Duration = Duration::from_millis(500);
 const PARTIAL_MAX_SAMPLES: usize = capture::RATE as usize * 15;
 const CONFIRM_WHISPER_PROMPT: &str =
     "Да, нет, отправляй, отмена, подтверждаю, давай, ок, стоп, yes, no, cancel, confirm, send, stop.";
+const BARGE_IN_WHISPER_PROMPT: &str =
+    "Стоп, стой, отмена, хватит, откати, верни назад, нет, в другое окно, stop, cancel, undo.";
 
 enum Control {
     Mic,
@@ -163,6 +165,12 @@ impl RuntimeAudio {
         }
     }
 
+    pub fn halt_playback(&self) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            audio.playback.halt_now();
+        }
+    }
+
     /// Interrupts any active turn/TTS and immediately enters VAD listening mode.
     pub fn barge_in_listen(&self) {
         if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -226,6 +234,9 @@ impl Audio {
         let reflex_finish = Arc::new(AtomicBool::new(false));
         let worker_reflex_finish = reflex_finish.clone();
         let capture_reflex_finish = reflex_finish.clone();
+        let barge_in_busy = Arc::new(AtomicBool::new(false));
+        let worker_barge_in_busy = barge_in_busy.clone();
+        let capture_barge_in_busy = barge_in_busy.clone();
         let worker_app = app.clone();
         let worker_models = models.clone();
         let prompt = config.initial_prompt.clone();
@@ -251,6 +262,7 @@ impl Audio {
                     playback,
                     worker_mic,
                     worker_reflex_finish,
+                    worker_barge_in_busy,
                 )
             })?;
         std::thread::Builder::new()
@@ -267,6 +279,7 @@ impl Audio {
                     partial_generation,
                     capture_playback,
                     capture_reflex_finish,
+                    capture_barge_in_busy,
                 )
             })?;
         Ok(Self {
@@ -279,6 +292,7 @@ impl Audio {
 enum Target {
     Turn(OwnedMutexGuard<()>),
     Confirmation(String),
+    BargeIn,
 }
 
 #[derive(Clone, Copy)]
@@ -464,14 +478,22 @@ impl FollowUpSession {
     }
 }
 
-/// When VPIO is disabled, mute mic capture while TTS plays so speaker output never feeds
-/// wake-word/VAD/partial-STT loops. Manual push-to-talk (`capturing`) stays live.
-fn capture_muted_while_speaking(
-    voice_processing: bool,
-    is_speaking: bool,
-    capturing: bool,
-) -> bool {
-    !voice_processing && is_speaking && !capturing
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BargeInOnsetPlan {
+    pub halt_tts: bool,
+    pub freeze_ui: bool,
+    pub hangover_ms: u32,
+}
+
+pub(crate) fn barge_in_onset_plan(phase: Phase) -> Option<BargeInOnsetPlan> {
+    match phase {
+        Phase::Speaking | Phase::Thinking | Phase::Acting => Some(BargeInOnsetPlan {
+            halt_tts: true,
+            freeze_ui: true,
+            hangover_ms: kws_vad::BARGE_IN_HANGOVER_MS,
+        }),
+        Phase::Idle | Phase::Listening => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +508,7 @@ fn capture_loop(
     partial_generation: Arc<AtomicU64>,
     playback: Playback,
     reflex_finish: Arc<AtomicBool>,
+    barge_in_busy: Arc<AtomicBool>,
 ) {
     let state = app.state::<AppState>();
     let (frames_tx, frames_rx) = crossbeam_channel::bounded(32);
@@ -584,6 +607,9 @@ fn capture_loop(
                             m.log_followup_end("cancelled");
                         }
                         partial_gate.reset_and_abort();
+                        if matches!(target, Some(Target::BargeIn)) {
+                            barge_in_busy.store(false, Ordering::Release);
+                        }
                         finish_capture(&app, target.take(), &mut rms_meter);
                         teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         return;
@@ -599,6 +625,9 @@ fn capture_loop(
                         barge_in_gate.reset();
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
+                        if matches!(target, Some(Target::BargeIn)) {
+                            barge_in_busy.store(false, Ordering::Release);
+                        }
                         finish_capture(&app, target.take(), &mut rms_meter);
                         // Isolate VpioUnit strictly to Speaking: tear down if active and
                         // capture the new utterance on clean full-gain cpal.
@@ -777,6 +806,9 @@ fn capture_loop(
                         barge_in_gate.reset();
                         playback.set_duck(false);
                         partial_gate.reset_and_abort();
+                        if matches!(target, Some(Target::BargeIn)) {
+                            barge_in_busy.store(false, Ordering::Release);
+                        }
                         finish_capture(&app, target.take(), &mut rms_meter);
                         if duplex.is_some() {
                             teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
@@ -963,6 +995,9 @@ fn capture_loop(
                     while errors_rx.try_recv().is_ok() {}
                     last_sequence = None;
                     partial_gate.reset_and_abort();
+                    if matches!(target, Some(Target::BargeIn)) {
+                        barge_in_busy.store(false, Ordering::Release);
+                    }
                     finish_capture(&app, target.take(), &mut rms_meter);
                     teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                     if let Some((wake, endpoint)) = &mut detectors {
@@ -983,6 +1018,9 @@ fn capture_loop(
                     last_sequence = None;
                     while frames_rx.try_recv().is_ok() {}
                     partial_gate.reset_and_abort();
+                    if matches!(target, Some(Target::BargeIn)) {
+                        barge_in_busy.store(false, Ordering::Release);
+                    }
                     finish_capture(&app, target.take(), &mut rms_meter);
                     if let Some((wake, endpoint)) = &mut detectors {
                         wake.reset();
@@ -1008,6 +1046,10 @@ fn capture_loop(
 
                 // Abort active capture if kill-switch fired or confirmation card resolved.
                 if target.is_some() && state.cancel.load(Ordering::Acquire) {
+                    if matches!(target, Some(Target::BargeIn)) {
+                        barge_in_busy.store(false, Ordering::Release);
+                        crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                    }
                     if in_followup {
                         in_followup = false;
                         if let Some(m) = followup_metrics.take() {
@@ -1106,6 +1148,10 @@ fn capture_loop(
                         Utterance::Waiting => {}
                         Utterance::Empty => {
                             let was_confirm = matches!(target, Some(Target::Confirmation(_)));
+                            let was_barge_in = matches!(target, Some(Target::BargeIn));
+                            if was_barge_in {
+                                barge_in_busy.store(false, Ordering::Release);
+                            }
                             if in_followup {
                                 in_followup = false;
                                 if let Some(m) = followup_metrics.take() {
@@ -1116,6 +1162,9 @@ fn capture_loop(
                             partial_gate.reset_and_abort();
                             finish_capture(&app, target.take(), &mut rms_meter);
                             wake.reset();
+                            if was_barge_in {
+                                crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                            }
                             if !was_confirm {
                                 teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                             }
@@ -1152,12 +1201,17 @@ fn capture_loop(
 
                 // 3. Hands-free voice barge-in ONLY while TTS audio is actively playing out
                 // of the speaker past the 350ms AEC convergence window.
+                let vpio_phase = state.phase();
                 if config.voice_barge_in
-                    && playback.is_actively_playing()
+                    && !barge_in_busy.load(Ordering::Acquire)
                     && app.state::<Confirmations>().latest_id().is_none()
+                    && (playback.is_actively_playing()
+                        || (state.voice_turn_active()
+                            && matches!(vpio_phase, Phase::Thinking | Phase::Acting)
+                            && !playback.is_speaking()))
                 {
                     let vad_detected = endpoint.detect_barge_in(&aec_frame);
-                    match barge_in_gate.push(&aec_frame, vad_detected) {
+                    match barge_in_gate.push_with_echo(&aec_frame, vad_detected, 0.0) {
                         BargeInAction::None => {}
                         BargeInAction::Duck => {
                             playback.set_duck(true);
@@ -1166,36 +1220,52 @@ fn capture_loop(
                             playback.set_duck(false);
                         }
                         BargeInAction::Trigger(preroll) => {
-                            tracing::info!(preroll_samples = preroll.len(), "Hands-free voice barge-in triggered");
-                            playback.set_duck(false);
-                            partial_gate.reset_and_abort();
-                            while vpio_mic_rx.try_recv().is_ok() {}
-                            target = begin_capture(&app, "voice_barge_in");
-                            if target.is_some() {
-                                rms_meter.reset();
-                                level_at = Instant::now() - LEVEL_INTERVAL;
-                                wake.reset();
-                                endpoint.seed_preroll(&preroll);
-                                // Tear down VpioUnit immediately on barge-in cut and continue
-                                // capturing the rest of the user's utterance on clean cpal.
-                                teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
-                                if cpal_stream.is_none() {
-                                    match capture::start(
-                                        &config.preferred_input,
-                                        frames_tx.clone(),
-                                        errors_tx.clone(),
-                                        sequence.clone(),
-                                    ) {
-                                        Ok(input) => {
-                                            cpal_stream = Some(input);
-                                            last_sequence = None;
-                                        }
-                                        Err(error) => {
-                                            tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic after voice barge-in");
-                                            finish_capture(&app, target.take(), &mut rms_meter);
-                                            publish_mic(&app, false);
+                            let phase = state.phase();
+                            if let Some(plan) = barge_in_onset_plan(phase) {
+                                tracing::info!(
+                                    phase = ?phase,
+                                    preroll_samples = preroll.len(),
+                                    "Hands-free voice barge-in triggered"
+                                );
+                                playback.set_duck(false);
+                                if plan.halt_tts {
+                                    playback.halt_now();
+                                }
+                                if plan.freeze_ui {
+                                    crate::os::live_capture::trigger_speech_onset_prestage(&app);
+                                }
+                                partial_gate.reset_and_abort();
+                                while vpio_mic_rx.try_recv().is_ok() {}
+                                target = begin_barge_in_capture(&app);
+                                if target.is_some() {
+                                    barge_in_busy.store(true, Ordering::Release);
+                                    rms_meter.reset();
+                                    level_at = Instant::now() - LEVEL_INTERVAL;
+                                    wake.reset();
+                                    endpoint.seed_preroll(&preroll);
+                                    // Tear down VpioUnit immediately on barge-in cut and continue
+                                    // capturing the rest of the user's utterance on clean cpal.
+                                    teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                                    if cpal_stream.is_none() {
+                                        match capture::start(
+                                            &config.preferred_input,
+                                            frames_tx.clone(),
+                                            errors_tx.clone(),
+                                            sequence.clone(),
+                                        ) {
+                                            Ok(input) => {
+                                                cpal_stream = Some(input);
+                                                last_sequence = None;
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(error = %format!("{error:#}"), "Could not reopen cpal mic after voice barge-in");
+                                                finish_capture(&app, target.take(), &mut rms_meter);
+                                                publish_mic(&app, false);
+                                            }
                                         }
                                     }
+                                } else {
+                                    crate::brain::steer::unfreeze_after_false_positive(Some(&app));
                                 }
                             }
                         }
@@ -1210,13 +1280,6 @@ fn capture_loop(
                 if !state.mic_enabled() || cpal_stream.is_none() || duplex.is_some() {
                     continue;
                 }
-                if capture_muted_while_speaking(
-                    config.voice_processing,
-                    playback.is_speaking(),
-                    target.is_some() || held.is_some(),
-                ) {
-                    continue;
-                }
                 let Some((wake, endpoint)) = &mut detectors else { continue };
                 tracing::trace!(target: "chief::audio::capture", rms = capture::rms(&frame.samples), "Microphone frame");
                 // Only reset wake-word detector on dropped idle frames; never abort an active follow-up!
@@ -1225,6 +1288,10 @@ fn capture_loop(
                 }
                 last_sequence = Some(frame.sequence);
                 if target.is_some() && state.cancel.load(Ordering::Acquire) {
+                    if matches!(target, Some(Target::BargeIn)) {
+                        barge_in_busy.store(false, Ordering::Release);
+                        crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                    }
                     if in_followup {
                         in_followup = false;
                         if let Some(m) = followup_metrics.take() {
@@ -1310,6 +1377,56 @@ fn capture_loop(
                         maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
                     outcome
+                } else if config.voice_barge_in
+                    && held.is_none()
+                    && !barge_in_busy.load(Ordering::Acquire)
+                    && app.state::<Confirmations>().latest_id().is_none()
+                    && (playback.is_speaking()
+                        || playback.is_actively_playing_any_sink()
+                        || (state.voice_turn_active()
+                            && matches!(
+                                state.phase(),
+                                Phase::Speaking | Phase::Thinking | Phase::Acting
+                            )))
+                {
+                    let echo_rms = playback.output_rms();
+                    let vad_detected = endpoint.detect_barge_in(&frame.samples);
+                    match barge_in_gate.push_with_echo(&frame.samples, vad_detected, echo_rms) {
+                        BargeInAction::None => {}
+                        BargeInAction::Duck => playback.set_duck(true),
+                        BargeInAction::Restore => playback.set_duck(false),
+                        BargeInAction::Trigger(preroll) => {
+                            let phase = state.phase();
+                            if let Some(plan) = barge_in_onset_plan(phase) {
+                                playback.set_duck(false);
+                                if plan.halt_tts {
+                                    playback.halt_now();
+                                }
+                                if plan.freeze_ui {
+                                    crate::os::live_capture::trigger_speech_onset_prestage(&app);
+                                }
+                                tracing::info!(
+                                    phase = ?phase,
+                                    hangover_ms = plan.hangover_ms,
+                                    preroll_samples = preroll.len(),
+                                    "Speech-Onset Freeze barge-in triggered"
+                                );
+                                partial_gate.reset_and_abort();
+                                barge_in_gate.reset();
+                                target = begin_barge_in_capture(&app);
+                                if target.is_some() {
+                                    barge_in_busy.store(true, Ordering::Release);
+                                    rms_meter.reset();
+                                    level_at = Instant::now() - LEVEL_INTERVAL;
+                                    wake.reset();
+                                    endpoint.seed_preroll(&preroll);
+                                } else {
+                                    crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 } else if let Some(tail) = wake.accept(&frame.samples) {
                     tracing::debug!("Chief wake word detected");
                     partial_gate.reset_and_abort();
@@ -1338,6 +1455,10 @@ fn capture_loop(
                 match event {
                     Utterance::Waiting => {}
                     Utterance::Empty => {
+                        let was_barge_in = matches!(target, Some(Target::BargeIn));
+                        if was_barge_in {
+                            barge_in_busy.store(false, Ordering::Release);
+                        }
                         if in_followup {
                             in_followup = false;
                             if let Some(m) = followup_metrics.take() {
@@ -1348,6 +1469,9 @@ fn capture_loop(
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
                         wake.reset();
+                        if was_barge_in {
+                            crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                        }
                     }
                     Utterance::Speech(samples) => {
                         if in_followup {
@@ -1495,6 +1619,17 @@ fn submit_recording(
     }
 }
 
+fn begin_barge_in_capture(app: &AppHandle) -> Option<Target> {
+    let state = app.state::<AppState>();
+    if !state.mic_enabled() {
+        return None;
+    }
+    crate::show_hud(app);
+    hud::emit(app, ChiefEvent::VoiceCapture { active: true });
+    crate::os::cue(false);
+    Some(Target::BargeIn)
+}
+
 fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
     let state = app.state::<AppState>();
     if !state.mic_enabled() {
@@ -1586,6 +1721,7 @@ fn transcribe(
     playback: Playback,
     mic_ctrl: Sender<Control>,
     reflex_finish: Arc<AtomicBool>,
+    barge_in_busy: Arc<AtomicBool>,
 ) {
     let mut whisper = None;
     loop {
@@ -1674,15 +1810,23 @@ fn transcribe(
             }
             SttWork::Final(recording) => {
                 let mut dummy_meter = RmsMeter::default();
+                let is_confirm = matches!(recording.target, Target::Confirmation(_));
+                let is_barge_in = matches!(recording.target, Target::BargeIn);
                 if state.cancel.load(Ordering::Acquire) || !state.mic_enabled() {
+                    if is_barge_in {
+                        barge_in_busy.store(false, Ordering::Release);
+                        crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                    }
                     finish_capture(&app, Some(recording.target), &mut dummy_meter);
                     let _ = mic_ctrl.send(Control::EndVoiceSession);
                     continue;
                 }
-                let is_confirm = matches!(recording.target, Target::Confirmation(_));
                 let dynamic_prompt;
                 let decode_prompt = if is_confirm {
                     CONFIRM_WHISPER_PROMPT
+                } else if is_barge_in {
+                    dynamic_prompt = format!("{prompt}. {BARGE_IN_WHISPER_PROMPT}");
+                    &dynamic_prompt
                 } else {
                     dynamic_prompt = build_whisper_prompt(&prompt);
                     &dynamic_prompt
@@ -1735,6 +1879,10 @@ fn transcribe(
                     }
                     Err(error) if !state.cancel.load(Ordering::Acquire) => {
                         tracing::warn!(%error, "Chief could not transcribe the utterance");
+                        if is_barge_in {
+                            barge_in_busy.store(false, Ordering::Release);
+                            crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                        }
                         finish_capture(&app, Some(recording.target), &mut dummy_meter);
                         if !is_confirm {
                             let _ = mic_ctrl.send(Control::EndVoiceSession);
@@ -1742,6 +1890,10 @@ fn transcribe(
                         continue;
                     }
                     _ => {
+                        if is_barge_in {
+                            barge_in_busy.store(false, Ordering::Release);
+                            crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                        }
                         finish_capture(&app, Some(recording.target), &mut dummy_meter);
                         if !is_confirm {
                             let _ = mic_ctrl.send(Control::EndVoiceSession);
@@ -1756,6 +1908,10 @@ fn transcribe(
                 };
                 tracing::info!(final_transcript = %text, "stt_final_transcript");
                 if text.is_empty() {
+                    if is_barge_in {
+                        barge_in_busy.store(false, Ordering::Release);
+                        crate::brain::steer::unfreeze_after_false_positive(Some(&app));
+                    }
                     finish_capture(&app, Some(recording.target), &mut dummy_meter);
                     if !is_confirm {
                         let _ = mic_ctrl.send(Control::EndVoiceSession);
@@ -1765,6 +1921,11 @@ fn transcribe(
                 match recording.target {
                     Target::Confirmation(id) => {
                         Brain::resolve_voice(&app, &id, text);
+                    }
+                    Target::BargeIn => {
+                        barge_in_busy.store(false, Ordering::Release);
+                        resolve_barge_in_transcript(&app, &playback, text);
+                        let _ = mic_ctrl.send(Control::EndVoiceSession);
                     }
                     Target::Turn(guard) => {
                         let whisper_mode = recording.whisper_mode;
@@ -1791,6 +1952,83 @@ fn transcribe(
             }
         }
     }
+}
+
+fn resolve_barge_in_transcript(app: &AppHandle, playback: &Playback, text: &str) {
+    use crate::brain::steer::{classify_barge_in_transcript, BargeInCommand};
+    match classify_barge_in_transcript(text) {
+        BargeInCommand::Stop => {
+            tracing::info!(utterance = %text, "Voice barge-in stop resolved");
+            playback.halt_now();
+            crate::os::overlay::clear_overlay(app);
+            crate::brain::steer::clear_steer_waiter();
+            crate::brain::steer::clear_partial_fast_path_state();
+            crate::interrupt_turn(app, "voice_stop");
+            hud::emit(
+                app,
+                ChiefEvent::Progress {
+                    text: "Остановлено.".into(),
+                },
+            );
+        }
+        BargeInCommand::Undo => {
+            tracing::info!(utterance = %text, "Voice barge-in undo resolved");
+            playback.halt_now();
+            crate::interrupt_turn(app, "voice_undo");
+            let message = match crate::tools::sequence::undo_last_action() {
+                Ok(message) => message,
+                Err(error) => format!("Не удалось откатить: {error:#}"),
+            };
+            hud::emit(app, ChiefEvent::Progress { text: message });
+        }
+        BargeInCommand::Noise => {
+            crate::brain::steer::unfreeze_after_false_positive(Some(app));
+        }
+        BargeInCommand::Steer => {
+            if crate::brain::steer::try_deliver_steer(text) {
+                tracing::info!(utterance = %text, "Voice barge-in text delivered as Job::Steer");
+                hud::emit(
+                    app,
+                    ChiefEvent::Progress {
+                        text: "Принял корректировку.".into(),
+                    },
+                );
+            } else {
+                playback.halt_now();
+                crate::interrupt_turn(app, "voice_barge_in");
+                start_voice_turn_from_text(app, text.to_owned(), playback.clone());
+            }
+        }
+        BargeInCommand::NewTurn => {
+            playback.halt_now();
+            crate::interrupt_turn(app, "voice_barge_in");
+            start_voice_turn_from_text(app, text.to_owned(), playback.clone());
+        }
+    }
+}
+
+fn start_voice_turn_from_text(app: &AppHandle, text: String, playback: Playback) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        if !state.mic_enabled() {
+            return;
+        }
+        let guard = state.turn.clone().lock_owned().await;
+        let generation = state.stop_generation();
+        if !state.begin_capture(generation) {
+            return;
+        }
+        let metrics = Arc::new(VoiceTurnMetrics::start());
+        let voice = Some(playback.turn(app.clone(), state.cancel.clone(), metrics));
+        if let Err(error) = app
+            .state::<Brain>()
+            .submit_voice(&app, text, guard, voice, false)
+            .await
+        {
+            tracing::debug!(%error, "Barge-in follow-up voice turn failed");
+        }
+    });
 }
 
 fn build_whisper_prompt(base: &str) -> String {
@@ -1907,7 +2145,7 @@ mod tests {
         let quiet = vec![0.0_f32; FRAME];
 
         // Residual ducking state during Speaking must clear completely on FollowUp entry.
-        for _ in 0..4 {
+        for _ in 0..3 {
             let _ = barge_in.push(&speech, true);
         }
         assert!(barge_in.is_ducked());
@@ -2034,5 +2272,23 @@ mod tests {
         let (too_quiet, _) =
             detect_ptt_whisper_mode(&dead_silence, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
         assert!(!too_quiet);
+    }
+
+    #[test]
+    fn speech_onset_on_speaking_or_working_halts_tts_freezes_ui_and_uses_fast_hangover() {
+        for phase in [Phase::Speaking, Phase::Thinking, Phase::Acting] {
+            let plan = barge_in_onset_plan(phase).expect("active phase must accept barge-in");
+            assert!(plan.halt_tts, "onset in {phase:?} must stop active TTS");
+            assert!(plan.freeze_ui, "onset in {phase:?} must freeze pending ui_act");
+            assert_eq!(plan.hangover_ms, kws_vad::BARGE_IN_HANGOVER_MS);
+            assert!(
+                (250..=300).contains(&plan.hangover_ms),
+                "barge-in hangover must be 250-300ms, got {}",
+                plan.hangover_ms
+            );
+        }
+        assert!(barge_in_onset_plan(Phase::Idle).is_none());
+        assert!(barge_in_onset_plan(Phase::Listening).is_none());
+        assert_eq!(kws_vad::BARGE_IN_HANGOVER_MS, 280);
     }
 }

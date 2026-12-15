@@ -8,7 +8,6 @@ use tauri::{AppHandle, Manager};
 
 use crate::hud::{self, ChiefEvent};
 use crate::os::{ax, overlay};
-use crate::state::AppState;
 use crate::tools::{screen_index, sequence};
 
 /// High-priority short commands intercepted directly from partial `sherpa-onnx` / STT tokens
@@ -30,6 +29,59 @@ pub enum PartialReflex {
 pub enum SteerDecision {
     Correction { instruction: String },
     UnrelatedAbort,
+    Resume,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BargeInCommand {
+    Stop,
+    Undo,
+    Steer,
+    Noise,
+    NewTurn,
+}
+
+pub fn classify_barge_in_transcript(text: &str) -> BargeInCommand {
+    let raw = text.trim();
+    if raw.is_empty()
+        || (raw.starts_with('[') && raw.ends_with(']'))
+        || (raw.starts_with('(') && raw.ends_with(')'))
+    {
+        return BargeInCommand::Noise;
+    }
+    let norm = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let core = norm
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '…' | '"' | '«' | '»'))
+        .to_owned();
+    if matches!(
+        core.as_str(),
+        "стоп"
+            | "стой"
+            | "отмена"
+            | "хватит"
+            | "прекрати"
+            | "остановись"
+            | "stop"
+            | "cancel"
+            | "abort"
+    ) {
+        return BargeInCommand::Stop;
+    }
+    if super::fast_path::is_undo_command(&core)
+        || core.starts_with("откати")
+        || core.starts_with("верни назад")
+        || core.starts_with("undo")
+    {
+        return BargeInCommand::Undo;
+    }
+    if is_steer_correction_utterance(text) {
+        return BargeInCommand::Steer;
+    }
+    BargeInCommand::NewTurn
 }
 
 /// Minimum stability window (`>= 80ms`) and consecutive frame count (`2`) before a reversible
@@ -94,8 +146,10 @@ pub struct CommittedPartialFastPath {
 struct SteerRuntime {
     sequence_running: AtomicBool,
     sequence_frozen: AtomicBool,
+    sequence_paused: AtomicBool,
     last_reflex_at: Mutex<Option<Instant>>,
     steer_waiter: Mutex<Option<tokio::sync::oneshot::Sender<SteerDecision>>>,
+    pending_decision: Mutex<Option<SteerDecision>>,
     partial_debouncer: Mutex<PartialFastPathDebouncer>,
     committed_partial: Mutex<Option<CommittedPartialFastPath>>,
 }
@@ -105,8 +159,10 @@ impl Default for SteerRuntime {
         Self {
             sequence_running: AtomicBool::new(false),
             sequence_frozen: AtomicBool::new(false),
+            sequence_paused: AtomicBool::new(false),
             last_reflex_at: Mutex::new(None),
             steer_waiter: Mutex::new(None),
+            pending_decision: Mutex::new(None),
             partial_debouncer: Mutex::new(PartialFastPathDebouncer::default()),
             committed_partial: Mutex::new(None),
         }
@@ -126,6 +182,10 @@ impl SequenceFreezeGuard {
     pub fn enter() -> Self {
         let rt = steer_runtime();
         rt.sequence_frozen.store(false, Ordering::Release);
+        rt.sequence_paused.store(false, Ordering::Release);
+        *rt.pending_decision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         rt.sequence_running.store(true, Ordering::Release);
         Self
     }
@@ -146,40 +206,96 @@ impl Drop for SequenceFreezeGuard {
 /// Called instantaneously from VAD speech onset: if a `ui_act_sequence` is running, freezes it
 /// before the next atomic step and emits `Paused · Listening` so zero stray clicks fire during
 /// the VAD silence tail.
-pub fn freeze_active_sequence_on_speech_onset(app: &AppHandle) -> bool {
+fn freeze_sequence_core() -> Option<bool> {
     let rt = steer_runtime();
     if !rt.sequence_running.load(Ordering::Acquire) {
+        return None;
+    }
+    rt.sequence_paused.store(true, Ordering::Release);
+    Some(!rt.sequence_frozen.swap(true, Ordering::AcqRel))
+}
+
+pub fn freeze_active_sequence_on_speech_onset(app: &AppHandle) -> bool {
+    match freeze_sequence_core() {
+        None => false,
+        Some(true) => {
+            tracing::info!(
+                "Speech-Onset Freeze paused active ui_act_sequence before next atomic step"
+            );
+            hud::emit(
+                app,
+                ChiefEvent::Progress {
+                    text: "Paused · Listening".into(),
+                },
+            );
+            true
+        }
+        Some(false) => true,
+    }
+}
+
+pub fn unfreeze_after_false_positive(app: Option<&AppHandle>) -> bool {
+    let rt = steer_runtime();
+    let was_frozen = rt.sequence_frozen.swap(false, Ordering::AcqRel);
+    let was_paused = rt.sequence_paused.swap(false, Ordering::AcqRel);
+    if !was_frozen && !was_paused {
         return false;
     }
-    if !rt.sequence_frozen.swap(true, Ordering::AcqRel) {
-        tracing::info!("Speech-Onset Freeze paused active ui_act_sequence before next atomic step");
+    delivery_or_queue(SteerDecision::Resume);
+    tracing::info!("Speech barge-in noise false-positive: unfroze and resumed paused work");
+    if let Some(app) = app {
         hud::emit(
             app,
             ChiefEvent::Progress {
-                text: "Paused · Listening".into(),
+                text: String::new(),
             },
         );
     }
     true
 }
 
+fn delivery_or_queue(decision: SteerDecision) {
+    let rt = steer_runtime();
+    let waiter = rt
+        .steer_waiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(tx) = waiter {
+        let _ = tx.send(decision);
+    } else {
+        *rt.pending_decision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(decision);
+    }
+}
+
 /// Registers a one-shot receiver for `Job::Steer` while a paused `ui_act_sequence` waits for the
 /// user's mid-task voice correction.
 pub fn register_steer_waiter() -> tokio::sync::oneshot::Receiver<SteerDecision> {
+    let rt = steer_runtime();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    *steer_runtime()
-        .steer_waiter
+    let pending = rt
+        .pending_decision
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(decision) = pending {
+        let _ = tx.send(decision);
+    } else {
+        *rt.steer_waiter.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
     rx
 }
 
 /// Clears any stale `Job::Steer` waiter.
 pub fn clear_steer_waiter() {
-    *steer_runtime()
-        .steer_waiter
+    let rt = steer_runtime();
+    *rt.steer_waiter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *rt.pending_decision
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    rt.sequence_paused.store(false, Ordering::Release);
 }
 
 /// Attempts to route a finalized user utterance as `Job::Steer` into a currently paused
@@ -188,24 +304,36 @@ pub fn clear_steer_waiter() {
 ///   delivers `SteerDecision::Correction` and returns `true` (caller skips starting a fresh turn!).
 /// - If unrelated, delivers `SteerDecision::UnrelatedAbort` and returns `false` so a fresh turn runs.
 pub fn try_deliver_steer(utterance: &str) -> bool {
-    let waiter = steer_runtime()
+    let rt = steer_runtime();
+    let waiter = rt
         .steer_waiter
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    let Some(tx) = waiter else {
-        return false;
-    };
     if is_steer_correction_utterance(utterance) {
-        tracing::info!(utterance = %utterance, "Delivered Job::Steer correction to paused sequence");
-        let _ = tx.send(SteerDecision::Correction {
+        let decision = SteerDecision::Correction {
             instruction: utterance.trim().to_owned(),
-        });
-        true
-    } else {
-        let _ = tx.send(SteerDecision::UnrelatedAbort);
-        false
+        };
+        if let Some(tx) = waiter {
+            rt.sequence_paused.store(false, Ordering::Release);
+            tracing::info!(utterance = %utterance, "Delivered Job::Steer correction to paused sequence");
+            let _ = tx.send(decision);
+            return true;
+        }
+        if rt.sequence_paused.load(Ordering::Acquire) {
+            *rt.pending_decision
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(decision);
+            tracing::info!(utterance = %utterance, "Queued Job::Steer correction for paused sequence");
+            return true;
+        }
+        return false;
     }
+    if let Some(tx) = waiter {
+        rt.sequence_paused.store(false, Ordering::Release);
+        let _ = tx.send(SteerDecision::UnrelatedAbort);
+    }
+    false
 }
 
 /// Pure classifier detecting mid-task steering corrections vs. unrelated new requests.
@@ -231,6 +359,9 @@ pub fn is_steer_correction_utterance(text: &str) -> bool {
         "сначала",
         "другую",
         "другой",
+        "другое",
+        "другая",
+        "другие",
         "вместо этого",
         "подожди",
         "нажми соседн",
@@ -370,13 +501,14 @@ pub fn handle_partial_transcript_reflex(app: &AppHandle, partial_text: &str) -> 
             overlay::clear_overlay(app);
             clear_steer_waiter();
             clear_partial_fast_path_state();
-            if let Some(state) = app.try_state::<AppState>() {
-                state.interrupt_turn("partial_reflex");
+            if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+                audio.halt_playback();
             }
+            crate::interrupt_turn(app, "partial_reflex");
             hud::emit(
                 app,
                 ChiefEvent::Progress {
-                    text: "Stopped".into(),
+                    text: "Остановлено.".into(),
                 },
             );
             true
@@ -695,6 +827,7 @@ mod tests {
     #[test]
     fn steer_classifier_distinguishes_mid_task_corrections_from_unrelated_topics() {
         assert!(is_steer_correction_utterance("Правее возьми"));
+        assert!(is_steer_correction_utterance("Нет, в другое окно"));
         assert!(is_steer_correction_utterance("Не это, возьми ниже"));
         assert!(is_steer_correction_utterance("Not that one, click lower"));
         assert!(!is_steer_correction_utterance("Какая завтра погода в Варшаве?"));
@@ -769,5 +902,55 @@ mod tests {
             "Switch to Telegram and open Wishes channel",
             now + Duration::from_millis(900),
         ));
+    }
+
+    #[test]
+    fn barge_in_transcript_classifies_stop_undo_steer_noise_and_new_turn() {
+        assert_eq!(classify_barge_in_transcript("стоп"), BargeInCommand::Stop);
+        assert_eq!(classify_barge_in_transcript("Стой!"), BargeInCommand::Stop);
+        assert_eq!(classify_barge_in_transcript("отмена"), BargeInCommand::Stop);
+        assert_eq!(classify_barge_in_transcript("хватит"), BargeInCommand::Stop);
+        assert_eq!(classify_barge_in_transcript("откати"), BargeInCommand::Undo);
+        assert_eq!(
+            classify_barge_in_transcript("Откати последнее действие."),
+            BargeInCommand::Undo
+        );
+        assert_eq!(
+            classify_barge_in_transcript("нет, в другое окно"),
+            BargeInCommand::Steer
+        );
+        assert_eq!(classify_barge_in_transcript(""), BargeInCommand::Noise);
+        assert_eq!(classify_barge_in_transcript("[BLANK_AUDIO]"), BargeInCommand::Noise);
+        assert_eq!(
+            classify_barge_in_transcript("Какая завтра погода?"),
+            BargeInCommand::NewTurn
+        );
+    }
+
+    #[test]
+    fn speech_onset_freeze_resolves_noise_by_resuming_and_steers_corrections_after_freeze() {
+        let guard = SequenceFreezeGuard::enter();
+        assert_eq!(freeze_sequence_core(), Some(true));
+        assert!(steer_runtime().sequence_frozen.load(Ordering::Acquire));
+        assert!(unfreeze_after_false_positive(None));
+        assert!(!steer_runtime().sequence_frozen.load(Ordering::Acquire));
+        let mut rx = register_steer_waiter();
+        assert_eq!(rx.try_recv(), Ok(SteerDecision::Resume));
+        clear_steer_waiter();
+        drop(guard);
+
+        let guard = SequenceFreezeGuard::enter();
+        assert_eq!(freeze_sequence_core(), Some(true));
+        let mut rx = register_steer_waiter();
+        assert!(try_deliver_steer("нет, в другое окно"));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(SteerDecision::Correction {
+                instruction: "нет, в другое окно".into()
+            })
+        );
+        assert!(!try_deliver_steer("нет, в другое окно"));
+        drop(guard);
+        clear_steer_waiter();
     }
 }

@@ -502,6 +502,7 @@ enum Job {
     Finish(Ticket, bool, oneshot::Sender<()>),
     ResetRound(Ticket),
     Abort(Ticket),
+    Halt,
     Shutdown,
 }
 
@@ -511,30 +512,65 @@ pub struct Playback {
     target_gain: Arc<AtomicU32>,
     duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
     speaking: Arc<AtomicBool>,
+    output_rms: Arc<AtomicU32>,
+    halted: Arc<AtomicBool>,
     qwen: Arc<QwenTtsProvider>,
     provider_kind: TtsProviderKind,
 }
 
 impl Playback {
+    #[cfg(test)]
+    fn test_instance() -> (Self, mpsc::UnboundedReceiver<Job>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let playback = Self {
+            sender,
+            target_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            duplex_bus: Arc::new(Mutex::new(None)),
+            speaking: Arc::new(AtomicBool::new(false)),
+            output_rms: Arc::new(AtomicU32::new(0)),
+            halted: Arc::new(AtomicBool::new(false)),
+            qwen: Arc::new(QwenTtsProvider::from_config(&AudioConfig::default())),
+            provider_kind: TtsProviderKind::Qwen,
+        };
+        (playback, receiver)
+    }
+
     pub fn spawn(models: Models, config: AudioConfig) -> Result<Self> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>> = Arc::new(Mutex::new(None));
         let speaking = Arc::new(AtomicBool::new(false));
+        let output_rms = Arc::new(AtomicU32::new(0));
+        let halted = Arc::new(AtomicBool::new(false));
         let qwen = Arc::new(QwenTtsProvider::from_config(&config));
         let provider_kind = config.tts_provider;
         let gain_bg = target_gain.clone();
         let bus_bg = duplex_bus.clone();
         let speaking_bg = speaking.clone();
+        let output_rms_bg = output_rms.clone();
+        let halted_bg = halted.clone();
         let qwen_bg = qwen.clone();
         tauri::async_runtime::spawn(async move {
-            playback_actor(receiver, models, config, gain_bg, bus_bg, speaking_bg, qwen_bg).await;
+            playback_actor(
+                receiver,
+                models,
+                config,
+                gain_bg,
+                bus_bg,
+                speaking_bg,
+                output_rms_bg,
+                halted_bg,
+                qwen_bg,
+            )
+            .await;
         });
         Ok(Self {
             sender,
             target_gain,
             duplex_bus,
             speaking,
+            output_rms,
+            halted,
             qwen,
             provider_kind,
         })
@@ -585,6 +621,40 @@ impl Playback {
         self.speaking.load(Ordering::Acquire)
     }
 
+    pub fn output_rms(&self) -> f32 {
+        if let Some(bus) = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if self.speaking.load(Ordering::Acquire) {
+                return bus.speaker_rms();
+            }
+        }
+        f32::from_bits(self.output_rms.load(Ordering::Relaxed))
+    }
+
+    pub fn halt_now(&self) {
+        self.halted.store(true, Ordering::Release);
+        self.target_gain
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.output_rms.store(0, Ordering::Relaxed);
+        if let Some(bus) = self
+            .duplex_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            bus.flush_speaker();
+        }
+        let _ = self.sender.send(Job::Halt);
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
+    }
+
     /// Returns `true` ONLY when TTS audio is actively playing out of the speaker and has
     /// passed an initial 350ms AEC convergence guard, preventing false barge-in cancels
     /// while Edge TTS is connecting/synthesizing or on the very first speaker frame.
@@ -598,6 +668,16 @@ impl Playback {
         };
         const AEC_CONVERGE_SAMPLES: u64 = (VPIO_OUTPUT_RATE as u64) * 350 / 1000;
         bus.played_samples() >= AEC_CONVERGE_SAMPLES && bus.queued_len() > 0
+    }
+
+    pub fn is_actively_playing_any_sink(&self) -> bool {
+        if !self.speaking.load(Ordering::Acquire) || self.is_halted() {
+            return false;
+        }
+        if self.is_actively_playing() {
+            return true;
+        }
+        self.output_rms.load(Ordering::Relaxed) != 0
     }
 
     /// Smoothly ducks TTS playback to ~20% during tentative barge-in speech, or restores 100%.
@@ -620,11 +700,13 @@ impl Playback {
         cancel: Arc<AtomicBool>,
         metrics: Arc<VoiceTurnMetrics>,
     ) -> SpeechTurn {
+        self.halted.store(false, Ordering::Release);
         self.set_duck(false);
         SpeechTurn {
             sender: self.sender.clone(),
             target_gain: self.target_gain.clone(),
             duplex_bus: self.duplex_bus.clone(),
+            halted: self.halted.clone(),
             ticket: Ticket {
                 stopped: Arc::new(AtomicBool::new(false)),
                 finished: Arc::new(AtomicBool::new(false)),
@@ -644,6 +726,7 @@ pub struct SpeechTurn {
     sender: mpsc::UnboundedSender<Job>,
     target_gain: Arc<AtomicU32>,
     duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    halted: Arc<AtomicBool>,
     ticket: Ticket,
 }
 
@@ -655,13 +738,13 @@ impl SpeechTurn {
     /// Pre-warms the Edge TTS WebSocket connection in parallel with Anthropic `Thinking`
     /// so the first spoken sentence dispatches SSML with ~0ms connection overhead.
     pub fn prewarm(&self) {
-        if !self.ticket.cancelled() {
+        if !self.ticket.cancelled() && !self.halted.load(Ordering::Acquire) {
             let _ = self.sender.send(Job::Prewarm(self.ticket.clone()));
         }
     }
 
     pub fn sentence(&self, text: &str) {
-        if !self.ticket.cancelled() {
+        if !self.ticket.cancelled() && !self.halted.load(Ordering::Acquire) {
             let text = speech_text(text);
             if text.chars().any(char::is_alphanumeric) {
                 self.ticket.metrics.mark_first_sentence_enqueued();
@@ -787,7 +870,12 @@ struct CpalOutput {
 }
 
 impl CpalOutput {
-    fn open(ticket: Ticket, target_gain: Arc<AtomicU32>) -> Result<Self> {
+    fn open(
+        ticket: Ticket,
+        target_gain: Arc<AtomicU32>,
+        output_rms: Arc<AtomicU32>,
+        halted: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let samples = Samples::default();
         let level = Arc::new(AtomicU32::new(0));
         let failed = Arc::new(AtomicBool::new(false));
@@ -805,6 +893,8 @@ impl CpalOutput {
             ticket,
             samples: samples.clone(),
             level: level.clone(),
+            output_rms: output_rms.clone(),
+            halted,
             target_gain,
             failed: failed.clone(),
         };
@@ -832,6 +922,8 @@ struct OutputCallback {
     ticket: Ticket,
     samples: Samples,
     level: Arc<AtomicU32>,
+    output_rms: Arc<AtomicU32>,
+    halted: Arc<AtomicBool>,
     target_gain: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
 }
@@ -853,7 +945,8 @@ where
         move |output: &mut [T], _| {
             let mut energy = 0.0;
             let mut samples = callback.samples.try_lock().ok();
-            let stopped = callback.ticket.cancelled();
+            let stopped =
+                callback.ticket.cancelled() || callback.halted.load(Ordering::Acquire);
             let target_gain = if stopped {
                 0.0
             } else {
@@ -888,6 +981,7 @@ where
             }
             let rms = (energy / (output.len() / channels).max(1) as f32).sqrt();
             callback.level.store(rms.to_bits(), Ordering::Relaxed);
+            callback.output_rms.store(rms.to_bits(), Ordering::Relaxed);
             if played > 0 {
                 callback.ticket.metrics.observe_output_cb_rms(rms, played);
             }
@@ -957,6 +1051,8 @@ impl TurnOutput {
         ticket: Ticket,
         target_gain: Arc<AtomicU32>,
         duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
+        output_rms: Arc<AtomicU32>,
+        halted: Arc<AtomicBool>,
     ) -> Result<Self> {
         let maybe_bus = duplex_bus
             .lock()
@@ -971,7 +1067,7 @@ impl TurnOutput {
                 meter: RmsMeter::default(),
             });
         }
-        let cpal_out = CpalOutput::open(ticket.clone(), target_gain)?;
+        let cpal_out = CpalOutput::open(ticket.clone(), target_gain, output_rms, halted)?;
         ticket.metrics.mark_audio_unit_ready(false);
         Ok(Self {
             sink: ActiveSink::Cpal(cpal_out),
@@ -1327,6 +1423,7 @@ async fn run_configured_fallback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn playback_actor(
     mut receiver: mpsc::UnboundedReceiver<Job>,
     models: Models,
@@ -1334,6 +1431,8 @@ async fn playback_actor(
     target_gain: Arc<AtomicU32>,
     duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>>,
     speaking: Arc<AtomicBool>,
+    output_rms: Arc<AtomicU32>,
+    halted: Arc<AtomicBool>,
     qwen_provider: Arc<QwenTtsProvider>,
 ) {
     let edge_provider = Arc::new(EdgeTtsProvider::from_config(&config));
@@ -1363,6 +1462,8 @@ async fn playback_actor(
                         &config,
                         &target_gain,
                         &duplex_bus,
+                        &output_rms,
+                        &halted,
                         &piper_cache,
                         &speaking,
                         &qwen_notice_shown,
@@ -1401,8 +1502,19 @@ async fn playback_actor(
                     out.abort_now();
                 }
                 speaking.store(false, Ordering::Release);
+                output_rms.store(0, Ordering::Relaxed);
                 qwen_provider.shutdown().await;
                 break;
+            }
+            Job::Halt => {
+                while let Some(item) = queue.pop_front() {
+                    item.abort();
+                }
+                if let Some(out) = active_output.take() {
+                    out.abort_now();
+                }
+                speaking.store(false, Ordering::Release);
+                output_rms.store(0, Ordering::Relaxed);
             }
             Job::PrewarmSidecar => {
                 if config.tts_provider == TtsProviderKind::Qwen {
@@ -1444,6 +1556,8 @@ async fn playback_actor(
                             &config,
                             &target_gain,
                             &duplex_bus,
+                            &output_rms,
+                            &halted,
                             &piper_cache,
                             &speaking,
                             &qwen_notice_shown,
@@ -1468,6 +1582,8 @@ async fn playback_actor(
                                 ticket.clone(),
                                 target_gain.clone(),
                                 &duplex_bus,
+                                output_rms.clone(),
+                                halted.clone(),
                             ) {
                                 Ok(out) => {
                                     let writer = out.writer();
@@ -1547,6 +1663,8 @@ async fn playback_actor(
                                 &config,
                                 &target_gain,
                                 &duplex_bus,
+                                &output_rms,
+                                &halted,
                                 &piper_cache,
                                 &speaking,
                                 &qwen_notice_shown,
@@ -1574,6 +1692,8 @@ async fn playback_actor(
                                 ticket.clone(),
                                 target_gain.clone(),
                                 &duplex_bus,
+                                output_rms.clone(),
+                                halted.clone(),
                             ) {
                                 Ok(out) => {
                                     let writer = out.writer();
@@ -1659,6 +1779,8 @@ async fn playback_actor(
                                 &config,
                                 &target_gain,
                                 &duplex_bus,
+                                &output_rms,
+                                &halted,
                                 &piper_cache,
                                 &speaking,
                                 &qwen_notice_shown,
@@ -1713,6 +1835,8 @@ async fn playback_actor(
                             &config,
                             &target_gain,
                             &duplex_bus,
+                            &output_rms,
+                            &halted,
                             &piper_cache,
                             &speaking,
                             &qwen_notice_shown,
@@ -1730,6 +1854,8 @@ async fn playback_actor(
                     &config,
                     &target_gain,
                     &duplex_bus,
+                    &output_rms,
+                    &halted,
                     &piper_cache,
                     &speaking,
                     &qwen_notice_shown,
@@ -1746,6 +1872,7 @@ async fn playback_actor(
                     }
                 }
                 speaking.store(false, Ordering::Release);
+                output_rms.store(0, Ordering::Relaxed);
                 ticket.metrics.mark_playback_drained();
                 if log_summary {
                     ticket.metrics.log_playback_summary();
@@ -1773,6 +1900,7 @@ async fn playback_actor(
                         out.abort_now();
                     }
                     speaking.store(false, Ordering::Release);
+                    output_rms.store(0, Ordering::Relaxed);
                 }
                 ticket.queued_samples.store(0, Ordering::Release);
                 ticket.played_samples.store(0, Ordering::Release);
@@ -1809,6 +1937,7 @@ async fn playback_actor(
                         out.abort_now();
                     }
                     speaking.store(false, Ordering::Release);
+                    output_rms.store(0, Ordering::Relaxed);
                 }
             }
             Job::Speak(_, _) => {}
@@ -1970,6 +2099,8 @@ async fn drain_completed(
     config: &AudioConfig,
     target_gain: &Arc<AtomicU32>,
     duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    output_rms: &Arc<AtomicU32>,
+    halted: &Arc<AtomicBool>,
     piper_cache: &Arc<Mutex<(Option<Piper>, Option<Piper>)>>,
     speaking: &Arc<AtomicBool>,
     qwen_notice_shown: &Arc<AtomicBool>,
@@ -2035,6 +2166,8 @@ async fn drain_completed(
                                 &ticket,
                                 target_gain,
                                 duplex_bus,
+                                output_rms,
+                                halted,
                                 speaking,
                             ) {
                                 out.queue_pcm(&pcm, &text);
@@ -2066,6 +2199,8 @@ async fn drain_completed(
                             &ticket,
                             target_gain,
                             duplex_bus,
+                            output_rms,
+                            halted,
                             speaking,
                         ) {
                             out.queue_pcm(&pcm, &text);
@@ -2106,6 +2241,8 @@ async fn drain_completed(
                                 &ticket,
                                 target_gain,
                                 duplex_bus,
+                                output_rms,
+                                halted,
                                 speaking,
                             ) {
                                 out.queue_pcm(&pcm, &text);
@@ -2138,6 +2275,8 @@ async fn drain_completed(
                             &ticket,
                             target_gain,
                             duplex_bus,
+                            output_rms,
+                            halted,
                             speaking,
                         ) {
                             out.queue_pcm(&pcm, &text);
@@ -2151,11 +2290,14 @@ async fn drain_completed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_turn_output<'a>(
     active_output: &'a mut Option<TurnOutput>,
     ticket: &Ticket,
     target_gain: &Arc<AtomicU32>,
     duplex_bus: &Arc<Mutex<Option<Arc<DuplexBus>>>>,
+    output_rms: &Arc<AtomicU32>,
+    halted: &Arc<AtomicBool>,
     speaking: &Arc<AtomicBool>,
 ) -> Option<&'a mut TurnOutput> {
     let matches_active = active_output
@@ -2165,7 +2307,13 @@ fn ensure_turn_output<'a>(
         if let Some(prev) = active_output.take() {
             prev.abort_now();
         }
-        match TurnOutput::open_or_attach(ticket.clone(), target_gain.clone(), duplex_bus) {
+        match TurnOutput::open_or_attach(
+            ticket.clone(),
+            target_gain.clone(),
+            duplex_bus,
+            output_rms.clone(),
+            halted.clone(),
+        ) {
             Ok(out) => {
                 *active_output = Some(out);
                 speaking.store(true, Ordering::Release);
@@ -2208,6 +2356,8 @@ pub(super) async fn preview(
                     ticket.clone(),
                     target_gain,
                     &Arc::new(Mutex::new(None)),
+                    Arc::new(AtomicU32::new(0)),
+                    Arc::new(AtomicBool::new(false)),
                 )?;
                 let writer = out.writer();
                 let owned_temp = shared_qwen.is_none();
@@ -2248,6 +2398,8 @@ pub(super) async fn preview(
                     ticket,
                     target_gain,
                     &Arc::new(Mutex::new(None)),
+                    Arc::new(AtomicU32::new(0)),
+                    Arc::new(AtomicBool::new(false)),
                 )?;
                 out.queue_pcm(&pcm, &text);
                 out.wait_drained().await;
@@ -2274,6 +2426,8 @@ pub(super) async fn preview(
                     ticket,
                     target_gain,
                     &Arc::new(Mutex::new(None)),
+                    Arc::new(AtomicU32::new(0)),
+                    Arc::new(AtomicBool::new(false)),
                 )?;
                 out.queue_pcm(&pcm, &text);
                 out.wait_drained().await;
@@ -2291,6 +2445,8 @@ pub(super) async fn preview(
                     ticket.clone(),
                     target_gain,
                     &Arc::new(Mutex::new(None)),
+                    Arc::new(AtomicU32::new(0)),
+                    Arc::new(AtomicBool::new(false)),
                 )?;
                 let writer = out.writer();
                 match stream_sentence_live(
@@ -3000,5 +3156,21 @@ mod tests {
             lower.contains("стоп"),
             "1000ms pre-roll must preserve first word 'Стоп', got {transcript:?}"
         );
+    }
+
+    #[test]
+    fn halt_now_silences_speaker_immediately_and_blocks_further_sentences() {
+        let (playback, mut jobs) = Playback::test_instance();
+        playback
+            .output_rms
+            .store(0.2_f32.to_bits(), Ordering::Relaxed);
+        playback
+            .target_gain
+            .store(1.0_f32.to_bits(), Ordering::Relaxed);
+        playback.halt_now();
+        assert!(playback.is_halted());
+        assert_eq!(f32::from_bits(playback.target_gain.load(Ordering::Relaxed)), 0.0);
+        assert_eq!(f32::from_bits(playback.output_rms.load(Ordering::Relaxed)), 0.0);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Halt)));
     }
 }
