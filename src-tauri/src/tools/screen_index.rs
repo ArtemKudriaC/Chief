@@ -1464,6 +1464,7 @@ pub async fn build_screen_index_from_frame(
                 AX_ENRICHMENT_BUDGET_MS,
                 AX_MAX_DEPTH,
                 AX_MAX_ELEMENTS,
+                |_| true,
             )
         } else {
             ax::InteractiveAxQueryResult::default()
@@ -1942,7 +1943,7 @@ mod tests {
 
     #[test]
     fn ax_budget_enforces_40ms_cap() {
-        let res = ax::query_interactive_elements_budgeted(0, AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS);
+        let res = ax::query_interactive_elements_budgeted(0, AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS, |_| true);
         assert!(res.elapsed_ms <= AX_ENRICHMENT_BUDGET_MS);
         assert!(res.elements.is_empty());
     }

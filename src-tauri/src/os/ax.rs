@@ -103,21 +103,23 @@ pub fn is_companion_interactive_role(role: &str) -> bool {
     )
 }
 
-/// Strictly time-budgeted (`<= budget_ms`, default 40ms) shallow (`max_depth <= 5`) AX query
-/// returning interactive UI controls with screen bounds for the frontmost app window.
+/// Budgeted Accessibility traversal for visible controls in the focused window.
 pub fn query_interactive_elements_budgeted(
     pid: i32,
     budget_ms: u64,
     max_depth: usize,
     max_elements: usize,
+    matches_label: impl Fn(&str) -> bool,
 ) -> InteractiveAxQueryResult {
     #[cfg(target_os = "macos")]
     {
-        macos_impl::query_interactive_elements_budgeted(pid, budget_ms, max_depth, max_elements)
+        macos_impl::query_interactive_elements_budgeted(
+            pid, budget_ms, max_depth, max_elements, matches_label,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (pid, budget_ms, max_depth, max_elements);
+        let _ = (pid, budget_ms, max_depth, max_elements, matches_label);
         InteractiveAxQueryResult::default()
     }
 }
@@ -1774,6 +1776,7 @@ pub mod macos_impl {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeArrayCallBacks: c_void;
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
         fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
@@ -1809,6 +1812,12 @@ pub mod macos_impl {
             buffer_size: isize,
             encoding: u32,
         ) -> bool;
+        fn CFArrayCreate(
+            allocator: *const c_void,
+            values: *const CFTypeRef,
+            count: isize,
+            callbacks: *const c_void,
+        ) -> CFArrayRef;
         fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> CFTypeRef;
         fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
@@ -1869,6 +1878,12 @@ pub mod macos_impl {
             attribute: CFStringRef,
             value: *mut CFTypeRef,
         ) -> i32;
+        fn AXUIElementCopyMultipleAttributeValues(
+            element: CFTypeRef,
+            attributes: CFArrayRef,
+            options: u32,
+            values: *mut CFArrayRef,
+        ) -> i32;
         fn AXUIElementSetAttributeValue(
             element: CFTypeRef,
             attribute: CFStringRef,
@@ -1877,6 +1892,7 @@ pub mod macos_impl {
         fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
         fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFTypeRef) -> i32;
         fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout_in_seconds: f32) -> i32;
+        fn AXValueGetTypeID() -> usize;
         fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     }
 
@@ -2338,15 +2354,27 @@ pub mod macos_impl {
     unsafe fn ax_element_rect_min(el: CFTypeRef, min_dim: f64) -> Option<ScreenRect> {
         let pos_val = ax_copy_attr(el, "AXPosition")?;
         let size_val = ax_copy_attr(el, "AXSize")?;
+        decode_ax_rect(pos_val.as_ptr(), size_val.as_ptr(), min_dim)
+    }
+
+    unsafe fn decode_ax_rect(
+        pos_val: CFTypeRef, size_val: CFTypeRef, min_dim: f64,
+    ) -> Option<ScreenRect> {
+        if pos_val.is_null() || size_val.is_null()
+            || CFGetTypeID(pos_val) != AXValueGetTypeID()
+            || CFGetTypeID(size_val) != AXValueGetTypeID()
+        {
+            return None;
+        }
         let mut pt = CGPoint::default();
         let mut sz = CGSize::default();
         let ok_pos = AXValueGetValue(
-            pos_val.as_ptr(),
+            pos_val,
             K_AX_VALUE_CGPOINT_TYPE,
             (&mut pt as *mut CGPoint).cast(),
         );
         let ok_size = AXValueGetValue(
-            size_val.as_ptr(),
+            size_val,
             K_AX_VALUE_CGSIZE_TYPE,
             (&mut sz as *mut CGSize).cast(),
         );
@@ -2384,6 +2412,7 @@ pub mod macos_impl {
         budget_ms: u64,
         max_depth: usize,
         max_elements: usize,
+        matches_label: impl Fn(&str) -> bool,
     ) -> InteractiveAxQueryResult {
         use std::time::{Duration, Instant};
 
@@ -2429,6 +2458,19 @@ pub mod macos_impl {
             out.window_title = ax_string_attr(win.as_ptr(), "AXTitle");
             out.window_rect = ax_element_rect(win.as_ptr());
 
+            // Batch traversal and labels. Read geometry after filtering by role and label
+            // so direct highlighting avoids layout queries on unrelated Chromium nodes.
+            let attribute_names = [
+                "AXRole", "AXHidden", "AXChildren",
+                "AXDescription", "AXTitle", "AXPlaceholderValue", "AXHelp",
+            ].map(cf_str);
+            let names = attribute_names.each_ref().map(CfRef::as_ptr);
+            let Some(attributes) = CfRef::wrap_owned(CFArrayCreate(
+                ptr::null(), names.as_ptr(), names.len() as isize, &kCFTypeArrayCallBacks,
+            )) else {
+                return out;
+            };
+
             let ax_type_id = AXUIElementGetTypeID();
             let mut queue: VecDeque<(CfRef, usize, Option<ScreenRect>)> = VecDeque::new();
             queue.push_back((win, 0, out.window_rect));
@@ -2450,15 +2492,22 @@ pub mod macos_impl {
                     break;
                 }
 
-                // Skip hidden subtrees (`AXHidden == true`) immediately so collapsed drawers or
-                // hidden DOM layers never waste BFS budget or pollute ScreenIndex.
-                if let Some(hidden) = ax_copy_attr(node.as_ptr(), "AXHidden") {
-                    if hidden.as_ptr() == kCFBooleanTrue {
-                        continue;
-                    }
+                let mut values: CFArrayRef = ptr::null();
+                if AXUIElementCopyMultipleAttributeValues(
+                    node.as_ptr(), attributes.as_ptr(), 0, &mut values,
+                ) != K_AX_ERROR_SUCCESS {
+                    continue;
+                }
+                let Some(values) = CfRef::wrap_owned(values) else { continue };
+                if CFArrayGetCount(values.as_ptr()) != names.len() as isize {
+                    continue;
+                }
+                let value = |index| CFArrayGetValueAtIndex(values.as_ptr(), index);
+                if value(1) == kCFBooleanTrue {
+                    continue;
                 }
 
-                let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
+                let role = cf_to_string(value(0)).unwrap_or_default();
                 let mut child_clip = clip_rect;
                 if matches!(role.as_str(), "AXScrollArea" | "AXWebArea") {
                     if let Some(area_rect) = ax_element_rect(node.as_ptr()) {
@@ -2470,61 +2519,44 @@ pub mod macos_impl {
                 }
 
                 if is_companion_interactive_role(&role) {
-                    if let Some(rect) = ax_element_rect_min(node.as_ptr(), 8.0) {
-                        if is_visible_ax_candidate_rect(rect, clip_rect) {
-                            let not_occluded = if check_hit_test
-                                && deadline.saturating_duration_since(Instant::now())
-                                    >= std::time::Duration::from_millis(4)
+                    let [desc, title, placeholder, help] = [3, 4, 5, 6]
+                        .map(|index| cf_to_string(value(index)));
+                    let combined = combine_ax_label_parts(
+                        desc.as_deref(), title.as_deref(), placeholder.as_deref(), help.as_deref(),
+                    );
+                    let label = if combined.is_empty() {
+                        role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
+                    } else {
+                        combined
+                    };
+                    if matches_label(&label) {
+                        if let Some(rect) = ax_element_rect_min(node.as_ptr(), 8.0) {
+                            if is_visible_ax_candidate_rect(rect, clip_rect)
+                                && (!check_hit_test
+                                    || deadline.saturating_duration_since(Instant::now())
+                                        < Duration::from_millis(4)
+                                    || verify_ax_node_not_occluded_raw(app_el.as_ptr(), node.as_ptr(), rect))
                             {
-                                verify_ax_node_not_occluded_raw(
-                                    app_el.as_ptr(),
-                                    node.as_ptr(),
-                                    rect,
-                                )
-                            } else {
-                                true
-                            };
-                            if not_occluded {
-                                let title = ax_string_attr(node.as_ptr(), "AXTitle");
-                                let desc = ax_string_attr(node.as_ptr(), "AXDescription");
-                                let help = ax_string_attr(node.as_ptr(), "AXHelp");
-                                let placeholder = ax_string_attr(node.as_ptr(), "AXPlaceholderValue");
-                                let combined = combine_ax_label_parts(
-                                    desc.as_deref(),
-                                    title.as_deref(),
-                                    placeholder.as_deref(),
-                                    help.as_deref(),
-                                );
-                                let label = if combined.is_empty() {
-                                    role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
-                                } else {
-                                    combined
-                                };
                                 out.elements.push(InteractiveAxElement { role, label, rect });
                             }
                         }
                     }
                 }
 
-                if depth < depth_cap {
-                    if Instant::now() >= deadline {
-                        out.timed_out = true;
-                        break;
-                    }
-                    if let Some(children) = ax_copy_attr(node.as_ptr(), "AXChildren") {
-                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
-                            let count = CFArrayGetCount(children.as_ptr()).min(48);
-                            for i in 0..count {
-                                if Instant::now() >= deadline {
-                                    out.timed_out = true;
-                                    break;
-                                }
-                                let child_ptr = CFArrayGetValueAtIndex(children.as_ptr(), i);
-                                if !child_ptr.is_null() && CFGetTypeID(child_ptr) == ax_type_id {
-                                    if let Some(child_ref) = CfRef::retain(child_ptr) {
-                                        queue.push_back((child_ref, depth + 1, child_clip));
-                                    }
-                                }
+                let children = value(2);
+                if depth < depth_cap && !children.is_null()
+                    && CFGetTypeID(children) == CFArrayGetTypeID()
+                {
+                    let count = CFArrayGetCount(children).min(48);
+                    for i in 0..count {
+                        if Instant::now() >= deadline {
+                            out.timed_out = true;
+                            break;
+                        }
+                        let child = CFArrayGetValueAtIndex(children, i);
+                        if !child.is_null() && CFGetTypeID(child) == ax_type_id {
+                            if let Some(child) = CfRef::retain(child) {
+                                queue.push_back((child, depth + 1, child_clip));
                             }
                         }
                     }
@@ -2574,8 +2606,8 @@ pub mod macos_impl {
                 }
             }
         }
-        let hit_rect = ax_element_rect(hit_ref.as_ptr());
-        let hit_parent_rect = hit_parent.as_ref().and_then(|p| ax_element_rect(p.as_ptr()));
+        let hit_rect = ax_element_rect_min(hit_ref.as_ptr(), 1.0);
+        let hit_parent_rect = hit_parent.as_ref().and_then(|p| ax_element_rect_min(p.as_ptr(), 1.0));
         hit_test_accepts_ax_candidate(candidate_rect, hit_rect, hit_parent_rect, same_or_related)
     }
 
@@ -2604,9 +2636,9 @@ pub mod macos_impl {
             if hit_role == "AXMenuBar" || hit_role == "AXMenuBarItem" {
                 return true;
             }
-            let hit_rect = ax_element_rect(hit_ref.as_ptr());
+            let hit_rect = ax_element_rect_min(hit_ref.as_ptr(), 1.0);
             let hit_parent_rect = ax_copy_attr(hit_ref.as_ptr(), "AXParent")
-                .and_then(|p| ax_element_rect(p.as_ptr()));
+                .and_then(|p| ax_element_rect_min(p.as_ptr(), 1.0));
             hit_test_accepts_ax_candidate(candidate_rect, hit_rect, hit_parent_rect, false)
         }
     }

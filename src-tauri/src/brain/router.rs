@@ -474,21 +474,26 @@ impl Brain {
                 .try_state::<crate::tools::screen_index::ScreenIndexStore>()
                 .and_then(|s| s.latest_fresh_staged(crate::tools::screen_index::PRESTAGE_FRESH_MAX_AGE_MS))
                 .map(|s| s.index);
-            let open_wins = if cached_idx
-                .as_ref()
-                .is_some_and(|i| !i.open_windows.is_empty())
-            {
-                Vec::new()
-            } else {
-                crate::os::ax::compact_window_map()
-            };
-            let running_apps = crate::os::ax::running_regular_apps();
-            if let Some(plan) = crate::brain::fast_path::match_fast_path_with_running(
+            let mut plan = crate::brain::fast_path::match_fast_path_with_running(
                 prompt,
                 cached_idx.as_ref(),
-                &open_wins,
-                &running_apps,
-            ) {
+                &[],
+                &[],
+            );
+            if plan.is_none() {
+                plan = crate::brain::fast_path::match_live_ax_highlight(prompt).await;
+            }
+            if plan.is_none() {
+                let open_wins = crate::os::ax::compact_window_map();
+                let running_apps = crate::os::ax::running_regular_apps();
+                plan = crate::brain::fast_path::match_fast_path_with_running(
+                    prompt,
+                    cached_idx.as_ref(),
+                    &open_wins,
+                    &running_apps,
+                );
+            }
+            if let Some(plan) = plan {
                 let tool_name = plan.tool_name();
                 if let Ok(Some(reply)) =
                     crate::brain::fast_path::execute_fast_path(plan, app).await
@@ -590,6 +595,7 @@ impl Brain {
                             {
                                 store.discard_unused_frame();
                             }
+                            telemetry.model = "fast_path";
                             telemetry.fast_path_ms = Some(t_fp.elapsed().as_millis() as u64);
                             telemetry.tools_called.push(tool_name.into());
                             hud::emit(

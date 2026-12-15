@@ -12,7 +12,7 @@ use tauri::AppHandle;
 use crate::os::ax::{self, AppAutomation, OpenWindowSummary, RunningAppRecord};
 use crate::os::coords::{DisplayGeometry, LogicalRect};
 use crate::os::overlay;
-use crate::tools::screen_index::{NodeSource, ScreenIndex};
+use crate::tools::screen_index::{self, NodeSource, ScreenIndex, ScreenNode};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FastPathPlan {
@@ -21,6 +21,7 @@ pub enum FastPathPlan {
         node_id: usize,
         pid: i32,
         from_ax: bool,
+        role: String,
         label: String,
         rect: LogicalRect,
         display: DisplayGeometry,
@@ -527,6 +528,30 @@ pub fn match_fast_path_with_running(
     if idx.nodes.is_empty() {
         return None;
     }
+    let terms = highlight_terms(&norm)?;
+    let (has_interactive_match, best) = rank_highlight(
+        idx.nodes.iter().filter(|node| is_tier1_interactive_ui_control(node, idx.window_rect)),
+        &terms,
+    );
+    let (winner, score) = if has_interactive_match {
+        best?
+    } else {
+        rank_highlight(idx.nodes.iter(), &terms).1?
+    };
+
+    Some(FastPathPlan::Highlight {
+        node_id: winner.id,
+        pid: idx.pid,
+        from_ax: winner.source != NodeSource::Ocr,
+        role: winner.role.clone(),
+        label: winner.text.clone(),
+        rect: winner.rect,
+        display: idx.display,
+        score,
+    })
+}
+
+fn highlight_terms(norm: &str) -> Option<Vec<String>> {
     const HIGHLIGHT_PREFIXES: &[&str] = &[
         "подсвети ",
         "покажи где тут ",
@@ -549,79 +574,72 @@ pub fn match_fast_path_with_running(
         "show me where ",
         "show me ",
     ];
-    let raw_target = extract_after_prefix(&norm, HIGHLIGHT_PREFIXES)?;
+    let raw_target = extract_after_prefix(norm, HIGHLIGHT_PREFIXES)?;
     let target = strip_leading_fillers(raw_target);
     if target.chars().count() < 2 || target.split_whitespace().count() > 4 {
         return None;
     }
-    let terms = expand_query_terms(&target);
+    Some(expand_query_terms(&target))
 
-    // Two-tier highlight matching:
-    // Tier 1: Verified interactive UI controls ONLY (`button`, `input`, `menu`, `tab`, `dropdown`,
-    //         chrome/sidebar `link`) — ignores document/chat body text mentioning the same word!
-    let mut tier1: Vec<(&crate::tools::screen_index::ScreenNode, f64)> = idx
-        .nodes
-        .iter()
-        .filter(|node| is_tier1_interactive_ui_control(node, idx.window_rect))
-        .filter_map(|node| {
-            let s = score_node_against_terms(&node.text, &node.role, node.source, &terms);
-            (s > 0.0).then_some((node, s))
-        })
-        .collect();
-    tier1.sort_by(|a, b| b.1.total_cmp(&a.1));
+}
 
-    if !tier1.is_empty() {
-        let (winner, top_score) = tier1[0];
-        let runner_up_score = tier1.get(1).map(|(_, s)| *s).unwrap_or(0.0);
-        let clear_winner = top_score >= 82.0
-            && (tier1.len() == 1 || (top_score - runner_up_score) >= 12.0);
-        if clear_winner {
-            return Some(FastPathPlan::Highlight {
-                node_id: winner.id,
-                pid: idx.pid,
-                from_ax: true,
-                label: winner.text.clone(),
-                rect: winner.rect,
-                display: idx.display,
-                score: top_score,
-            });
-        }
-        // Multiple competing interactive UI controls -> let Claude disambiguate cleanly.
-        return None;
-    }
-
-    // Tier 2: General visible ScreenIndex fallback (ONLY when Tier 1 has zero interactive matches).
-    let mut scored: Vec<(&crate::tools::screen_index::ScreenNode, f64)> = idx
-        .nodes
-        .iter()
-        .filter_map(|node| {
-            let s = score_node_against_terms(&node.text, &node.role, node.source, &terms);
-            (s > 0.0).then_some((node, s))
-        })
-        .collect();
-    if scored.is_empty() {
-        return None;
-    }
+fn rank_highlight<'a>(
+    nodes: impl Iterator<Item = &'a ScreenNode>,
+    terms: &[String],
+) -> (bool, Option<(&'a ScreenNode, f64)>) {
+    let mut scored: Vec<_> = nodes.filter_map(|node| {
+        let score = score_node_against_terms(&node.text, &node.role, node.source, terms);
+        (score > 0.0).then_some((node, score))
+    }).collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some(&(winner, score)) = scored.first() else {
+        return (false, None);
+    };
+    let unambiguous = score >= 82.0 && scored.get(1).is_none_or(|(_, next)| score - next >= 12.0);
+    (true, unambiguous.then_some((winner, score)))
+}
 
-    let (winner, top_score) = scored[0];
-    let runner_up_score = scored.get(1).map(|(_, s)| *s).unwrap_or(0.0);
-
-    let clear_winner = top_score >= 82.0
-        && (scored.len() == 1 || (top_score - runner_up_score) >= 12.0);
-    if !clear_winner {
+/// Finds a visible, unambiguous AX control without waiting for capture or OCR.
+pub async fn match_live_ax_highlight(prompt: &str) -> Option<FastPathPlan> {
+    let norm = clean_prompt(prompt);
+    if is_compound_or_long(&norm, 8) {
         return None;
     }
-
-    Some(FastPathPlan::Highlight {
-        node_id: winner.id,
-        pid: idx.pid,
-        from_ax: winner.source != NodeSource::Ocr,
-        label: winner.text.clone(),
-        rect: winner.rect,
-        display: idx.display,
-        score: top_score,
-    })
+    let terms = highlight_terms(&norm)?;
+    tokio::task::spawn_blocking(move || {
+        let (pid, _) = crate::os::current().frontmost_app()?;
+        if pid == std::process::id() as i32 {
+            return None;
+        }
+        let query = ax::query_interactive_elements_budgeted(
+            pid, 21, screen_index::AX_MAX_DEPTH, screen_index::AX_MAX_ELEMENTS,
+            |label| score_node_against_terms(label, "", NodeSource::Ax, &terms) > 0.0,
+        );
+        let window: LogicalRect = query.window_rect?.into();
+        let nodes = screen_index::merge_and_deduplicate_nodes(
+            &[], &query.elements, window, screen_index::AX_MAX_ELEMENTS,
+        );
+        let (winner, score) = rank_highlight(
+            nodes.iter().filter(|node| is_tier1_interactive_ui_control(node, window)),
+            &terms,
+        ).1?;
+        let ax_role = query.elements.iter().find(|element| {
+            LogicalRect::from(element.rect) == winner.rect
+                && element.label.eq_ignore_ascii_case(&winner.text)
+        }).map(|element| element.role.clone()).unwrap_or_else(|| winner.role.clone());
+        let displays = crate::os::coords::active_displays();
+        let display = crate::os::coords::display_for_rect(&displays, winner.rect)?;
+        Some(FastPathPlan::Highlight {
+            node_id: winner.id,
+            pid,
+            from_ax: true,
+            role: ax_role,
+            label: winner.text.clone(),
+            rect: winner.rect,
+            display,
+            score,
+        })
+    }).await.ok().flatten()
 }
 
 /// Safe subset of Fast-Path allowed on partial (in-flight) voice transcripts:
@@ -664,6 +682,7 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
             node_id,
             pid,
             from_ax,
+            role,
             label,
             rect,
             display,
@@ -688,6 +707,7 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
             tracing::info!(
                 node_id,
                 label = %label,
+                role = %role,
                 score,
                 x = rect.x,
                 y = rect.y,
