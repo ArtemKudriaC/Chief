@@ -1644,6 +1644,41 @@ pub fn ax_press_at_point(x: f64, y: f64) -> bool {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FocusedTextEdit {
+    pub role: String,
+    pub rect: ScreenRect,
+    pub value: String,
+    pub selection: Option<String>,
+}
+
+impl FocusedTextEdit {
+    pub fn same_editor(&self, other: &Self) -> bool {
+        self.role == other.role
+            && (self.rect.x - other.rect.x).abs() <= 16.0
+            && (self.rect.y - other.rect.y).abs() <= 16.0
+    }
+
+    pub fn has_full_selection(&self) -> bool {
+        let value = self.value.trim_end_matches(['\r', '\n']);
+        !value.is_empty()
+            && self.selection.as_deref().is_some_and(|text| {
+                text.trim_end_matches(['\r', '\n']) == value
+            })
+    }
+}
+
+/// Read the focused editable field without changing accessibility settings or focus.
+pub fn focused_text_edit(pid: i32) -> Option<FocusedTextEdit> {
+    #[cfg(target_os = "macos")]
+    return macos_impl::focused_text_edit(pid);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Posts a layout-independent physical ANSI hotkey (`kVK_ANSI_*`) tagged with `CHIEF_EVENT_TAG`.
 pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -2724,6 +2759,47 @@ pub mod macos_impl {
             return cg_rect;
         }
         ax_window_and_scroll_areas(pid).0
+    }
+
+    pub fn focused_text_edit(pid: i32) -> Option<FocusedTextEdit> {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.015);
+            let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            let role = ax_string_attr(focused.as_ptr(), "AXRole")?;
+            if !matches!(role.as_str(), "AXTextArea" | "AXTextField" | "AXSearchField" | "AXComboBox") {
+                return None;
+            }
+            let value = ax_copy_attr(focused.as_ptr(), "AXValue")?;
+            let value = cf_to_string(value.as_ptr())?;
+            let selection = ax_string_attr(focused.as_ptr(), "AXSelectedText").or_else(|| {
+                let range = ax_copy_attr(focused.as_ptr(), "AXSelectedTextRange")?;
+                if CFGetTypeID(range.as_ptr()) != AXValueGetTypeID() {
+                    return None;
+                }
+                let mut bounds = [0isize; 2];
+                const AX_VALUE_CF_RANGE: u32 = 4;
+                if !AXValueGetValue(range.as_ptr(), AX_VALUE_CF_RANGE, bounds.as_mut_ptr().cast()) {
+                    return None;
+                }
+                let start = usize::try_from(bounds[0]).ok()?;
+                let count = usize::try_from(bounds[1]).ok()?;
+                if count == 0 {
+                    return None;
+                }
+                let text: Vec<u16> = value.encode_utf16().collect();
+                String::from_utf16(text.get(start..start.checked_add(count)?)?).ok()
+            });
+            Some(FocusedTextEdit {
+                role,
+                rect: ax_element_rect_min(focused.as_ptr(), 1.0)?,
+                value,
+                selection,
+            })
+        }
     }
 
     pub fn focused_element_for_pid(pid: i32) -> Option<FocusedElementInfo> {

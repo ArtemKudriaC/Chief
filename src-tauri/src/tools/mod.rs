@@ -202,7 +202,14 @@ impl Registry {
             guard
                 .get(name)
                 .context("Unknown Chief tool")?
-                .prepare(input)?
+                .prepare(input)
+                .map_err(|error| {
+                    if name == "ui_act" {
+                        sequence::UiActBlocked::before(input, format!("{error:#}")).into()
+                    } else {
+                        error
+                    }
+                })?
         };
         if let Operation::ScanScrollOcr(ref mut req) = prepared.operation {
             if let Some(ref target_chat) = req.target_chat {
@@ -218,7 +225,8 @@ impl Registry {
                 &session.som_tags,
                 session.attached_image_frame.as_ref(),
                 session.user_requested_text_entry,
-            )?;
+            )
+            .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?;
             if class == ActionClass::ReadNavigation {
                 prepared.approval = None;
             } else {
@@ -742,7 +750,7 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Execute 1–6 atomic macOS GUI steps: click, double_click, drag, hover, scroll_at, type_text (RU/EN safe), hotkey (e.g. Return, Cmd+C), ax_menu_invoke, wait_settled. Target controls by node_id, som_tag, text_query, rect_norm, or screenshot pixel coords (x, y).",
+                "description": "Run 1–6 macOS GUI steps. For a target visible in the first screenshot, batch [click, type_text] or [click, type_text, hotkey] in one call. Include a hotkey only when requested. Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query.",
                 "input_schema": {
                     "type": "object",
                     "properties": {

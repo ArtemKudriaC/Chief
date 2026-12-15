@@ -17,6 +17,7 @@ use crate::tools::screen_index::{self, NodeSource, ScreenIndex, ScreenNode};
 #[derive(Clone, Debug, PartialEq)]
 pub enum FastPathPlan {
     ClearOverlay,
+    UndoLastAction,
     Highlight {
         node_id: usize,
         pid: i32,
@@ -47,7 +48,7 @@ impl FastPathPlan {
         match self {
             Self::ClearOverlay | Self::Highlight { .. } => "overlay",
             Self::SwitchApp { .. } => "open_app",
-            Self::InvokeMenu { .. } => "ui_act",
+            Self::UndoLastAction | Self::InvokeMenu { .. } => "ui_act",
         }
     }
 }
@@ -317,6 +318,7 @@ impl FastPathPlan {
     pub fn dedup_key(&self) -> String {
         match self {
             Self::ClearOverlay => "clear_overlay".into(),
+            Self::UndoLastAction => "undo_last_action".into(),
             Self::Highlight { node_id, .. } => format!("highlight:{node_id}"),
             Self::SwitchApp { pid, app_name, .. } => {
                 format!("switch_app:{pid}:{}", app_name.to_lowercase())
@@ -427,6 +429,10 @@ fn match_running_regular_app(
 /// and running regular GUI applications (`NSWorkspace.runningApplications`).
 /// Returns `Some(FastPathPlan)` ONLY for unambiguous high-confidence direct commands; returns
 /// `None` on any ambiguity, multi-step phrasing, or missing match so Claude handles it cleanly.
+pub(super) fn is_undo_command(norm: &str) -> bool {
+    matches!(norm, "откати" | "откатить" | "отмени" | "откат" | "верни назад" | "отмени действие" | "undo")
+}
+
 pub fn match_fast_path_with_running(
     prompt: &str,
     index: Option<&ScreenIndex>,
@@ -436,6 +442,9 @@ pub fn match_fast_path_with_running(
     let norm = clean_prompt(prompt);
     if norm.is_empty() {
         return None;
+    }
+    if is_undo_command(&norm) {
+        return Some(FastPathPlan::UndoLastAction);
     }
 
     // 1. Instant overlay clear (< 1ms).
@@ -656,7 +665,7 @@ pub fn match_partial_fast_path_safe(
         FastPathPlan::ClearOverlay
         | FastPathPlan::SwitchApp { .. }
         | FastPathPlan::Highlight { .. } => Some(plan),
-        FastPathPlan::InvokeMenu { .. } => None,
+        FastPathPlan::UndoLastAction | FastPathPlan::InvokeMenu { .. } => None,
     }
 }
 
@@ -674,6 +683,16 @@ pub fn match_fast_path(
 /// (e.g., menu item unavailable) so the caller can fall through seamlessly to Claude.
 pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Option<String>> {
     match plan {
+        FastPathPlan::UndoLastAction => {
+            let reply = tokio::task::spawn_blocking(crate::tools::sequence::undo_last_action).await;
+            match reply {
+                Ok(Ok(reply)) => Ok(Some(reply)),
+                failure => {
+                    tracing::warn!(?failure, "Local undo did not complete");
+                    Ok(Some("Не удалось откатить последнее действие.".into()))
+                }
+            }
+        }
         FastPathPlan::ClearOverlay => {
             overlay::clear_overlay(app);
             Ok(Some("Убрал подсветку.".into()))
@@ -797,6 +816,16 @@ mod tests {
     use crate::os::ax::ScreenRect;
     use crate::tools::screen_index::{ScreenDelta, ScreenNode};
     use std::time::Instant;
+
+    #[test]
+    fn typed_undo_matches_local_fast_path_without_a_screen_or_model() {
+        for prompt in ["Откати", "откатить", "отмени", "Undo!"] {
+            let plan = match_fast_path_with_running(prompt, None, &[], &[]);
+            assert_eq!(plan, Some(FastPathPlan::UndoLastAction), "{prompt}");
+            assert_eq!(plan.unwrap().tool_name(), "ui_act");
+        }
+        assert!(match_fast_path_with_running("отмени встречу", None, &[], &[]).is_none());
+    }
 
     fn sample_index(nodes: Vec<ScreenNode>, open_windows: Vec<OpenWindowSummary>) -> ScreenIndex {
         let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0);

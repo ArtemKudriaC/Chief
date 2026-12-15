@@ -30,60 +30,106 @@ const MUTATING_PREVIEW_MS: u64 = 200;
 
 // ---------------------------------------------------------------- LastActionJournal
 
+#[derive(Clone, Copy, Debug)]
+enum UndoStrategy {
+    CommandZ,
+}
+
 #[derive(Clone, Debug)]
-pub struct ActionJournalEntry {
-    pub target_pid: i32,
-    pub prev_pid: Option<i32>,
-    pub app_name: String,
-    pub summary: String,
-    pub recorded_at: Instant,
-}
-
-fn action_journal() -> &'static Mutex<Option<ActionJournalEntry>> {
-    static JOURNAL: OnceLock<Mutex<Option<ActionJournalEntry>>> = OnceLock::new();
-    JOURNAL.get_or_init(|| Mutex::new(None))
-}
-
-pub fn record_last_action(
+struct ActionJournalEntry {
     target_pid: i32,
-    prev_pid: Option<i32>,
     app_name: String,
-    summary: String,
-) {
-    *action_journal().lock().unwrap_or_else(|e| e.into_inner()) = Some(ActionJournalEntry {
-        target_pid,
-        prev_pid,
-        app_name,
-        summary,
-        recorded_at: Instant::now(),
-    });
+    before: ax::FocusedTextEdit,
+    after: ax::FocusedTextEdit,
+    strategy: UndoStrategy,
+    recorded_at: Instant,
 }
 
-pub fn latest_action_entry() -> Option<ActionJournalEntry> {
-    action_journal()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
+const UNDO_TTL: Duration = Duration::from_secs(600);
 
-/// Instant local undo (`"откати"` / `"верни назад"` / `"undo"`): focuses `LastActionJournal.target_pid`
-/// (if recorded within the last 10 minutes) and dispatches physical ANSI `Cmd+Z`.
-pub fn undo_last_action() -> Result<String> {
-    let entry = latest_action_entry()
-        .filter(|e| e.recorded_at.elapsed() <= Duration::from_secs(600))
-        .context("No recent automated action to undo")?;
-    if entry.target_pid > 0 {
-        let _ = crate::os::current().activate_pid(entry.target_pid);
-        std::thread::sleep(Duration::from_millis(60));
+#[derive(Default)]
+struct LastActionJournal(Option<ActionJournalEntry>);
+
+impl LastActionJournal {
+    fn record_verified_edit(
+        &mut self,
+        target_pid: i32,
+        app_name: &str,
+        before: Option<ax::FocusedTextEdit>,
+        after: Option<ax::FocusedTextEdit>,
+        key: &str,
+        pasted: Option<&str>,
+    ) -> Result<()> {
+        verify_text_effect(before.as_ref(), after.as_ref(), key, pasted)?;
+        if let (Some(before), Some(after)) = (before, after) {
+            if target_pid > 0 && before.value != after.value {
+                self.0 = Some(ActionJournalEntry {
+                    target_pid,
+                    app_name: app_name.into(),
+                    before,
+                    after,
+                    strategy: UndoStrategy::CommandZ,
+                    recorded_at: Instant::now(),
+                });
+            }
+        }
+        Ok(())
     }
-    ax::post_ansi_hotkey("cmd+z")?;
-    tracing::info!(
-        target_pid = entry.target_pid,
-        prev_pid = ?entry.prev_pid,
-        summary = %entry.summary,
-        "Undid last automated action via ANSI Cmd+Z"
-    );
-    Ok(format!("Откатил последнее действие в {} (Cmd+Z).", entry.app_name))
+
+    fn recent(&mut self, now: Instant) -> Option<&ActionJournalEntry> {
+        if self.0.as_ref().is_some_and(|entry| now.duration_since(entry.recorded_at) >= UNDO_TTL) {
+            self.0 = None;
+        }
+        self.0.as_ref()
+    }
+}
+
+fn action_journal() -> &'static Mutex<LastActionJournal> {
+    static JOURNAL: OnceLock<Mutex<LastActionJournal>> = OnceLock::new();
+    JOURNAL.get_or_init(|| Mutex::new(LastActionJournal::default()))
+}
+
+/// Undo the most recent verified text edit, only in its original field.
+pub fn undo_last_action() -> Result<String> {
+    let mut journal = action_journal().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = journal.recent(Instant::now()) else {
+        return Ok("Нечего откатывать.".into());
+    };
+    let pid = entry.target_pid;
+    let active_pid = || crate::os::current().frontmost_app().map(|(pid, _)| pid);
+    if active_pid() != Some(pid) {
+        crate::os::current().activate_pid(pid)?;
+        for _ in 0..4 {
+            if active_pid() == Some(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    let Some(focused) = ax::focused_text_edit(pid).filter(|field| {
+        field.same_editor(&entry.after) && field.value == entry.after.value
+    }) else {
+        return Ok("Не удалось откатить: поле изменилось или потеряло фокус.".into());
+    };
+    if active_pid() != Some(pid) {
+        return Ok("Не удалось откатить: приложение потеряло фокус.".into());
+    }
+    match entry.strategy {
+        UndoStrategy::CommandZ => ax::post_ansi_hotkey("cmd+z")?,
+    }
+    for _ in 0..4 {
+        if ax::focused_text_edit(pid).is_some_and(|field| {
+            field.same_editor(&focused)
+                && field.value.trim_end_matches(['\r', '\n'])
+                    == entry.before.value.trim_end_matches(['\r', '\n'])
+        }) {
+            tracing::info!(target_pid = pid, app = %entry.app_name, "Undid last automated edit via ANSI Cmd+Z");
+            journal.0 = None;
+            return Ok("Откатил последнее действие.".into());
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    Ok("Не удалось подтвердить откат.".into())
 }
 
 // ---------------------------------------------------------------- Step schema
@@ -648,10 +694,91 @@ fn post_tagged_drag(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> R
 
 // ---------------------------------------------------------------- Execution Engine
 
+#[derive(Debug)]
+pub struct UiActBlocked {
+    reason: String,
+    completed_steps: usize,
+    unconfirmed_step: Option<serde_json::Value>,
+    unexecuted_steps: Vec<serde_json::Value>,
+}
+
+impl UiActBlocked {
+    pub fn before(input: &serde_json::Value, reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            completed_steps: 0,
+            unconfirmed_step: None,
+            unexecuted_steps: input["steps"].as_array().cloned().unwrap_or_default(),
+        }
+    }
+
+    fn during(steps: &[UiStep], completed_steps: usize, attempted: bool, reason: String) -> Self {
+        let remaining = &steps[completed_steps..];
+        Self {
+            reason,
+            completed_steps,
+            unconfirmed_step: attempted.then(|| json!(remaining[0])),
+            unexecuted_steps: remaining[usize::from(attempted)..].iter().map(|step| json!(step)).collect(),
+        }
+    }
+
+    pub fn payload(&self) -> serde_json::Value {
+        json!({
+            "ok": false,
+            "blocked": true,
+            "reason": self.reason,
+            "completed_steps": self.completed_steps,
+            "unconfirmed_step": self.unconfirmed_step,
+            "unexecuted_steps": self.unexecuted_steps,
+        })
+    }
+}
+
+impl std::fmt::Display for UiActBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for UiActBlocked {}
+
 pub struct SequenceRunOutcome {
-    pub output: Output,
+    pub output: Result<Output, UiActBlocked>,
     pub paused_by_speech: bool,
     pub settle_ms: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn observed_edit_key(keys: &str) -> Option<&'static str> {
+    let spec = ax::parse_ansi_hotkey(keys).ok()?;
+    if matches!(spec.keycode, 0x33 | 0x75) {
+        return Some("delete");
+    }
+    ["cmd+a", "cmd+v", "cmd+x", "cmd+z"].into_iter()
+        .find(|key| ax::parse_ansi_hotkey(key).is_ok_and(|candidate| candidate == spec))
+}
+
+fn verify_text_effect(
+    before: Option<&ax::FocusedTextEdit>,
+    after: Option<&ax::FocusedTextEdit>,
+    key: &str,
+    pasted: Option<&str>,
+) -> Result<()> {
+    let (Some(before), Some(after)) = (before, after) else {
+        bail!("The focused edit could not be verified in Accessibility.");
+    };
+    if !before.same_editor(after) {
+        bail!("The focused field changed during the edit.");
+    }
+    let effect_confirmed = if key == "cmd+a" {
+        after.has_full_selection()
+    } else {
+        before.value != after.value && pasted.is_none_or(|text| after.value.contains(text))
+    };
+    if !effect_confirmed {
+        bail!("The field showed no expected effect from {key}. The input may have been blocked.");
+    }
+    Ok(())
 }
 
 /// Executes a validated `ui_act_sequence` (2–6 atomic steps in one LLM turn) with:
@@ -702,7 +829,9 @@ pub async fn run_ui_act_sequence(
         let frontmost = crate::os::current().frontmost_app();
         let prev_pid = frontmost.as_ref().map(|(pid, _)| *pid);
         if index.is_none() && frontmost.as_ref().is_some_and(|(_, app)| ax::is_messaging_app(app)) {
-            bail!("Capture the messaging window before using ui_act");
+            return Err(UiActBlocked::during(
+                &steps, 0, false, "Capture the messaging window before using ui_act.".into(),
+            ).into());
         }
         let target_pid = index
             .as_ref()
@@ -713,6 +842,7 @@ pub async fn run_ui_act_sequence(
         let target_app = index
             .as_ref()
             .map(|i| i.app_name.clone())
+            .or_else(|| frontmost.as_ref().map(|(_, name)| name.clone()))
             .unwrap_or_else(|| "Desktop".into());
 
         let messaging = ax::is_messaging_app(&target_app);
@@ -720,7 +850,8 @@ pub async fn run_ui_act_sequence(
         let mut completed_log: Vec<String> = Vec::with_capacity(total_steps);
         let mut total_settle_ms: u64 = 0;
 
-        for (step_idx, step) in steps.iter().enumerate() {
+        let speech_frozen = || speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire));
+        let check_ready = || -> Result<()> {
             if cancel.load(Ordering::SeqCst) {
                 bail!("Turn stopped");
             }
@@ -728,360 +859,348 @@ pub async fn run_ui_act_sequence(
             if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
                 bail!("The active app changed after capture. Capture it again before using ui_act.");
             }
-
-            // Speech-Onset Freeze: stop immediately BEFORE executing the next atomic step if the
-            // user started speaking so zero stray clicks fire during the VAD silence tail!
-            if speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                let remaining: Vec<String> = steps[step_idx..]
-                    .iter()
-                    .map(UiStep::short_label)
-                    .collect();
-                return Ok(SequenceRunOutcome {
-                    output: Output::text(format!(
-                        "ui_act paused by user speech after {}/{total_steps} step(s).\nCompleted: {}\nRemaining: {}",
-                        completed_log.len(),
-                        if completed_log.is_empty() { "none".into() } else { completed_log.join(" -> ") },
-                        remaining.join(" -> ")
-                    )),
-                    paused_by_speech: true,
-                    settle_ms: total_settle_ms,
-                });
+            if speech_frozen() {
+                bail!("User speech paused ui_act.");
             }
+            Ok(())
+        };
 
-            let next_is_type_text = matches!(steps.get(step_idx + 1), Some(UiStep::TypeText { .. }));
-            let label = step.short_label();
+        for (step_idx, step) in steps.iter().enumerate() {
+            let mut attempted = false;
+            let step_result: Result<()> = async {
+                check_ready()?;
 
-            match step {
-                UiStep::Click { target } | UiStep::DoubleClick { target } => {
-                    let is_double = matches!(step, UiStep::DoubleClick { .. });
-                    let mut resolved = resolve_step_target_with_frame(
-                        target,
-                        index.as_ref(),
-                        &som_tags,
-                        attached_frame.as_ref(),
-                    )?;
+                let next_is_type_text = matches!(steps.get(step_idx + 1), Some(UiStep::TypeText { .. }));
+                let label = step.short_label();
 
-                    // 1. Pre-Click Drift Guard (~10–15ms) when targeting a ScreenIndex node_id.
-                    if let Some(ref expected_node) = resolved.expected_node {
-                        let pt = resolved.point;
-                        let expected_clone = expected_node.clone();
-                        let obs = tokio::task::spawn_blocking(move || ax::ax_element_at_point(pt.x, pt.y))
-                            .await
-                            .ok()
-                            .flatten();
-                        if let DriftVerdict::Shifted { observed_label } =
-                            check_pre_click_drift(&expected_clone, obs.as_ref())
-                        {
-                            // Try one local nearby offset re-check (±24pt vertically) before aborting.
-                            let mut recovered = None;
-                            for dy in [-24.0f64, 24.0] {
-                                let cand = LogicalPoint::new(pt.x, pt.y + dy);
-                                let obs2 = tokio::task::spawn_blocking(move || {
-                                    ax::ax_element_at_point(cand.x, cand.y)
-                                })
+                match step {
+                    UiStep::Click { target } | UiStep::DoubleClick { target } => {
+                        let is_double = matches!(step, UiStep::DoubleClick { .. });
+                        let mut resolved = resolve_step_target_with_frame(
+                            target,
+                            index.as_ref(),
+                            &som_tags,
+                            attached_frame.as_ref(),
+                        )?;
+
+                        // 1. Pre-Click Drift Guard (~10–15ms) when targeting a ScreenIndex node_id.
+                        if let Some(ref expected_node) = resolved.expected_node {
+                            let pt = resolved.point;
+                            let expected_clone = expected_node.clone();
+                            let obs = tokio::task::spawn_blocking(move || ax::ax_element_at_point(pt.x, pt.y))
                                 .await
                                 .ok()
                                 .flatten();
-                                if matches!(
-                                    check_pre_click_drift(&expected_clone, obs2.as_ref()),
-                                    DriftVerdict::Ok
-                                ) {
-                                    recovered = Some(cand);
-                                    break;
+                            if let DriftVerdict::Shifted { observed_label } =
+                                check_pre_click_drift(&expected_clone, obs.as_ref())
+                            {
+                                // Try one local nearby offset re-check (±24pt vertically) before aborting.
+                                let mut recovered = None;
+                                for dy in [-24.0f64, 24.0] {
+                                    let cand = LogicalPoint::new(pt.x, pt.y + dy);
+                                    let obs2 = tokio::task::spawn_blocking(move || {
+                                        ax::ax_element_at_point(cand.x, cand.y)
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if matches!(
+                                        check_pre_click_drift(&expected_clone, obs2.as_ref()),
+                                        DriftVerdict::Ok
+                                    ) {
+                                        recovered = Some(cand);
+                                        break;
+                                    }
+                                }
+                                if let Some(new_pt) = recovered {
+                                    resolved.point = new_pt;
+                                } else {
+                                    bail!(
+                                        "Target shifted at ({:.0},{:.0}): expected “{}”, found “{observed_label}”.",
+                                        pt.x, pt.y, expected_clone.text
+                                    );
                                 }
                             }
-                            if let Some(new_pt) = recovered {
-                                resolved.point = new_pt;
+                        }
+
+                        // 2. Risk-Differentiated Action Preview:
+                        //    - ReadNavigation: instant 0ms ripple (non-blocking)
+                        //    - MutatingExternal: clear targeting reticle shown 200ms before click
+                        if let Some(app_h) = app {
+                            let show_reticle_preview =
+                                action_class != ActionClass::ReadNavigation || next_is_type_text;
+                            let (kind, color, ttl) = if !show_reticle_preview {
+                                ("ripple", "#38BDF8", 450)
                             } else {
-                                return Ok(SequenceRunOutcome {
-                                    output: Output::text(format!(
-                                        "target_shifted: Aborted ui_act before step {} ({label}) because live AX element at ({:.0},{:.0}) is now “{observed_label}” instead of “{}”. Completed so far: {}/{total_steps}.",
-                                        step_idx + 1,
-                                        pt.x,
-                                        pt.y,
-                                        expected_clone.text,
-                                        completed_log.len()
-                                    )),
-                                    paused_by_speech: false,
-                                    settle_ms: total_settle_ms,
-                                });
+                                ("reticle", "#F59E0B", 520)
+                            };
+                            let _ = overlay::show_action_preview(
+                                app_h,
+                                display,
+                                kind,
+                                resolved.point,
+                                None,
+                                Some(label.clone()),
+                                Some(color),
+                                ttl,
+                            );
+                            if show_reticle_preview {
+                                tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
+                                check_ready()?;
                             }
                         }
-                    }
 
-                    // 2. Risk-Differentiated Action Preview:
-                    //    - ReadNavigation: instant 0ms ripple (non-blocking)
-                    //    - MutatingExternal: clear targeting reticle shown 200ms before click
-                    if let Some(app_h) = app {
-                        let show_reticle_preview =
-                            action_class != ActionClass::ReadNavigation || next_is_type_text;
-                        let (kind, color, ttl) = if !show_reticle_preview {
-                            ("ripple", "#38BDF8", 450)
+                        // 3. Optional Local Effect Guard before snapshot when a dependent `type_text` follows.
+                        let before_probe = if next_is_type_text {
+                            let pt = resolved.point;
+                            tokio::task::spawn_blocking(move || capture_effect_probe(target_pid, win_rect, pt))
+                                .await
+                                .ok()
+                                .flatten()
                         } else {
-                            ("reticle", "#F59E0B", 520)
+                            None
                         };
-                        let _ = overlay::show_action_preview(
-                            app_h,
-                            display,
-                            kind,
-                            resolved.point,
-                            None,
-                            Some(label.clone()),
-                            Some(color),
-                            ttl,
-                        );
-                        if show_reticle_preview {
-                            tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
-                            pointer_guard.check()?;
-                            if speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                                return Ok(SequenceRunOutcome {
-                                    output: Output::text(format!(
-                                        "ui_act paused by user speech during action preview before step {} ({label}). Completed: {}/{total_steps}.",
-                                        step_idx + 1,
-                                        completed_log.len()
-                                    )),
-                                    paused_by_speech: true,
-                                    settle_ms: total_settle_ms,
-                                });
-                            }
-                        }
-                    }
 
-                    // 3. Optional Local Effect Guard before snapshot when a dependent `type_text` follows.
-                    let before_probe = if next_is_type_text {
+                        // 4. Execute click (prefer native AXPress on single click when supported, else CGEvent).
                         let pt = resolved.point;
-                        tokio::task::spawn_blocking(move || capture_effect_probe(target_pid, win_rect, pt))
+                        check_ready()?;
+                        attempted = true;
+                        tokio::task::spawn_blocking(move || -> Result<()> {
+                            if !is_double && ax::ax_press_at_point(pt.x, pt.y) {
+                                return Ok(());
+                            }
+                            post_tagged_click(pt, is_double)
+                        })
+                        .await??;
+
+                        // 5. Verify local effect before continuing into a dependent `type_text`!
+                        if let Some(before) = before_probe {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                            let pt = resolved.point;
+                            if let Some(after) = tokio::task::spawn_blocking(move || {
+                                capture_effect_probe(target_pid, win_rect, pt)
+                            })
                             .await
                             .ok()
                             .flatten()
-                    } else {
-                        None
-                    };
-
-                    // 4. Execute click (prefer native AXPress on single click when supported, else CGEvent).
-                    let pt = resolved.point;
-                    tokio::task::spawn_blocking(move || -> Result<()> {
-                        if !is_double && ax::ax_press_at_point(pt.x, pt.y) {
-                            return Ok(());
-                        }
-                        post_tagged_click(pt, is_double)
-                    })
-                    .await??;
-
-                    // 5. Verify local effect before continuing into a dependent `type_text`!
-                    if let Some(before) = before_probe {
-                        tokio::time::sleep(Duration::from_millis(90)).await;
-                        let pt = resolved.point;
-                        if let Some(after) = tokio::task::spawn_blocking(move || {
-                            capture_effect_probe(target_pid, win_rect, pt)
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        {
-                            if !detect_local_effect(&before, &after) {
-                                return Ok(SequenceRunOutcome {
-                                    output: Output::text(format!(
-                                        "step_no_effect: Aborted ui_act after step {} ({label}) because clicking ({:.0},{:.0}) produced zero local visual or focus change before dependent type_text. Refusing to type blindly. Completed: {}/{total_steps}.",
-                                        step_idx + 1,
-                                        pt.x,
-                                        pt.y,
-                                        completed_log.len()
-                                    )),
-                                    paused_by_speech: false,
-                                    settle_ms: total_settle_ms,
-                                });
+                            {
+                                if !detect_local_effect(&before, &after)
+                                    && !ax::focused_text_edit(target_pid)
+                                        .is_some_and(|field| LogicalRect::from(field.rect).contains_point(pt))
+                                {
+                                    bail!("The click produced no visible change and did not verify focus in the target field.");
+                                }
                             }
                         }
+                        completed_log.push(label);
                     }
-                    completed_log.push(label);
-                }
 
-                UiStep::Drag {
-                    from,
-                    to,
-                    duration_ms,
-                } => {
-                    let r_from = resolve_step_target_with_frame(
+                    UiStep::Drag {
                         from,
-                        index.as_ref(),
-                        &som_tags,
-                        attached_frame.as_ref(),
-                    )?;
-                    let r_to = resolve_step_target_with_frame(
                         to,
-                        index.as_ref(),
-                        &som_tags,
-                        attached_frame.as_ref(),
-                    )?;
-                    if let Some(app_h) = app {
-                        let _ = overlay::show_action_preview(
-                            app_h,
-                            display,
-                            "drag",
-                            r_from.point,
-                            Some(r_to.point),
-                            Some(label.clone()),
-                            Some("#F59E0B"),
-                            700,
-                        );
-                        tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
-                        pointer_guard.check()?;
+                        duration_ms,
+                    } => {
+                        let r_from = resolve_step_target_with_frame(
+                            from,
+                            index.as_ref(),
+                            &som_tags,
+                            attached_frame.as_ref(),
+                        )?;
+                        let r_to = resolve_step_target_with_frame(
+                            to,
+                            index.as_ref(),
+                            &som_tags,
+                            attached_frame.as_ref(),
+                        )?;
+                        if let Some(app_h) = app {
+                            let _ = overlay::show_action_preview(
+                                app_h,
+                                display,
+                                "drag",
+                                r_from.point,
+                                Some(r_to.point),
+                                Some(label.clone()),
+                                Some("#F59E0B"),
+                                700,
+                            );
+                            tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
+                            check_ready()?;
+                        }
+                        let dur = duration_ms.unwrap_or(280);
+                        let pf = r_from.point;
+                        let pt = r_to.point;
+                        check_ready()?;
+                        attempted = true;
+                        tokio::task::spawn_blocking(move || post_tagged_drag(pf, pt, dur)).await??;
+                        completed_log.push(label);
                     }
-                    let dur = duration_ms.unwrap_or(280);
-                    let pf = r_from.point;
-                    let pt = r_to.point;
-                    tokio::task::spawn_blocking(move || post_tagged_drag(pf, pt, dur)).await??;
-                    completed_log.push(label);
-                }
 
-                UiStep::Hover { target } => {
-                    let resolved = resolve_step_target_with_frame(
-                        target,
-                        index.as_ref(),
-                        &som_tags,
-                        attached_frame.as_ref(),
-                    )?;
-                    let coords = (
-                        resolved.point.x.round() as i32,
-                        resolved.point.y.round() as i32,
-                    );
-                    tokio::task::spawn_blocking(move || {
-                        ax::macos_impl::position_cursor_for_scroll(target_pid, coords)
-                    })
-                    .await??;
-                    completed_log.push(label);
-                }
-
-                UiStep::ScrollAt {
-                    target,
-                    delta_x,
-                    delta_y,
-                } => {
-                    let resolved = resolve_step_target_with_frame(
-                        target,
-                        index.as_ref(),
-                        &som_tags,
-                        attached_frame.as_ref(),
-                    )?;
-                    let coords = (
-                        resolved.point.x.round() as i32,
-                        resolved.point.y.round() as i32,
-                    );
-                    let dx = *delta_x;
-                    let dy = *delta_y;
-                    tokio::task::spawn_blocking(move || -> Result<()> {
-                        let _ = ax::macos_impl::position_cursor_for_scroll(target_pid, coords)?;
-                        ax::macos_impl::post_pixel_scroll_wheel_xy(coords, dx, dy)
-                    })
-                    .await??;
-                    completed_log.push(label);
-                }
-
-                UiStep::Hotkey { keys } => {
-                    let before_probe = if next_is_type_text {
-                        let center = win_rect.center();
+                    UiStep::Hover { target } => {
+                        let resolved = resolve_step_target_with_frame(
+                            target,
+                            index.as_ref(),
+                            &som_tags,
+                            attached_frame.as_ref(),
+                        )?;
+                        let coords = (
+                            resolved.point.x.round() as i32,
+                            resolved.point.y.round() as i32,
+                        );
+                        check_ready()?;
+                        attempted = true;
                         tokio::task::spawn_blocking(move || {
-                            capture_effect_probe(target_pid, win_rect, center)
+                            ax::macos_impl::position_cursor_for_scroll(target_pid, coords)
                         })
-                        .await
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    };
-                    let combo = keys.clone();
-                    tokio::task::spawn_blocking(move || ax::post_ansi_hotkey(&combo)).await??;
-                    if let Some(before) = before_probe {
-                        tokio::time::sleep(Duration::from_millis(90)).await;
-                        let center = win_rect.center();
-                        if let Some(after) = tokio::task::spawn_blocking(move || {
-                            capture_effect_probe(target_pid, win_rect, center)
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        {
-                            if !detect_local_effect(&before, &after) {
-                                return Ok(SequenceRunOutcome {
-                                    output: Output::text(format!(
-                                        "step_no_effect: Aborted ui_act after hotkey({keys}) because zero focus/UI change occurred before dependent type_text. Completed: {}/{total_steps}.",
-                                        completed_log.len()
-                                    )),
-                                    paused_by_speech: false,
-                                    settle_ms: total_settle_ms,
-                                });
-                            }
-                        }
+                        .await??;
+                        completed_log.push(label);
                     }
-                    completed_log.push(label);
-                }
 
-                UiStep::TypeText { text } => {
-                    if let Some(app_h) = app.filter(|_| step_idx == 0 || !matches!(
-                        steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
-                    )) {
-                        let point = ax::macos_impl::current_cg_cursor_location()
-                            .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)))
-                            .unwrap_or_else(|| win_rect.center());
-                        let _ = overlay::show_action_preview(
-                            app_h, display, "reticle", point, None,
-                            Some("Type text".into()), Some("#F59E0B"), 520,
+                    UiStep::ScrollAt {
+                        target,
+                        delta_x,
+                        delta_y,
+                    } => {
+                        let resolved = resolve_step_target_with_frame(
+                            target,
+                            index.as_ref(),
+                            &som_tags,
+                            attached_frame.as_ref(),
+                        )?;
+                        let coords = (
+                            resolved.point.x.round() as i32,
+                            resolved.point.y.round() as i32,
                         );
-                        tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
-                        pointer_guard.check()?;
-                        if cancel.load(Ordering::SeqCst) {
-                            bail!("Turn stopped");
-                        }
-                        if speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                            return Ok(SequenceRunOutcome {
-                                output: Output::text("ui_act paused by user speech before typing."),
-                                paused_by_speech: true,
-                                settle_ms: total_settle_ms,
-                            });
-                        }
+                        let dx = *delta_x;
+                        let dy = *delta_y;
+                        check_ready()?;
+                        attempted = true;
+                        tokio::task::spawn_blocking(move || -> Result<()> {
+                            let _ = ax::macos_impl::position_cursor_for_scroll(target_pid, coords)?;
+                            ax::macos_impl::post_pixel_scroll_wheel_xy(coords, dx, dy)
+                        })
+                        .await??;
+                        completed_log.push(label);
                     }
-                    let payload = text.clone();
-                    tokio::task::spawn_blocking(move || {
-                        if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
-                            bail!("The active app changed before typing");
+
+                    UiStep::Hotkey { keys } => {
+                        let before_probe = if next_is_type_text {
+                            let center = win_rect.center();
+                            tokio::task::spawn_blocking(move || {
+                                capture_effect_probe(target_pid, win_rect, center)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        };
+                        let edit_key = observed_edit_key(keys);
+                        let before_edit = edit_key.and_then(|_| ax::focused_text_edit(target_pid));
+                        if edit_key.is_some() && before_edit.is_none() {
+                            bail!("The edit shortcut requires a verifiable focused text field.");
                         }
-                        if messaging {
-                            let focused = crate::os::current().focused_element_for_pid(target_pid);
-                            if !focused.as_ref().is_some_and(|field| {
-                                ax::is_verified_search_input(field, win_rect.into(), true)
-                            }) {
-                                bail!("The messaging app's sidebar search field is not focused");
+                        check_ready()?;
+                        attempted = true;
+                        let keys_to_post = keys.clone();
+                        tokio::task::spawn_blocking(move || ax::post_ansi_hotkey(&keys_to_post)).await??;
+                        if let Some(combo) = edit_key {
+                            tokio::time::sleep(Duration::from_millis(28)).await;
+                            check_ready()?;
+                            let after = ax::focused_text_edit(target_pid);
+                            if combo == "cmd+z" {
+                                verify_text_effect(before_edit.as_ref(), after.as_ref(), combo, None)?;
+                            } else {
+                                action_journal().lock().unwrap_or_else(|e| e.into_inner())
+                                    .record_verified_edit(target_pid, &target_app, before_edit, after, combo, None)?;
                             }
                         }
-                        ax::pasteboard_type_text(&payload)
-                    }).await??;
-                    completed_log.push(label);
-                }
+                        if let Some(before) = before_probe {
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                            let center = win_rect.center();
+                            if let Some(after) = tokio::task::spawn_blocking(move || {
+                                capture_effect_probe(target_pid, win_rect, center)
+                            }).await.ok().flatten() {
+                                if !detect_local_effect(&before, &after) {
+                                    bail!("The shortcut produced no detectable focus or UI change before typing.");
+                                }
+                            }
+                        }
+                        completed_log.push(label);
+                    }
 
-                UiStep::AxMenuInvoke { path } => {
-                    let path_owned = path.clone();
-                    let matched =
-                        tokio::task::spawn_blocking(move || ax::ax_menu_invoke(target_pid, &path_owned))
-                            .await??;
-                    completed_log.push(format!("ax_menu_invoke({matched})"));
-                }
+                    UiStep::TypeText { text } => {
+                        if let Some(app_h) = app.filter(|_| step_idx == 0 || !matches!(
+                            steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
+                        )) {
+                            let point = ax::macos_impl::current_cg_cursor_location()
+                                .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)))
+                                .unwrap_or_else(|| win_rect.center());
+                            let _ = overlay::show_action_preview(
+                                app_h, display, "reticle", point, None,
+                                Some("Type text".into()), Some("#F59E0B"), 520,
+                            );
+                            tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
+                            check_ready()?;
+                        }
+                        let before = ax::focused_text_edit(target_pid);
+                        check_ready()?;
+                        attempted = true;
+                        let payload = text.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
+                                bail!("The active app changed before typing");
+                            }
+                            if messaging {
+                                let focused = crate::os::current().focused_element_for_pid(target_pid);
+                                if !focused.as_ref().is_some_and(|field| {
+                                    ax::is_verified_search_input(field, win_rect.into(), true)
+                                }) {
+                                    bail!("The messaging app's sidebar search field is not focused");
+                                }
+                            }
+                            ax::pasteboard_type_text(&payload)
+                        }).await??;
+                        let after = ax::focused_text_edit(target_pid);
+                        action_journal().lock().unwrap_or_else(|e| e.into_inner())
+                            .record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
+                        completed_log.push(label);
+                    }
 
-                UiStep::WaitSettled { timeout_ms } => {
-                    let (settled, elapsed) =
-                        wait_ui_settled(win_rect, timeout_ms.unwrap_or(650)).await;
-                    total_settle_ms += elapsed;
-                    completed_log.push(format!(
-                        "wait_settled({},{elapsed}ms)",
-                        if settled { "ok" } else { "timeout" }
-                    ));
+                    UiStep::AxMenuInvoke { path } => {
+                        let path_owned = path.clone();
+                        check_ready()?;
+                        attempted = true;
+                        let matched =
+                            tokio::task::spawn_blocking(move || ax::ax_menu_invoke(target_pid, &path_owned))
+                                .await??;
+                        completed_log.push(format!("ax_menu_invoke({matched})"));
+                    }
+
+                    UiStep::WaitSettled { timeout_ms } => {
+                        let (settled, elapsed) =
+                            wait_ui_settled(win_rect, timeout_ms.unwrap_or(650)).await;
+                        total_settle_ms += elapsed;
+                        completed_log.push(format!(
+                            "wait_settled({},{elapsed}ms)",
+                            if settled { "ok" } else { "timeout" }
+                        ));
+                    }
                 }
+                Ok(())
+            }.await;
+            if let Err(error) = step_result {
+                let reason = format!("{error:#}");
+                tracing::info!(step = step_idx + 1, attempted, %reason, "ui_act blocked");
+                return Ok(SequenceRunOutcome {
+                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)),
+                    paused_by_speech: speech_frozen(),
+                    settle_ms: total_settle_ms,
+                });
             }
         }
 
         drop(pointer_guard);
         let summary = completed_log.join(" -> ");
-        record_last_action(target_pid, prev_pid, target_app.clone(), summary.clone());
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracing::info!(
@@ -1094,10 +1213,10 @@ pub async fn run_ui_act_sequence(
         );
 
         Ok(SequenceRunOutcome {
-            output: Output::text(format!(
+            output: Ok(Output::text(format!(
                 "ui_act completed {}/{total_steps} step(s) in {target_app} ({elapsed_ms}ms): {summary}",
                 completed_log.len()
-            )),
+            ))),
             paused_by_speech: false,
             settle_ms: total_settle_ms,
         })
@@ -1179,6 +1298,58 @@ pub async fn inspect_region(
 mod tests {
     use super::*;
     use crate::tools::screen_index::{NodeSource, ScreenDelta};
+
+    fn editor(value: &str, selection: Option<&str>) -> ax::FocusedTextEdit {
+        ax::FocusedTextEdit {
+            role: "AXTextArea".into(),
+            rect: ax::ScreenRect { x: 734.0, y: 1018.0, width: 401.0, height: 24.0 },
+            value: value.into(),
+            selection: selection.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn verified_type_text_journals_the_target_and_undo_strategy_until_expiry() {
+        let mut journal = LastActionJournal::default();
+        assert!(journal.recent(Instant::now()).is_none());
+        let before = editor("Ask Gemini", None);
+        let after = editor("что делать дальше", None);
+        let step = UiStep::TypeText { text: after.value.clone() };
+        let UiStep::TypeText { text } = &step else { unreachable!() };
+        journal.record_verified_edit(4242, "Dia", Some(before.clone()), Some(after.clone()), "type_text", Some(text)).unwrap();
+        let entry = journal.recent(Instant::now()).unwrap();
+        assert_eq!(entry.target_pid, 4242);
+        assert!(matches!(entry.strategy, UndoStrategy::CommandZ));
+        assert_eq!(entry.before, before);
+        assert_eq!(entry.after, after);
+        let expiry = entry.recorded_at + UNDO_TTL;
+        assert!(journal.recent(expiry).is_none());
+    }
+
+    #[test]
+    fn intercepted_edit_keys_fail_verification_and_report_exact_remaining_steps() {
+        let draft = "что делать дальше";
+        let initial = editor(draft, None);
+        let selected = editor(draft, Some(draft));
+        let steps = [
+            UiStep::Hotkey { keys: "Cmd+A".into() },
+            UiStep::Hotkey { keys: "Backspace".into() },
+        ];
+        let error = verify_text_effect(Some(&initial), Some(&initial), "cmd+a", None).unwrap_err();
+        let payload = UiActBlocked::during(&steps, 0, true, error.to_string()).payload();
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["blocked"], true);
+        assert_eq!(payload["unconfirmed_step"], json!(steps[0]));
+        assert_eq!(payload["unexecuted_steps"], json!([steps[1]]));
+        assert_eq!(payload["completed_steps"], 0);
+        assert!(payload["reason"].as_str().unwrap().contains("no expected effect"));
+        assert!(verify_text_effect(Some(&initial), Some(&selected), "cmd+a", None).is_ok());
+        assert!(verify_text_effect(Some(&selected), Some(&selected), "backspace", None).is_err());
+        assert!(verify_text_effect(Some(&selected), Some(&editor("", None)), "backspace", None).is_ok());
+        let blocked_before_dispatch = UiActBlocked::during(&steps, 0, false, "Focus changed.".into()).payload();
+        assert!(blocked_before_dispatch["unconfirmed_step"].is_null());
+        assert_eq!(blocked_before_dispatch["unexecuted_steps"], json!(steps));
+    }
 
     fn make_index(app_name: &str, nodes: Vec<ScreenNode>) -> ScreenIndex {
         let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0);

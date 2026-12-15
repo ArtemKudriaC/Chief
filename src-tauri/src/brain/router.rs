@@ -1330,16 +1330,10 @@ impl Brain {
                         telemetry.settle_ms += outcome.settle_ms;
                         drop(freeze_guard);
                         if outcome.paused_by_speech {
-                            let report_text = outcome
-                                .output
-                                .content
-                                .first()
-                                .and_then(|v| v["text"].as_str())
-                                .unwrap_or("Sequence paused by user speech.")
-                                .to_owned();
-                            paused_seq_report = Some(report_text);
+                            paused_seq_report = outcome.output.as_ref().err()
+                                .map(|blocked| blocked.payload().to_string());
                         }
-                        return Ok(outcome.output);
+                        return outcome.output.map_err(Into::into);
                     }
                     self.tools.run(prepared.operation, &mut tools, &state.cancel).await
                 }.await;
@@ -1406,9 +1400,12 @@ impl Brain {
                             succeeded: false,
                             label: None,
                         });
+                        let content = error.downcast_ref::<crate::tools::sequence::UiActBlocked>()
+                            .map(|blocked| blocked.payload().to_string())
+                            .unwrap_or_else(|| format!("{error:#}"));
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
-                            "content": format!("{error:#}")
+                            "content": content
                         }));
                     }
                 }

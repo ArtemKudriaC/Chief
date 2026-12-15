@@ -309,14 +309,7 @@ pub fn classify_partial_reflex(
         return Some(PartialReflex::ClearOverlay);
     }
 
-    const UNDO_CMDS: &[&str] = &[
-        "откати",
-        "откат",
-        "верни назад",
-        "отмени действие",
-        "undo",
-    ];
-    if UNDO_CMDS.contains(&norm.as_str()) {
+    if super::fast_path::is_undo_command(&norm) {
         return Some(PartialReflex::UndoLastAction);
     }
 
