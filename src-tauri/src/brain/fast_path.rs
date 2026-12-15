@@ -205,6 +205,43 @@ fn strip_leading_fillers(raw: &str) -> String {
     cur
 }
 
+/// Extracts expanded RU↔EN target query terms from a pointing/highlighting prompt (used both by
+/// `ScreenIndex` Fast-Path and by ANE `VNFeaturePrint` local icon memory lookup).
+pub fn extract_highlight_query_terms(prompt: &str) -> Option<Vec<String>> {
+    let norm = clean_prompt(prompt);
+    if norm.is_empty() || is_compound_or_long(&norm, 8) {
+        return None;
+    }
+    const HIGHLIGHT_PREFIXES: &[&str] = &[
+        "подсвети ",
+        "покажи где тут ",
+        "покажи где здесь ",
+        "покажи где ",
+        "покажи ",
+        "где тут ",
+        "где здесь ",
+        "где кнопка ",
+        "где ",
+        "найди на экране ",
+        "where is the ",
+        "where is ",
+        "where's the ",
+        "where's ",
+        "highlight the ",
+        "highlight ",
+        "point to the ",
+        "point to ",
+        "show me where ",
+        "show me ",
+    ];
+    let raw_target = extract_after_prefix(&norm, HIGHLIGHT_PREFIXES)?;
+    let target = strip_leading_fillers(raw_target);
+    if target.chars().count() < 2 || target.split_whitespace().count() > 4 {
+        return None;
+    }
+    Some(expand_query_terms(&target))
+}
+
 fn expand_query_terms(target: &str) -> Vec<String> {
     let mut out = vec![target.to_owned()];
     for (k, syns) in UI_SYNONYMS {
@@ -262,14 +299,36 @@ fn score_node_against_terms(node_text: &str, source: NodeSource, terms: &[String
     best
 }
 
+impl FastPathPlan {
+    /// Stable deduplication key for Partial-STT Fast-Path debouncing (`>= 80ms`, 2 identical frames).
+    pub fn dedup_key(&self) -> String {
+        match self {
+            Self::ClearOverlay => "clear_overlay".into(),
+            Self::Highlight { node_id, .. } => format!("highlight:{node_id}"),
+            Self::SwitchApp { pid, app_name, .. } => {
+                format!("switch_app:{pid}:{}", app_name.to_lowercase())
+            }
+            Self::InvokeMenu { pid, spoken_reply, .. } => {
+                format!("invoke_menu:{pid}:{}", spoken_reply.to_lowercase())
+            }
+        }
+    }
+}
+
 fn match_window_app(target: &str, windows: &[OpenWindowSummary]) -> Option<(i32, String)> {
     let cleaned = strip_leading_fillers(target);
     if cleaned.chars().count() < 2 {
         return None;
     }
     let mut canonical_needles: Vec<String> = vec![cleaned.clone()];
+    let allow_prefix_alias = cleaned.chars().count() >= 4;
     for (canonical, aliases) in APP_ALIASES {
-        if cleaned == *canonical || aliases.iter().any(|a| cleaned == *a) {
+        if cleaned == *canonical
+            || aliases.iter().any(|a| cleaned == *a)
+            || (allow_prefix_alias
+                && (canonical.starts_with(cleaned.as_str())
+                    || aliases.iter().any(|a| a.starts_with(cleaned.as_str()))))
+        {
             canonical_needles.push((*canonical).to_owned());
         }
     }
@@ -308,8 +367,14 @@ fn match_running_regular_app(
         return None;
     }
     let mut canonical_needles: Vec<String> = vec![cleaned.clone()];
+    let allow_prefix_alias = cleaned.chars().count() >= 4;
     for (canonical, aliases) in APP_ALIASES {
-        if cleaned == *canonical || aliases.iter().any(|a| cleaned == *a) {
+        if cleaned == *canonical
+            || aliases.iter().any(|a| cleaned == *a)
+            || (allow_prefix_alias
+                && (canonical.starts_with(cleaned.as_str())
+                    || aliases.iter().any(|a| a.starts_with(cleaned.as_str()))))
+        {
             canonical_needles.push((*canonical).to_owned());
         }
     }
@@ -505,6 +570,24 @@ pub fn match_fast_path_with_running(
         display: idx.display,
         score: top_score,
     })
+}
+
+/// Safe subset of Fast-Path allowed on partial (in-flight) voice transcripts:
+/// strictly reversible read-only actions (`ClearOverlay`, `SwitchApp`, `Highlight`) — never
+/// menu invocations or anything state-mutating.
+pub fn match_partial_fast_path_safe(
+    partial_text: &str,
+    index: Option<&ScreenIndex>,
+    open_windows: &[OpenWindowSummary],
+    running_apps: &[RunningAppRecord],
+) -> Option<FastPathPlan> {
+    let plan = match_fast_path_with_running(partial_text, index, open_windows, running_apps)?;
+    match plan {
+        FastPathPlan::ClearOverlay
+        | FastPathPlan::SwitchApp { .. }
+        | FastPathPlan::Highlight { .. } => Some(plan),
+        FastPathPlan::InvokeMenu { .. } => None,
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

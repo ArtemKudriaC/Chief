@@ -363,3 +363,143 @@ int chief_render_test_text_png(
 void chief_free_bytes(uint8_t *ptr) {
     free(ptr);
 }
+
+/// Computes an Apple Neural Engine `VNFeaturePrintObservation` for a cropped BGRA patch
+/// (~3–5 ms on Apple Silicon) and archives it with NSSecureCoding for JSON/disk persistence.
+int chief_vision_feature_print_bgra(
+    const uint8_t *bgra_bytes,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_row,
+    uint32_t crop_x,
+    uint32_t crop_y,
+    uint32_t crop_w,
+    uint32_t crop_h,
+    uint8_t **out_bytes,
+    size_t *out_len
+) {
+    if (!bgra_bytes || width == 0 || height == 0 || bytes_per_row < width * 4 || !out_bytes || !out_len) {
+        return -1;
+    }
+    *out_bytes = NULL;
+    *out_len = 0;
+
+    @autoreleasepool {
+        size_t total_bytes = (size_t)bytes_per_row * (size_t)height;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) {
+            return -1;
+        }
+        CGDataProviderRef provider =
+            CGDataProviderCreateWithData(NULL, bgra_bytes, total_bytes, NULL);
+        if (!provider) {
+            CGColorSpaceRelease(cs);
+            return -1;
+        }
+        CGImageRef full_image = CGImageCreate(
+            (size_t)width,
+            (size_t)height,
+            8,
+            32,
+            (size_t)bytes_per_row,
+            cs,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+            provider,
+            NULL,
+            false,
+            kCGRenderingIntentDefault
+        );
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(cs);
+        if (!full_image) {
+            return -1;
+        }
+
+        CGImageRef target = full_image;
+        CGImageRef cropped = NULL;
+        if (crop_w > 0 && crop_h > 0) {
+            size_t cx = (size_t)crop_x < (size_t)width ? (size_t)crop_x : (size_t)width - 1;
+            size_t cy = (size_t)crop_y < (size_t)height ? (size_t)crop_y : (size_t)height - 1;
+            size_t cw = (size_t)crop_w < ((size_t)width - cx) ? (size_t)crop_w : ((size_t)width - cx);
+            size_t ch = (size_t)crop_h < ((size_t)height - cy) ? (size_t)crop_h : ((size_t)height - cy);
+            if (cw > 0 && ch > 0) {
+                cropped = CGImageCreateWithImageInRect(
+                    full_image,
+                    CGRectMake((CGFloat)cx, (CGFloat)cy, (CGFloat)cw, (CGFloat)ch)
+                );
+                if (cropped) {
+                    target = cropped;
+                }
+            }
+        }
+
+        VNGenerateImageFeaturePrintRequest *req = [[VNGenerateImageFeaturePrintRequest alloc] init];
+        VNImageRequestHandler *handler =
+            [[VNImageRequestHandler alloc] initWithCGImage:target options:@{}];
+        NSError *err = nil;
+        BOOL ok = [handler performRequests:@[ req ] error:&err];
+        if (cropped) {
+            CGImageRelease(cropped);
+        }
+        CGImageRelease(full_image);
+        if (!ok || req.results.count == 0) {
+            return -2;
+        }
+
+        VNFeaturePrintObservation *obs = req.results.firstObject;
+        NSData *archived = [NSKeyedArchiver archivedDataWithRootObject:obs
+                                                 requiringSecureCoding:YES
+                                                                 error:&err];
+        if (!archived || archived.length == 0) {
+            return -3;
+        }
+
+        uint8_t *buf = (uint8_t *)malloc(archived.length);
+        if (!buf) {
+            return -4;
+        }
+        memcpy(buf, archived.bytes, archived.length);
+        *out_bytes = buf;
+        *out_len = archived.length;
+        return 0;
+    }
+}
+
+/// Computes Euclidean feature-print distance between two archived `VNFeaturePrintObservation` blobs.
+int chief_vision_feature_print_distance(
+    const uint8_t *a_bytes,
+    size_t a_len,
+    const uint8_t *b_bytes,
+    size_t b_len,
+    float *out_distance
+) {
+    if (!a_bytes || a_len == 0 || !b_bytes || b_len == 0 || !out_distance) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSData *dataA = [NSData dataWithBytesNoCopy:(void *)a_bytes length:a_len freeWhenDone:NO];
+        NSData *dataB = [NSData dataWithBytesNoCopy:(void *)b_bytes length:b_len freeWhenDone:NO];
+        NSError *err = nil;
+        VNFeaturePrintObservation *obsA =
+            [NSKeyedUnarchiver unarchivedObjectOfClass:[VNFeaturePrintObservation class]
+                                              fromData:dataA
+                                                 error:&err];
+        if (!obsA) {
+            return -2;
+        }
+        VNFeaturePrintObservation *obsB =
+            [NSKeyedUnarchiver unarchivedObjectOfClass:[VNFeaturePrintObservation class]
+                                              fromData:dataB
+                                                 error:&err];
+        if (!obsB) {
+            return -3;
+        }
+        float dist = 0.0f;
+        BOOL ok = [obsA computeDistance:&dist toFeaturePrintObservation:obsB error:&err];
+        if (!ok) {
+            return -4;
+        }
+        *out_distance = dist;
+        return 0;
+    }
+}

@@ -23,9 +23,9 @@ use crate::os::vision_ocr::{self, RawOcrBox};
 use crate::tools::screen::PixelCropRect;
 
 /// Hard wall-clock cap (ms) for secondary AX enrichment so heavy Electron/Qt/Chrome trees never hang.
-pub const AX_ENRICHMENT_BUDGET_MS: u64 = 40;
-/// Maximum BFS depth for secondary AX interactive control discovery.
-pub const AX_MAX_DEPTH: usize = 5;
+pub const AX_ENRICHMENT_BUDGET_MS: u64 = 45;
+/// Maximum BFS depth for secondary AX interactive control discovery (deep enough for Chromium AXWebArea).
+pub const AX_MAX_DEPTH: usize = 9;
 /// Maximum AX elements gathered per enrichment pass.
 pub const AX_MAX_ELEMENTS: usize = 80;
 /// Maximum merged nodes stored in a single `ScreenIndex` (keeps prompt ~300–900 tokens).
@@ -1132,7 +1132,7 @@ pub fn encode_logical_crop_with_som_jpeg(
     }
 
     let mut jpeg = Vec::with_capacity(32 * 1024);
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72);
     enc.encode_image(&image::DynamicImage::ImageRgb8(rgb_out)).ok()?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     let geom = ImageFrameGeometry {
@@ -1142,6 +1142,27 @@ pub fn encode_logical_crop_with_som_jpeg(
         display: frame.display,
     };
     Some((b64, out_w, out_h, geom))
+}
+
+/// Returns `true` when the user explicitly asks about multiple windows, another display, or the
+/// whole desktop (requiring full-display capture rather than a tight active-window crop).
+pub fn requests_full_display_vision(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    [
+        "весь экран",
+        "рабочий стол",
+        "все окна",
+        "второй монитор",
+        "другой монитор",
+        "full screen",
+        "entire screen",
+        "whole desktop",
+        "all windows",
+        "other monitor",
+        "second display",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue))
 }
 
 /// Crops a compact `300x300` logical pt RAM micro-crop centered on `cursor` for deictic non-text

@@ -73,6 +73,237 @@ impl Brain {
         self.tools.reload();
     }
 
+    /// Launches a cancellable speculative fast-tier Round-1 Anthropic request during a brief
+    /// voice pause (`160–180ms`) using the pre-staged `ScreenIndex` and warm TLS pool.
+    /// Enforces Strict Safety Hold: zero tool side effects fire while speculating; tools only
+    /// execute after the final VAD transcript confirms an exact match.
+    pub fn launch_speculative_prefetch(&self, app: &AppHandle, partial_text: String) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let started_at = std::time::Instant::now();
+        crate::brain::steer::register_speculative_turn(
+            partial_text.clone(),
+            started_at,
+            cancel.clone(),
+            rx,
+        );
+        let app_c = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let outcome = async {
+                let Some(brain) = app_c.try_state::<Brain>() else {
+                    return Err("Brain state unavailable".to_owned());
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".to_owned());
+                }
+                let key = brain.api.key().await.map_err(|e| e.to_string())?;
+                let config = app_c.state::<crate::config::LiveConfig>().get();
+                let history = brain.history.lock().await.clone();
+                let mut messages = flatten_history(&history);
+                let frontmost_app_name = {
+                    use crate::os::ax::AppAutomation;
+                    let own_pid = std::process::id() as i32;
+                    crate::os::current()
+                        .frontmost_app()
+                        .filter(|(pid, _)| *pid != own_pid)
+                        .map(|(_, name)| name)
+                };
+                let needs_screen = crate::tools::screen_index::should_attach_screen_context(
+                    &partial_text,
+                    frontmost_app_name.as_deref(),
+                );
+                let mut screen_index_attached = false;
+                let mut live_index = None;
+                let mut attached_image_frame = None;
+                let mut ephemeral_ram_frame = None;
+                let mut som_tags_out = Vec::new();
+                let mut preattached_image: Option<String> = None;
+                let mut preattached_context: Option<String> = None;
+
+                if needs_screen && crate::tools::screen::has_screen_recording_permission() {
+                    if let Ok(staged) =
+                        crate::tools::screen_index::get_or_capture_screen_context(&app_c).await
+                    {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err("cancelled".to_owned());
+                        }
+                        screen_index_attached = true;
+                        let idx = staged.index;
+                        let mut context_text = idx.to_dense_prompt_text();
+                        let visual_decision =
+                            crate::tools::screen_index::decide_visual_attachment(
+                                &partial_text,
+                                &idx,
+                            );
+                        if matches!(
+                            visual_decision,
+                            crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop { .. }
+                        ) {
+                            if let Some(frame) = staged.frame.clone() {
+                                ephemeral_ram_frame = Some(frame.clone());
+                                let som_tags =
+                                    crate::tools::screen_index::select_ocr_subtracted_som_candidates(
+                                        &idx.nodes, 24,
+                                    );
+                                let full_disp =
+                                    crate::tools::screen_index::requests_full_display_vision(
+                                        &partial_text,
+                                    );
+                                let crop_rect = if full_disp || !idx.window_rect.is_valid() {
+                                    idx.display.bounds
+                                } else {
+                                    idx.window_rect
+                                };
+                                let som_for_encode = som_tags.clone();
+                                if let Ok(Some((b64, img_w, img_h, geom))) =
+                                    tokio::task::spawn_blocking(move || {
+                                        crate::tools::screen_index::encode_logical_crop_with_som_jpeg(
+                                            &frame,
+                                            crop_rect,
+                                            960,
+                                            &som_for_encode,
+                                        )
+                                    })
+                                    .await
+                                {
+                                    attached_image_frame = Some(geom);
+                                    if !som_tags.is_empty() {
+                                        let legend = som_tags
+                                            .iter()
+                                            .map(|t| format!("[{}] {}", t.id, t.label))
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        som_tags_out = som_tags;
+                                        context_text.push_str(&format!(
+                                            "[OCR-Subtracted Set-of-Mark Tags]: {legend}\n"
+                                        ));
+                                    }
+                                    context_text.push_str(&format!(
+                                        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x).\n",
+                                        geom.container.x,
+                                        geom.container.y,
+                                        geom.container.width,
+                                        geom.container.height,
+                                        idx.display.bounds.x,
+                                        idx.display.bounds.y,
+                                        idx.display.bounds.width,
+                                        idx.display.bounds.height,
+                                        idx.display.backing_scale,
+                                    ));
+                                    preattached_image = Some(b64);
+                                }
+                            }
+                        }
+                        live_index = Some(idx);
+                        preattached_context = Some(context_text);
+                    }
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".to_owned());
+                }
+
+                let user_message = build_user_message_with_context(
+                    &partial_text,
+                    preattached_image.as_deref(),
+                    preattached_context.as_deref(),
+                );
+                messages.push(user_message.clone());
+
+                let model = select_initial_model(&config, screen_index_attached, &partial_text);
+                let escalated = model == config.brain.escalation;
+                let mut definitions = brain.tools.definitions(!escalated);
+                let max_searches = u64::from(config.brain.web_search);
+                if max_searches != 0 {
+                    definitions.insert(
+                        0,
+                        json!({"type":"web_search_20250305","name":"web_search","max_uses":max_searches}),
+                    );
+                }
+                let memory_context = crate::memory::system_context().unwrap_or_default();
+                let pointing_query =
+                    crate::tools::screen_index::is_pointing_or_highlight_query(&partial_text);
+                let pointing_has_screen = screen_index_attached || preattached_image.is_some();
+                let execution_hint = turn_execution_hint_with_pointing(
+                    &partial_text,
+                    !history.is_empty(),
+                    false,
+                    pointing_query && pointing_has_screen,
+                );
+                let request = anthropic::request_body_with_options(
+                    model,
+                    &messages,
+                    definitions,
+                    &memory_context,
+                    true,
+                    execution_hint.as_deref(),
+                    pointing_query && pointing_has_screen,
+                );
+                let t_api = std::time::Instant::now();
+                let ttft = std::sync::atomic::AtomicU64::new(u64::MAX);
+                // Strict Safety Hold: stream purely in memory without executing any tools yet!
+                let reply = tokio::select! {
+                    res = brain.api.stream_with_early_tools(
+                        &key,
+                        &request,
+                        |_| {
+                            let _ = ttft.compare_exchange(
+                                u64::MAX,
+                                t_api.elapsed().as_millis() as u64,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                        },
+                        |_| {
+                            let _ = ttft.compare_exchange(
+                                u64::MAX,
+                                t_api.elapsed().as_millis() as u64,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                        },
+                    ) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(StreamError::Rejected(code)) => {
+                                return Err(format!("HTTP {code}"));
+                            }
+                            Err(StreamError::Interrupted(err)) => {
+                                return Err(err.to_string());
+                            }
+                        }
+                    }
+                    _ = async {
+                        while !cancel.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    } => {
+                        return Err("cancelled".to_owned());
+                    }
+                };
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".to_owned());
+                }
+                let api_ttft_ms = match ttft.load(Ordering::Acquire) {
+                    u64::MAX => t_api.elapsed().as_millis() as u64,
+                    v => v,
+                };
+                Ok(crate::brain::steer::SpeculativePrefetchOutcome {
+                    reply,
+                    model,
+                    screen_index_attached,
+                    live_index,
+                    attached_image_frame,
+                    ephemeral_ram_frame,
+                    som_tags: som_tags_out,
+                    user_message,
+                    api_ttft_ms,
+                })
+            }
+            .await;
+            let _ = tx.send(outcome);
+        });
+    }
+
     /// Silent CLI turn (`chief send`): suppresses TTS playback.
     pub async fn submit(&self, app: &AppHandle, input: String) -> Result<String> {
         self.route(app, input, None, None, None, false).await
@@ -390,9 +621,90 @@ impl Brain {
         let turn_started = std::time::Instant::now();
         let voice_mode = speech.is_some();
 
+        // -1. Partial-STT Fast-Path deduplication: if a reversible read-only Fast-Path command
+        //     (`переключись в телегр...`, `где тут поиск`) already committed during speech and
+        //     the final VAD transcript matches that single-clause intent, skip duplicate execution.
+        //     Multi-step continuations (`Переключись в Telegram и просканируй Wishes`) return None
+        //     and flow smoothly into Claude.
+        if voice_mode && image_base64.is_none() {
+            if let Some(reply) = crate::brain::steer::consume_matching_partial_fast_path(prompt) {
+                let e2e_ms = turn_started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    partial_fast_path_committed = true,
+                    e2e_ms,
+                    "Final VAD turn already completed by Partial-STT Fast-Path (0 tokens)"
+                );
+                if let Some(speech) = speech {
+                    speech.sentence(&reply);
+                }
+                let mut history = self.history.lock().await;
+                push_turn_history(
+                    &mut history,
+                    TurnRecord {
+                        messages: vec![
+                            json!({"role": "user", "content": prompt}),
+                            json!({"role": "assistant", "content": reply}),
+                        ],
+                    },
+                );
+                turn_saved.store(true, Ordering::Release);
+                return Ok(reply);
+            }
+        }
+
+        // Check whether a cancellable speculative Round-1 turn is already in flight for this voice
+        // utterance (cancels immediately on divergence).
+        let mut speculative_outcome: Option<crate::brain::steer::SpeculativePrefetchOutcome> = None;
+        if voice_mode && image_base64.is_none() {
+            match crate::brain::steer::take_speculative_turn(prompt) {
+                crate::brain::steer::SpeculativeTake::Matched {
+                    started_at,
+                    cancel,
+                    rx,
+                    ..
+                } => {
+                    let app_cancel = app.state::<AppState>().cancel.clone();
+                    let spec_res = tokio::select! {
+                        res = rx => res.ok().and_then(|r| r.ok()),
+                        _ = async {
+                            while !app_cancel.load(Ordering::Acquire) {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                        } => {
+                            cancel.store(true, Ordering::Release);
+                            None
+                        }
+                    };
+                    if let Some(outcome) = spec_res {
+                        let speculative_saved_ms = turn_started
+                            .saturating_duration_since(started_at)
+                            .as_millis() as u64;
+                        tracing::info!(
+                            speculative_hit = true,
+                            speculative_saved_ms,
+                            api_ttft_ms = outcome.api_ttft_ms,
+                            "Speculative early dispatch matched final transcript"
+                        );
+                        speculative_outcome = Some(outcome);
+                    } else {
+                        tracing::info!(
+                            speculative_hit = false,
+                            speculative_saved_ms = 0u64,
+                            reason = "prefetch_incomplete",
+                            "Speculative prefetch unavailable; falling back to standard turn"
+                        );
+                    }
+                }
+                crate::brain::steer::SpeculativeTake::Diverged
+                | crate::brain::steer::SpeculativeTake::None => {}
+            }
+        } else {
+            crate::brain::steer::cancel_active_speculation("non_voice_turn");
+        }
+
         // 0. Zero-cloud Rust Fast-Path (< 5ms match, 0 cloud tokens) for instant overlay clear or
         //    unambiguous app/window switches using `CGWindowList` (< 2ms, zero ScreenIndex wait).
-        if image_base64.is_none() {
+        if image_base64.is_none() && speculative_outcome.is_none() {
             let t_fp = std::time::Instant::now();
             let cached_idx = app
                 .try_state::<crate::tools::screen_index::ScreenIndexStore>()
@@ -471,12 +783,28 @@ impl Brain {
                 .map(|(_, name)| name)
         };
         let needs_screen = image_base64.is_none()
+            && speculative_outcome.is_none()
             && crate::tools::screen_index::should_attach_screen_context(
                 prompt,
                 frontmost_app_name.as_deref(),
             );
 
-        if !needs_screen {
+        if let Some(ref spec) = speculative_outcome {
+            screen_index_attached = spec.screen_index_attached;
+            if let Some(ref idx) = spec.live_index {
+                tools.set_live_screen_index(idx.clone());
+                tools.mark_app_grounded();
+            }
+            if let Some(ref geom) = spec.attached_image_frame {
+                tools.set_attached_image_frame(*geom);
+            }
+            if let Some(ref rf) = spec.ephemeral_ram_frame {
+                tools.set_ephemeral_ram_frame(rf.clone());
+            }
+            if !spec.som_tags.is_empty() {
+                tools.set_som_tags(spec.som_tags.clone());
+            }
+        } else if !needs_screen {
             if let Some(store) = app.try_state::<crate::tools::screen_index::ScreenIndexStore>() {
                 store.discard_unused_frame();
             }
@@ -543,10 +871,99 @@ impl Brain {
                         }
                     }
 
+                    // Try ANE Visual Icon Memory (`~/.chief/icon_cache.json`, ~30–60ms, 0 tokens)
+                    // when a pointing/highlighting query had no text/AX node match in ScreenIndex!
+                    if let (Some(frame_clone), Some(query_terms)) = (
+                        staged.frame.clone(),
+                        crate::brain::fast_path::extract_highlight_query_terms(prompt),
+                    ) {
+                        if idx.pid > 0 {
+                            let win_rect = idx.window_rect;
+                            let pid = idx.pid;
+                            let url_host = crate::tools::icon_cache::extract_url_host(
+                                idx.active_url.as_deref(),
+                            );
+                            let t_icon = std::time::Instant::now();
+                            if let Ok(Some(hit)) = tokio::task::spawn_blocking(move || {
+                                let bid = crate::os::ax::bundle_id_for_pid(pid)?;
+                                crate::tools::icon_cache::lookup_icon_in_frame(
+                                    &frame_clone,
+                                    win_rect,
+                                    &bid,
+                                    &url_host,
+                                    &query_terms,
+                                )
+                            })
+                            .await
+                            {
+                                let _ = crate::os::overlay::show_highlight(
+                                    app,
+                                    hit.rect,
+                                    idx.display,
+                                    Some(hit.label.clone()),
+                                    None,
+                                    Some(crate::os::overlay::DEFAULT_OVERLAY_TTL_MS),
+                                );
+                                if let Some(store) =
+                                    app.try_state::<crate::tools::screen_index::ScreenIndexStore>()
+                                {
+                                    store.discard_unused_frame();
+                                }
+                                let icon_cache_ms = t_icon.elapsed().as_millis() as u64;
+                                let e2e_ms = turn_started.elapsed().as_millis() as u64;
+                                let reply = if is_russian_prompt(prompt) {
+                                    format!("Подсветил «{}».", hit.label)
+                                } else {
+                                    format!("Highlighted “{}”.", hit.label)
+                                };
+                                tracing::info!(
+                                    icon_cache_ms,
+                                    distance = hit.distance,
+                                    label = %hit.label,
+                                    e2e_ms,
+                                    "Turn completed via ANE Icon Memory Fast-Path (0 tokens)"
+                                );
+                                hud::emit(
+                                    app,
+                                    ChiefEvent::ScreenCaptured {
+                                        active: true,
+                                        label: Some(idx.app_name),
+                                    },
+                                );
+                                hud::emit(
+                                    app,
+                                    ChiefEvent::Assistant {
+                                        delta: reply.clone(),
+                                        reset: false,
+                                    },
+                                );
+                                if let Some(speech) = speech {
+                                    speech.sentence(&reply);
+                                }
+                                let mut h = self.history.lock().await;
+                                push_turn_history(
+                                    &mut h,
+                                    TurnRecord {
+                                        messages: vec![
+                                            json!({"role": "user", "content": prompt}),
+                                            json!({"role": "assistant", "content": reply}),
+                                        ],
+                                    },
+                                );
+                                turn_saved.store(true, Ordering::Release);
+                                return Ok(reply);
+                            }
+                        }
+                    }
+
                     let decision =
                         crate::tools::screen_index::decide_visual_attachment(prompt, &idx);
                     let badge_label = idx.app_name.clone();
                     let mut context_text = idx.to_dense_prompt_text();
+
+                    if let Some(ref raw_frame) = staged.frame {
+                        tools.set_ephemeral_ram_frame(raw_frame.clone());
+                    }
 
                     match decision {
                         crate::tools::screen_index::VisualAttachDecision::AttachCursorMicroCrop {
@@ -583,14 +1000,22 @@ impl Brain {
                                     crate::tools::screen_index::select_ocr_subtracted_som_candidates(
                                         &idx.nodes, 24,
                                     );
-                                let crop_rect = idx.window_rect;
+                                // Active-window tight crop (<= 960px, JPEG q72) slashes cloud Vision
+                                // upload & TTFT; fall back to full display only if explicitly asked.
+                                let crop_rect = if crate::tools::screen_index::requests_full_display_vision(prompt)
+                                    || !idx.window_rect.is_valid()
+                                {
+                                    idx.display.bounds
+                                } else {
+                                    idx.window_rect
+                                };
                                 let som_for_encode = som_tags.clone();
                                 if let Ok(Some((b64, img_w, img_h, geom))) =
                                     tokio::task::spawn_blocking(move || {
                                         crate::tools::screen_index::encode_logical_crop_with_som_jpeg(
                                             &frame,
                                             crop_rect,
-                                            1440,
+                                            960,
                                             &som_for_encode,
                                         )
                                     })
@@ -609,11 +1034,11 @@ impl Brain {
                                         ));
                                     }
                                     context_text.push_str(&format!(
-                                        "[Attached screenshot] {img_w}x{img_h} px mapped to window ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout (or call inspect_region(rect_norm) for a 2x Retina zoom).\n",
-                                        idx.window_rect.x,
-                                        idx.window_rect.y,
-                                        idx.window_rect.width,
-                                        idx.window_rect.height,
+                                        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). For icons or controls without a node_id, pass image_point:{{\"x\":...,\"y\":...}} or image_rect directly in this screenshot's pixel coordinates to overlay_highlight or overlay_callout (or call inspect_region(rect_norm) for a 2x Retina zoom).\n",
+                                        geom.container.x,
+                                        geom.container.y,
+                                        geom.container.width,
+                                        geom.container.height,
                                         idx.display.bounds.x,
                                         idx.display.bounds.y,
                                         idx.display.bounds.width,
@@ -709,18 +1134,26 @@ impl Brain {
         }
 
         let effective_image = image_base64.or(preattached_image.as_deref());
-        messages.push(build_user_message_with_context(
-            prompt,
-            effective_image,
-            preattached_context.as_deref(),
-        ));
+        if let Some(ref spec) = speculative_outcome {
+            messages.push(spec.user_message.clone());
+        } else {
+            messages.push(build_user_message_with_context(
+                prompt,
+                effective_image,
+                preattached_context.as_deref(),
+            ));
+        }
 
         let tls_warm = self.api.is_tls_warm();
-        let mut first_api_ttft_ms: Option<u64> = None;
+        let mut first_api_ttft_ms: Option<u64> =
+            speculative_outcome.as_ref().map(|s| s.api_ttft_ms);
         let mut total_tool_exec_ms: u64 = 0;
         let mut total_settle_ms: u64 = 0;
 
-        let mut model = select_initial_model(&config, screen_index_attached, prompt);
+        let mut model = speculative_outcome
+            .as_ref()
+            .map(|s| s.model)
+            .unwrap_or_else(|| select_initial_model(&config, screen_index_attached, prompt));
         let mut escalated = model == config.brain.escalation;
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
@@ -738,85 +1171,53 @@ impl Brain {
         let mut overlay_nudges = 0usize;
 
         for round_idx in 0..MAX_ROUNDS {
-            let mut definitions = self.tools.definitions(!escalated);
-            let max_searches = u64::from(config.brain.web_search);
-            if max_searches != 0 {
-                definitions.insert(0, json!({"type":"web_search_20250305","name":"web_search","max_uses":max_searches}));
-            }
-            let memory_context = crate::memory::system_context().unwrap_or_else(|error| {
-                tracing::warn!(%error, "Cannot read local memory context");
-                String::new()
-            });
-            let require_tool_use =
-                round_idx == 0 && pointing_query && pointing_has_screen && !used_overlay_tool;
-            let (request, input_tokens) = loop {
-                let request = anthropic::request_body_with_options(
-                    model,
-                    &messages,
-                    definitions.clone(),
-                    &memory_context,
-                    voice_mode,
-                    execution_hint.as_deref(),
-                    require_tool_use,
-                );
-                let tokens = self.api.count(&key, &request).await?;
-                if tokens <= CONTEXT_CEILING {
-                    break (request, tokens);
-                }
-                let Some(oldest) = history.pop_front() else {
-                    bail!("This turn reached Chief’s context limit. Start a shorter request.");
-                };
-                let drop_count = oldest.messages.len().min(turn_start);
-                messages.drain(..drop_count);
-                turn_start -= drop_count;
-            };
-            let estimate = input_tokens + input_tokens / 10 + 128 + max_searches * 12_000;
-            let reserved = {
-                let mut budget = self.budget.lock().await;
-                budget.set_limits(app.state::<crate::config::LiveConfig>().get().budget);
-                budget.reserve(model, estimate, MAX_OUTPUT, max_searches)?
-            };
-            self.sync_spend(app).await;
-
-            // Stream each round fresh into the HUD and pipeline completed sentences straight
-            // into TTS on voice turns for ~0.9-1.2s TTFA; execute safe read-only overlay tools
-            // immediately on SSE `content_block_stop` without waiting for `message_stop`!
-            let t_api_round = std::time::Instant::now();
-            let round_ttft_ms = std::sync::atomic::AtomicU64::new(first_api_ttft_ms.unwrap_or(u64::MAX));
             let mut round_text = String::new();
-            let mut first_text = true;
             let mut stream_sentences = IncrementalSentenceSplitter::new();
             let mut streamed_any_sentence = false;
             let mut early_tool_results: std::collections::HashMap<String, crate::tools::Output> =
                 std::collections::HashMap::new();
-            let mut early_tool_tasks: Vec<(
-                String,
-                String,
-                tokio::task::JoinHandle<Result<crate::tools::Output>>,
-            )> = Vec::new();
-            let result = self
-                .api
-                .stream_with_early_tools(
-                    &key,
-                    &request,
-                    |delta| {
+
+            let reply = if round_idx == 0 && speculative_outcome.is_some() {
+                let spec = speculative_outcome.take().expect("checked is_some");
+                let reserved = {
+                    let mut budget = self.budget.lock().await;
+                    budget.set_limits(app.state::<crate::config::LiveConfig>().get().budget);
+                    budget.reserve(spec.model, 0, 0, 0)?
+                };
+                tracing::info!(
+                    model = %spec.model.id(),
+                    round = 1,
+                    input_tokens = spec.reply.usage.input,
+                    cache_read_input_tokens = spec.reply.usage.cache_read,
+                    cache_creation_input_tokens = spec.reply.usage.cache_write,
+                    output_tokens = spec.reply.usage.output,
+                    speculative = true,
+                    "Anthropic response usage & prompt cache telemetry"
+                );
+                self.budget
+                    .lock()
+                    .await
+                    .settle(reserved, spec.model, spec.reply.usage)?;
+                let mut first_text = true;
+                for block in &spec.reply.content {
+                    if let Some(txt) = block
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .filter(|t| *t == "text")
+                        .and_then(|_| block.get("text").and_then(Value::as_str))
+                        .filter(|t| !t.is_empty())
+                    {
                         let reset = first_text;
                         if first_text {
                             first_text = false;
-                            let _ = round_ttft_ms.compare_exchange(
-                                u64::MAX,
-                                t_api_round.elapsed().as_millis() as u64,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            );
                             if let Some(speech) = speech {
                                 speech.metrics().mark_llm_first_token();
                             }
                             set_phase(app, Phase::Speaking);
                         }
-                        round_text.push_str(delta);
+                        round_text.push_str(txt);
                         if let Some(speech) = speech {
-                            stream_sentences.push(delta, |sentence| {
+                            stream_sentences.push(txt, |sentence| {
                                 streamed_any_sentence = true;
                                 speech.sentence(&sentence);
                             });
@@ -824,112 +1225,240 @@ impl Brain {
                         hud::emit(
                             app,
                             ChiefEvent::Assistant {
-                                delta: delta.into(),
+                                delta: txt.into(),
                                 reset,
                             },
                         );
-                    },
-                    |tool_block| {
-                        let _ = round_ttft_ms.compare_exchange(
-                            u64::MAX,
-                            t_api_round.elapsed().as_millis() as u64,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        );
-                        // Fire safe zero-confirmation instant overlay tools right on
-                        // `content_block_stop` without waiting for `message_stop`!
-                        let Some(id) = tool_block["id"].as_str().map(str::to_owned) else {
-                            return;
-                        };
-                        let Some(name) = tool_block["name"].as_str().map(str::to_owned) else {
-                            return;
-                        };
-                        if !matches!(
-                            name.as_str(),
-                            "overlay_highlight" | "overlay_callout" | "overlay_clear"
-                        ) {
-                            return;
-                        }
-                        let args = tool_block["input"].clone();
-                        let Ok(prepared) = self.tools.prepare(&name, &args, &mut tools) else {
-                            return;
-                        };
-                        if prepared.approval.is_some() {
-                            return;
-                        }
-                        let app_c = app.clone();
-                        let live_idx = tools.live_screen_index().cloned();
-                        let attached_frame = tools.attached_image_frame().cloned();
-                        early_tool_tasks.push((
-                            id,
-                            name,
-                            tokio::spawn(async move {
-                                let mut ephemeral = ToolSession::default();
-                                if let Some(idx) = live_idx {
-                                    ephemeral.set_live_screen_index(idx);
-                                }
-                                if let Some(frame) = attached_frame {
-                                    ephemeral.set_attached_image_frame(frame);
-                                }
-                                match prepared.operation {
-                                    Operation::OverlayHighlight(req) => {
-                                        crate::tools::execute_overlay_highlight(
-                                            req,
-                                            &app_c,
-                                            &mut ephemeral,
-                                        )
-                                        .await
-                                    }
-                                    Operation::OverlayCallout(req) => {
-                                        crate::tools::execute_overlay_callout(
-                                            req,
-                                            &app_c,
-                                            &mut ephemeral,
-                                        )
-                                        .await
-                                    }
-                                    Operation::OverlayClear => {
-                                        crate::os::overlay::clear_overlay(&app_c);
-                                        Ok(crate::tools::Output {
-                                            content: vec![json!({"type": "text", "text": "Cleared all active screen overlays."})],
-                                            card: None,
-                                        })
-                                    }
-                                    _ => bail!("Not an early-exec overlay tool"),
-                                }
-                            }),
-                        ));
-                    },
-                )
-                .await;
-            let ttft_val = round_ttft_ms.load(Ordering::Acquire);
-            if ttft_val != u64::MAX {
-                first_api_ttft_ms = Some(ttft_val);
-            }
-            for (eid, ename, handle) in early_tool_tasks {
-                if let Ok(Ok(out)) = handle.await {
-                    if ename == "overlay_highlight" || ename == "overlay_callout" {
-                        used_overlay_tool = true;
                     }
-                    early_tool_results.insert(eid, out);
                 }
-            }
-            let reply = match result {
-                Ok(reply) => {
-                    self.budget
-                        .lock()
-                        .await
-                        .settle(reserved, model, reply.usage)?;
-                    reply
+                spec.reply
+            } else {
+                let mut definitions = self.tools.definitions(!escalated);
+                let max_searches = u64::from(config.brain.web_search);
+                if max_searches != 0 {
+                    definitions.insert(0, json!({"type":"web_search_20250305","name":"web_search","max_uses":max_searches}));
                 }
-                Err(StreamError::Rejected(code)) => {
-                    self.budget
-                        .lock()
-                        .await
-                        .settle(reserved, model, Usage::default())?;
-                    bail!("Anthropic rejected the request with HTTP {code}");
+                let memory_context = crate::memory::system_context().unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Cannot read local memory context");
+                    String::new()
+                });
+                let require_tool_use =
+                    round_idx == 0 && pointing_query && pointing_has_screen && !used_overlay_tool;
+                let (request, input_tokens) = loop {
+                    let request = anthropic::request_body_with_options(
+                        model,
+                        &messages,
+                        definitions.clone(),
+                        &memory_context,
+                        voice_mode,
+                        execution_hint.as_deref(),
+                        require_tool_use,
+                    );
+                    let tokens = self.api.count(&key, &request).await?;
+                    if tokens <= CONTEXT_CEILING {
+                        break (request, tokens);
+                    }
+                    let Some(oldest) = history.pop_front() else {
+                        bail!("This turn reached Chief’s context limit. Start a shorter request.");
+                    };
+                    let drop_count = oldest.messages.len().min(turn_start);
+                    messages.drain(..drop_count);
+                    turn_start -= drop_count;
+                };
+                let estimate = input_tokens + input_tokens / 10 + 128 + max_searches * 12_000;
+                let reserved = {
+                    let mut budget = self.budget.lock().await;
+                    budget.set_limits(app.state::<crate::config::LiveConfig>().get().budget);
+                    budget.reserve(model, estimate, MAX_OUTPUT, max_searches)?
+                };
+                self.sync_spend(app).await;
+
+                // Stream each round fresh into the HUD and pipeline completed sentences straight
+                // into TTS on voice turns for ~0.9-1.2s TTFA; execute safe read-only overlay tools
+                // immediately on SSE `content_block_stop` without waiting for `message_stop`!
+                let t_api_round = std::time::Instant::now();
+                let round_ttft_ms =
+                    std::sync::atomic::AtomicU64::new(first_api_ttft_ms.unwrap_or(u64::MAX));
+                let mut first_text = true;
+                let mut early_tool_tasks: Vec<(
+                    String,
+                    String,
+                    tokio::task::JoinHandle<Result<crate::tools::Output>>,
+                )> = Vec::new();
+                let result = self
+                    .api
+                    .stream_with_early_tools(
+                        &key,
+                        &request,
+                        |delta| {
+                            let reset = first_text;
+                            if first_text {
+                                first_text = false;
+                                let _ = round_ttft_ms.compare_exchange(
+                                    u64::MAX,
+                                    t_api_round.elapsed().as_millis() as u64,
+                                    Ordering::AcqRel,
+                                    Ordering::Relaxed,
+                                );
+                                if let Some(speech) = speech {
+                                    speech.metrics().mark_llm_first_token();
+                                }
+                                set_phase(app, Phase::Speaking);
+                            }
+                            round_text.push_str(delta);
+                            if let Some(speech) = speech {
+                                stream_sentences.push(delta, |sentence| {
+                                    streamed_any_sentence = true;
+                                    speech.sentence(&sentence);
+                                });
+                            }
+                            hud::emit(
+                                app,
+                                ChiefEvent::Assistant {
+                                    delta: delta.into(),
+                                    reset,
+                                },
+                            );
+                        },
+                        |tool_block| {
+                            let _ = round_ttft_ms.compare_exchange(
+                                u64::MAX,
+                                t_api_round.elapsed().as_millis() as u64,
+                                Ordering::AcqRel,
+                                Ordering::Relaxed,
+                            );
+                            // Fire safe zero-confirmation instant overlay tools right on
+                            // `content_block_stop` without waiting for `message_stop`!
+                            let Some(id) = tool_block["id"].as_str().map(str::to_owned) else {
+                                return;
+                            };
+                            let Some(name) = tool_block["name"].as_str().map(str::to_owned) else {
+                                return;
+                            };
+                            if !matches!(
+                                name.as_str(),
+                                "overlay_highlight"
+                                    | "overlay_callout"
+                                    | "overlay_clear"
+                                    | "ui_act_sequence"
+                            ) {
+                                return;
+                            }
+                            let args = tool_block["input"].clone();
+                            let Ok(prepared) = self.tools.prepare(&name, &args, &mut tools) else {
+                                return;
+                            };
+                            if prepared.approval.is_some() {
+                                return;
+                            }
+                            // For `ui_act_sequence`, only early-execute strictly safe read-only
+                            // single-step sequences (never multi-step or mutating actions).
+                            if let Operation::UiActSequence(ref steps) = prepared.operation {
+                                if steps.len() != 1 {
+                                    return;
+                                }
+                            }
+                            let app_c = app.clone();
+                            let live_idx = tools.live_screen_index().cloned();
+                            let attached_frame = tools.attached_image_frame().cloned();
+                            let ram_frame = tools.ephemeral_ram_frame().cloned();
+                            let cancel_arc = app.state::<AppState>().cancel.clone();
+                            early_tool_tasks.push((
+                                id,
+                                name,
+                                tokio::spawn(async move {
+                                    let mut ephemeral = ToolSession::default();
+                                    if let Some(idx) = live_idx.clone() {
+                                        ephemeral.set_live_screen_index(idx);
+                                    }
+                                    if let Some(frame) = attached_frame {
+                                        ephemeral.set_attached_image_frame(frame);
+                                    }
+                                    if let Some(rf) = ram_frame {
+                                        ephemeral.set_ephemeral_ram_frame(rf);
+                                    }
+                                    match prepared.operation {
+                                        Operation::OverlayHighlight(req) => {
+                                            crate::tools::execute_overlay_highlight(
+                                                req,
+                                                &app_c,
+                                                &mut ephemeral,
+                                            )
+                                            .await
+                                        }
+                                        Operation::OverlayCallout(req) => {
+                                            crate::tools::execute_overlay_callout(
+                                                req,
+                                                &app_c,
+                                                &mut ephemeral,
+                                            )
+                                            .await
+                                        }
+                                        Operation::OverlayClear => {
+                                            crate::os::overlay::clear_overlay(&app_c);
+                                            Ok(crate::tools::Output {
+                                                content: vec![json!({"type": "text", "text": "Cleared all active screen overlays."})],
+                                                card: None,
+                                            })
+                                        }
+                                        Operation::UiActSequence(steps) => {
+                                            let out = crate::tools::sequence::run_ui_act_sequence(
+                                                steps,
+                                                live_idx,
+                                                Vec::new(),
+                                                crate::tools::ActionClass::ReadNavigation,
+                                                Some(&app_c),
+                                                &cancel_arc,
+                                                None,
+                                            )
+                                            .await?;
+                                            Ok(out.output)
+                                        }
+                                        _ => bail!("Not an early-exec tool"),
+                                    }
+                                }),
+                            ));
+                        },
+                    )
+                    .await;
+                let ttft_val = round_ttft_ms.load(Ordering::Acquire);
+                if ttft_val != u64::MAX {
+                    first_api_ttft_ms = Some(ttft_val);
                 }
-                Err(StreamError::Interrupted(error)) => return Err(error),
+                for (eid, ename, handle) in early_tool_tasks {
+                    if let Ok(Ok(out)) = handle.await {
+                        if ename == "overlay_highlight" || ename == "overlay_callout" {
+                            used_overlay_tool = true;
+                        }
+                        early_tool_results.insert(eid, out);
+                    }
+                }
+                match result {
+                    Ok(reply) => {
+                        tracing::info!(
+                            model = %model.id(),
+                            round = round_idx + 1,
+                            input_tokens = reply.usage.input,
+                            cache_read_input_tokens = reply.usage.cache_read,
+                            cache_creation_input_tokens = reply.usage.cache_write,
+                            output_tokens = reply.usage.output,
+                            "Anthropic response usage & prompt cache telemetry"
+                        );
+                        self.budget
+                            .lock()
+                            .await
+                            .settle(reserved, model, reply.usage)?;
+                        reply
+                    }
+                    Err(StreamError::Rejected(code)) => {
+                        self.budget
+                            .lock()
+                            .await
+                            .settle(reserved, model, Usage::default())?;
+                        bail!("Anthropic rejected the request with HTTP {code}");
+                    }
+                    Err(StreamError::Interrupted(error)) => return Err(error),
+                }
             };
             self.sync_spend(app).await;
             for block in &reply.content {
@@ -1168,6 +1697,38 @@ impl Brain {
                             .tools
                             .run_scan_scroll_ocr(req, Some(app), &mut tools, &state.cancel)
                             .await;
+                    }
+                    if let Operation::WaitAndAct(req) = prepared.operation {
+                        return crate::tools::closed_loop::run_wait_and_act(
+                            req,
+                            Some(app),
+                            &state.cancel,
+                        )
+                        .await;
+                    }
+                    if let Operation::ScrollUntil(req) = prepared.operation {
+                        return crate::tools::closed_loop::run_scroll_until(
+                            req,
+                            Some(app),
+                            &state.cancel,
+                        )
+                        .await;
+                    }
+                    if let Operation::DragToValue(req) = prepared.operation {
+                        return crate::tools::closed_loop::run_drag_to_value(
+                            req,
+                            tools.live_screen_index(),
+                            Some(app),
+                            &state.cancel,
+                        )
+                        .await;
+                    }
+                    if let Operation::CaptureFilmstrip(req) = prepared.operation {
+                        return crate::tools::closed_loop::run_capture_filmstrip(
+                            req,
+                            &state.cancel,
+                        )
+                        .await;
                     }
                     if let Operation::OverlayHighlight(req) = prepared.operation {
                         return self

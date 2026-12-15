@@ -1712,6 +1712,79 @@ pub fn compact_window_map() -> Vec<OpenWindowSummary> {
     }
 }
 
+/// Which opt-in Web/Electron accessibility flags should be enabled (once per PID) so hidden
+/// web DOM `aria-label` / `AXDescription` attributes are exposed to `ScreenIndex`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnhancedAxMode {
+    None,
+    /// Chromium / WebKit browsers (Dia, Chrome, Arc, Brave, Edge, Safari): `AXEnhancedUserInterface = true`.
+    BrowserWebAx,
+    /// Electron / Chromium desktop apps (VS Code, Cursor, Slack, Notion, Linear, Figma):
+    /// both `AXEnhancedUserInterface = true` and `AXManualAccessibility = true`.
+    ElectronAndWebAx,
+}
+
+/// Classifies whether an application should receive opt-in Web/Electron accessibility flags.
+pub fn classify_enhanced_ax_mode(bundle_id: Option<&str>, app_name: &str) -> EnhancedAxMode {
+    let bid = bundle_id.unwrap_or("").trim().to_ascii_lowercase();
+    let name = app_name.trim().to_ascii_lowercase();
+
+    const ELECTRON_MARKERS: &[&str] = &[
+        "com.microsoft.vscode",
+        "com.todesktop.230313mzl4w4u92", // Cursor
+        "com.tinyspeck.slackmacgap",
+        "notion.id",
+        "com.linear",
+        "com.figma.desktop",
+        "com.hnc.discord",
+    ];
+    if ELECTRON_MARKERS.iter().any(|m| bid.contains(m))
+        || ["visual studio code", "cursor", "slack", "notion", "linear", "figma", "discord"]
+            .iter()
+            .any(|n| name.contains(n))
+    {
+        return EnhancedAxMode::ElectronAndWebAx;
+    }
+
+    const BROWSER_MARKERS: &[&str] = &[
+        "company.thebrowser.dia",
+        "company.thebrowser.browser", // Arc
+        "com.google.chrome",
+        "com.brave.browser",
+        "com.microsoft.edgemac",
+        "com.apple.safari",
+        "org.chromium.chromium",
+        "com.vivaldi.vivaldi",
+    ];
+    if BROWSER_MARKERS.iter().any(|m| bid.contains(m)) || is_browser_app(&name) {
+        return EnhancedAxMode::BrowserWebAx;
+    }
+
+    EnhancedAxMode::None
+}
+
+/// Deduplicates per-PID `AXEnhancedUserInterface` opt-in so we set the attribute at most once
+/// per running process PID instead of spamming AX IPC on every turn.
+pub fn mark_enhanced_ax_pid_once(seen: &mut std::collections::HashSet<i32>, pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    seen.insert(pid)
+}
+
+/// Returns the macOS bundle identifier for `pid` (e.g. `company.thebrowser.dia`), if available.
+pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::bundle_id_for_pid(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Fast (<= 25ms wall-clock cap) Accessibility probe locating the left `x` edge of the
 /// right-hand message/content pane (`AXSplitter` right edge or rightmost wide `AXScrollArea`).
 pub fn query_right_pane_left_edge_for_pid(pid: i32, window_rect: ScreenRect) -> Option<f64> {
@@ -1792,6 +1865,39 @@ pub fn ax_press_at_point(x: f64, y: f64) -> bool {
     }
 }
 
+/// Reads the live `AXValue` (string or numeric `CFNumber`) of the control at global logical `(x, y)`
+/// for closed-loop slider/scrubber dragging (`drag_to_value`).
+pub fn ax_read_value_at_point(x: f64, y: f64) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::ax_read_value_at_point(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
+/// Checks within a tight wall-clock budget (`budget_ms`) whether an interactive AX control matching
+/// `text_query` inside `pid`'s front window is currently enabled (`AXEnabled == true`), returning
+/// its `LogicalRect` if found and enabled.
+pub fn ax_is_control_enabled_matching(
+    pid: i32,
+    text_query: &str,
+    budget_ms: u64,
+) -> Option<crate::os::coords::LogicalRect> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::ax_is_control_enabled_matching(pid, text_query, budget_ms)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, text_query, budget_ms);
+        None
+    }
+}
+
 /// Posts a layout-independent physical ANSI hotkey (`kVK_ANSI_*`) tagged with `CHIEF_EVENT_TAG`.
 pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -1835,6 +1941,78 @@ pub mod macos_impl {
     };
 
     static AX_PROMPTED: AtomicBool = AtomicBool::new(false);
+
+    fn enhanced_ax_pids() -> &'static std::sync::Mutex<std::collections::HashSet<i32>> {
+        static SET: OnceLock<std::sync::Mutex<std::collections::HashSet<i32>>> = OnceLock::new();
+        SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let app: *mut AnyObject = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid
+            ];
+            if app.is_null() {
+                return None;
+            }
+            let bundle: *mut NSString = msg_send![app, bundleIdentifier];
+            if bundle.is_null() {
+                None
+            } else {
+                let s = (*bundle).to_string();
+                (!s.is_empty()).then_some(s)
+            }
+        })
+    }
+
+    unsafe fn ensure_enhanced_ax_for_pid(pid: i32, app_el: CFTypeRef) {
+        let bid = bundle_id_for_pid(pid);
+        let app_name = objc2::rc::autoreleasepool(|_| {
+            let app: *mut AnyObject = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid
+            ];
+            if app.is_null() {
+                return String::new();
+            }
+            let name: *mut NSString = msg_send![app, localizedName];
+            if name.is_null() {
+                String::new()
+            } else {
+                (*name).to_string()
+            }
+        });
+        let mode = classify_enhanced_ax_mode(bid.as_deref(), &app_name);
+        if mode == EnhancedAxMode::None {
+            return;
+        }
+        let first_time = {
+            let mut guard = enhanced_ax_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            mark_enhanced_ax_pid_once(&mut guard, pid)
+        };
+        if !first_time {
+            return;
+        }
+        let enhanced_key = cf_str("AXEnhancedUserInterface");
+        let _ = AXUIElementSetAttributeValue(app_el, enhanced_key.as_ptr(), kCFBooleanTrue);
+        if mode == EnhancedAxMode::ElectronAndWebAx {
+            let manual_key = cf_str("AXManualAccessibility");
+            let _ = AXUIElementSetAttributeValue(app_el, manual_key.as_ptr(), kCFBooleanTrue);
+        }
+        tracing::info!(
+            pid,
+            app = %app_name,
+            bundle_id = ?bid,
+            mode = ?mode,
+            "Enabled opt-in Web/Electron AXEnhancedUserInterface once for PID"
+        );
+    }
 
     type CFTypeRef = *const c_void;
     type CFStringRef = *const c_void;
@@ -2515,6 +2693,9 @@ pub mod macos_impl {
             };
             // Keep per-IPC messaging timeout strictly under the overall budget.
             let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.025);
+            // Enable AXEnhancedUserInterface / AXManualAccessibility once per browser/Electron PID
+            // so web DOM `aria-label` / `AXDescription` icon buttons are exposed to ScreenIndex.
+            ensure_enhanced_ax_for_pid(pid, app_el.as_ptr());
 
             let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
                 if Instant::now() >= deadline {
@@ -2541,7 +2722,7 @@ pub mod macos_impl {
             let mut queue: VecDeque<(CfRef, usize)> = VecDeque::new();
             queue.push_back((win, 0));
             let mut visited = 0usize;
-            let depth_cap = max_depth.min(5);
+            let depth_cap = max_depth.min(9);
             let elem_cap = max_elements.min(120);
 
             while let Some((node, depth)) = queue.pop_front() {
@@ -2550,22 +2731,28 @@ pub mod macos_impl {
                     break;
                 }
                 visited += 1;
-                if visited > 260 || out.elements.len() >= elem_cap {
+                if visited > 320 || out.elements.len() >= elem_cap {
                     break;
                 }
 
                 let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
                 if is_companion_interactive_role(&role) {
                     if let Some(rect) = ax_element_rect_min(node.as_ptr(), 8.0) {
-                        let label = ax_string_attr(node.as_ptr(), "AXTitle")
-                            .or_else(|| ax_string_attr(node.as_ptr(), "AXDescription"))
-                            .or_else(|| ax_string_attr(node.as_ptr(), "AXHelp"))
-                            .or_else(|| ax_string_attr(node.as_ptr(), "AXPlaceholderValue"))
-                            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| {
-                                role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
-                            });
+                        let title = ax_string_attr(node.as_ptr(), "AXTitle");
+                        let desc = ax_string_attr(node.as_ptr(), "AXDescription");
+                        let help = ax_string_attr(node.as_ptr(), "AXHelp");
+                        let placeholder = ax_string_attr(node.as_ptr(), "AXPlaceholderValue");
+                        let combined = combine_ax_label_parts(
+                            desc.as_deref(),
+                            title.as_deref(),
+                            placeholder.as_deref(),
+                            help.as_deref(),
+                        );
+                        let label = if combined.is_empty() {
+                            role.strip_prefix("AX").unwrap_or(&role).to_ascii_lowercase()
+                        } else {
+                            combined
+                        };
                         out.elements.push(InteractiveAxElement { role, label, rect });
                     }
                 }
@@ -3523,6 +3710,110 @@ pub mod macos_impl {
             }
             let action = cf_str("AXPress");
             AXUIElementPerformAction(el.as_ptr(), action.as_ptr()) == K_AX_ERROR_SUCCESS
+        }
+    }
+
+    pub fn ax_read_value_at_point(x: f64, y: f64) -> Option<String> {
+        if !x.is_finite() || !y.is_finite() || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let sys = CfRef::wrap_owned(AXUIElementCreateSystemWide())?;
+            AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.08);
+            let mut hit: CFTypeRef = ptr::null();
+            if AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut hit)
+                != K_AX_ERROR_SUCCESS
+                || hit.is_null()
+            {
+                return None;
+            }
+            let el = CfRef::wrap_owned(hit)?;
+            if let Some(val_ref) = ax_copy_attr(el.as_ptr(), "AXValue") {
+                if let Some(s) = cf_to_string(val_ref.as_ptr()) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+                if let Some(num) = cf_to_f64(val_ref.as_ptr()) {
+                    return Some(format!("{num:.3}"));
+                }
+            }
+            ax_string_attr(el.as_ptr(), "AXValueDescription")
+        }
+    }
+
+    pub fn ax_is_control_enabled_matching(
+        pid: i32,
+        text_query: &str,
+        budget_ms: u64,
+    ) -> Option<crate::os::coords::LogicalRect> {
+        let needle = text_query.trim().to_lowercase();
+        if pid <= 0 || needle.is_empty() || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(budget_ms.clamp(15, 120));
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.05);
+            ensure_enhanced_ax_for_pid(pid, app_el.as_ptr());
+            let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow")
+                .or_else(|| ax_copy_attr(app_el.as_ptr(), "AXMainWindow"))?;
+            let mut stack: Vec<(CfRef, usize)> = vec![(win, 0)];
+            let mut visited = 0usize;
+            while let Some((el, depth)) = stack.pop() {
+                if std::time::Instant::now() >= deadline || visited >= 320 {
+                    break;
+                }
+                visited += 1;
+                let role = ax_string_attr(el.as_ptr(), "AXRole").unwrap_or_default();
+                if matches!(
+                    role.as_str(),
+                    "AXButton"
+                        | "AXMenuItem"
+                        | "AXCheckBox"
+                        | "AXRadioButton"
+                        | "AXPopUpButton"
+                        | "AXTab"
+                        | "AXLink"
+                        | "AXTextField"
+                        | "AXSearchField"
+                ) {
+                    let label = ax_string_attr(el.as_ptr(), "AXTitle")
+                        .or_else(|| ax_string_attr(el.as_ptr(), "AXDescription"))
+                        .or_else(|| ax_string_attr(el.as_ptr(), "AXHelp"))
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if !label.is_empty() && label.contains(&needle) {
+                        let enabled = ax_copy_attr(el.as_ptr(), "AXEnabled")
+                            .map(|b| b.as_ptr() == kCFBooleanTrue)
+                            .unwrap_or(true);
+                        if enabled {
+                            if let Some(frame) = ax_element_rect(el.as_ptr()) {
+                                return Some(frame.into());
+                            }
+                        }
+                    }
+                }
+                if depth < 8 {
+                    if let Some(children) = ax_copy_attr(el.as_ptr(), "AXChildren") {
+                        if CFGetTypeID(children.as_ptr()) == CFArrayGetTypeID() {
+                            let count = CFArrayGetCount(children.as_ptr()).min(32);
+                            for i in (0..count).rev() {
+                                let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                                if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID()
+                                {
+                                    if let Some(retained) = CfRef::retain(child) {
+                                        stack.push((retained, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
         }
     }
 
@@ -4968,5 +5259,34 @@ mod tests {
         let gen_pts = resolve_safe_scroll_points(win, &[], false, &[general_hud]);
         assert!(!point_overlaps_any_rect(gen_pts.primary, &[general_hud], 8.0));
         assert_ne!(gen_pts.primary, gen_pts.fallback);
+    }
+
+    #[test]
+    fn enhanced_web_ax_classifies_browsers_and_electron_and_deduplicates_per_pid() {
+        assert_eq!(
+            classify_enhanced_ax_mode(Some("company.thebrowser.dia"), "Dia"),
+            EnhancedAxMode::BrowserWebAx
+        );
+        assert_eq!(
+            classify_enhanced_ax_mode(Some("com.google.Chrome"), "Google Chrome"),
+            EnhancedAxMode::BrowserWebAx
+        );
+        assert_eq!(
+            classify_enhanced_ax_mode(Some("com.microsoft.VSCode"), "Visual Studio Code"),
+            EnhancedAxMode::ElectronAndWebAx
+        );
+        assert_eq!(
+            classify_enhanced_ax_mode(Some("com.apple.TextEdit"), "TextEdit"),
+            EnhancedAxMode::None
+        );
+
+        let mut seen = std::collections::HashSet::new();
+        assert!(mark_enhanced_ax_pid_once(&mut seen, 39575));
+        assert!(
+            !mark_enhanced_ax_pid_once(&mut seen, 39575),
+            "AXEnhancedUserInterface must only be set once per PID"
+        );
+        assert!(mark_enhanced_ax_pid_once(&mut seen, 40001));
+        assert!(!mark_enhanced_ax_pid_once(&mut seen, 0));
     }
 }

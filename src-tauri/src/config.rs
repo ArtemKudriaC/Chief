@@ -89,6 +89,9 @@ pub struct BrainConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion_fast: Option<crate::brain::Model>,
     pub web_search: bool,
+    /// Launch cancellable speculative fast-tier Anthropic requests on brief voice pauses
+    /// (`160–180ms`) with Strict Safety Hold on any non-overlay tool calls.
+    pub speculative_dispatch: bool,
 }
 
 impl Default for BrainConfig {
@@ -98,6 +101,7 @@ impl Default for BrainConfig {
             escalation: crate::brain::Model::Sonnet,
             companion_fast: None,
             web_search: true,
+            speculative_dispatch: true,
         }
     }
 }

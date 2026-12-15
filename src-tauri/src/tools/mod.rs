@@ -2,9 +2,11 @@ mod app_ui;
 mod calendar;
 mod cards;
 mod cdp;
+pub mod closed_loop;
 pub mod code;
 pub mod custom;
 pub mod gui;
+pub mod icon_cache;
 mod images;
 pub mod screen;
 pub mod screen_index;
@@ -104,6 +106,10 @@ pub enum Operation {
     OverlayClear,
     UiActSequence(Vec<sequence::UiStep>),
     InspectRegion(crate::os::coords::NormalizedTopLeftRect),
+    WaitAndAct(closed_loop::WaitAndActRequest),
+    ScrollUntil(closed_loop::ScrollUntilRequest),
+    DragToValue(closed_loop::DragToValueRequest),
+    CaptureFilmstrip(closed_loop::CaptureFilmstripRequest),
     ProposeMemory(WriteProposal),
     LoadPlaybook(String),
     SavePlaybook(WriteProposal),
@@ -169,6 +175,7 @@ pub struct ToolSession {
     gui: gui::Gui,
     live_screen_index: Option<screen_index::ScreenIndex>,
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
+    ephemeral_ram_frame: Option<crate::os::live_capture::LiveFrame>,
     som_tags: Vec<screen_index::SomTag>,
     user_requested_file_save: bool,
     active_chat_target: Option<(String, String)>,
@@ -618,8 +625,12 @@ impl Registry {
             | Operation::OverlayCallout(_)
             | Operation::OverlaySteps { .. }
             | Operation::OverlayClear
-            | Operation::UiActSequence(_) => {
-                bail!("Overlay and batched GUI actions are executed with the Tauri AppHandle by the router")
+            | Operation::UiActSequence(_)
+            | Operation::WaitAndAct(_)
+            | Operation::ScrollUntil(_)
+            | Operation::DragToValue(_)
+            | Operation::CaptureFilmstrip(_) => {
+                bail!("Overlay, batched GUI, and closed-loop 30 FPS actions are executed with the Tauri AppHandle by the router")
             }
             Operation::InspectRegion(rect_norm) => {
                 let (output, geom, som_tags) =
@@ -750,6 +761,14 @@ impl ToolSession {
 
     pub fn set_attached_image_frame(&mut self, frame: crate::os::coords::ImageFrameGeometry) {
         self.attached_image_frame = Some(frame);
+    }
+
+    pub fn set_ephemeral_ram_frame(&mut self, frame: crate::os::live_capture::LiveFrame) {
+        self.ephemeral_ram_frame = Some(frame);
+    }
+
+    pub fn ephemeral_ram_frame(&self) -> Option<&crate::os::live_capture::LiveFrame> {
+        self.ephemeral_ram_frame.as_ref()
     }
 
     pub fn set_som_tags(&mut self, tags: Vec<screen_index::SomTag>) {
@@ -1068,11 +1087,15 @@ enum Builtin {
     OverlayClear,
     UiActSequence,
     InspectRegion,
+    WaitAndAct,
+    ScrollUntil,
+    DragToValue,
+    CaptureFilmstrip,
     Escalate,
 }
 
 impl Builtin {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 43] = [
         Self::OpenUrl,
         Self::OpenApp,
         Self::ClipboardRead,
@@ -1111,6 +1134,10 @@ impl Builtin {
         Self::OverlayClear,
         Self::UiActSequence,
         Self::InspectRegion,
+        Self::WaitAndAct,
+        Self::ScrollUntil,
+        Self::DragToValue,
+        Self::CaptureFilmstrip,
         Self::Escalate,
     ];
 
@@ -1154,6 +1181,10 @@ impl Builtin {
             "overlay_clear",
             "ui_act_sequence",
             "inspect_region",
+            "wait_and_act",
+            "scroll_until",
+            "drag_to_value",
+            "capture_filmstrip",
             "escalate",
             "web_search",
         ]
@@ -1199,6 +1230,10 @@ impl Builtin {
             Self::OverlayClear => "overlay_clear",
             Self::UiActSequence => "ui_act_sequence",
             Self::InspectRegion => "inspect_region",
+            Self::WaitAndAct => "wait_and_act",
+            Self::ScrollUntil => "scroll_until",
+            Self::DragToValue => "drag_to_value",
+            Self::CaptureFilmstrip => "capture_filmstrip",
             Self::Escalate => "escalate",
         }
     }
@@ -1624,6 +1659,89 @@ impl Tool for Builtin {
                     }
                 });
             }
+            Self::WaitAndAct => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Closed-loop local 30 FPS watcher (zero LLM polling): waits for pixel_change, text_appears, text_disappears, or control_enabled (default timeout 15000ms, max 60000ms) and immediately executes then_action (notify, overlay_highlight, activate_app, or click) in ~20–40ms on trigger.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "condition": {
+                                "type": "object",
+                                "description": "One of {\"type\":\"pixel_change\"}, {\"type\":\"text_appears\",\"text\":\"...\"}, {\"type\":\"text_disappears\",\"text\":\"...\"}, or {\"type\":\"control_enabled\",\"text_query\":\"...\"}"
+                            },
+                            "region_norm": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                                "minItems": 4,
+                                "maxItems": 4,
+                                "description": "Optional [x, y, width, height] normalized [0..1] region inside active window"
+                            },
+                            "timeout_ms": {"type": "integer", "description": "Timeout in ms (default 15000, max 60000)"},
+                            "then_action": {
+                                "type": "object",
+                                "description": "Optional action on trigger: {\"type\":\"notify\"} (default), {\"type\":\"overlay_highlight\",\"label\":\"...\"}, {\"type\":\"activate_app\",\"app_name\":\"...\"}, or {\"type\":\"click\"}"
+                            }
+                        },
+                        "required": ["condition"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::ScrollUntil => {
+                return json!({
+                    "name": self.name(),
+                    "description": "High-speed local pipelined pixel-scroll + parallel 3-worker ANE OCR search: scrolls up/down until target_text appears (early-stopping on match), returns its screen bounding box, and optionally highlights it.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "app_name": {"type": "string", "description": "Optional app name to focus first"},
+                            "target_text": {"type": "string", "description": "Case-insensitive text substring to find while scrolling"},
+                            "direction": {"type": "string", "enum": ["up", "down"], "description": "Scroll direction (default 'down')"},
+                            "max_pages": {"type": "integer", "description": "Maximum scroll pages (default 25, max 50)"},
+                            "then_action": {
+                                "type": "object",
+                                "description": "Optional action on match: {\"type\":\"overlay_highlight\",\"label\":\"...\"} (default) or {\"type\":\"notify\"}"
+                            }
+                        },
+                        "required": ["target_text"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::DragToValue => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Closed-loop local slider/scrubber drag: shows a 200ms trajectory preview and drags in calibrated steps reading live AXValue / adjacent OCR numeric readout until within tolerance of target_value.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "node_id": {"type": "integer", "description": "Slider/scrubber node #id from live ScreenIndex"},
+                            "text_query": {"type": "string", "description": "Fallback text query to locate the slider/scrubber"},
+                            "target_value": {"type": "number", "description": "Desired numeric target (e.g. 75 for 75%, 0.5 for 0.5)"},
+                            "axis": {"type": "string", "enum": ["horizontal", "vertical"], "description": "Drag axis (default 'horizontal')"},
+                            "max_steps": {"type": "integer", "description": "Max closed-loop steps (default 8, max 16)"}
+                        },
+                        "required": ["target_value"],
+                        "additionalProperties": false
+                    }
+                });
+            }
+            Self::CaptureFilmstrip => {
+                return json!({
+                    "name": self.name(),
+                    "description": "Capture a short temporal filmstrip (default 2000ms, max 4000ms, read-only) of animations, loading spinners, or video playback, selecting up to 4 highest-delta keyframes composited into a 2x2 JPEG contact sheet with burned-in timestamps.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "duration_ms": {"type": "integer", "description": "Capture window in ms (default 2000, range 400..=4000)"},
+                            "max_frames": {"type": "integer", "description": "Number of keyframes (2..=4, default 4)"}
+                        },
+                        "required": [],
+                        "additionalProperties": false
+                    }
+                });
+            }
             Self::DesktopClick => {
                 return json!({
                     "name": self.name(),
@@ -1807,6 +1925,10 @@ impl Tool for Builtin {
             | Self::OverlayClear
             | Self::UiActSequence
             | Self::InspectRegion
+            | Self::WaitAndAct
+            | Self::ScrollUntil
+            | Self::DragToValue
+            | Self::CaptureFilmstrip
             | Self::ShowCard => unreachable!(),
             Self::Escalate => (
                 "Switch this turn to Sonnet for complex multi-step reasoning",
@@ -2011,6 +2133,135 @@ impl Tool for Builtin {
                 }
                 let color = parse_opt_short_string(input, "color", 32)?;
                 read(Operation::OverlaySteps { steps, color })
+            }
+            Self::WaitAndAct => {
+                let condition: closed_loop::WaitCondition = serde_json::from_value(
+                    input
+                        .get("condition")
+                        .cloned()
+                        .context("wait_and_act requires condition")?,
+                )
+                .context("Invalid wait_and_act condition")?;
+                let region_norm = match input.get("region_norm") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        serde_json::from_value::<[f64; 4]>(v.clone())
+                            .context("region_norm must be [x, y, width, height]")?,
+                    ),
+                };
+                let timeout_ms = input
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(closed_loop::DEFAULT_WAIT_TIMEOUT_MS)
+                    .clamp(500, closed_loop::MAX_WAIT_TIMEOUT_MS);
+                let then_action: closed_loop::ThenAction = match input.get("then_action") {
+                    None | Some(Value::Null) => closed_loop::ThenAction::Notify,
+                    Some(v) => serde_json::from_value(v.clone())
+                        .context("Invalid wait_and_act then_action")?,
+                };
+                let requires_confirm = matches!(then_action, closed_loop::ThenAction::Click);
+                let op = Operation::WaitAndAct(closed_loop::WaitAndActRequest {
+                    condition,
+                    region_norm,
+                    timeout_ms,
+                    then_action,
+                });
+                if requires_confirm {
+                    approved(
+                        op,
+                        "Wait for UI condition and click the matched target".to_owned(),
+                    )
+                } else {
+                    read(op)
+                }
+            }
+            Self::ScrollUntil => {
+                let app_name = parse_opt_short_string(input, "app_name", 120)?;
+                let target_text = text("target_text", 120)?;
+                let direction = match input.get("direction").and_then(Value::as_str) {
+                    Some("up") => app_ui::ScrollDirection::Up,
+                    _ => app_ui::ScrollDirection::Down,
+                };
+                let max_pages = input
+                    .get("max_pages")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(closed_loop::DEFAULT_SCROLL_UNTIL_MAX_PAGES)
+                    .clamp(1, closed_loop::MAX_SCROLL_UNTIL_PAGES);
+                let then_action: closed_loop::ThenAction = match input.get("then_action") {
+                    None | Some(Value::Null) => closed_loop::ThenAction::OverlayHighlight {
+                        label: Some(target_text.clone()),
+                    },
+                    Some(v) => serde_json::from_value(v.clone())
+                        .context("Invalid scroll_until then_action")?,
+                };
+                let requires_confirm = matches!(then_action, closed_loop::ThenAction::Click);
+                let op = Operation::ScrollUntil(closed_loop::ScrollUntilRequest {
+                    app_name,
+                    target_text,
+                    direction,
+                    max_pages,
+                    then_action,
+                });
+                if requires_confirm {
+                    approved(
+                        op,
+                        "Scroll until target text appears and click it".to_owned(),
+                    )
+                } else {
+                    read(op)
+                }
+            }
+            Self::DragToValue => {
+                let node_id = parse_opt_node_id(input)?;
+                let text_query = parse_opt_short_string(input, "text_query", 120)?;
+                if node_id.is_none() && text_query.is_none() {
+                    bail!("drag_to_value requires node_id or text_query");
+                }
+                let target_value = input
+                    .get("target_value")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .context("drag_to_value requires finite numeric target_value")?;
+                let axis = match input.get("axis").and_then(Value::as_str) {
+                    Some("vertical") => closed_loop::DragAxis::Vertical,
+                    _ => closed_loop::DragAxis::Horizontal,
+                };
+                let max_steps = input
+                    .get("max_steps")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(closed_loop::DEFAULT_DRAG_MAX_STEPS)
+                    .clamp(1, closed_loop::MAX_DRAG_STEPS);
+                approved(
+                    Operation::DragToValue(closed_loop::DragToValueRequest {
+                        node_id,
+                        text_query,
+                        target_value,
+                        axis,
+                        max_steps,
+                    }),
+                    format!("Drag slider/scrubber to value {target_value}"),
+                )
+            }
+            Self::CaptureFilmstrip => {
+                let duration_ms = input
+                    .get("duration_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(closed_loop::DEFAULT_FILMSTRIP_DURATION_MS)
+                    .clamp(400, closed_loop::MAX_FILMSTRIP_DURATION_MS);
+                let max_frames = input
+                    .get("max_frames")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(closed_loop::DEFAULT_FILMSTRIP_FRAMES)
+                    .clamp(2, 4);
+                read(Operation::CaptureFilmstrip(
+                    closed_loop::CaptureFilmstripRequest {
+                        duration_ms,
+                        max_frames,
+                    },
+                ))
             }
             Self::DesktopKeys => {
                 let raw = text("keys", 40)?;
@@ -2546,6 +2797,37 @@ pub async fn execute_overlay_highlight(
         req.color.as_deref(),
         req.ttl_ms,
     )?;
+    // Auto-learn icon-only visual targets resolved via Cloud Vision (`image_point` / `image_rect`)
+    // into `~/.chief/icon_cache.json` using Apple Neural Engine `VNFeaturePrint` (non-blocking).
+    if req.image_point.is_some() || req.image_rect.is_some() {
+        if let Some(frame) = session.ephemeral_ram_frame().cloned() {
+            let pid = idx.pid;
+            let win_rect = idx.window_rect;
+            let url_host = icon_cache::extract_url_host(idx.active_url.as_deref());
+            let resolved_rect = target.rect;
+            let mut aliases = Vec::new();
+            if let Some(ref l) = label {
+                aliases.push(l.clone());
+            }
+            if let Some(ref q) = req.text_query {
+                aliases.push(q.clone());
+            }
+            if !aliases.is_empty() && pid > 0 {
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(bid) = crate::os::ax::bundle_id_for_pid(pid) {
+                        let _ = icon_cache::learn_icon_from_frame(
+                            &frame,
+                            win_rect,
+                            &bid,
+                            &url_host,
+                            aliases,
+                            resolved_rect,
+                        );
+                    }
+                });
+            }
+        }
+    }
     Ok(Output::text(format!(
         "Displayed click-through highlight {id} on screen{}. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
         label
@@ -2588,6 +2870,35 @@ pub async fn execute_overlay_callout(
         req.color.as_deref(),
         req.ttl_ms,
     )?;
+    if req.image_point.is_some() || req.image_rect.is_some() {
+        if let Some(frame) = session.ephemeral_ram_frame().cloned() {
+            let pid = idx.pid;
+            let win_rect = idx.window_rect;
+            let url_host = icon_cache::extract_url_host(idx.active_url.as_deref());
+            let resolved_rect = target.rect;
+            let mut aliases = Vec::new();
+            if let Some(ref q) = req.text_query {
+                aliases.push(q.clone());
+            }
+            if aliases.is_empty() && req.text.chars().count() <= 40 {
+                aliases.push(req.text.clone());
+            }
+            if !aliases.is_empty() && pid > 0 {
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(bid) = crate::os::ax::bundle_id_for_pid(pid) {
+                        let _ = icon_cache::learn_icon_from_frame(
+                            &frame,
+                            win_rect,
+                            &bid,
+                            &url_host,
+                            aliases,
+                            resolved_rect,
+                        );
+                    }
+                });
+            }
+        }
+    }
     Ok(Output::text(format!(
         "Displayed click-through callout {id} on screen: “{}”. Give a brief 1–2 sentence answer without reading pixel coordinates aloud.",
         req.text

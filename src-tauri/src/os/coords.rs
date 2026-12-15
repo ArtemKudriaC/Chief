@@ -811,4 +811,33 @@ mod tests {
         assert!((local_rect.width - 200.0).abs() < 1e-6);
         assert!((local_rect.height - 40.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn active_window_960px_tight_crop_round_trips_zero_offset_on_retina() {
+        // Retina 2x primary MacBook display (1512x982 logical pts).
+        let disp = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0);
+        // Active browser window at non-zero origin (120, 48), logical 1280x800,
+        // tightly cropped and downscaled to max_edge=960 -> 960x600 px (scale 0.75 px/pt).
+        let frame = ImageFrameGeometry {
+            container: LogicalRect::new(120.0, 48.0, 1280.0, 800.0),
+            image_width: 960,
+            image_height: 600,
+            display: disp,
+        };
+        // Icon at global logical (320, 128), size 32x32 -> window-local (200, 80) -> image (150, 60), size 24x24.
+        let projected = frame
+            .project_image_rect_display_local(ImageRect::new(150.0, 60.0, 24.0, 24.0))
+            .unwrap();
+        assert!((projected.x - 320.0).abs() < 1e-6);
+        assert!((projected.y - 128.0).abs() < 1e-6);
+        assert!((projected.width - 32.0).abs() < 1e-6);
+        assert!((projected.height - 32.0).abs() < 1e-6);
+
+        // Image point at center (162, 72) -> global logical center (336, 144) -> 44x44 box at (314, 122).
+        let pt_box = frame
+            .project_image_point_display_local(ImagePoint::new(162.0, 72.0), 44.0)
+            .unwrap();
+        assert!((pt_box.x - 314.0).abs() < 1e-6);
+        assert!((pt_box.y - 122.0).abs() < 1e-6);
+    }
 }

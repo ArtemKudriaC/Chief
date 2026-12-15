@@ -55,14 +55,14 @@ impl Drop for CursorRestoreGuard {
 /// for the duration of a local scroll pass and unconditionally restores them on `Drop` — even on
 /// early error, cancel, or unwind.
 #[cfg(target_os = "macos")]
-struct HudMousePassthroughGuard {
+pub(crate) struct HudMousePassthroughGuard {
     windows: Vec<tauri::WebviewWindow>,
     rects: Vec<ax::ScreenRect>,
 }
 
 #[cfg(target_os = "macos")]
 impl HudMousePassthroughGuard {
-    fn acquire(app: Option<&AppHandle>) -> Self {
+    pub(crate) fn acquire(app: Option<&AppHandle>) -> Self {
         let mut windows = Vec::new();
         let mut rects = Vec::new();
         if let Some(app) = app {
@@ -91,6 +91,10 @@ impl HudMousePassthroughGuard {
             }
         }
         Self { windows, rects }
+    }
+
+    pub(crate) fn rects(&self) -> &[ax::ScreenRect] {
+        &self.rects
     }
 }
 
