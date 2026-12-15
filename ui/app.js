@@ -90,6 +90,7 @@ content.addEventListener("scroll", syncScrollEdges, { passive: true });
 
 let phase = "idle";
 let phaseLabel = "Idle";
+let interruptNotice = "";
 let compact = false;
 let micEnabled = true;
 let voiceCapture = false;
@@ -169,7 +170,10 @@ function setPhase(next, label) {
   phase = next;
   phaseLabel = label;
   hud.dataset.phase = next;
-  stateEl.textContent = (followUpActive && next === "idle") ? "Listening…" : label;
+  if (next !== "idle") interruptNotice = "";
+  stateEl.textContent = interruptNotice && next === "idle"
+    ? interruptNotice
+    : (followUpActive && next === "idle") ? "Listening…" : label;
   syncWave();
   syncSummaryClamp();
   syncContent();
@@ -541,6 +545,7 @@ const handlers = {
   },
   progress(event) {
     const text = typeof event.text === "string" ? event.text.trim() : "";
+    interruptNotice = text === "Остановлено." ? text : "";
     stateEl.textContent = text || phaseLabel;
   },
   sources(event) {
@@ -699,10 +704,9 @@ textInput.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && followUpActive && composer.hidden) {
-    event.preventDefault();
-    invoke("hud_cancel_followup").catch(console.error);
-  }
+  if (event.key !== "Escape" || event.target === textInput) return;
+  event.preventDefault();
+  invoke("hud_interrupt").catch(console.error);
 });
 
 // Also available from the tray and the global debug shortcut.

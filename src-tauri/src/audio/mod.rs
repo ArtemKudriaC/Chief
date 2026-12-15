@@ -1,3 +1,4 @@
+mod aec;
 mod barge_in;
 pub mod capture;
 pub mod duplex;
@@ -224,7 +225,8 @@ pub async fn test_voice(app: AppHandle, config: AudioConfig, text: &str) -> Resu
 impl Audio {
     pub fn start(app: AppHandle, config: AudioConfig) -> Result<Self> {
         let models = Models::from_config();
-        let playback = Playback::spawn(models.clone(), config.clone())?;
+        let aec_processor = aec::new_processor()?;
+        let playback = Playback::spawn(models.clone(), config.clone(), aec_processor.clone())?;
         let audio_playback = playback.clone();
         let (mic, settings) = crossbeam_channel::unbounded();
         let (utterances, speech) = crossbeam_channel::bounded(1);
@@ -280,6 +282,7 @@ impl Audio {
                     capture_playback,
                     capture_reflex_finish,
                     capture_barge_in_busy,
+                    aec_processor,
                 )
             })?;
         Ok(Self {
@@ -497,6 +500,60 @@ pub(crate) fn barge_in_onset_plan(phase: Phase) -> Option<BargeInOnsetPlan> {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn barge_in_listen_active(
+    voice_barge_in: bool,
+    has_target: bool,
+    barge_in_busy: bool,
+    confirmation_pending: bool,
+    voice_turn_active: bool,
+    playback_speaking: bool,
+    phase: Phase,
+) -> bool {
+    voice_barge_in
+        && !has_target
+        && !barge_in_busy
+        && !confirmation_pending
+        && (playback_speaking
+            || (voice_turn_active
+                && matches!(phase, Phase::Speaking | Phase::Thinking | Phase::Acting)))
+}
+
+const BARGE_IN_LOG_INTERVAL: Duration = Duration::from_millis(120);
+const AEC_WARMUP: Duration = Duration::from_millis(350);
+
+fn round4(value: f32) -> f32 {
+    (value * 10_000.0).round() / 10_000.0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_barge_in_eval(
+    last_log: &mut Instant,
+    phase: Phase,
+    mic_rms: f32,
+    residual_rms: f32,
+    tts_rms: f32,
+    threshold: f32,
+    vad: bool,
+    triggered: bool,
+    force: bool,
+) {
+    if !force && last_log.elapsed() < BARGE_IN_LOG_INTERVAL {
+        return;
+    }
+    *last_log = Instant::now();
+    tracing::info!(
+        phase = ?phase,
+        mic_rms = round4(mic_rms),
+        aec_residual_rms = round4(residual_rms),
+        tts_rms = round4(tts_rms),
+        threshold = round4(threshold),
+        vad,
+        triggered,
+        "barge_in_eval"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     app: AppHandle,
     models: Models,
@@ -509,8 +566,12 @@ fn capture_loop(
     playback: Playback,
     reflex_finish: Arc<AtomicBool>,
     barge_in_busy: Arc<AtomicBool>,
+    aec_processor: Arc<webrtc_audio_processing::Processor>,
 ) {
     let state = app.state::<AppState>();
+    let mut capture_aec = aec::CaptureAec::new(aec_processor);
+    let mut barge_log_at = Instant::now() - BARGE_IN_LOG_INTERVAL;
+    let mut aec_audio_since: Option<Instant> = None;
     let (frames_tx, frames_rx) = crossbeam_channel::bounded(32);
     let (vpio_mic_tx, vpio_mic_rx) = crossbeam_channel::bounded::<[f32; FRAME]>(64);
     let (errors_tx, errors_rx) = crossbeam_channel::bounded(1);
@@ -1202,16 +1263,36 @@ fn capture_loop(
                 // 3. Hands-free voice barge-in ONLY while TTS audio is actively playing out
                 // of the speaker past the 350ms AEC convergence window.
                 let vpio_phase = state.phase();
-                if config.voice_barge_in
-                    && !barge_in_busy.load(Ordering::Acquire)
-                    && app.state::<Confirmations>().latest_id().is_none()
-                    && (playback.is_actively_playing()
-                        || (state.voice_turn_active()
-                            && matches!(vpio_phase, Phase::Thinking | Phase::Acting)
-                            && !playback.is_speaking()))
+                let vpio_speaking = playback.is_speaking() || playback.is_actively_playing();
+                if !state.cancel.load(Ordering::Acquire)
+                    && barge_in_listen_active(
+                        config.voice_barge_in,
+                        false,
+                        barge_in_busy.load(Ordering::Acquire),
+                        app.state::<Confirmations>().latest_id().is_some(),
+                        state.voice_turn_active(),
+                        vpio_speaking,
+                        vpio_phase,
+                    )
                 {
+                    let residual_rms = capture::rms(&aec_frame);
+                    let tts_rms = playback.output_rms();
+                    let threshold = barge_in_gate.threshold();
                     let vad_detected = endpoint.detect_barge_in(&aec_frame);
-                    match barge_in_gate.push_with_echo(&aec_frame, vad_detected, 0.0) {
+                    let action = barge_in_gate.push(&aec_frame, vad_detected);
+                    let triggered = matches!(action, BargeInAction::Trigger(_));
+                    log_barge_in_eval(
+                        &mut barge_log_at,
+                        vpio_phase,
+                        residual_rms,
+                        residual_rms,
+                        tts_rms,
+                        threshold,
+                        vad_detected,
+                        triggered,
+                        triggered || !matches!(action, BargeInAction::None),
+                    );
+                    match action {
                         BargeInAction::None => {}
                         BargeInAction::Duck => {
                             playback.set_duck(true);
@@ -1352,6 +1433,25 @@ fn capture_loop(
                     continue;
                 }
 
+                let barge_phase = state.phase();
+                let barge_speaking = playback.is_speaking()
+                    || playback.is_actively_playing_any_sink()
+                    || state.voice_turn_active()
+                        && matches!(
+                            barge_phase,
+                            Phase::Speaking | Phase::Thinking | Phase::Acting
+                        );
+                let barge_active = !state.cancel.load(Ordering::Acquire)
+                    && held.is_none()
+                    && barge_in_listen_active(
+                        config.voice_barge_in,
+                        false,
+                        barge_in_busy.load(Ordering::Acquire),
+                        app.state::<Confirmations>().latest_id().is_some(),
+                        state.voice_turn_active(),
+                        barge_speaking,
+                        barge_phase,
+                    );
                 let event = if target.is_some() {
                     if in_followup {
                         if let Some(m) = &followup_metrics {
@@ -1377,31 +1477,47 @@ fn capture_loop(
                         maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
                     }
                     outcome
-                } else if config.voice_barge_in
-                    && held.is_none()
-                    && !barge_in_busy.load(Ordering::Acquire)
-                    && app.state::<Confirmations>().latest_id().is_none()
-                    && (playback.is_speaking()
-                        || playback.is_actively_playing_any_sink()
-                        || (state.voice_turn_active()
-                            && matches!(
-                                state.phase(),
-                                Phase::Speaking | Phase::Thinking | Phase::Acting
-                            )))
-                {
-                    let echo_rms = playback.output_rms();
-                    let vad_detected = endpoint.detect_barge_in(&frame.samples);
-                    match barge_in_gate.push_with_echo(&frame.samples, vad_detected, echo_rms) {
+                } else if barge_active {
+                    let phase = barge_phase;
+                    let mic_rms = capture::rms(&frame.samples);
+                    let residual = capture_aec.process(&frame.samples);
+                    let residual_rms = capture::rms(&residual);
+                    let tts_rms = playback.output_rms();
+                    let threshold = barge_in_gate.threshold();
+                    let now = Instant::now();
+                    if !playback.is_speaking() {
+                        aec_audio_since = None;
+                    } else if aec_audio_since.is_none() && tts_rms >= 0.005 {
+                        aec_audio_since = Some(now);
+                    }
+                    let aec_warming = aec_audio_since
+                        .is_some_and(|started| now.duration_since(started) < AEC_WARMUP);
+                    let vad_detected = endpoint.detect_barge_in(&residual);
+                    let action = barge_in_gate.push(&residual, vad_detected && !aec_warming);
+                    let triggered = matches!(action, BargeInAction::Trigger(_));
+                    log_barge_in_eval(
+                        &mut barge_log_at,
+                        phase,
+                        mic_rms,
+                        residual_rms,
+                        tts_rms,
+                        threshold,
+                        vad_detected,
+                        triggered,
+                        triggered || !matches!(action, BargeInAction::None),
+                    );
+                    match action {
                         BargeInAction::None => {}
                         BargeInAction::Duck => playback.set_duck(true),
                         BargeInAction::Restore => playback.set_duck(false),
                         BargeInAction::Trigger(preroll) => {
-                            let phase = state.phase();
                             if let Some(plan) = barge_in_onset_plan(phase) {
                                 playback.set_duck(false);
                                 if plan.halt_tts {
                                     playback.halt_now();
                                 }
+                                capture_aec.clear_buffers();
+                                aec_audio_since = None;
                                 if plan.freeze_ui {
                                     crate::os::live_capture::trigger_speech_onset_prestage(&app);
                                 }
@@ -2272,6 +2388,52 @@ mod tests {
         let (too_quiet, _) =
             detect_ptt_whisper_mode(&dead_silence, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
         assert!(!too_quiet);
+    }
+
+    #[test]
+    fn speaking_phase_routes_frames_to_barge_in_gate_and_triggers_speech_onset_freeze() {
+        for phase in [Phase::Speaking, Phase::Thinking, Phase::Acting] {
+            assert!(
+                barge_in_listen_active(true, false, false, false, true, true, phase),
+                "active playback must evaluate barge-in during {phase:?}"
+            );
+            assert!(
+                barge_in_listen_active(true, false, false, false, true, false, phase),
+                "voice turn must keep evaluating barge-in during {phase:?} even without a sink flag"
+            );
+        }
+        assert!(!barge_in_listen_active(false, false, false, false, true, true, Phase::Speaking));
+        assert!(!barge_in_listen_active(true, true, false, false, true, true, Phase::Speaking));
+        assert!(!barge_in_listen_active(true, false, true, false, true, true, Phase::Speaking));
+        assert!(!barge_in_listen_active(true, false, false, true, true, true, Phase::Speaking));
+        assert!(!barge_in_listen_active(true, false, false, false, false, false, Phase::Idle));
+        assert!(!barge_in_listen_active(true, false, false, false, false, false, Phase::Listening));
+
+        let mut gate = BargeInGate::default();
+        let residual_echo = vec![0.004_f32; capture::FRAME];
+        for _ in 0..30 {
+            assert_eq!(gate.push(&residual_echo, true), BargeInAction::None);
+        }
+        let post_aec_speech = vec![0.08_f32; capture::FRAME];
+        let mut ducked = false;
+        let mut triggered = None;
+        for _ in 0..8 {
+            match gate.push(&post_aec_speech, true) {
+                BargeInAction::None => {}
+                BargeInAction::Duck => ducked = true,
+                BargeInAction::Restore => panic!("sustained speech must not restore"),
+                BargeInAction::Trigger(preroll) => {
+                    triggered = Some(preroll);
+                    break;
+                }
+            }
+        }
+        assert!(ducked, "barge-in must duck before hard cut");
+        let preroll = triggered.expect("post-AEC user speech during Speaking must trigger");
+        assert_eq!(preroll.len(), (capture::RATE as usize) * 1000 / 1000);
+        let plan = barge_in_onset_plan(Phase::Speaking).expect("Speaking accepts barge-in");
+        assert!(plan.halt_tts, "Speaking barge-in must halt TTS");
+        assert!(plan.freeze_ui, "Speaking barge-in must freeze ui_act");
     }
 
     #[test]

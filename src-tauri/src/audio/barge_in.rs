@@ -9,10 +9,7 @@ pub const PREROLL_MS: u32 = 1000;
 pub const DUCK_ONSET_MS: u32 = 96;
 pub const CUT_ONSET_MS: u32 = 128;
 pub const RESTORE_SILENCE_MS: u32 = 300;
-/// Residual-echo energy gate on top of Silero VAD during active TTS playback.
 pub const DEFAULT_MIN_RMS: f32 = 0.015;
-pub const DEFAULT_ECHO_MARGIN: f32 = 0.55;
-pub const ECHO_ENVELOPE_RELEASE: f32 = 0.90;
 
 fn ms_to_samples(ms: u32) -> usize {
     (RATE as u64 * u64::from(ms) / 1000) as usize
@@ -36,8 +33,6 @@ pub struct BargeInGate {
     cut_samples: usize,
     restore_silence_samples: usize,
     min_rms: f32,
-    echo_margin: f32,
-    echo_envelope: f32,
     speech_samples: usize,
     quiet_samples: usize,
     ducked: bool,
@@ -59,8 +54,6 @@ impl BargeInGate {
             cut_samples: ms_to_samples(CUT_ONSET_MS),
             restore_silence_samples: ms_to_samples(RESTORE_SILENCE_MS),
             min_rms: min_rms.max(0.0),
-            echo_margin: DEFAULT_ECHO_MARGIN,
-            echo_envelope: 0.0,
             speech_samples: 0,
             quiet_samples: 0,
             ducked: false,
@@ -69,7 +62,6 @@ impl BargeInGate {
 
     pub fn reset(&mut self) {
         self.preroll.clear();
-        self.echo_envelope = 0.0;
         self.speech_samples = 0;
         self.quiet_samples = 0;
         self.ducked = false;
@@ -79,39 +71,16 @@ impl BargeInGate {
         self.ducked
     }
 
-    pub fn echo_threshold(&self, tts_output_rms: f32) -> f32 {
-        let echo = if tts_output_rms.is_finite() {
-            tts_output_rms.max(0.0)
-        } else {
-            0.0
-        };
+    pub fn threshold(&self) -> f32 {
         self.min_rms
-            .max(self.echo_envelope.max(echo) * self.echo_margin)
     }
 
-    /// Processes a 16 kHz AEC-cleaned mic frame along with Silero VAD's detection decision.
-    #[cfg(test)]
     pub fn push(&mut self, frame: &[f32], vad_detected: bool) -> BargeInAction {
-        self.push_with_echo(frame, vad_detected, 0.0)
-    }
-
-    pub fn push_with_echo(
-        &mut self,
-        frame: &[f32],
-        vad_detected: bool,
-        tts_output_rms: f32,
-    ) -> BargeInAction {
         let excess = (self.preroll.len() + frame.len()).saturating_sub(self.preroll_cap);
         self.preroll.drain(..excess.min(self.preroll.len()));
         self.preroll.extend(frame.iter().copied());
 
-        let threshold = self.echo_threshold(tts_output_rms);
-        self.echo_envelope = (self.echo_envelope * ECHO_ENVELOPE_RELEASE)
-            .max(if tts_output_rms.is_finite() {
-                tts_output_rms.max(0.0)
-            } else {
-                0.0
-            });
+        let threshold = self.threshold();
         let speech = vad_detected && rms(frame) >= threshold;
         if speech {
             self.speech_samples += frame.len();
@@ -218,31 +187,28 @@ mod tests {
     }
 
     #[test]
-    fn echo_alone_stays_closed_without_voice_processing_while_user_speech_opens() {
+    fn post_aec_residual_echo_stays_closed_while_user_speech_opens() {
         let mut gate = BargeInGate::default();
-        let tts_output_rms = 0.20_f32;
-        assert!((gate.echo_threshold(tts_output_rms) - 0.11).abs() < 1e-6);
         for _ in 0..40 {
-            let bleed = vec![0.08_f32; 512];
+            let residual_echo = vec![0.008_f32; 512];
             assert_eq!(
-                gate.push_with_echo(&bleed, true, tts_output_rms),
-                BargeInAction::None
+                gate.push(&residual_echo, true),
+                BargeInAction::None,
+                "AEC residual echo below threshold must never trigger barge-in"
             );
         }
         assert!(!gate.is_ducked());
 
         let mut trigger_at = None;
         for idx in 0..8 {
-            let speech = vec![0.16_f32; 512];
-            if let BargeInAction::Trigger(preroll) =
-                gate.push_with_echo(&speech, true, tts_output_rms)
-            {
+            let speech = vec![0.08_f32; 512];
+            if let BargeInAction::Trigger(preroll) = gate.push(&speech, true) {
                 trigger_at = Some((idx + 1) * 32);
                 assert_eq!(preroll.len(), ms_to_samples(PREROLL_MS));
                 break;
             }
         }
-        let ms = trigger_at.expect("user speech above echo envelope must trigger barge-in");
+        let ms = trigger_at.expect("post-AEC user speech above threshold must trigger barge-in");
         assert!(
             (120..=160).contains(&ms),
             "barge-in onset must fire within ~120-160ms, got {ms}ms"

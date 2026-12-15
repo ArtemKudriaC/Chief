@@ -78,7 +78,12 @@ fn card_dismissed(app: AppHandle, card_id: String) {
 
 #[tauri::command]
 fn stop(app: AppHandle) {
-    kill_switch(&app);
+    keyboard_interrupt(&app);
+}
+
+#[tauri::command]
+fn hud_interrupt(app: AppHandle) {
+    keyboard_interrupt(&app);
 }
 
 #[tauri::command]
@@ -271,7 +276,12 @@ pub fn interrupt_turn(app: &AppHandle, reason: &str) -> u64 {
 }
 
 pub fn kill_switch(app: &AppHandle) -> u64 {
+    if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+        audio.halt_playback();
+    }
     let generation = app.state::<AppState>().cancel_all();
+    brain::steer::clear_steer_waiter();
+    brain::steer::clear_partial_fast_path_state();
     for id in app.state::<Confirmations>().reject_all() {
         if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
             audio.stop_confirm_listen(id.clone());
@@ -290,6 +300,19 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
     hud::emit(app, ChiefEvent::FollowUp { active: false });
     hud::emit_state(app, Phase::Idle);
     tray::refresh(app);
+    generation
+}
+
+pub const INTERRUPT_LABEL: &str = "Остановлено.";
+
+pub fn keyboard_interrupt(app: &AppHandle) -> u64 {
+    let started = std::time::Instant::now();
+    let generation = kill_switch(app);
+    hud::emit(app, ChiefEvent::Progress { text: INTERRUPT_LABEL.into() });
+    tracing::info!(
+        elapsed_us = started.elapsed().as_micros(),
+        "Keyboard interrupt triggered"
+    );
     generation
 }
 
@@ -483,15 +506,16 @@ fn shortcut_plugin(cfg: &Config) -> tauri::plugin::TauriPlugin<tauri::Wry> {
         s.parse::<Shortcut>().map_err(|e| tracing::warn!("bad shortcut {s:?}: {e}")).ok()
     };
     let kill = parse(&cfg.shortcuts.kill_switch);
+    let interrupt = parse(&cfg.shortcuts.interrupt);
     let debug = parse(&cfg.shortcuts.debug_cards);
-    let all: Vec<Shortcut> = [kill, debug].into_iter().flatten().collect();
+    let all: Vec<Shortcut> = [kill, interrupt, debug].into_iter().flatten().collect();
 
     let builder = tauri_plugin_global_shortcut::Builder::new().with_handler(move |app, sc, ev| {
         if ev.state() != ShortcutState::Pressed {
             return;
         }
-        if Some(*sc) == kill {
-            kill_switch(app);
+        if Some(*sc) == kill || Some(*sc) == interrupt {
+            keyboard_interrupt(app);
         } else if Some(*sc) == debug {
             push_samples(app);
         }
@@ -675,6 +699,7 @@ fn main() {
             card_action,
             card_dismissed,
             stop,
+            hud_interrupt,
             mic_toggle,
             overlay_ready,
             hud_hide,
@@ -745,8 +770,21 @@ fn main() {
             let esc_handle = app.handle().clone();
             os::pointer_guard::set_double_esc_handler(move || {
                 tracing::info!("Global double-Esc kill switch triggered");
-                kill_switch(&esc_handle);
+                keyboard_interrupt(&esc_handle);
             });
+            let interrupt_handle = app.handle().clone();
+            os::pointer_guard::set_esc_interrupt_handler(move || {
+                let phase = interrupt_handle.state::<AppState>().phase();
+                let confirmation = interrupt_handle
+                    .state::<Confirmations>()
+                    .latest_id()
+                    .is_some();
+                if phase != Phase::Idle || (confirmation && hud_visible(&interrupt_handle)) {
+                    tracing::info!("Esc interrupt triggered");
+                    keyboard_interrupt(&interrupt_handle);
+                }
+            });
+            os::pointer_guard::start_esc_monitor();
             tray::build(app.handle())?;
             app.state::<audio::RuntimeAudio>().reload(app.handle(), cfg.audio.clone())?;
             if let Err(error) = settings::register_ptt(app.handle(), &cfg.shortcuts.push_to_talk) {

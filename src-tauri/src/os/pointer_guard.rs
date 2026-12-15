@@ -205,8 +205,11 @@ struct SharedGuardRuntime {
     state: Mutex<PointerSafetyState>,
     active_sessions: Mutex<usize>,
     double_esc_cb: Mutex<Option<DoubleEscCallback>>,
+    esc_interrupt_cb: Mutex<Option<DoubleEscCallback>>,
     #[cfg(target_os = "macos")]
     tap_handle: Mutex<Option<macos_tap::TapThread>>,
+    #[cfg(target_os = "macos")]
+    esc_tap_handle: Mutex<Option<macos_tap::TapThread>>,
 }
 
 impl SharedGuardRuntime {
@@ -215,8 +218,11 @@ impl SharedGuardRuntime {
             state: Mutex::new(PointerSafetyState::new()),
             active_sessions: Mutex::new(0),
             double_esc_cb: Mutex::new(None),
+            esc_interrupt_cb: Mutex::new(None),
             #[cfg(target_os = "macos")]
             tap_handle: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            esc_tap_handle: Mutex::new(None),
         }
     }
 }
@@ -233,6 +239,26 @@ pub fn set_double_esc_handler(cb: impl Fn() + Send + Sync + 'static) {
         .double_esc_cb
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
+}
+
+pub fn set_esc_interrupt_handler(cb: impl Fn() + Send + Sync + 'static) {
+    *runtime()
+        .esc_interrupt_cb
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(cb));
+}
+
+pub fn start_esc_monitor() {
+    #[cfg(target_os = "macos")]
+    {
+        let mut slot = runtime()
+            .esc_tap_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = macos_tap::TapThread::start_key_down();
+        }
+    }
 }
 
 pub fn note_user_approval() {
@@ -273,6 +299,14 @@ pub fn shutdown() {
     {
         if let Some(tap) = runtime()
             .tap_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            tap.stop();
+        }
+        if let Some(tap) = runtime()
+            .esc_tap_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -360,6 +394,7 @@ mod macos_tap {
     // `Default` tap returning the event unmodified (passive pass-through) uses the existing
     // Accessibility permission (`AXIsProcessTrusted`) and does NOT trigger Input Monitoring TCC.
     const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+    const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 8;
 
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
@@ -422,6 +457,51 @@ mod macos_tap {
 
     struct TapContext {
         port: CFMachPortRef,
+    }
+
+    extern "C" fn esc_tap_callback(
+        _proxy: CGEventTapProxy,
+        event_type: u32,
+        event: CGEventRef,
+        user_info: *mut c_void,
+    ) -> CGEventRef {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            if !user_info.is_null() {
+                let ctx = unsafe { &*(user_info as *const TapContext) };
+                if !ctx.port.is_null() {
+                    unsafe { CGEventTapEnable(ctx.port, true) };
+                }
+            }
+            return event;
+        }
+        if event.is_null() || event_type != K_CG_EVENT_KEY_DOWN {
+            return event;
+        }
+        let user_data = unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+        if user_data == super::CHIEF_EVENT_TAG {
+            return event;
+        }
+        let key_code = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        if key_code != super::ESC_KEY_CODE {
+            return event;
+        }
+        let repeat = unsafe {
+            CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT)
+        };
+        if repeat != 0 {
+            return event;
+        }
+        let cb = super::runtime()
+            .esc_interrupt_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            std::thread::spawn(move || cb());
+        }
+        event
     }
 
     extern "C" fn tap_callback(
@@ -602,6 +682,82 @@ mod macos_tap {
                 return None;
             }
 
+            Some(Self {
+                stop_flag,
+                run_loop,
+                handle: Some(handle),
+            })
+        }
+
+        pub fn start_key_down() -> Option<Self> {
+            if !unsafe { AXIsProcessTrusted() } {
+                return None;
+            }
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let run_loop = Arc::new(Mutex::new(0usize));
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
+            let thread_stop = stop_flag.clone();
+            let thread_rl = run_loop.clone();
+
+            let handle = std::thread::Builder::new()
+                .name("chief-esc-monitor".into())
+                .spawn(move || {
+                    let mask: u64 = 1u64 << K_CG_EVENT_KEY_DOWN;
+                    let mut ctx = Box::new(TapContext { port: ptr::null() });
+                    let ctx_ptr = (&mut *ctx as *mut TapContext).cast::<c_void>();
+                    let port = unsafe {
+                        CGEventTapCreate(
+                            K_CG_SESSION_EVENT_TAP,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_DEFAULT,
+                            mask,
+                            esc_tap_callback,
+                            ctx_ptr,
+                        )
+                    };
+                    if port.is_null() {
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                    ctx.port = port;
+                    let source = unsafe { CFMachPortCreateRunLoopSource(ptr::null(), port, 0) };
+                    if source.is_null() {
+                        unsafe {
+                            CFMachPortInvalidate(port);
+                            CFRelease(port);
+                        }
+                        let _ = ready_tx.send(false);
+                        return;
+                    }
+                    let rl = unsafe { CFRunLoopGetCurrent() };
+                    unsafe {
+                        CFRetain(rl);
+                        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                        CGEventTapEnable(port, true);
+                    }
+                    *thread_rl.lock().unwrap_or_else(|e| e.into_inner()) = rl as usize;
+                    let _ = ready_tx.send(true);
+                    if !thread_stop.load(Ordering::Acquire) {
+                        unsafe { CFRunLoopRun() };
+                    }
+                    *thread_rl.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                    unsafe {
+                        CGEventTapEnable(port, false);
+                        CFMachPortInvalidate(port);
+                        CFRelease(source);
+                        CFRelease(port);
+                        CFRelease(rl);
+                    }
+                })
+                .ok()?;
+
+            let started = ready_rx
+                .recv_timeout(Duration::from_millis(250))
+                .unwrap_or(false);
+            if !started {
+                let _ = handle.join();
+                return None;
+            }
             Some(Self {
                 stop_flag,
                 run_loop,

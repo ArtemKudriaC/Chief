@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot};
 
+use super::aec::RenderFeed;
 use super::capture::{Resampler, RmsMeter};
 use super::duplex::{DuplexBus, VPIO_OUTPUT_RATE};
+use webrtc_audio_processing::Processor;
 use super::edge_tts::{self, DEFAULT_TTFB_TIMEOUT, EDGE_SAMPLE_RATE};
 use super::metrics::VoiceTurnMetrics;
 use super::qwen_tts::{self, QwenTtsProvider, QWEN_SAMPLE_RATE};
@@ -471,6 +473,7 @@ struct Ticket {
     spoken_sentences: Arc<Mutex<Vec<(String, u64)>>>,
     metrics: Arc<VoiceTurnMetrics>,
     app: AppHandle,
+    aec: Option<Arc<Processor>>,
 }
 
 impl Ticket {
@@ -516,6 +519,7 @@ pub struct Playback {
     halted: Arc<AtomicBool>,
     qwen: Arc<QwenTtsProvider>,
     provider_kind: TtsProviderKind,
+    aec: Option<Arc<Processor>>,
 }
 
 impl Playback {
@@ -531,11 +535,16 @@ impl Playback {
             halted: Arc::new(AtomicBool::new(false)),
             qwen: Arc::new(QwenTtsProvider::from_config(&AudioConfig::default())),
             provider_kind: TtsProviderKind::Qwen,
+            aec: None,
         };
         (playback, receiver)
     }
 
-    pub fn spawn(models: Models, config: AudioConfig) -> Result<Self> {
+    pub fn spawn(
+        models: Models,
+        config: AudioConfig,
+        aec: Arc<Processor>,
+    ) -> Result<Self> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let target_gain = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let duplex_bus: Arc<Mutex<Option<Arc<DuplexBus>>>> = Arc::new(Mutex::new(None));
@@ -573,6 +582,7 @@ impl Playback {
             halted,
             qwen,
             provider_kind,
+            aec: Some(aec),
         })
     }
 
@@ -717,6 +727,7 @@ impl Playback {
                 spoken_sentences: Arc::new(Mutex::new(Vec::new())),
                 metrics,
                 app,
+                aec: self.aec.clone(),
             },
         }
     }
@@ -875,6 +886,7 @@ impl CpalOutput {
         target_gain: Arc<AtomicU32>,
         output_rms: Arc<AtomicU32>,
         halted: Arc<AtomicBool>,
+        aec: Option<Arc<Processor>>,
     ) -> Result<Self> {
         let samples = Samples::default();
         let level = Arc::new(AtomicU32::new(0));
@@ -897,6 +909,7 @@ impl CpalOutput {
             halted,
             target_gain,
             failed: failed.clone(),
+            aec,
         };
         let stream = match supported.sample_format() {
             SampleFormat::F32 => output_stream::<f32>(&device, config, params)?,
@@ -926,6 +939,7 @@ struct OutputCallback {
     halted: Arc<AtomicBool>,
     target_gain: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
+    aec: Option<Arc<Processor>>,
 }
 
 fn output_stream<T>(
@@ -937,8 +951,13 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = usize::from(config.channels);
+    let sample_rate = config.sample_rate;
     let failed = callback.failed.clone();
     let mut cur_gain = 1.0f32;
+    let mut render_feed = callback
+        .aec
+        .as_ref()
+        .map(|processor| RenderFeed::new(processor.clone(), sample_rate));
     let first_played = Arc::new(AtomicBool::new(false));
     Ok(device.build_output_stream(
         config,
@@ -965,6 +984,9 @@ where
                 };
                 let sample = raw * cur_gain;
                 energy += sample * sample;
+                if let Some(feed) = &mut render_feed {
+                    feed.push(sample);
+                }
                 frame.fill(T::from_sample(sample));
             }
             if played > 0 {
@@ -1067,7 +1089,13 @@ impl TurnOutput {
                 meter: RmsMeter::default(),
             });
         }
-        let cpal_out = CpalOutput::open(ticket.clone(), target_gain, output_rms, halted)?;
+        let cpal_out = CpalOutput::open(
+            ticket.clone(),
+            target_gain,
+            output_rms,
+            halted,
+            ticket.aec.clone(),
+        )?;
         ticket.metrics.mark_audio_unit_ready(false);
         Ok(Self {
             sink: ActiveSink::Cpal(cpal_out),
@@ -2346,6 +2374,7 @@ pub(super) async fn preview(
         played_samples: Arc::new(AtomicU64::new(0)),
         spoken_sentences: Arc::new(Mutex::new(Vec::new())),
         metrics: Arc::new(VoiceTurnMetrics::start()),
+        aec: None,
     };
     let route = select_voice_route(&config, &text);
     let fut = async move {
@@ -3167,7 +3196,9 @@ mod tests {
         playback
             .target_gain
             .store(1.0_f32.to_bits(), Ordering::Relaxed);
+        let started = std::time::Instant::now();
         playback.halt_now();
+        assert!(started.elapsed() < std::time::Duration::from_millis(15));
         assert!(playback.is_halted());
         assert_eq!(f32::from_bits(playback.target_gain.load(Ordering::Relaxed)), 0.0);
         assert_eq!(f32::from_bits(playback.output_rms.load(Ordering::Relaxed)), 0.0);

@@ -298,6 +298,28 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_interrupt_cancels_active_turn_token_and_forces_idle_within_15ms() {
+        let s = AppState::new(Config::default());
+        s.transition(Phase::Listening).unwrap();
+        s.transition(Phase::Thinking).unwrap();
+        s.transition(Phase::Speaking).unwrap();
+        let token = s.install_turn_token();
+        s.set_voice_turn_active(true);
+        let started = std::time::Instant::now();
+        let generation = s.interrupt_turn("keyboard_interrupt");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(15),
+            "keyboard interrupt must cancel within 15ms"
+        );
+        assert_eq!(generation, 1);
+        assert!(token.is_cancelled(), "active router turn token must be cancelled");
+        assert!(s.cancel.load(Ordering::SeqCst));
+        assert_eq!(s.phase(), Phase::Idle);
+        assert!(!s.voice_turn_active());
+        assert_eq!(s.take_interrupt_reason().as_deref(), Some("keyboard_interrupt"));
+    }
+
+    #[test]
     fn mic_toggle_and_spend() {
         let s = AppState::new(Config::default());
         assert!(!s.toggle_mic());

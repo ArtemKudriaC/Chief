@@ -60,6 +60,7 @@ Global shortcuts:
 * **⌥Space** — Push-to-talk (hold to speak, release to send; configurable in **Settings → General**)
 * **⌥⇧Space** — Silent text input inside the HUD (resigns key focus on `Enter`/`Esc`; suppresses TTS)
 * **⌥⇧S** — Interactive screen-region ask (crop any area via macOS `screencapture` and ask by text or voice)
+* **Esc** (when HUD is visible/active) / **⌘⇧I**: Interrupt stops speech, cancels the active turn/actions, shows `Остановлено.`
 * **⌘⇧⎋** — Kill switch (cancels active turn, speech, and pending confirmations)
 * **⌘⌥⇧D** — Show sample HUD cards
 
@@ -137,6 +138,7 @@ push_to_talk  = "Alt+Space"
 text_input    = "Alt+Shift+Space"
 screen_region = "Alt+Shift+S"
 kill_switch   = "CommandOrControl+Shift+Escape"
+interrupt     = "CommandOrControl+Shift+I"
 debug_cards   = "CommandOrControl+Alt+Shift+D"   # "" disables
 
 [audio]

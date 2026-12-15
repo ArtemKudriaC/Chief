@@ -36,6 +36,7 @@ pub struct ShortcutConfig {
     pub text_input: String,
     pub screen_region: String,
     pub kill_switch: String,
+    pub interrupt: String,
     /// Pushes sample cards into the HUD (visual QA). Empty string disables it.
     pub debug_cards: String,
 }
@@ -181,6 +182,7 @@ impl Default for ShortcutConfig {
             text_input: "Alt+Shift+Space".into(),
             screen_region: "Alt+Shift+S".into(),
             kill_switch: "CommandOrControl+Shift+Escape".into(),
+            interrupt: "CommandOrControl+Shift+I".into(),
             debug_cards: "CommandOrControl+Alt+Shift+D".into(),
         }
     }
