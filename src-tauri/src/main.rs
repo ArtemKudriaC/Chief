@@ -139,6 +139,11 @@ fn hud_hide(app: AppHandle) {
 }
 
 #[tauri::command]
+fn open_settings(app: AppHandle) -> Result<(), String> {
+    crate::settings::open(&app).map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn hud_toggle_input(app: AppHandle) {
     toggle_text_input(&app);
 }
@@ -672,6 +677,7 @@ fn main() {
             mic_toggle,
             overlay_ready,
             hud_hide,
+            open_settings,
             hud_toggle_input,
             hud_close_input,
             hud_clear_region,
@@ -742,9 +748,6 @@ fn main() {
             });
             tray::build(app.handle())?;
             app.state::<audio::RuntimeAudio>().reload(app.handle(), cfg.audio.clone())?;
-            if let Err(error) = settings::register_settings_shortcut(app.handle()) {
-                tracing::warn!(%error, "Settings shortcut (Cmd+,) is unavailable");
-            }
             if let Err(error) = settings::register_ptt(app.handle(), &cfg.shortcuts.push_to_talk) {
                 tracing::warn!(%error, "Push-to-talk shortcut is unavailable");
             }

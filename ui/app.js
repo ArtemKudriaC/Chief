@@ -711,3 +711,10 @@ $(".name").addEventListener("click", (event) => {
 });
 
 queueResize();
+
+window.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+    event.preventDefault();
+    invoke("open_settings").catch(console.error);
+  }
+}, true);

@@ -795,6 +795,13 @@ window.addEventListener("keydown", (event) => {
 
 window.addEventListener("blur", stopRecording);
 
+window.addEventListener("keydown", (event) => {
+  if (!recordingSlot && (event.metaKey || event.ctrlKey) && event.key === ",") {
+    event.preventDefault();
+    invoke("open_settings").catch(console.error);
+  }
+}, true);
+
 $("#login").addEventListener("change", () => {
   const prevLogin = !$("#login").checked;
   saveGeneral(null, prevLogin);
@@ -1073,9 +1080,13 @@ function renderAudioView(view) {
   $("#vad-hangover-value").textContent = String(pause);
 
   $("#voice-replies").checked = Boolean(config.tts?.voice_replies);
-  const provider = config.audio.tts_provider === "macos" ? "macos" : "qwen";
-  $("#voice-reply-provider").value = provider;
-  $("#voice-reply-provider-desc").textContent = REPLY_PROVIDER_DESCS[provider];
+  const provider = config.audio.tts_provider || config.tts?.provider || "qwen";
+  const replySelect = $("#voice-reply-provider");
+  if (![...replySelect.options].some((option) => option.value === provider)) {
+    replySelect.add(new Option(PROVIDER_DESCS[provider] ? `${provider} (from Models)` : provider, provider));
+  }
+  replySelect.value = provider;
+  $("#voice-reply-provider-desc").textContent = REPLY_PROVIDER_DESCS[provider] || PROVIDER_DESCS[provider] || "Configured in Models";
   renderWhisperState();
   startMicMeter();
 }

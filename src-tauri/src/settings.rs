@@ -34,22 +34,6 @@ pub fn open(app: &AppHandle) -> Result<WebviewWindow> {
     Ok(window)
 }
 
-/// Registers the standard macOS Settings shortcut (`Cmd+,`).
-pub fn register_settings_shortcut(app: &AppHandle) -> Result<()> {
-    let shortcut: Shortcut = "CommandOrControl+Comma"
-        .parse()
-        .context("Invalid Settings shortcut")?;
-    app.global_shortcut()
-        .on_shortcut(shortcut, |app, _, event| {
-            if event.state() == ShortcutState::Pressed {
-                if let Err(error) = open(app) {
-                    tracing::warn!(%error, "Cannot open Chief Settings");
-                }
-            }
-        })?;
-    Ok(())
-}
-
 pub fn require_settings(window: &WebviewWindow) -> Result<()> {
     if window.label() != LABEL {
         bail!("This action belongs to the Settings window");
