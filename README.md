@@ -96,6 +96,15 @@ send, delete or pay) starts on Haiku. Everything else that touches the GUI start
 A Haiku turn that hits a tool error or ends without a `ui_act` moves to Sonnet on its own,
 and the turn log records `escalation=haiku_tool_error`, `haiku_no_action` or `escalate_tool`.
 
+Memory: a plain fact you state ("запомни, что мой браузер Dia") is saved to
+`~/.chief/memory.md` without a card, and the pill shows "Запомнил: ..." for 2 seconds.
+"Забудь" or "Откати память" undoes the last such save locally. The card stays for rules
+about Chief's behavior, secrets, links, removals, and any save in a turn that read the
+screen, OCR, clipboard, web results or a script. After a correction ("нет, я имел в виду
+Dia"), a background Haiku call that sees only your last two requests and the memory file
+saves up to 3 facts. The file is capped at 50 lines and 2,400 characters, oldest entries
+first.
+
 `capture_screen` with `clip_seconds` (1 to 5) records an H.264 MP4 of the front window, the
 display or a region, leaves Chief's own windows out, keeps the last 10 clips in
 `~/.chief/clips/` (owner-only), and puts the file on the clipboard so Cmd+V pastes it.
