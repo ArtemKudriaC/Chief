@@ -184,7 +184,7 @@ func emptyGemini(_ value: String?) -> Bool {
 
 func geminiComposer(_ root: AXUIElement) -> AXUIElement? {
     var composer: AXUIElement?
-    walk(root, maxDepth: 21, limit: 5000) { node, _ in
+    walk(root, maxDepth: 32, limit: 5000) { node, _ in
         let role = ax(node, "AXRole") as? String
         guard role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox",
               rect(node) != nil else { return false }
@@ -505,9 +505,11 @@ func evaluate(home: String) throws -> Int32 {
         CFRunLoopRunInMode(.defaultMode, 0.25, false)
         let root = try window(dia)
         guard let search = find(root, {
-            ax($0, "AXRole") as? String == "AXButton" && labels($0).contains("Search chats")
+            ["AXButton", "AXPopUpButton", "AXComboBox"].contains(ax($0, "AXRole") as? String ?? "")
+                && labels($0).contains("Search chats")
         }), let expected = rect(search)
         else { throw Failure("Select a Gemini tab with the Search chats button visible") }
+        let searchRole = ax(search, "AXRole") as? String ?? "AXButton"
         let browser = AXUIElementCreateApplication(dia.processIdentifier)
         let expectedCenter = CGPoint(x: expected.midX, y: expected.midY)
         try check(waitFor(1.5) { hit(expectedCenter, root: browser) == search },
@@ -536,7 +538,7 @@ func evaluate(home: String) throws -> Int32 {
                 var pid: pid_t = 0
                 AXUIElementGetPid(element, &pid)
                 observedRole = ax(element, "AXRole") as? String ?? "unknown role"
-                if pid == dia.processIdentifier && observedRole == "AXButton"
+                if pid == dia.processIdentifier && observedRole == searchRole
                     && labels(element).contains("Search chats") { return true }
             }
             return false
@@ -549,7 +551,7 @@ func evaluate(home: String) throws -> Int32 {
            let ttl = field(line, "ttl_ms").flatMap(Double.init), ttl > 0, ttl <= 6000 {
             matches = waitFor(ttl / 1000, matchesAtCenter)
         }
-        try check(matches, "Overlay center hit \(observedRole), expected Dia's AXButton Search chats")
+        try check(matches, "Overlay center hit \(observedRole), expected Dia's \(searchRole) Search chats")
     }
 
     var composer: AXUIElement?
