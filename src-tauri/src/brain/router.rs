@@ -54,6 +54,7 @@ struct TurnTelemetry<'a> {
     rounds: usize,
     tool_exec_ms: u64,
     settle_ms: u64,
+    escalation: Option<&'static str>,
 }
 
 impl Drop for TurnTelemetry<'_> {
@@ -76,6 +77,7 @@ impl Drop for TurnTelemetry<'_> {
             tls_warm = self.tls_warm,
             tool_exec_ms = self.tool_exec_ms,
             settle_ms = self.settle_ms,
+            escalation = self.escalation.unwrap_or("none"),
             e2e_ms = self.started.elapsed().as_millis() as u64,
             rounds = self.rounds,
             completed = self.saved.load(Ordering::Acquire),
@@ -481,6 +483,7 @@ impl Brain {
             rounds: 0,
             tool_exec_ms: 0,
             settle_ms: 0,
+            escalation: None,
         };
 
         // -1. Partial-STT Fast-Path deduplication: if a reversible read-only Fast-Path command
@@ -574,7 +577,23 @@ impl Brain {
         let config = app.state::<crate::config::LiveConfig>().get();
         let mut history = self.history.lock().await.clone();
         let prev_turn_used_screen = last_turn_involved_screen(&history);
-        let mut model = select_initial_model(&config, prompt, prev_turn_used_screen);
+        let gui_action = crate::tools::screen_index::is_gui_action_prompt(prompt);
+        let other_apps: Vec<String> = if gui_action {
+            let own_pid = std::process::id() as i32;
+            let front_pid = {
+                use crate::os::ax::AppAutomation;
+                crate::os::current().frontmost_app().map(|(pid, _)| pid)
+            };
+            crate::os::ax::running_regular_apps()
+                .into_iter()
+                .filter(|app| app.pid != own_pid && Some(app.pid) != front_pid)
+                .map(|app| app.app_name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut model = select_initial_model(&config, prompt, prev_turn_used_screen, &other_apps);
+        let haiku_gui_route = gui_action && model == config.brain.primary;
         telemetry.model = model.id();
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
@@ -881,6 +900,7 @@ impl Brain {
         let mut used_overlay_tool = false;
         let mut saved_output_file = false;
         let mut auto_nudges = 0usize;
+        let mut acted_ui = false;
         let mut overlay_nudges = 0usize;
 
         let (haiku_tools, haiku_max_searches) =
@@ -1113,6 +1133,25 @@ impl Brain {
                         bail!("Claude did not return any reply text");
                     }
                     let rounds_remaining = MAX_ROUNDS.saturating_sub(round_idx + 1);
+                    if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, !acted_ui)
+                        .filter(|_| rounds_remaining >= 2)
+                    {
+                        tracing::info!(reason, "Escalating Haiku GUI turn to Sonnet");
+                        model = config.brain.escalation;
+                        escalated = true;
+                        telemetry.escalation = Some(reason);
+                        stream_sentences.reset();
+                        if streamed_any_sentence {
+                            if let Some(speech) = speech {
+                                speech.stop_playback();
+                            }
+                        }
+                        hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                        messages.push(json!({"role": "assistant", "content": reply.content}));
+                        messages.push(json!({"role": "user", "content": HAIKU_NO_ACTION_ESCALATION}));
+                        set_phase(app, Phase::Thinking);
+                        continue;
+                    }
                     if pointing_query
                         && (pointing_has_screen || tools.attached_image_frame().is_some())
                         && !used_overlay_tool
@@ -1493,6 +1532,9 @@ impl Brain {
                         if name == "save_text_file" {
                             saved_output_file = true;
                         }
+                        if name == "ui_act" {
+                            acted_ui = true;
+                        }
                         if name == "overlay" && !is_overlay_clear {
                             used_overlay_tool = true;
                         }
@@ -1623,6 +1665,17 @@ impl Brain {
             if escalate {
                 model = config.brain.escalation;
                 escalated = true;
+                telemetry.escalation = Some("escalate_tool");
+            } else if let Some(reason) = haiku_fallback_reason(
+                haiku_gui_route,
+                escalated,
+                round_tool_records.iter().any(|record| !record.succeeded),
+                false,
+            ) {
+                tracing::info!(reason, "Escalating Haiku GUI turn to Sonnet");
+                model = config.brain.escalation;
+                escalated = true;
+                telemetry.escalation = Some(reason);
             }
             set_phase(app, Phase::Thinking);
         }
@@ -1666,14 +1719,89 @@ pub(crate) fn select_initial_model(
     config: &Config,
     prompt: &str,
     prev_turn_used_screen: bool,
+    other_apps: &[String],
 ) -> super::budget::Model {
+    if prev_turn_used_screen && crate::tools::screen_index::is_short_affirmative_followup(prompt) {
+        return config.brain.escalation;
+    }
     if crate::tools::screen_index::is_gui_action_prompt(prompt)
-        || (prev_turn_used_screen
-            && crate::tools::screen_index::is_short_affirmative_followup(prompt))
+        && !is_single_intent_frontmost_action(prompt, other_apps)
     {
         return config.brain.escalation;
     }
     config.brain.primary
+}
+
+const ACTION_VERBS: &[&str] = &[
+    "кликни", "нажми", "щёлкни", "щелкни", "напиши", "напечатай", "введи", "заполни", "выбери",
+    "кликнуть", "нажать", "написать", "напечатать", "ввести",
+    "перетащи", "открой", "найди", "скопируй", "вставь", "отправь", "закрой", "прокрути",
+    "переключись", "запусти", "удали", "сотри", "click", "press", "type", "write", "enter",
+    "fill", "select", "drag", "open", "find", "copy", "paste", "send", "close", "scroll",
+    "switch", "launch", "delete",
+];
+const CHAIN_MARKERS: &[&str] = &[
+    "затем", "потом", "после этого", "а также", "and then", "after that", "вкладк", "new tab",
+    "шаг", "step", " двух ", " трёх ", " трех ",
+];
+const SPATIAL_MARKERS: &[&str] = &[
+    "%", "справа", "слева", "правой", "левой", "сверху", "снизу", "в углу", "координат",
+    "пиксел", "right side", "left side", "corner", "pixel", "coordinates",
+];
+const RISKY_STEMS: &[&str] = &[
+    "отправ", "удал", "сотр", "оплат", "купи", "опубликуй", "подтверди", "send", "submit",
+    "delete", "remove", "pay", "buy", "publish", "confirm",
+];
+const SWITCH_VERBS: &[&str] = &[
+    "открой", "переключись", "запусти", "перейди", "open", "switch", "launch",
+];
+
+pub(crate) fn is_single_intent_frontmost_action(prompt: &str, other_apps: &[String]) -> bool {
+    let lower = format!(" {} ", prompt.to_lowercase());
+    let words: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let negated = |index: usize| {
+        words[index.saturating_sub(2)..index]
+            .iter()
+            .any(|word| matches!(*word, "не" | "not" | "dont" | "don" | "never" | "без"))
+    };
+    let live = |predicate: &dyn Fn(&str) -> bool| {
+        words.iter().enumerate().filter(|(index, word)| predicate(word) && !negated(*index)).count()
+    };
+    if words.len() > 24
+        || CHAIN_MARKERS.iter().chain(SPATIAL_MARKERS).any(|marker| lower.contains(marker))
+        || live(&|word| ACTION_VERBS.contains(&word)) != 1
+        || live(&|word| RISKY_STEMS.iter().any(|stem| word.starts_with(stem))) > 0
+        || live(&|word| SWITCH_VERBS.contains(&word)) > 0
+    {
+        return false;
+    }
+    !other_apps.iter().any(|app| {
+        let name = app.trim().to_lowercase();
+        name.len() > 1 && words.iter().any(|word| *word == name || name.split_whitespace().next() == Some(word))
+    })
+}
+
+const HAIKU_NO_ACTION_ESCALATION: &str = "[Chief moved this turn to a stronger model because the requested UI action was not done. Do it now with ui_act, or say briefly why it cannot be done.]";
+
+pub(crate) fn haiku_fallback_reason(
+    haiku_gui_route: bool,
+    escalated: bool,
+    round_had_tool_error: bool,
+    ended_without_action: bool,
+) -> Option<&'static str> {
+    if !haiku_gui_route || escalated {
+        return None;
+    }
+    if round_had_tool_error {
+        Some("haiku_tool_error")
+    } else if ended_without_action {
+        Some("haiku_no_action")
+    } else {
+        None
+    }
 }
 
 pub(super) fn truncate_log_transcript(prompt: &str) -> String {
@@ -3342,44 +3470,73 @@ mod tests {
     }
 
     #[test]
-    fn model_routing_sends_gui_actions_and_post_screen_affirmatives_directly_to_sonnet() {
+    fn haiku_gui_turns_escalate_to_sonnet_on_a_tool_error_or_no_action() {
+        assert_eq!(haiku_fallback_reason(true, false, true, false), Some("haiku_tool_error"));
+        assert_eq!(haiku_fallback_reason(true, false, false, true), Some("haiku_no_action"));
+        assert_eq!(haiku_fallback_reason(true, false, false, false), None);
+        assert_eq!(haiku_fallback_reason(true, true, true, true), None);
+        assert_eq!(haiku_fallback_reason(false, false, true, true), None);
+        assert!(HAIKU_NO_ACTION_ESCALATION.contains("ui_act"));
+    }
+
+    #[test]
+    fn model_routing_sends_single_frontmost_actions_to_haiku_and_chains_to_sonnet() {
         let mut cfg = Config::default();
         cfg.brain.primary = super::super::budget::Model::Haiku;
         cfg.brain.escalation = super::super::budget::Model::Sonnet;
 
         // Pure chat / info / pointing stays on Haiku.
         assert_eq!(
-            select_initial_model(&cfg, "Какая погода во Вроцлаве?", false),
+            select_initial_model(&cfg, "Какая погода во Вроцлаве?", false, &[]),
             super::super::budget::Model::Haiku
         );
         assert_eq!(
-            select_initial_model(&cfg, "Подсвети кнопку поиска", false),
+            select_initial_model(&cfg, "Подсвети кнопку поиска", false, &[]),
             super::super::budget::Model::Haiku
         );
         assert_eq!(
-            select_initial_model(&cfg, "Да.", false),
+            select_initial_model(&cfg, "Да.", false, &[]),
             super::super::budget::Model::Haiku
         );
 
-        // GUI action / typing / clicking turns route directly to Sonnet on Round 1.
-        for action_prompt in [
+        let running = ["Telegram".to_string(), "Google Chrome".to_string(), "Finder".to_string()];
+        for single in [
             "Напиши сюда: что делать дальше",
             "Можешь напечатать в этом поле привет",
             "Кликни на кнопку Deploy",
-            "Type hello in the search box and press enter",
+            "Нажми Cmd+Shift+K",
             "Could you please type hello in the search box?",
+            "Напиши в поле ввода Gemini текст «что делать дальше», но не отправляй и не нажимай Enter",
         ] {
             assert_eq!(
-                select_initial_model(&cfg, action_prompt, false),
+                select_initial_model(&cfg, single, false, &running),
+                super::super::budget::Model::Haiku,
+                "expected Haiku for single frontmost action {single:?}"
+            );
+        }
+        for complex in [
+            "Type hello in the search box and press enter",
+            "Нажми Cmd+T и затем напиши привет",
+            "В Dia напечатай «проверка раскладки» в адресной строке новой черновой вкладки: вызови один ui_act из двух шагов",
+            "Напиши привет в Telegram",
+            "Открой Finder и нажми Новая папка",
+            "Нажми на кнопку в правой части окна",
+            "Кликни 72% по ширине окна",
+            "Напиши Алисе привет и отправь",
+            "Нажми Удалить",
+            "Click Delete account",
+        ] {
+            assert_eq!(
+                select_initial_model(&cfg, complex, false, &running),
                 super::super::budget::Model::Sonnet,
-                "expected Sonnet for GUI action prompt {action_prompt:?}"
+                "expected Sonnet for {complex:?}"
             );
         }
 
         // Short affirmative follow-up after a screen/action turn stays on Sonnet!
         for affirm in ["Да.", "давай", "ок", "yes", "go ahead"] {
             assert_eq!(
-                select_initial_model(&cfg, affirm, true),
+                select_initial_model(&cfg, affirm, true, &[]),
                 super::super::budget::Model::Sonnet,
                 "expected Sonnet for post-screen affirmative {affirm:?}"
             );

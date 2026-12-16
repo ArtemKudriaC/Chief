@@ -195,13 +195,20 @@ fn clear_overlay_is_a_local_plan() {
 }
 
 #[tokio::test]
-async fn action_routes_to_sonnet_and_registers_round_one_window_vision() {
+async fn single_action_routes_to_haiku_chains_to_sonnet_and_registers_round_one_window_vision() {
     let index = dia().index();
     let prompt = "Напиши сюда: что делать дальше";
+    let running = ["Telegram".to_string()];
     assert_eq!(
-        select_initial_model(&Config::default(), prompt, false).id(),
-        "claude-sonnet-5-5"
+        select_initial_model(&Config::default(), prompt, false, &running).id(),
+        "claude-haiku-5-5"
     );
+    for chain in ["Нажми Cmd+T, потом напиши привет", "Напиши привет в Telegram"] {
+        assert_eq!(
+            select_initial_model(&Config::default(), chain, false, &running).id(),
+            "claude-sonnet-5-5"
+        );
+    }
     assert!(should_attach_screen_context(prompt, Some(&index.app_name)));
     assert!(matches!(
         decide_visual_attachment(prompt, &index),
@@ -255,7 +262,7 @@ fn affirmative_immediately_after_a_screen_turn_keeps_sonnet_and_vision() {
     assert!(previous_screen);
     let config = Config::default();
     assert_eq!(
-        select_initial_model(&config, "Да.", previous_screen).id(),
+        select_initial_model(&config, "Да.", previous_screen, &[]).id(),
         "claude-sonnet-5-5"
     );
     assert!(should_attach_screen_context_with_history(
@@ -267,7 +274,7 @@ fn affirmative_immediately_after_a_screen_turn_keeps_sonnet_and_vision() {
         decide_visual_attachment_with_history("Да.", &index, previous_screen),
         VisualAttachDecision::AttachLatestCrop { .. }
     ));
-    assert_eq!(select_initial_model(&config, "Да.", false), Model::Haiku);
+    assert_eq!(select_initial_model(&config, "Да.", false, &[]), Model::Haiku);
 }
 
 #[test]
@@ -275,7 +282,7 @@ fn informational_question_stays_on_haiku_without_a_screen() {
     let finder: Fixture = serde_json::from_str(include_str!("fixtures/finder.json")).unwrap();
     let prompt = "Сколько секунд в часе?";
     assert_eq!(
-        select_initial_model(&Config::default(), prompt, true).id(),
+        select_initial_model(&Config::default(), prompt, true, &[]).id(),
         "claude-haiku-5-5"
     );
     assert!(!should_attach_screen_context_with_history(
