@@ -86,9 +86,29 @@ CHIEF_CUTS=5.8,7.8,9.7,11.0,13.3 cargo test --release replay_voice_fixture -- --
 
 The ten golden replays use sanitized macOS AX fixtures and blank pixels for the Vision crop.
 They make no API calls and need no running apps. The cache replay pins the serialized tool
-definitions and static system block by SHA-256. The baseline service reported 7,034 Haiku and
-4,404 Sonnet cache-read tokens on warmed turns with their respective request prefixes. The
+definitions and static system block by SHA-256. The live eval reports 7,075 Haiku and
+4,465 Sonnet cache-read tokens on warmed turns with their respective request prefixes. The
 offline replay verifies the bytes because provider token accounting requires a live response.
+
+Model routing: a single UI action in the frontmost app (one action verb, no chain such as
+"затем" or "new tab", no other running app named, no position like "справа" or "72%", no
+send, delete or pay) starts on Haiku. Everything else that touches the GUI starts on Sonnet.
+A Haiku turn that hits a tool error or ends without a `ui_act` moves to Sonnet on its own,
+and the turn log records `escalation=haiku_tool_error`, `haiku_no_action` or `escalate_tool`.
+
+`capture_screen` with `clip_seconds` (1 to 5) records an H.264 MP4 of the front window, the
+display or a region, leaves Chief's own windows out, keeps the last 10 clips in
+`~/.chief/clips/` (owner-only), and puts the file on the clipboard so Cmd+V pastes it.
+
+Eval, same desktop, before and after Haiku routing (one run each, milliseconds end to end):
+
+| Scenario | Before (Sonnet) | After |
+|---|---|---|
+| batched_cyrillic_typing | 2462, Sonnet, 4,404 cached | 2447, Haiku, 7,075 cached |
+| russian_layout_hotkey | 3031, Sonnet | 2797, Sonnet |
+| telegram_guard_and_ocr | 2703, Haiku | 2703, Haiku |
+
+Across eight runs batched_cyrillic_typing on Haiku took 1872 to 2447 ms (median about 2130).
 
 For the desktop checks, run the verification client against the app you want to test.
 For an already installed release, leave it running and use the checkout's client.
@@ -100,7 +120,7 @@ cargo run -- eval
 
 The client uses Swift and the running app's socket and log in `~/.chief/`. From an
 interactive macOS session with Accessibility and Input Monitoring enabled, have Dia open to
-Gemini with its sidebar visible and an empty composer. Open a Telegram test chat beforehand,
+Gemini in a normal window (not full screen) with its sidebar visible and an empty composer. Open a Telegram test chat beforehand,
 and enable the Russian or RussianWin input source. Keep the desktop idle during the run.
 The live check uses your normal model configuration and can incur API usage.
 
