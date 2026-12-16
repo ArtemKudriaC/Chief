@@ -1670,6 +1670,12 @@ impl FocusedTextEdit {
 }
 
 /// Read the focused editable field without changing accessibility settings or focus.
+const FOCUS_READ_TIMEOUTS: [f32; 2] = [0.015, 0.25];
+
+fn first_answer<T>(timeouts: &[f32], mut read: impl FnMut(f32) -> Option<T>) -> Option<T> {
+    timeouts.iter().find_map(|&timeout| read(timeout))
+}
+
 pub fn focused_text_edit(pid: i32) -> Option<FocusedTextEdit> {
     #[cfg(target_os = "macos")]
     return macos_impl::focused_text_edit(pid);
@@ -2768,8 +2774,10 @@ pub mod macos_impl {
         }
         unsafe {
             let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
-            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.015);
-            let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            let focused = first_answer(&FOCUS_READ_TIMEOUTS, |timeout| {
+                let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), timeout);
+                ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")
+            })?;
             let names = [
                 "AXRole", "AXPosition", "AXSize", "AXValue", "AXSelectedText", "AXSelectedTextRange",
             ].map(cf_str);
@@ -3899,6 +3907,20 @@ pub mod macos_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_focus_answer_gets_a_second_longer_read() {
+        let mut asked = Vec::new();
+        let focused = first_answer(&FOCUS_READ_TIMEOUTS, |timeout| {
+            asked.push(timeout);
+            (timeout > 0.033).then_some("AXTextArea")
+        });
+        assert_eq!(focused, Some("AXTextArea"));
+        assert_eq!(asked, FOCUS_READ_TIMEOUTS);
+        let mut calls = 0;
+        assert_eq!(first_answer(&FOCUS_READ_TIMEOUTS, |_| { calls += 1; Some(1) }), Some(1));
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn merges_apps_across_spaces_hidden_and_windowless_states() {
