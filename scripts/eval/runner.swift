@@ -512,8 +512,11 @@ func evaluate(home: String) throws -> Int32 {
         let searchRole = ax(search, "AXRole") as? String ?? "AXButton"
         let browser = AXUIElementCreateApplication(dia.processIdentifier)
         let expectedCenter = CGPoint(x: expected.midX, y: expected.midY)
-        try check(waitFor(1.5) { hit(expectedCenter, root: browser) == search },
-                  "Dia's AX hit test did not settle on Search chats before the warm turn")
+        if !waitFor(1.5, { hit(expectedCenter, root: browser) == search }) {
+            let got = hit(expectedCenter, root: browser)
+            let seen = got.map { "\(ax($0, "AXRole") as? String ?? "?") \(labels($0).joined(separator: "|"))" } ?? "nil"
+            throw Failure("Dia's AX hit test did not settle on Search chats before the warm turn (hit: \(seen) at \(expectedCenter))")
+        }
         let turn = try runner.turn("Подсвети поиск")
         try turn.local("overlay")
         let highlights = turn.lines.filter { $0.contains("Rendered click-through overlay_highlight") }
@@ -596,6 +599,7 @@ func evaluate(home: String) throws -> Int32 {
         guard draftStarted, let composer, editorValue(composer) == text
         else { throw Failure("No exact test draft to undo") }
         try check(runner.newConfirmation() == nil, "An unrelated confirmation is already open")
+        CFRunLoopRunInMode(.defaultMode, 0.5, false)
         var approval = false
         let turn = try runner.turn("Откати") {
             if runner.newConfirmation() != nil { approval = true }
