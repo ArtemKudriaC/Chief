@@ -524,6 +524,11 @@ pub struct Playback {
 
 impl Playback {
     #[cfg(test)]
+    pub(super) fn idle_test_instance() -> Self {
+        Self::test_instance().0
+    }
+
+    #[cfg(test)]
     fn test_instance() -> (Self, mpsc::UnboundedReceiver<Job>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let playback = Self {

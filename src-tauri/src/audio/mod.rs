@@ -92,11 +92,11 @@ impl RuntimeAudio {
     }
 
     pub fn reload(&self, app: &AppHandle, config: AudioConfig) -> Result<()> {
+        if self.mic().is_some() && app.state::<AppState>().phase() != Phase::Idle {
+            crate::kill_switch(app);
+        }
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev) = current.take() {
-            if app.state::<AppState>().phase() != Phase::Idle {
-                crate::kill_switch(app);
-            }
             prev.playback.shutdown();
         }
         let available = [KWS, VAD, WHISPER]
@@ -135,15 +135,36 @@ impl RuntimeAudio {
     }
 
     pub fn toggle(&self, app: &AppHandle) {
-        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(audio) = &*current else { return };
-        let enabled = app.state::<AppState>().toggle_mic();
+        self.toggle_with(
+            || {
+                let enabled = app.state::<AppState>().toggle_mic();
+                publish_mic(app, enabled);
+                enabled
+            },
+            || {
+                if app.state::<AppState>().phase() == Phase::Listening {
+                    crate::kill_switch(app);
+                }
+            },
+        );
+    }
+
+    fn toggle_with(&self, flip: impl FnOnce() -> bool, on_mute: impl FnOnce()) {
+        let Some(mic) = self.mic() else { return };
+        let enabled = flip();
         self.wanted.store(enabled, Ordering::Release);
-        publish_mic(app, enabled);
-        if !enabled && app.state::<AppState>().phase() == Phase::Listening {
-            crate::kill_switch(app);
+        if !enabled {
+            on_mute();
         }
-        let _ = audio.mic.send(Control::Mic);
+        let _ = mic.send(Control::Mic);
+    }
+
+    fn mic(&self) -> Option<Sender<Control>> {
+        self.current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|audio| audio.mic.clone())
     }
 
     pub fn push_to_talk(&self, pressed: bool) {
@@ -2194,6 +2215,26 @@ fn strip_wake_prefix(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muting_while_listening_can_stop_the_turn_without_deadlocking() {
+        let playback = Playback::idle_test_instance();
+        let (mic, controls) = crossbeam_channel::unbounded();
+        let runtime = Arc::new(RuntimeAudio::new(true));
+        *runtime.current.lock().unwrap() = Some(Audio { mic, playback });
+        let worker = Arc::clone(&runtime);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            worker.toggle_with(|| false, || worker.halt_playback());
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "mute deadlocked on the audio lock"
+        );
+        assert!(!runtime.wanted.load(Ordering::Acquire));
+        assert!(matches!(controls.try_recv(), Ok(Control::Mic)));
+    }
 
     #[test]
     fn removes_only_a_leading_recognized_wake_phrase() {
