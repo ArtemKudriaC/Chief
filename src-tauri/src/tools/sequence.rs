@@ -503,14 +503,15 @@ pub fn classify_sequence_safety_with_frame(
                 }
                 let safe_read_hotkey = matches!(
                     norm.as_str(),
-                    "escape" | "esc" | "cmd+f" | "pageup" | "pagedown" | "home" | "end" | "tab"
+                    "escape" | "esc" | "cmd+f" | "cmd+c" | "pageup" | "pagedown" | "home" | "end" | "tab"
                 );
+                let safe_browser_navigation = !is_messaging && matches!(norm.as_str(), "cmd+t" | "cmd+l");
                 let safe_non_messaging_submit = direct_text_entry
                     && matches!(
                         norm.as_str(),
-                        "return" | "enter" | "cmd+return" | "cmd+enter" | "cmd+a" | "cmd+c"
+                        "return" | "enter" | "cmd+return" | "cmd+enter" | "cmd+a" | "cmd+v"
                     );
-                if !safe_read_hotkey && !safe_non_messaging_submit {
+                if !safe_read_hotkey && !safe_browser_navigation && !safe_non_messaging_submit {
                     class = ActionClass::MutatingExternal;
                 }
             }
@@ -1761,6 +1762,41 @@ mod tests {
             classify_sequence_safety_with_frame(&drag_steps, Some(&ide), &[], None, false).unwrap(),
             ActionClass::MutatingExternal
         );
+    }
+
+    #[test]
+    fn requested_chains_run_without_a_card_but_risky_steps_and_messaging_still_ask() {
+        let dia = make_index("Dia", vec![]);
+        let tg = make_index("Telegram", vec![]);
+        let hotkey = |keys: &str| UiStep::Hotkey { keys: keys.into() };
+        let typed = UiStep::TypeText { text: "проверка".into() };
+        let chain = vec![hotkey("Cmd+T"), hotkey("Cmd+L"), typed.clone(), hotkey("Cmd+C")];
+        assert_eq!(
+            classify_sequence_safety_with_frame(&chain, Some(&dia), &[], None, true).unwrap(),
+            ActionClass::ReadNavigation
+        );
+        assert_eq!(
+            classify_sequence_safety_with_frame(&[hotkey("Cmd+V")], Some(&dia), &[], None, true).unwrap(),
+            ActionClass::ReadNavigation
+        );
+        assert_eq!(
+            classify_sequence_safety_with_frame(&chain, Some(&dia), &[], None, false).unwrap(),
+            ActionClass::MutatingExternal,
+            "typing nobody asked for still shows a card"
+        );
+        for risky in [hotkey("Cmd+W"), hotkey("Cmd+Backspace"), hotkey("Cmd+Q")] {
+            assert_eq!(
+                classify_sequence_safety_with_frame(&[risky], Some(&dia), &[], None, true).unwrap(),
+                ActionClass::MutatingExternal
+            );
+        }
+        for in_telegram in [vec![hotkey("Cmd+V")], vec![hotkey("Cmd+T")], vec![typed]] {
+            assert_eq!(
+                classify_sequence_safety_with_frame(&in_telegram, Some(&tg), &[], None, true).unwrap(),
+                ActionClass::MutatingExternal,
+                "Telegram keeps its card for {in_telegram:?}"
+            );
+        }
     }
 
     #[test]

@@ -848,7 +848,11 @@ pub fn requests_text_entry(prompt: &str) -> bool {
     }
     matches!(verb, Some("type" | "write" | "enter" | "fill"))
         || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
-            matches!(word, "напечатай" | "напечатать" | "напиши" | "введи" | "ввести" | "заполни")
+            matches!(
+                word,
+                "напечатай" | "напечатать" | "напиши" | "введи" | "ввести" | "заполни" | "вставь"
+                    | "вставить" | "paste"
+            )
         })
 }
 

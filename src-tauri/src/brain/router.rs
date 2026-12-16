@@ -1307,6 +1307,9 @@ impl Brain {
                 let mut paused_resume_steps: Vec<crate::tools::sequence::UiStep> = Vec::new();
                 let mut paused_action_class = crate::tools::ActionClass::ReadNavigation;
                 let mut result = async {
+                    if app.state::<AppState>().cancel.load(Ordering::SeqCst) {
+                        bail!("Turn stopped");
+                    }
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
                         tool = %name,

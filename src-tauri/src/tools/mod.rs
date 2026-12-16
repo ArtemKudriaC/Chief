@@ -1,5 +1,6 @@
 mod app_ui;
 mod calendar;
+pub mod clip;
 mod cards;
 pub mod code;
 pub mod custom;
@@ -100,6 +101,7 @@ pub enum Operation {
     WriteClipboard(String),
     Command(shell::CommandLine),
     CaptureScreen(CaptureMode),
+    CaptureClip { mode: CaptureMode, seconds: u64 },
     Overlay(OverlayRequest),
     UiAct(Vec<sequence::UiStep>),
     ScanScrollOcr(app_ui::ScanScrollOcrRequest),
@@ -278,6 +280,28 @@ impl Registry {
                 .clipboard(|clipboard| clipboard.set_text(text))
                 .map(|()| "Updated the clipboard".into())?,
             Operation::Command(command) => command.run().await?,
+            Operation::CaptureClip { mode, seconds } => {
+                use crate::os::ax::AppAutomation;
+                let window = crate::os::current()
+                    .frontmost_app()
+                    .and_then(|(pid, _)| crate::os::current().window_bounds_for_pid(pid));
+                let rect = match mode {
+                    CaptureMode::FullScreen => None,
+                    CaptureMode::FrontWindow => window,
+                    CaptureMode::Region(norm) => window.map(|win| crate::os::ax::ScreenRect {
+                        x: win.x + norm.x * win.width,
+                        y: win.y + norm.y * win.height,
+                        width: norm.width * win.width,
+                        height: norm.height * win.height,
+                    }),
+                };
+                let path = clip::record(rect, seconds, cancel).await?;
+                clip::copy_file_url(&path)?;
+                format!(
+                    "Recorded a {seconds} s screen clip to {}. It is on the clipboard as a file; Cmd+V pastes it.",
+                    path.display()
+                )
+            }
             Operation::CaptureScreen(mode) => {
 
                 match mode {
@@ -728,11 +752,12 @@ impl Tool for Builtin {
             ),
             Self::CaptureScreen => json!({
                 "name": self.name(),
-                "description": "Capture the active window ('front_window', default), full display ('full_screen'), or a 2x Retina crop ('region' with region_norm).",
+                "description": "Capture the active window ('front_window', default), full display ('full_screen'), or a 2x Retina crop ('region' with region_norm). clip_seconds records an MP4 clip instead and copies it to the clipboard.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
                         "mode": {"type": "string", "enum": ["front_window", "full_screen", "region"]},
+                        "clip_seconds": {"type": "integer", "minimum": 1, "maximum": 5},
                         "region_norm": {
                             "type": "object",
                             "properties": {
@@ -984,7 +1009,10 @@ impl Tool for Builtin {
                     }
                     _ => bail!("capture_screen mode must be 'front_window', 'full_screen', or 'region'"),
                 };
-                read(Operation::CaptureScreen(mode))
+                match clip::clip_seconds(input)? {
+                    Some(seconds) => read(Operation::CaptureClip { mode, seconds }),
+                    None => read(Operation::CaptureScreen(mode)),
+                }
             }
             Self::Overlay => {
                 let mode_str = input
