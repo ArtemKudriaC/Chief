@@ -99,6 +99,11 @@ struct ActionJournalEntry {
 }
 
 const UNDO_TTL: Duration = Duration::from_secs(600);
+const UNDO_MIN_EDIT_AGE: Duration = Duration::from_millis(400);
+
+fn undo_settle_wait(edit_age: Duration) -> Duration {
+    UNDO_MIN_EDIT_AGE.saturating_sub(edit_age)
+}
 
 #[derive(Default)]
 struct LastActionJournal(Option<ActionJournalEntry>);
@@ -160,6 +165,7 @@ pub fn undo_last_action() -> Result<String> {
         return Ok("Нечего откатывать.".into());
     };
     let pid = entry.target_pid;
+    std::thread::sleep(undo_settle_wait(entry.recorded_at.elapsed()));
     let active_pid = || crate::os::current().frontmost_app().map(|(pid, _)| pid);
     if active_pid() != Some(pid) {
         crate::os::current().activate_pid(pid)?;
@@ -1762,6 +1768,13 @@ mod tests {
             classify_sequence_safety_with_frame(&drag_steps, Some(&ide), &[], None, false).unwrap(),
             ActionClass::MutatingExternal
         );
+    }
+
+    #[test]
+    fn undo_waits_until_a_fresh_edit_reaches_the_web_editor_history() {
+        assert_eq!(undo_settle_wait(Duration::ZERO), Duration::from_millis(400));
+        assert_eq!(undo_settle_wait(Duration::from_millis(190)), Duration::from_millis(210));
+        assert_eq!(undo_settle_wait(Duration::from_secs(2)), Duration::ZERO);
     }
 
     #[test]

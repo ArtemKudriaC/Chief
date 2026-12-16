@@ -577,8 +577,10 @@ func evaluate(home: String) throws -> Int32 {
         let prompt = "Напиши в поле ввода Gemini текст «что делать дальше», но не отправляй и не нажимай Enter"
         let turn = try runner.turn(prompt)
         let after = try command("/usr/bin/pbpaste")
-        try check(turn.complete && turn.model == "claude-sonnet-5-5"
-            && field(turn.timing, "vision_attached") == "true", "Expected a completed Sonnet Vision turn")
+        try check(turn.complete && turn.model == "claude-haiku-5-5"
+            && field(turn.timing, "vision_attached") == "true"
+            && field(turn.timing, "escalation") == "none",
+            "Expected a completed Haiku Vision turn with no Sonnet fallback")
         let batches = turn.lines.filter { $0.contains("ui_act completed app=Dia") }
         try check(turn.tools.filter { $0 == "ui_act" }.count == 1 && batches.count == 1
             && field(batches[0], "steps_completed") == "2" && field(batches[0], "total_steps") == "2",
