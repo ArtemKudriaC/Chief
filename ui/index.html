@@ -23,79 +23,93 @@
     <symbol id="glyph-chevron" viewBox="0 0 16 16">
       <path d="M3.3 5.4a1 1 0 0 1 1.4 0L8 8.7l3.3-3.3a1 1 0 1 1 1.4 1.4l-4 4a1 1 0 0 1-1.4 0l-4-4a1 1 0 0 1 0-1.4Z" />
     </symbol>
-    <symbol id="glyph-keyboard" viewBox="0 0 16 16">
-      <path d="M2.5 3.5A1.5 1.5 0 0 0 1 5v6a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 15 11V5a1.5 1.5 0 0 0-1.5-1.5h-11Zm0 1.2h11a.3.3 0 0 1 .3.3v6a.3.3 0 0 1-.3.3h-11a.3.3 0 0 1-.3-.3V5a.3.3 0 0 1 .3-.3ZM3.4 6.2h1.2v1.2H3.4V6.2Zm2.1 0h1.2v1.2H5.5V6.2Zm2.1 0h1.2v1.2H7.6V6.2Zm2.1 0h1.2v1.2H9.7V6.2Zm2.1 0h1.2v1.2h-1.2V6.2ZM3.4 8.2h1.2v1.2H3.4V8.2Zm2.1 0h5v1.2h-5V8.2Zm5.9 0h1.6v1.2h-1.6V8.2Z" />
-    </symbol>
     <symbol id="glyph-refresh" viewBox="0 0 16 16">
       <path d="M13.2 7.9a5.2 5.2 0 1 1-1.35-3.5l.85-.85a.6.6 0 0 1 1.02.43V6.8a.6.6 0 0 1-.6.6h-2.82a.6.6 0 0 1-.43-1.02l.95-.95A3.8 3.8 0 1 0 11.8 8a.7.7 0 0 1 1.4-.1Z" />
     </symbol>
     <symbol id="glyph-speaker-off" viewBox="0 0 16 16">
       <path d="M8.8 2.6a.65.65 0 0 0-1.06-.5L4.7 4.6H2.6A1.1 1.1 0 0 0 1.5 5.7v4.6a1.1 1.1 0 0 0 1.1 1.1h2.1l3.04 2.5a.65.65 0 0 0 1.06-.5V2.6Zm2.22 3.18a.7.7 0 0 1 .99 0l1.04 1.04 1.04-1.04a.7.7 0 1 1 .99.99L14.04 7.8l1.04 1.04a.7.7 0 1 1-.99.99L13.05 8.8l-1.04 1.04a.7.7 0 1 1-.99-.99l1.04-1.04-1.04-1.04a.7.7 0 0 1 0-.99Z" />
     </symbol>
+    <symbol id="glyph-more" viewBox="0 0 16 16">
+      <path d="M3.4 8a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0Zm5.9 0a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0Zm5.9 0a1.3 1.3 0 1 1-2.6 0 1.3 1.3 0 0 1 2.6 0Z" />
+    </symbol>
+    <symbol id="glyph-copy" viewBox="0 0 16 16">
+      <path d="M5.5 2A1.5 1.5 0 0 0 4 3.5V4h-.5A1.5 1.5 0 0 0 2 5.5v7A1.5 1.5 0 0 0 3.5 14h6a1.5 1.5 0 0 0 1.5-1.5V12h.5a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 11.5 2h-6Zm0 1.2h6a.3.3 0 0 1 .3.3v7a.3.3 0 0 1-.3.3H11V5.5A1.5 1.5 0 0 0 9.5 4H5.2v-.5a.3.3 0 0 1 .3-.3ZM3.5 5.2h6a.3.3 0 0 1 .3.3v7a.3.3 0 0 1-.3.3h-6a.3.3 0 0 1-.3-.3v-7a.3.3 0 0 1 .3-.3Z" />
+    </symbol>
+    <symbol id="glyph-check" viewBox="0 0 16 16">
+      <path d="M13.2 4.3a.8.8 0 0 1 0 1.13l-6.1 6.1a.8.8 0 0 1-1.13 0L2.8 8.37A.8.8 0 1 1 3.93 7.24l2.6 2.6 5.54-5.54a.8.8 0 0 1 1.13 0Z" />
+    </symbol>
     <symbol id="glyph-eye" viewBox="0 0 16 16">
       <path d="M8 3.2c-3.3 0-5.8 2.3-6.8 4.4a.9.9 0 0 0 0 .8C2.2 10.5 4.7 12.8 8 12.8s5.8-2.3 6.8-4.4a.9.9 0 0 0 0-.8C13.8 5.5 11.3 3.2 8 3.2Zm0 7.7a2.9 2.9 0 1 1 0-5.8 2.9 2.9 0 0 1 0 5.8Zm0-4.4a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Z" />
     </symbol>
   </svg>
 
-  <main id="hud" class="hud" data-phase="idle">
+  <main id="hud" class="hud" data-phase="idle" data-mode="idle">
     <div id="hud-content" class="hud-content">
-      <header class="bar">
-        <div class="wave" aria-hidden="true">
-          <i></i><i></i><i></i><i></i><i></i>
-        </div>
-        <span class="name">Chief</span>
-        <span class="state" id="state" role="status">Idle</span>
-        <span class="whisper-badge" id="whisper-badge" title="Whisper detected — silent HUD reply" hidden>
+      <header class="pill" id="pill">
+        <span class="pill-lead" aria-hidden="true">
+          <span class="dot"></span>
+          <span class="spinner"></span>
+          <span class="wave"><i></i><i></i><i></i><i></i><i></i></span>
+        </span>
+        <span class="ticker" id="state" role="status" dir="auto"></span>
+        <span class="whisper-badge" id="whisper-badge" title="Whisper detected: silent reply" hidden>
           <svg aria-hidden="true" fill="currentColor"><use href="#glyph-speaker-off" /></svg>
-          <span>Whisper</span>
         </span>
         <span class="vision-badge" id="vision-badge" title="Screen captured for this turn" hidden>
           <svg aria-hidden="true" fill="currentColor"><use href="#glyph-eye" /></svg>
-          <span id="vision-badge-label">Screen</span>
+          <span id="vision-badge-label" hidden>Screen</span>
         </span>
         <div class="bar-controls">
-          <button type="button" class="icon keyboard" id="btn-input" title="Type quietly (⌥⇧Space)" aria-label="Type a question" aria-pressed="false">
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-keyboard" /></svg>
-          </button>
-          <button type="button" class="icon stop" id="btn-stop" title="Stop (Esc / ⌘⇧⎋)" aria-label="Stop" disabled>
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-stop" /></svg>
+          <button type="button" class="icon stop" id="btn-stop" title="Stop (Esc / ⌘⇧I)" aria-label="Stop" hidden>
+            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
           </button>
           <button type="button" class="icon mic" id="btn-mic" title="Mute mic" aria-label="Microphone" aria-pressed="true">
             <svg class="on" aria-hidden="true" fill="currentColor"><use href="#glyph-mic" /></svg>
             <svg class="off" aria-hidden="true" fill="currentColor"><use href="#glyph-mic-off" /></svg>
           </button>
-          <button type="button" class="icon close" id="btn-close" title="Hide HUD" aria-label="Hide HUD">
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
+          <button type="button" class="icon more" id="btn-menu" title="Chief menu" aria-label="Chief menu" aria-haspopup="menu">
+            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-more" /></svg>
           </button>
         </div>
       </header>
 
-      <form class="composer" id="composer" hidden>
-        <div class="region-preview" id="region-preview" hidden>
-          <img id="region-thumb" class="region-thumb" alt="Selected screen region" />
-          <span class="region-meta" id="region-meta"></span>
-          <button type="button" class="icon region-clear" id="btn-region-clear" title="Remove screenshot" aria-label="Remove screenshot">
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
-          </button>
-        </div>
-        <div class="composer-row">
-          <input type="text" id="text-input" class="text-input" placeholder="Ask Chief silently…" autocomplete="off" spellcheck="false" />
-          <button type="button" class="icon composer-mic" id="btn-composer-mic" title="Speak question instead" aria-label="Speak question">
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-mic" /></svg>
-          </button>
-        </div>
-      </form>
+      <section class="caption" id="caption" aria-label="Chief reply" hidden>
+        <form class="composer" id="composer" hidden>
+          <div class="region-preview" id="region-preview" hidden>
+            <img id="region-thumb" class="region-thumb" alt="Selected screen region" />
+            <span class="region-meta" id="region-meta"></span>
+            <button type="button" class="icon region-clear" id="btn-region-clear" title="Remove screenshot" aria-label="Remove screenshot">
+              <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
+            </button>
+          </div>
+          <div class="composer-row">
+            <input type="text" id="text-input" class="text-input" placeholder="Ask Chief silently…" autocomplete="off" spellcheck="false" />
+            <button type="button" class="icon composer-mic" id="btn-composer-mic" title="Speak question instead" aria-label="Speak question">
+              <svg aria-hidden="true" fill="currentColor"><use href="#glyph-mic" /></svg>
+            </button>
+          </div>
+        </form>
 
-      <div class="content" id="content" hidden>
-        <section class="turn" id="turn" aria-label="Current turn" hidden>
-          <p class="user" id="user" dir="auto"></p>
-          <div class="assistant" id="assistant" dir="auto"></div>
-          <button type="button" class="summary-toggle" id="btn-summary-toggle" hidden>Show more ∨</button>
-          <div class="sources" id="sources" hidden></div>
-        </section>
+        <div class="content" id="content" hidden>
+          <section class="turn" id="turn" aria-label="Current turn" hidden>
+            <div class="caption-tools" id="caption-tools">
+              <button type="button" class="icon copy" id="btn-copy" title="Copy reply" aria-label="Copy reply">
+                <svg class="copy-glyph" aria-hidden="true" fill="currentColor"><use href="#glyph-copy" /></svg>
+                <svg class="done-glyph" aria-hidden="true" fill="currentColor"><use href="#glyph-check" /></svg>
+              </button>
+              <button type="button" class="icon close" id="btn-close" title="Dismiss (Esc)" aria-label="Dismiss reply">
+                <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
+              </button>
+            </div>
+            <p class="user" id="user" dir="auto"></p>
+            <div class="assistant" id="assistant" dir="auto"></div>
+            <button type="button" class="summary-toggle" id="btn-summary-toggle" hidden>Show more ∨</button>
+            <div class="sources" id="sources" hidden></div>
+          </section>
 
-        <section class="cards" id="cards" aria-label="Cards"></section>
-      </div>
+          <section class="cards" id="cards" aria-label="Cards"></section>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -121,6 +135,7 @@
     </article>
   </template>
 
+  <script src="pill.js"></script>
   <script src="markdown.js"></script>
   <script src="cards.js"></script>
   <script src="app.js"></script>

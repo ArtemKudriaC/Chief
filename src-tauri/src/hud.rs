@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tokio::sync::oneshot::Sender;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Runtime, WebviewWindow};
@@ -16,7 +16,9 @@ pub const AUDIO_LEVEL_EVENT: &str = "chief:audio-level";
 pub const TEXT_INPUT_EVENT: &str = "chief:text-input";
 pub const REGION_EVENT: &str = "chief:region";
 pub const HUD_LABEL: &str = "hud";
-pub const COMPACT_HEIGHT: f64 = 54.0;
+pub const SHADOW_PAD: f64 = 8.0;
+pub const COMPACT_HEIGHT: f64 = 36.0 + SHADOW_PAD * 2.0;
+pub const PILL_WIDTH: f64 = 300.0;
 /// Comfortable uncollapsed assistant text height threshold (logical px, ~15–18 rendered lines)
 /// below which `Show more` is NEVER shown after streaming finishes.
 pub const ASSISTANT_COLLAPSE_THRESHOLD_PX: f64 = 440.0;
@@ -65,6 +67,7 @@ pub enum ChiefEvent {
     },
     Mic { enabled: bool },
     Spend { today_cents: f64 },
+    DismissCaption,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -350,6 +353,16 @@ pub fn new_card_id(prefix: &str) -> String {
     format!("{prefix}-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+static CAPTION_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_caption_visible(visible: bool) {
+    CAPTION_VISIBLE.store(visible, Ordering::Release);
+}
+
+pub fn caption_visible() -> bool {
+    CAPTION_VISIBLE.load(Ordering::Acquire)
+}
+
 pub fn emit<R: Runtime>(app: &AppHandle<R>, ev: ChiefEvent) {
     if let Err(e) = app.emit_to(HUD_LABEL, EVENT, &ev) {
         tracing::warn!("emit failed: {e}");
@@ -567,13 +580,29 @@ pub fn should_collapse_assistant_reply(
     (rendered_height_px > threshold + 6.0, threshold)
 }
 
-/// Pins the HUD to the work area's top-right and returns the display height cap in points.
+pub fn window_width(expanded: bool, caption_width: f64) -> f64 {
+    (if expanded { caption_width } else { PILL_WIDTH }) + SHADOW_PAD * 2.0
+}
+
+pub fn pill_origin(
+    work_x: i32,
+    work_y: i32,
+    work_width_px: u32,
+    window_width_pt: f64,
+    margin_top: f64,
+    scale: f64,
+) -> (i32, i32) {
+    let width_px = (window_width_pt * scale).round() as i32;
+    let x = work_x + (work_width_px as i32 - width_px) / 2;
+    let y = work_y + ((margin_top - SHADOW_PAD).max(0.0) * scale).round() as i32;
+    (x, y)
+}
+
 pub fn place<R: Runtime>(
     win: &WebviewWindow<R>,
     width: f64,
     height: f64,
     margin_top: f64,
-    margin_right: f64,
 ) -> Option<f64> {
     let monitor = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten())?;
     let scale = monitor.scale_factor();
@@ -592,8 +621,14 @@ pub fn place<R: Runtime>(
     let height = padded.ceil().clamp(COMPACT_HEIGHT, max_height);
 
     let _ = win.set_size(LogicalSize::new(width, height));
-    let x = work_area.position.x + work_area.size.width as i32 - ((width + margin_right) * scale).round() as i32;
-    let y = work_area.position.y + (margin_top * scale).round() as i32;
+    let (x, y) = pill_origin(
+        work_area.position.x,
+        work_area.position.y,
+        work_area.size.width,
+        width,
+        margin_top,
+        scale,
+    );
     let _ = win.set_position(PhysicalPosition::new(x, y));
     Some(max_height)
 }
@@ -817,6 +852,18 @@ mod tests {
         a.forget("x");
         assert!(!a.dispatch("x", "open"));
         assert_eq!(*hits.lock().unwrap(), vec!["open"]);
+    }
+
+    #[test]
+    fn pill_is_centered_under_the_menu_bar_and_widens_for_captions() {
+        assert_eq!(window_width(false, 400.0), PILL_WIDTH + 16.0);
+        assert_eq!(window_width(true, 400.0), 416.0);
+        let (x, y) = pill_origin(0, 48, 3024, window_width(false, 400.0), 10.0, 2.0);
+        assert_eq!(x, (3024 - 632) / 2);
+        assert_eq!(x + 632 / 2, 3024 / 2, "window center sits on the display center");
+        assert_eq!(y, 48 + 4, "10pt gap minus the 8pt shadow margin");
+        let (x2, y2) = pill_origin(-1920, 25, 1920, 416.0, 0.0, 1.0);
+        assert_eq!((x2, y2), (-1920 + 752, 25));
     }
 
     #[test]

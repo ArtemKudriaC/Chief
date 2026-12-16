@@ -9,7 +9,7 @@ All personal state lives as transparent plain files in `~/.chief/` — zero vect
 
 | Layer | Implementation |
 |---|---|
-| **Glass HUD** | Non-activating macOS `NSPanel` (`tauri-nspanel` 2.1 + `window-vibrancy` 0.8) with `Accessory` activation policy (no Dock icon, no ⌘-Tab entry, never steals focus, works over fullscreen Spaces). |
+| **Notch Pill HUD** | A translucent status pill centered under the menu bar (breathing dot and live transcript while listening, spinner, action label and × while working, `Остановлено.` for 1.2 s after a stop) and a floating caption card below it for text replies, with copy, auto-dismiss and `Esc`. Short action results stay in the pill. Both live in one non-activating `NSPanel` at status level on all Spaces, excluded from screenshots and ScreenCaptureKit (`NSWindowSharingNone`). |
 | **Typed Cards** | `list`, `detail`, `agenda`, and `confirm` cards (`src/hud.rs`) rendered via `textContent` only — never LLM-generated HTML. `confirm` cards include an expandable monospace code/markdown preview. |
 | **Bilingual Voice** | Local CPAL audio capture, Zipformer wake word (**"Hey Chief"**), Silero VAD, Whisper `large-v3-turbo` Q5_0 (Metal), and Piper TTS (English Lessac + Russian Irina) with voice barge-in and local confirmation (`yes`/`да`, `no`/`нет`). |
 | **Brain & Budget** | Streaming Anthropic Messages API (`src/brain/`) with prompt caching (`cache_control: {"type": "ephemeral"}`), Haiku default + automatic Sonnet escalation, native web search, and a local spend ledger (`~/.chief/spending.json`). |
@@ -24,7 +24,7 @@ Requirements: **Rust 1.92+** and **Xcode Command Line Tools** (`xcode-select --i
 
 ```sh
 cd src-tauri
-cargo run                       # launch HUD top-right below the menu bar
+cargo run                       # launch the HUD pill centered below the menu bar
 CHIEF_DEMO=1 cargo run          # launch HUD and play a scripted 4-card demo turn
 cargo test                      # run unit tests
 cargo clippy --all-targets      # lint all targets
@@ -72,6 +72,7 @@ Run the offline checks from `src-tauri` before signing or notarizing.
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test --offline golden_replay
+node --test ui/pill.test.js
 ```
 
 The ten golden replays use sanitized macOS AX fixtures and blank pixels for the Vision crop.
@@ -128,10 +129,12 @@ Optional — every key has a built-in default:
 
 ```toml
 [hud]
-width = 400            # 380..420 pt
-margin_top = 10
-margin_right = 10
+width = 400            # caption card width, 380..420 pt
+margin_top = 10        # gap below the menu bar
 show_on_start = true
+
+[ui]
+cursor_glide_ms = 160  # visible cursor glide before ui_act clicks and drags, 0..400; 0 = instant
 
 [shortcuts]
 push_to_talk  = "Alt+Space"

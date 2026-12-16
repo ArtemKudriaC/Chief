@@ -38,11 +38,57 @@ use crate::state::{AppState, Phase};
 
 /// Called by the UI's ResizeObserver whenever content height changes.
 #[tauri::command]
-fn hud_resize(app: AppHandle, height: f64) -> Option<f64> {
+fn hud_resize(app: AppHandle, height: f64, expanded: bool) -> Option<f64> {
     let st = app.state::<AppState>();
     let h = &st.config.hud;
     let w = hud::hud(&app)?;
-    hud::place(&w, h.width, height, h.margin_top, h.margin_right)
+    hud::place(&w, hud::window_width(expanded, h.width), height, h.margin_top)
+}
+
+#[tauri::command]
+fn hud_copy(text: String) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn hud_caption(visible: bool) {
+    hud::set_caption_visible(visible);
+}
+
+#[tauri::command]
+fn hud_menu(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let build = || -> tauri::Result<Menu<tauri::Wry>> {
+        let mic = if app.state::<AppState>().mic_enabled() { "Mute Mic" } else { "Unmute Mic" };
+        Menu::with_items(
+            &app,
+            &[
+                &MenuItem::with_id(&app, "pill.input", "Type a Question", true, Some("Alt+Shift+Space"))?,
+                &MenuItem::with_id(&app, "pill.mic", mic, true, None::<&str>)?,
+                &PredefinedMenuItem::separator(&app)?,
+                &MenuItem::with_id(&app, "pill.settings", "Settings...", true, Some("CmdOrCtrl+,"))?,
+                &MenuItem::with_id(&app, "pill.hide", "Hide HUD", true, None::<&str>)?,
+            ],
+        )
+    };
+    let menu = build().map_err(|e| e.to_string())?;
+    window.popup_menu(&menu).map_err(|e| e.to_string())
+}
+
+fn on_pill_menu(app: &AppHandle, id: &str) {
+    match id {
+        "pill.input" => toggle_text_input(app),
+        "pill.mic" => toggle_mic(app),
+        "pill.settings" => {
+            if let Err(error) = settings::open(app) {
+                tracing::warn!(%error, "Cannot open Chief Settings");
+            }
+        }
+        "pill.hide" => hud_hide(app.clone()),
+        _ => {}
+    }
 }
 
 /// Card button clicks. Confirm buttons go through the same `Confirmations`
@@ -474,9 +520,10 @@ pub fn push_samples(app: &AppHandle) {
 // ---------------------------------------------------------------- setup
 
 fn create_hud(app: &AppHandle, cfg: &Config) -> anyhow::Result<()> {
+    let width = hud::window_width(false, cfg.hud.width);
     let w = WebviewWindowBuilder::new(app, hud::HUD_LABEL, WebviewUrl::App("index.html".into()))
         .title("Chief")
-        .inner_size(cfg.hud.width, hud::COMPACT_HEIGHT)
+        .inner_size(width, hud::COMPACT_HEIGHT)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -491,7 +538,7 @@ fn create_hud(app: &AppHandle, cfg: &Config) -> anyhow::Result<()> {
 
     let ov = os::current();
     ov.make_overlay(&w)?;
-    hud::place(&w, cfg.hud.width, hud::COMPACT_HEIGHT, cfg.hud.margin_top, cfg.hud.margin_right);
+    hud::place(&w, width, hud::COMPACT_HEIGHT, cfg.hud.margin_top);
     if cfg.hud.show_on_start {
         ov.show(&w);
     }
@@ -694,8 +741,12 @@ fn main() {
         .manage(region::RegionStore::default())
         .manage(TextInputState::default())
         .manage(tools::screen_index::ScreenIndexStore::default())
+        .on_menu_event(|app, event| on_pill_menu(app, event.id().as_ref()))
         .invoke_handler(tauri::generate_handler![
             hud_resize,
+            hud_caption,
+            hud_copy,
+            hud_menu,
             card_action,
             card_dismissed,
             stop,
@@ -782,6 +833,8 @@ fn main() {
                 if phase != Phase::Idle || (confirmation && hud_visible(&interrupt_handle)) {
                     tracing::info!("Esc interrupt triggered");
                     keyboard_interrupt(&interrupt_handle);
+                } else if hud::caption_visible() {
+                    hud::emit(&interrupt_handle, ChiefEvent::DismissCaption);
                 }
             });
             os::pointer_guard::start_esc_monitor();

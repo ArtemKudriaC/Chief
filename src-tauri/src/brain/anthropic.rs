@@ -606,10 +606,10 @@ mod tests {
 
     #[test]
     fn system_prompt_is_compact_and_preserves_core_rules_and_cache_boundary() {
-        assert!(
-            SYSTEM.chars().count() <= 2700,
-            "SYSTEM prompt must stay <= 2700 chars, got {}",
-            SYSTEM.chars().count()
+        assert_eq!(
+            SYSTEM.chars().count(),
+            2603,
+            "SYSTEM prompt is pinned at 2,603 chars; a change moves the cached prefix"
         );
         assert!(
             VOICE_STYLE_DIRECTIVE.chars().count() <= 120,

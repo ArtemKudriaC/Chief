@@ -119,9 +119,11 @@ impl Brain {
         self.tools.reload();
     }
 
-    /// Silent CLI turn (`chief send`): suppresses TTS playback.
+    /// Silent CLI turn (`chief send`, `chief eval`): suppresses TTS playback and the cursor glide.
     pub async fn submit(&self, app: &AppHandle, input: String) -> Result<String> {
-        self.route(app, input, None, None, None, false).await
+        crate::tools::sequence::HEADLESS_TURN
+            .scope(true, self.route(app, input, None, None, None, false))
+            .await
     }
 
     /// Silent HUD typed turn (optionally with an attached screen region): suppresses TTS playback.

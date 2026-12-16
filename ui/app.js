@@ -7,6 +7,7 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const root = document.documentElement;
 const hud = $("#hud");
 const hudContent = $("#hud-content");
+const caption = $("#caption");
 const content = $("#content");
 const stateEl = $("#state");
 const whisperBadge = $("#whisper-badge");
@@ -20,7 +21,7 @@ const sourcesEl = $("#sources");
 const cardsEl = $("#cards");
 const stopButton = $("#btn-stop");
 const micButton = $("#btn-mic");
-const inputButton = $("#btn-input");
+const copyButton = $("#btn-copy");
 const composer = $("#composer");
 const textInput = $("#text-input");
 const regionPreview = $("#region-preview");
@@ -33,13 +34,11 @@ const MAX_CARDS = 4;
 
 if (/Mac/i.test(navigator.platform)) root.classList.add("macos");
 
-// The webview's viewport is the HUD itself. Use 55% of display height as the
-// initial limit, then use the native monitor and work area returned by Rust.
-root.style.setProperty("--hud-width", `${innerWidth}px`);
 let maxHeight = Math.max(280, Math.floor(screen.height * 0.55));
 root.style.setProperty("--hud-max-height", `${maxHeight}px`);
 
 let sentHeight = 0;
+let sentExpanded = false;
 let pendingResize = 0;
 let resizing = false;
 
@@ -57,11 +56,13 @@ function reportHeight() {
   if (resizing) return;
 
   const height = Math.ceil(Math.min(hudContent.scrollHeight, maxHeight));
-  if (height === sentHeight) return;
+  const expanded = !caption.hidden;
+  if (height === sentHeight && expanded === sentExpanded) return;
   sentHeight = height;
+  sentExpanded = expanded;
   resizing = true;
 
-  invoke("hud_resize", { height }).then((limit) => {
+  invoke("hud_resize", { height, expanded }).then((limit) => {
     if (Number.isFinite(limit) && limit !== maxHeight) {
       maxHeight = limit;
       root.style.setProperty("--hud-max-height", `${limit}px`);
@@ -89,9 +90,11 @@ new ResizeObserver(syncScrollEdges).observe(turn);
 content.addEventListener("scroll", syncScrollEdges, { passive: true });
 
 let phase = "idle";
-let phaseLabel = "Idle";
-let interruptNotice = "";
-let compact = false;
+let pill = window.ChiefPill.initial();
+let stopTimer = 0;
+let dismissTimer = 0;
+let captionHovered = false;
+let captionShown = false;
 let micEnabled = true;
 let voiceCapture = false;
 let followUpActive = false;
@@ -146,53 +149,90 @@ function syncWave() {
 
 reducedMotion.addEventListener("change", syncWave);
 
+function applyPill(event) {
+  pill = window.ChiefPill.reduce(pill, event, performance.now());
+  hud.dataset.mode = pill.mode;
+  stateEl.textContent = followUpActive && pill.mode === "idle" ? "Listening…" : pill.label;
+  stateEl.title = stateEl.textContent;
+  if (pill.mode === "stopped" && !stopTimer) {
+    stopTimer = setTimeout(() => {
+      stopTimer = 0;
+      applyPill({ type: "tick" });
+    }, window.ChiefPill.STOP_MS);
+  }
+  syncContent();
+}
+
 function setPhase(next, label) {
-  if (next !== phase) {
-    compact = next === "listening" || next === "acting";
-    if (next === "listening") {
-      whisperMode = false;
-      whisperBadge.hidden = true;
-      hud.removeAttribute("data-whisper");
-      visionBadge.hidden = true;
-      hud.removeAttribute("data-vision");
-      userEl.textContent = "";
-      userEl.classList.remove("partial");
-      assistantRaw = "";
-      summaryExpanded = false;
-      sourceUrls = [];
-      assistantEl.replaceChildren();
-      assistantEl.classList.remove("is-clamped");
-      summaryToggle.hidden = true;
-      renderSources([]);
-      content.scrollTop = 0;
-    }
+  if (next !== phase && next === "listening") {
+    whisperMode = false;
+    whisperBadge.hidden = true;
+    hud.removeAttribute("data-whisper");
+    visionBadge.hidden = true;
+    hud.removeAttribute("data-vision");
+    userEl.textContent = "";
+    userEl.classList.remove("partial");
+    assistantRaw = "";
+    summaryExpanded = false;
+    sourceUrls = [];
+    assistantEl.replaceChildren();
+    assistantEl.classList.remove("is-clamped");
+    summaryToggle.hidden = true;
+    renderSources([]);
+    content.scrollTop = 0;
   }
   phase = next;
-  phaseLabel = label;
   hud.dataset.phase = next;
-  if (next !== "idle") interruptNotice = "";
-  stateEl.textContent = interruptNotice && next === "idle"
-    ? interruptNotice
-    : (followUpActive && next === "idle") ? "Listening…" : label;
+  hud.setAttribute("aria-label", label);
+  applyPill({ type: "state", phase: next });
   syncWave();
   syncSummaryClamp();
-  syncContent();
   queueResize();
 }
 
+function hasConfirmCard() {
+  return Boolean($(".card[data-kind='confirm']:not(.leaving)", cardsEl));
+}
+
+function syncDismissTimer() {
+  clearTimeout(dismissTimer);
+  dismissTimer = 0;
+  const idleReply = phase === "idle" && pill.captionOpen && !cardsEl.childElementCount && composer.hidden;
+  if (idleReply && !captionHovered) {
+    dismissTimer = setTimeout(dismissCaption, window.ChiefPill.captionDismissMs(assistantRaw));
+  }
+}
+
+function dismissCaption() {
+  clearTimeout(dismissTimer);
+  dismissTimer = 0;
+  [...cardsEl.children]
+    .filter((card) => card.dataset.kind !== "confirm")
+    .forEach((card) => removeCard(card.dataset.id, true));
+  applyPill({ type: "dismiss" });
+}
+
 function syncContent() {
-  turn.hidden = !userEl.textContent && !assistantRaw.trim() && !sourceUrls.length;
-  content.hidden = compact || (turn.hidden && !cardsEl.childElementCount);
-  const hasConfirm = Boolean($(".card[data-kind='confirm']:not(.leaving)", cardsEl));
-  stopButton.disabled = phase === "idle" && !hasConfirm && !followUpActive;
+  const showTurn = pill.captionOpen && Boolean(assistantRaw.trim() || sourceUrls.length);
+  turn.hidden = !showTurn;
+  content.hidden = turn.hidden && !cardsEl.childElementCount;
+  caption.hidden = content.hidden && composer.hidden;
+  if (caption.hidden !== !captionShown) {
+    captionShown = !caption.hidden;
+    invoke("hud_caption", { visible: captionShown }).catch(console.error);
+    queueResize();
+  }
+  const working = pill.mode === "working" || pill.mode === "speaking";
+  stopButton.hidden = !working && !hasConfirmCard() && !followUpActive;
   const activeTurn = phase === "thinking" || phase === "acting" || phase === "speaking";
-  micButton.title = hasConfirm
+  micButton.title = hasConfirmCard()
     ? "Speak to confirm (“Yes” / “Да”)"
     : activeTurn
     ? "Interrupt and speak (⌥Space)"
     : followUpActive
     ? "Listening for follow-up…"
     : (micEnabled ? "Mute mic" : "Unmute mic");
+  syncDismissTimer();
   syncScrollEdges();
 }
 
@@ -486,7 +526,6 @@ function upsertCard(data) {
   const live = [...cardsEl.children].filter((card) => !card.classList.contains("leaving"));
   live.slice(MAX_CARDS).forEach((card) => removeCard(card.dataset.id, true));
 
-  compact = false;
   syncPrimary();
   syncSummaryClamp();
   syncContent();
@@ -528,8 +567,7 @@ const handlers = {
   transcript(event) {
     userEl.textContent = event.text;
     userEl.classList.toggle("partial", !event.is_final);
-    if (event.text) compact = false;
-    syncContent();
+    applyPill({ type: "transcript", text: event.text });
   },
   assistant(event) {
     if (event.reset) {
@@ -539,14 +577,11 @@ const handlers = {
     } else {
       assistantRaw += event.delta;
     }
-    if (event.delta) stateEl.textContent = phaseLabel;
     renderAssistant();
-    syncContent();
+    applyPill(event);
   },
   progress(event) {
-    const text = typeof event.text === "string" ? event.text.trim() : "";
-    interruptNotice = text === "Остановлено." ? text : "";
-    stateEl.textContent = text || phaseLabel;
+    applyPill(event);
   },
   sources(event) {
     sourceUrls = Array.isArray(event.urls) ? event.urls : [];
@@ -585,13 +620,8 @@ const handlers = {
   follow_up(event) {
     followUpActive = Boolean(event.active);
     hud.toggleAttribute("data-followup", followUpActive);
-    if (followUpActive) {
-      stateEl.textContent = "Listening…";
-    } else if (phase === "idle") {
-      stateEl.textContent = phaseLabel;
-    }
+    applyPill({ type: "tick" });
     syncWave();
-    syncContent();
   },
   whisper_mode(event) {
     whisperMode = Boolean(event.active);
@@ -618,11 +648,12 @@ const handlers = {
     syncWave();
     syncContent();
   },
+  dismiss_caption: () => dismissCaption(),
 };
 
 function setComposerOpen(open) {
   composer.hidden = !open;
-  inputButton.setAttribute("aria-pressed", String(open));
+  syncContent();
   if (open) {
     requestAnimationFrame(() => {
       textInput.focus();
@@ -666,8 +697,7 @@ Promise.all([
     if (!text) return;
     userEl.textContent = text;
     userEl.classList.add("partial");
-    compact = false;
-    syncContent();
+    applyPill({ type: "transcript", text });
   }),
   listen("chief:text-input", ({ payload }) => {
     if (payload && typeof payload.open === "boolean") setComposerOpen(payload.open);
@@ -679,8 +709,24 @@ Promise.all([
 
 stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
 micButton.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
-inputButton.addEventListener("click", () => invoke("hud_toggle_input").catch(console.error));
-$("#btn-close").addEventListener("click", () => invoke("hud_hide").catch(console.error));
+$("#btn-menu").addEventListener("click", () => invoke("hud_menu").catch(console.error));
+$("#btn-close").addEventListener("click", dismissCaption);
+copyButton.addEventListener("click", () => {
+  const text = assistantEl.innerText.trim() || assistantRaw.trim();
+  if (!text) return;
+  invoke("hud_copy", { text }).then(() => {
+    copyButton.classList.add("is-done");
+    setTimeout(() => copyButton.classList.remove("is-done"), 1200);
+  }).catch(console.error);
+});
+caption.addEventListener("mouseenter", () => {
+  captionHovered = true;
+  syncDismissTimer();
+});
+caption.addEventListener("mouseleave", () => {
+  captionHovered = false;
+  syncDismissTimer();
+});
 $("#btn-region-clear").addEventListener("click", () => invoke("hud_clear_region").catch(console.error));
 $("#btn-composer-mic").addEventListener("click", () => invoke("hud_start_voice_input").catch(console.error));
 
@@ -706,12 +752,8 @@ textInput.addEventListener("keydown", (event) => {
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.target === textInput) return;
   event.preventDefault();
-  invoke("hud_interrupt").catch(console.error);
-});
-
-// Also available from the tray and the global debug shortcut.
-$(".name").addEventListener("click", (event) => {
-  if (event.altKey) invoke("debug_push_samples").catch(console.error);
+  if (phase === "idle" && !hasConfirmCard() && !caption.hidden) dismissCaption();
+  else invoke("hud_interrupt").catch(console.error);
 });
 
 queueResize();

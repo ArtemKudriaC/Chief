@@ -6,9 +6,7 @@ use tauri_nspanel::{
     objc2_app_kit::NSWindowStyleMask, tauri_panel, CollectionBehavior, ManagerExt, PanelLevel,
     WebviewWindowExt,
 };
-use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
-
-use super::{WindowOverlay, HUD_RADIUS};
+use super::WindowOverlay;
 
 tauri_panel! {
     panel!(ChiefPanel {
@@ -36,15 +34,29 @@ fn apply_panel_visibility<R: Runtime>(window: &WebviewWindow<R>) {
             }
         }
     }
+    exclude_from_capture(window);
+}
+
+fn exclude_from_capture<R: Runtime>(window: &WebviewWindow<R>) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    if !super::excluded_from_capture(window.label()) {
+        return;
+    }
+    if let Ok(ns_win) = window.ns_window() {
+        let obj = ns_win as *mut AnyObject;
+        if !obj.is_null() {
+            unsafe {
+                let _: () = msg_send![obj, setSharingType: super::NS_WINDOW_SHARING_NONE];
+            }
+        }
+    }
 }
 
 pub struct MacOs;
 
 impl WindowOverlay for MacOs {
     fn make_overlay<R: Runtime>(&self, window: &WebviewWindow<R>) -> anyhow::Result<()> {
-        apply_vibrancy(window, NSVisualEffectMaterial::HudWindow, Some(NSVisualEffectState::Active), Some(HUD_RADIUS))
-            .map_err(|e| anyhow::anyhow!("vibrancy: {e}"))?;
-
         let panel = window.to_panel::<ChiefPanel<R>>()?;
         panel.set_level(PanelLevel::Status.value());
         panel.set_collection_behavior(
@@ -58,7 +70,7 @@ impl WindowOverlay for MacOs {
         panel
             .add_style_mask(NSWindowStyleMask::NonactivatingPanel)
             .map_err(|e| anyhow::anyhow!("style mask: {e}"))?;
-        panel.set_has_shadow(true);
+        panel.set_has_shadow(false);
         panel.set_becomes_key_only_if_needed(true);
         panel.set_hides_on_deactivate(false);
         panel.set_works_when_modal(true);

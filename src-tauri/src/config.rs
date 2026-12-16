@@ -14,6 +14,19 @@ pub struct Config {
     pub budget: BudgetConfig,
     pub brain: BrainConfig,
     pub general: GeneralConfig,
+    pub ui: UiConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UiConfig {
+    pub cursor_glide_ms: u64,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { cursor_glide_ms: 160 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -23,7 +36,7 @@ pub struct HudConfig {
     pub width: f64,
     /// Gap below the menu bar, in points.
     pub margin_top: f64,
-    /// Gap from the right screen edge, in points.
+    /// Legacy right-edge gap; the pill HUD is centered under the menu bar.
     pub margin_right: f64,
     /// Show the HUD on launch.
     pub show_on_start: bool,
@@ -255,6 +268,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
         let mut cfg: Config = toml::from_str(text)?;
         cfg.hud.width = cfg.hud.width.clamp(380.0, 420.0);
+        cfg.ui.cursor_glide_ms = cfg.ui.cursor_glide_ms.min(400);
         cfg.audio.min_silence_duration_ms = cfg.audio.min_silence_duration_ms.clamp(300, 4000);
         cfg.audio.tts_rate = if cfg.audio.tts_rate.is_finite() {
             cfg.audio.tts_rate.clamp(0.5, 2.0)
@@ -453,6 +467,9 @@ mod tests {
         assert!(cfg.audio.whisper_model_path.is_none());
         assert_eq!(cfg.audio.asr_backend, "whisper");
         assert!(!cfg.tts.voice_replies, "voice replies must be silent-by-default on actions");
+        assert_eq!(cfg.ui.cursor_glide_ms, 160);
+        assert_eq!(Config::parse("[ui]\ncursor_glide_ms = 0\n").unwrap().ui.cursor_glide_ms, 0);
+        assert_eq!(Config::parse("[ui]\ncursor_glide_ms = 5000\n").unwrap().ui.cursor_glide_ms, 400);
 
         let disabled = Config::parse("[audio]\nwhisper_mode_rms_threshold = 0.0\n").unwrap();
         assert_eq!(disabled.audio.whisper_mode_rms_threshold, 0.0);

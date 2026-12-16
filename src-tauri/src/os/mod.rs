@@ -12,8 +12,23 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-/// Corner radius shared by the native backdrop and `ui/style.css` (`--r-hud`).
-pub const HUD_RADIUS: f64 = 22.0;
+pub const NS_WINDOW_SHARING_NONE: usize = 0;
+
+pub fn excluded_from_capture(label: &str) -> bool {
+    label == crate::hud::HUD_LABEL || label == overlay::OVERLAY_LABEL
+}
+
+#[cfg(test)]
+mod capture_tests {
+    #[test]
+    fn hud_and_overlay_are_excluded_from_capture_but_settings_is_not() {
+        assert_eq!(super::NS_WINDOW_SHARING_NONE, 0, "AppKit NSWindowSharingNone");
+        assert!(super::excluded_from_capture(crate::hud::HUD_LABEL));
+        assert!(super::excluded_from_capture(super::overlay::OVERLAY_LABEL));
+        assert!(!super::excluded_from_capture("settings"));
+        assert!(!super::excluded_from_capture("onboarding"));
+    }
+}
 
 /// Turns a plain Tauri window into a floating, non-activating, translucent overlay.
 pub trait WindowOverlay {

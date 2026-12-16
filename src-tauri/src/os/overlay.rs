@@ -163,6 +163,7 @@ mod macos_panel {
                 unsafe {
                     let _: () = msg_send![obj, setIgnoresMouseEvents: Bool::YES];
                     let _: () = msg_send![obj, setOpaque: Bool::NO];
+                    let _: () = msg_send![obj, setSharingType: crate::os::NS_WINDOW_SHARING_NONE];
                 }
             }
         }

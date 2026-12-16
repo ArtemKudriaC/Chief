@@ -27,6 +27,59 @@ pub const MAX_SEQUENCE_STEPS: usize = 6;
 pub const WAIT_SETTLED_NOISE_THRESHOLD: f64 = 0.008;
 /// Preview dwell (ms) before executing a drag or state-mutating click so the user can intercept.
 const MUTATING_PREVIEW_MS: u64 = 200;
+const TARGET_PULSE_MS: u64 = 220;
+const GLIDE_FRAME_MS: u64 = 16;
+
+tokio::task_local! {
+    pub static HEADLESS_TURN: bool;
+}
+
+pub fn effective_glide_ms(configured_ms: u64, headless: bool) -> u64 {
+    if headless { 0 } else { configured_ms }
+}
+
+fn ease_out_cubic(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+pub fn glide_path(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> Vec<LogicalPoint> {
+    let distance = (to.x - from.x).hypot(to.y - from.y);
+    if duration_ms == 0 || distance < 1.0 {
+        return Vec::new();
+    }
+    let frames = duration_ms.div_ceil(GLIDE_FRAME_MS).max(2);
+    (1..=frames)
+        .map(|i| {
+            let k = ease_out_cubic(i as f64 / frames as f64);
+            LogicalPoint::new(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k)
+        })
+        .collect()
+}
+
+async fn glide_cursor(
+    path: &[LogicalPoint],
+    frame: Duration,
+    ready: impl Fn() -> Result<()>,
+    mut move_to: impl FnMut(LogicalPoint),
+) -> Result<()> {
+    for point in path {
+        ready()?;
+        move_to(*point);
+        tokio::time::sleep(frame).await;
+    }
+    ready()
+}
+
+#[cfg(target_os = "macos")]
+async fn glide_to(target: LogicalPoint, glide_ms: u64, ready: impl Fn() -> Result<()>) -> Result<()> {
+    let path = ax::macos_impl::current_cg_cursor_location()
+        .map(|(x, y)| glide_path(LogicalPoint::new(f64::from(x), f64::from(y)), target, glide_ms))
+        .unwrap_or_default();
+    glide_cursor(&path, Duration::from_millis(GLIDE_FRAME_MS), ready, |p| {
+        ax::macos_impl::post_tagged_mouse_move(p.x, p.y)
+    })
+    .await
+}
 
 // ---------------------------------------------------------------- LastActionJournal
 
@@ -897,6 +950,13 @@ pub async fn run_ui_act_sequence(
             Ok(())
         };
 
+        let glide_ms = effective_glide_ms(
+            app.map_or(0, |a| {
+                use tauri::Manager;
+                a.state::<crate::config::LiveConfig>().get().ui.cursor_glide_ms
+            }),
+            HEADLESS_TURN.try_with(|h| *h).unwrap_or(false),
+        );
         for (step_idx, step) in steps.iter().enumerate() {
             let mut attempted = false;
             let step_result: Result<()> = async {
@@ -955,9 +1015,9 @@ pub async fn run_ui_act_sequence(
                             }
                         }
 
-                        // 2. Risk-Differentiated Action Preview:
-                        //    - ReadNavigation: instant 0ms ripple (non-blocking)
-                        //    - MutatingExternal: clear targeting reticle shown 200ms before click
+                        // 2. Risk-Differentiated Action Preview + visible cursor glide:
+                        //    - ReadNavigation: ripple, click as soon as the glide lands
+                        //    - MutatingExternal: reticle, at least 200ms between preview and click
                         if let Some(app_h) = app {
                             let show_reticle_preview =
                                 action_class != ActionClass::ReadNavigation || next_is_type_text;
@@ -974,10 +1034,14 @@ pub async fn run_ui_act_sequence(
                                 None,
                                 Some(label.clone()),
                                 Some(color),
-                                ttl,
+                                ttl.max(glide_ms + TARGET_PULSE_MS),
                             );
+                            glide_to(resolved.point, glide_ms, &check_ready).await?;
                             if show_reticle_preview {
-                                tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
+                                let dwell = MUTATING_PREVIEW_MS.saturating_sub(glide_ms);
+                                if dwell > 0 {
+                                    tokio::time::sleep(Duration::from_millis(dwell)).await;
+                                }
                                 check_ready()?;
                             }
                         }
@@ -1053,9 +1117,13 @@ pub async fn run_ui_act_sequence(
                                 Some(r_to.point),
                                 Some(label.clone()),
                                 Some("#F59E0B"),
-                                700,
+                                700u64.max(glide_ms + TARGET_PULSE_MS),
                             );
-                            tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
+                            glide_to(r_from.point, glide_ms, &check_ready).await?;
+                            let dwell = MUTATING_PREVIEW_MS.saturating_sub(glide_ms);
+                            if dwell > 0 {
+                                tokio::time::sleep(Duration::from_millis(dwell)).await;
+                            }
                             check_ready()?;
                         }
                         let dur = duration_ms.unwrap_or(280);
@@ -1362,6 +1430,77 @@ mod tests {
             value: value.into(),
             selection: selection.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn glide_path_eases_out_and_lands_exactly_on_target() {
+        let from = LogicalPoint::new(100.0, 200.0);
+        let to = LogicalPoint::new(500.0, 600.0);
+        let path = glide_path(from, to, 160);
+        assert_eq!(path.len(), 10, "160 ms at 16 ms frames");
+        assert_eq!(*path.last().unwrap(), to);
+        let progress: Vec<f64> = path.iter().map(|p| (p.x - from.x) / (to.x - from.x)).collect();
+        assert!(progress.windows(2).all(|w| w[1] > w[0]), "monotonic toward target");
+        let steps: Vec<f64> = progress.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "ease-out: every frame moves less than the last");
+        assert!(progress[0] > 0.25, "first frame covers more than linear 1/10, got {}", progress[0]);
+        for p in &path {
+            assert!(((p.y - from.y) - (p.x - from.x)).abs() < 1e-9, "stays on the straight line");
+        }
+    }
+
+    #[test]
+    fn zero_duration_or_on_target_glide_is_bypassed() {
+        let a = LogicalPoint::new(10.0, 10.0);
+        assert!(glide_path(a, LogicalPoint::new(900.0, 40.0), 0).is_empty());
+        assert!(glide_path(a, LogicalPoint::new(10.4, 10.3), 160).is_empty());
+        assert_eq!(effective_glide_ms(160, true), 0, "headless eval turns teleport");
+        assert_eq!(effective_glide_ms(160, false), 160);
+    }
+
+    #[tokio::test]
+    async fn zero_duration_glide_never_moves_the_cursor() {
+        let moves = std::cell::Cell::new(0);
+        glide_cursor(&[], Duration::ZERO, || Ok(()), |_| moves.set(moves.get() + 1))
+            .await
+            .unwrap();
+        assert_eq!(moves.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn interrupt_halts_glide_mid_flight_before_the_click() {
+        let path = glide_path(LogicalPoint::new(0.0, 0.0), LogicalPoint::new(800.0, 0.0), 160);
+        let cancel = AtomicBool::new(false);
+        let moved = std::cell::RefCell::new(Vec::new());
+        let ready = || -> Result<()> {
+            if cancel.load(Ordering::SeqCst) {
+                bail!("Turn stopped");
+            }
+            Ok(())
+        };
+        let err = glide_cursor(&path, Duration::ZERO, ready, |p| {
+            moved.borrow_mut().push(p);
+            if moved.borrow().len() == 3 {
+                cancel.store(true, Ordering::SeqCst); // Esc / barge-in lands during frame 3
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Turn stopped");
+        assert_eq!(moved.borrow().len(), 3, "no frame is posted after the interrupt");
+        assert!(moved.borrow().last().unwrap().x < 800.0, "cursor stopped short of the target");
+
+        let frozen = AtomicBool::new(true);
+        let count = std::cell::Cell::new(0);
+        let res = glide_cursor(
+            &path,
+            Duration::ZERO,
+            || if frozen.load(Ordering::SeqCst) { bail!("User speech paused ui_act.") } else { Ok(()) },
+            |_| count.set(count.get() + 1),
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(count.get(), 0);
     }
 
     #[test]

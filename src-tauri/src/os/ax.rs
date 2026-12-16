@@ -3069,6 +3069,26 @@ pub mod macos_impl {
         Ok(final_pos)
     }
 
+    pub fn post_tagged_mouse_move(x: f64, y: f64) {
+        let loc = CGPoint { x, y };
+        unsafe {
+            if let Some(ev) = CfRef::wrap_owned(CGEventCreateMouseEvent(
+                ptr::null(),
+                K_CG_EVENT_MOUSE_MOVED,
+                loc,
+                0,
+            )) {
+                CGEventSetIntegerValueField(
+                    ev.as_ptr(),
+                    K_CG_EVENT_SOURCE_USER_DATA,
+                    CHIEF_SYNTHETIC_EVENT_USER_DATA,
+                );
+                CGEventSetLocation(ev.as_ptr(), loc);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr());
+            }
+        }
+    }
+
         /// Posts smooth pixel-unit CoreGraphics 2D scroll-wheel events (`kCGScrollEventUnitPixel`)
     /// at exact screen coordinates. `total_dy_px > 0` scrolls UP (earlier history); `< 0` scrolls
     /// DOWN (newer history). Tagged with `CHIEF_SYNTHETIC_EVENT_USER_DATA`.
