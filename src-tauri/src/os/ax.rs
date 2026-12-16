@@ -1672,6 +1672,10 @@ impl FocusedTextEdit {
 /// Read the focused editable field without changing accessibility settings or focus.
 const FOCUS_READ_TIMEOUTS: [f32; 2] = [0.015, 0.25];
 
+fn is_text_edit_role(role: &str) -> bool {
+    matches!(role, "AXTextArea" | "AXTextField" | "AXSearchField" | "AXComboBox")
+}
+
 fn first_answer<T>(timeouts: &[f32], mut read: impl FnMut(f32) -> Option<T>) -> Option<T> {
     timeouts.iter().find_map(|&timeout| read(timeout))
 }
@@ -2797,7 +2801,7 @@ pub mod macos_impl {
             }
             let attr = |idx| CFArrayGetValueAtIndex(values.as_ptr(), idx);
             let role = cf_to_string(attr(0))?;
-            if !matches!(role.as_str(), "AXTextArea" | "AXTextField" | "AXSearchField" | "AXComboBox") {
+            if !is_text_edit_role(&role) {
                 return None;
             }
             let rect = decode_ax_rect(attr(1), attr(2), 1.0)?;
@@ -3907,6 +3911,16 @@ pub mod macos_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_composer_is_a_text_edit_but_read_only_regions_are_not() {
+        for role in ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"] {
+            assert!(is_text_edit_role(role), "{role}");
+        }
+        for role in ["AXGroup", "AXStaticText", "AXWebArea", "AXScrollArea", "AXList", "AXButton", ""] {
+            assert!(!is_text_edit_role(role), "{role}");
+        }
+    }
 
     #[test]
     fn a_slow_focus_answer_gets_a_second_longer_read() {

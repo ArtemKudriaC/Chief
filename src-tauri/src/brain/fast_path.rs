@@ -769,6 +769,11 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
             .await?;
             match res {
                 Ok(needs_reopen) => {
+                    tokio::task::spawn_blocking(move || {
+                        ax::query_interactive_elements_budgeted(
+                            pid, 100, screen_index::AX_MAX_DEPTH, screen_index::AX_MAX_ELEMENTS, |_| false,
+                        )
+                    });
                     if needs_reopen {
                         let _ = tokio::process::Command::new("/usr/bin/open")
                             .args(["-a", &name_for_reopen])
