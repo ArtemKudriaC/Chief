@@ -75,6 +75,15 @@ cargo test --offline golden_replay
 node --test ui/pill.test.js
 ```
 
+Whisper decodes at temperature 0 with no fallback, and a Turn with under 380 ms of Silero-voiced audio never reaches it. Every buffer sent to Whisper is saved as a 16 kHz WAV in `~/.chief/last_utterances/` (last 10, mode 0600). Replay a 48 kHz voice recording through the production resampler, VAD and decoder:
+
+```sh
+cargo test --release replay_voice_fixture -- --ignored --nocapture
+CHIEF_CUTS=5.8,7.8,9.7,11.0,13.3 cargo test --release replay_voice_fixture -- --ignored --nocapture
+```
+
+`CHIEF_FIXTURE` picks another file (default `~/.chief/voice_fixtures/01_mixed_commands.wav`), `CHIEF_CUTS` splits it at the given seconds to imitate short commands, and `CHIEF_PROMPT` overrides the prompt.
+
 The ten golden replays use sanitized macOS AX fixtures and blank pixels for the Vision crop.
 They make no API calls and need no running apps. The cache replay pins the serialized tool
 definitions and static system block by SHA-256. The baseline service reported 7,034 Haiku and
@@ -152,8 +161,10 @@ english_voice = "vits-piper-en_US-lessac-medium"
 min_silence_duration_ms = 700
 voice_processing = false         # opt-in VoiceProcessingIO AEC; default uses clean cpal 16 kHz capture
 # whisper_model_path = "~/models/ggml-large-v3-turbo-q5_0.bin"   # optional custom Whisper path
-# Optional Whisper vocabulary hint (merged with running apps and memory.md terms):
-# initial_prompt = "Русский и English. Terminal, Git, Cargo, Rust, Tauri, API."
+language = "ru"                  # ru: Russian with English names (default) | auto: Whisper guesses
+live_partials = false            # true re-runs Whisper on partial chunks while you speak
+# Whisper vocabulary hint (merged with running apps and memory.md terms):
+# initial_prompt = "Голосовые команды для macOS на русском языке с названиями программ: Google Meet, Gemini, Dia, Telegram, Cursor."
 
 [tts]
 # provider = "qwen"              # qwen | edge | piper | macos | off

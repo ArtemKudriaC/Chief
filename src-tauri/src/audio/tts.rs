@@ -2577,7 +2577,7 @@ mod tests {
         let models = Models::from_config();
         let english = Piper::open(&models, ENGLISH_VOICE).unwrap();
         let russian = Piper::open(&models, RUSSIAN_VOICE).unwrap();
-        let whisper = Whisper::open(&models.file(WHISPER).unwrap()).unwrap();
+        let whisper = Whisper::open(&models.file(WHISPER).unwrap(), "auto").unwrap();
         let mut wake = Wake::open(&models).unwrap();
         let mut endpoint = Endpoint::open(&models, 1100).unwrap();
         let silence = vec![0.0; RATE as usize * 3 / 2];
@@ -2986,7 +2986,7 @@ mod tests {
         use crate::models::WHISPER;
 
         let models = Models::from_config();
-        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model")).expect("open whisper");
+        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model"), "auto").expect("open whisper");
         let prompt = AudioConfig::default().initial_prompt;
 
         for (label, path) in [
@@ -3026,7 +3026,7 @@ mod tests {
 
         let models = Models::from_config();
         let mut endpoint = Endpoint::open(&models, 1100).expect("open Silero VAD");
-        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model")).expect("open whisper");
+        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper model"), "auto").expect("open whisper");
         let prompt = AudioConfig::default().initial_prompt;
 
         let cfg = AudioConfig::default();

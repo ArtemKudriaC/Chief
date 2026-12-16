@@ -1577,7 +1577,7 @@ for line in sys.stdin:
         }
 
         let models = Models::from_config();
-        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper")).expect("open");
+        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper"), "auto").expect("open");
         let prompt = AudioConfig::default().initial_prompt;
         let reference = "Сейчас во Вроцлаве минус 0,7 градусов, пасмурно. Сообщение в Telegram отправлено.";
 

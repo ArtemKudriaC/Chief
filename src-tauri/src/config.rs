@@ -73,6 +73,8 @@ pub struct AudioConfig {
     /// headphones are not forced into HFP/SCO mode.
     pub preferred_input: String,
     pub initial_prompt: String,
+    pub language: String,
+    pub live_partials: bool,
     pub tts_provider: TtsProvider,
     pub qwen_voice: String,
     pub tts_idle_unload_secs: u64,
@@ -201,12 +203,17 @@ impl Default for ShortcutConfig {
     }
 }
 
+pub const DEFAULT_INITIAL_PROMPT: &str = "Голосовые команды для macOS на русском языке с названиями программ: Google Meet, Gemini, Dia, Telegram, Cursor, Safari, Finder, Terminal, Google Chrome, Gmail, Slack, Notion, Linear, GitHub, IntelliJ IDEA, VS Code.";
+const LEGACY_INITIAL_PROMPT: &str = "Русский и English. Google Chat, Gmail, Slack, Telegram, Calendar, Notion, Linear, GitHub, Dia, Google Chrome, Terminal, IntelliJ IDEA, VS Code. Чат, канал, AI Lab Sync, standup, git status, pull request, Cargo, Rust, Tauri, API, JSON, clipboard.";
+
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             preferred_input: "MacBook Pro Microphone".into(),
-            initial_prompt: "Русский и English. Google Chat, Gmail, Slack, Telegram, Calendar, Notion, Linear, GitHub, Dia, Google Chrome, Terminal, IntelliJ IDEA, VS Code. Чат, канал, AI Lab Sync, standup, git status, pull request, Cargo, Rust, Tauri, API, JSON, clipboard.".into(),
+            initial_prompt: DEFAULT_INITIAL_PROMPT.into(),
+            language: "ru".into(),
+            live_partials: false,
             tts_provider: TtsProvider::Qwen,
             qwen_voice: crate::audio::qwen_tts::DEFAULT_QWEN_VOICE.into(),
             tts_idle_unload_secs: crate::audio::qwen_tts::DEFAULT_IDLE_UNLOAD_SECS,
@@ -281,6 +288,13 @@ impl Config {
             cfg.audio.whisper_mode_rms_threshold.clamp(0.0, 0.1)
         } else {
             crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD
+        };
+        if cfg.audio.initial_prompt.trim() == LEGACY_INITIAL_PROMPT {
+            cfg.audio.initial_prompt = DEFAULT_INITIAL_PROMPT.into();
+        }
+        cfg.audio.language = match cfg.audio.language.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto".into(),
+            _ => "ru".into(),
         };
         cfg.audio.asr_backend = match cfg.audio.asr_backend.trim().to_ascii_lowercase().as_str() {
             "sherpa" | "sherpa-onnx" | "sherpa_onnx" => "sherpa-onnx".into(),
@@ -505,6 +519,21 @@ mod tests {
         let expected = dirs::home_dir().unwrap().join("models/whisper.bin").display().to_string();
         assert_eq!(expanded.audio.whisper_model_path.as_deref(), Some(expected.as_str()));
 
+        let russian = Config::parse(&format!(
+            "[audio]\ninitial_prompt = {LEGACY_INITIAL_PROMPT:?}\nlanguage = \"RU\"\n"
+        ))
+        .unwrap();
+        assert_eq!(russian.audio.language, "ru");
+        assert_eq!(russian.audio.initial_prompt, DEFAULT_INITIAL_PROMPT);
+        assert!(DEFAULT_INITIAL_PROMPT.starts_with("Голосовые команды для macOS на русском языке"));
+        for app in ["Google Meet", "Gemini", "Dia", "Telegram", "Cursor"] {
+            assert!(DEFAULT_INITIAL_PROMPT.contains(app), "{app}");
+        }
+        let auto = Config::parse("[audio]\nlanguage = \"auto\"\ninitial_prompt = \"Свой словарь.\"\n").unwrap();
+        assert_eq!(auto.audio.language, "auto");
+        assert_eq!(auto.audio.initial_prompt, "Свой словарь.");
+        assert_eq!(Config::default().audio.language, "ru");
+        assert!(!Config::default().audio.live_partials);
         let legacy = Config::parse("[audio]\nwhisper_model = \"/tmp/legacy.bin\"\nasr_backend = \"sherpa-onnx\"\n").unwrap();
         assert_eq!(legacy.audio.whisper_model_path.as_deref(), Some("/tmp/legacy.bin"));
         assert_eq!(legacy.audio.asr_backend, "sherpa-onnx");

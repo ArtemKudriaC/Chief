@@ -142,6 +142,7 @@ pub fn settings_save_asr(
     window: WebviewWindow,
     backend: String,
     whisper_model_path: Option<String>,
+    language: Option<String>,
 ) -> Result<(), String> {
     require_settings(&window).map_err(ui_error)?;
     let backend = match backend.trim().to_ascii_lowercase().as_str() {
@@ -153,6 +154,13 @@ pub fn settings_save_asr(
         .state::<LiveConfig>()
         .edit(|config| {
             config.audio.asr_backend = backend;
+            if let Some(language) = language.as_deref() {
+                config.audio.language = if language.trim().eq_ignore_ascii_case("auto") {
+                    "auto".into()
+                } else {
+                    "ru".into()
+                };
+            }
             if let Some(path) = whisper_model_path
                 .as_deref()
                 .map(str::trim)

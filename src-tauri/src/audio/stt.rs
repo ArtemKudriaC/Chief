@@ -21,17 +21,47 @@ const QUIET_PEAK_THRESHOLD: f32 = 0.30;
 const MIN_SPEECH_RMS: f32 = 0.0008;
 const MAX_GAIN: f32 = 12.0;
 
-pub struct Whisper(WhisperContext);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodeSettings {
+    pub language: Option<&'static str>,
+    pub temperature: f32,
+    pub temperature_inc: f32,
+    pub no_speech_thold: f32,
+    pub suppress_blank: bool,
+}
+
+pub fn decode_settings(language: &str) -> DecodeSettings {
+    DecodeSettings {
+        language: whisper_language(language),
+        temperature: 0.0,
+        temperature_inc: 0.0,
+        no_speech_thold: 0.6,
+        suppress_blank: true,
+    }
+}
+
+pub fn whisper_language(setting: &str) -> Option<&'static str> {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "auto" => None,
+        _ => Some("ru"),
+    }
+}
+
+pub struct Whisper {
+    context: WhisperContext,
+    settings: DecodeSettings,
+}
 
 impl Whisper {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, language: &str) -> Result<Self> {
         whisper_rs::install_logging_hooks();
         let mut parameters = WhisperContextParameters::default();
         parameters.use_gpu(cfg!(target_os = "macos"));
-        Ok(Self(
-            WhisperContext::new_with_params(path, parameters)
+        Ok(Self {
+            context: WhisperContext::new_with_params(path, parameters)
                 .context("Could not load Whisper model")?,
-        ))
+            settings: decode_settings(language),
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -73,7 +103,7 @@ impl Whisper {
         single_segment: bool,
     ) -> Result<String> {
         let mut state = self
-            .0
+            .context
             .create_state()
             .context("Could not allocate Whisper inference state")?;
         let prompt: String = initial_prompt
@@ -82,16 +112,19 @@ impl Whisper {
             .take(768)
             .collect();
         let tokens = self
-            .0
+            .context
             .tokenize(&prompt, 2048)
             .context("Could not tokenize the Whisper initial prompt")?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(None);
+        params.set_language(self.settings.language);
+        params.set_temperature(self.settings.temperature);
+        params.set_temperature_inc(self.settings.temperature_inc);
+        params.set_no_speech_thold(self.settings.no_speech_thold);
         params.set_translate(false);
         params.set_no_context(true);
         params.set_no_timestamps(true);
         params.set_single_segment(single_segment);
-        params.set_suppress_blank(true);
+        params.set_suppress_blank(self.settings.suppress_blank);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -356,6 +389,40 @@ mod tests {
         let normal = vec![0.55_f32; 512];
         let out_normal = prepare_stt_pcm(&normal);
         assert!((out_normal[0] - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn whisper_decodes_russian_deterministically_unless_auto() {
+        for setting in ["ru", "RU", " ru ", "", "en"] {
+            assert_eq!(
+                decode_settings(setting),
+                DecodeSettings {
+                    language: Some("ru"),
+                    temperature: 0.0,
+                    temperature_inc: 0.0,
+                    no_speech_thold: 0.6,
+                    suppress_blank: true,
+                }
+            );
+        }
+        assert_eq!(decode_settings("auto").language, None);
+        assert_eq!(decode_settings("auto").temperature_inc, 0.0);
+    }
+
+    #[test]
+    fn peak_normalization_is_linear_and_never_clips() {
+        let quiet: Vec<f32> = (0..4800)
+            .map(|i| (i as f32 * 0.05).sin() * 0.06)
+            .collect();
+        let prepared = prepare_stt_pcm(&quiet);
+        let gain = prepared[1] / quiet[1];
+        for (raw, out) in quiet.iter().zip(&prepared) {
+            assert!((out - raw * gain).abs() < 1e-6);
+        }
+        let peak = prepared.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+        assert!(peak <= TARGET_PEAK + 1e-4 && peak > 0.6, "peak {peak}");
+        let loud: Vec<f32> = quiet.iter().map(|s| s * 12.0).collect();
+        assert_eq!(prepare_stt_pcm(&loud), loud);
     }
 
     #[test]

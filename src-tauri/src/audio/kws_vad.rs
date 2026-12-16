@@ -274,6 +274,40 @@ impl SpeechTracker {
     }
 }
 
+pub const MIN_VOICED_MS: u32 = 380;
+
+pub fn voiced_ms(models: &Models, samples: &[f32]) -> Result<u32> {
+    let config = VadModelConfig {
+        silero_vad: SileroVadModelConfig {
+            model: Some(model_path(models.file(VAD)?)?),
+            threshold: VAD_THRESHOLD,
+            min_silence_duration: 0.1,
+            min_speech_duration: MIN_SPEECH_MS as f32 / 1000.0,
+            window_size: 512,
+            max_speech_duration: 30.0,
+        },
+        sample_rate: RATE as i32,
+        num_threads: 1,
+        provider: Some("cpu".into()),
+        ..Default::default()
+    };
+    let vad = VoiceActivityDetector::create(&config, 30.0).context("Could not load Silero VAD")?;
+    let mut voiced = 0usize;
+    let mut drain = |vad: &VoiceActivityDetector| {
+        while let Some(segment) = vad.front() {
+            voiced += segment.samples().len();
+            vad.pop();
+        }
+    };
+    for chunk in samples.chunks(512) {
+        vad.accept_waveform(chunk);
+        drain(&vad);
+    }
+    vad.flush();
+    drain(&vad);
+    Ok((voiced as u64 * 1000 / u64::from(RATE)) as u32)
+}
+
 pub struct Endpoint {
     vad: VoiceActivityDetector,
     tracker: SpeechTracker,
@@ -409,6 +443,35 @@ fn boost_quiet_frame_for_vad(frame: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_non_speech_bursts_never_reach_whisper() {
+        let models = Models::from_config();
+        if models.file(VAD).is_err() {
+            return;
+        }
+        let click: Vec<f32> = (0..RATE as usize / 10)
+            .map(|i| if i % 7 == 0 { 0.6 } else { -0.3 })
+            .chain(std::iter::repeat_n(0.0, RATE as usize))
+            .collect();
+        let breath: Vec<f32> = (0..RATE as usize * 3 / 10)
+            .map(|i| ((i as f32 * 12.9898).sin() * 43758.547).fract() * 0.08)
+            .chain(std::iter::repeat_n(0.0, RATE as usize / 2))
+            .collect();
+        for burst in [click, breath] {
+            let voiced = voiced_ms(&models, &burst).unwrap();
+            assert!(voiced < MIN_VOICED_MS, "burst counted as {voiced} ms of speech");
+        }
+        let fixture = crate::config::Config::chief_dir().join("voice_fixtures/01_mixed_commands.wav");
+        if let Ok((rate, speech)) = crate::audio::stt::read_wav_mono(&fixture) {
+            let mut resampler = crate::audio::capture::Resampler::new(rate, RATE);
+            let mut pcm = Vec::new();
+            for sample in speech {
+                resampler.push(sample, |value| pcm.push(value));
+            }
+            assert!(voiced_ms(&models, &pcm).unwrap() >= MIN_VOICED_MS);
+        }
+    }
 
     #[test]
     fn vad_hangover_preserves_mid_sentence_pause_and_ends_after_1100ms() {

@@ -263,6 +263,8 @@ impl Audio {
         let worker_app = app.clone();
         let worker_models = models.clone();
         let prompt = config.initial_prompt.clone();
+        let worker_language = config.language.clone();
+        let worker_live_partials = config.live_partials;
         let worker_whisper_model = config.whisper_model_path.clone();
         let worker_asr_backend = config.asr_backend.clone();
         let worker_in_flight = partial_in_flight.clone();
@@ -278,6 +280,8 @@ impl Audio {
                     worker_whisper_model,
                     worker_asr_backend,
                     prompt,
+                    worker_language,
+                    worker_live_partials,
                     speech,
                     partials_rx,
                     worker_in_flight,
@@ -1851,6 +1855,8 @@ fn transcribe(
     whisper_model: Option<String>,
     asr_backend: String,
     prompt: String,
+    language: String,
+    live_partials: bool,
     recordings: Receiver<Recording>,
     partials: Receiver<PartialRequest>,
     partial_in_flight: Arc<AtomicBool>,
@@ -1894,7 +1900,8 @@ fn transcribe(
         match work {
             SttWork::Partial(req) => {
                 let _guard = InFlightGuard(partial_in_flight.clone());
-                if req.cancel.load(Ordering::Acquire)
+                if !live_partials
+                    || req.cancel.load(Ordering::Acquire)
                     || state.cancel.load(Ordering::Acquire)
                     || !state.mic_enabled()
                     || partial_generation.load(Ordering::Acquire) != req.generation
@@ -1906,7 +1913,7 @@ fn transcribe(
                 }
                 if whisper.is_none() {
                     match whisper_model_path(&models, whisper_model.as_deref())
-                        .and_then(|path| stt::Whisper::open(&path))
+                        .and_then(|path| stt::Whisper::open(&path, &language))
                     {
                         Ok(w) => whisper = Some(w),
                         Err(error) => {
@@ -1969,10 +1976,20 @@ fn transcribe(
                     &dynamic_prompt
                 };
                 let prepared_samples = stt::prepare_stt_pcm(&recording.samples);
-                if let Err(error) = stt::save_last_utterance(&prepared_samples) {
-                    tracing::debug!(%error, "Could not rotate last utterance WAV");
+                if matches!(recording.target, Target::Turn(_)) {
+                    if let Ok(voiced) = kws_vad::voiced_ms(&models, &prepared_samples) {
+                        if voiced < kws_vad::MIN_VOICED_MS {
+                            tracing::info!(voiced_ms = voiced, "stt_rejected_short_burst");
+                            finish_capture(&app, Some(recording.target), &mut dummy_meter);
+                            let _ = mic_ctrl.send(Control::EndVoiceSession);
+                            continue;
+                        }
+                    }
                 }
-                let wav_dumped = stt::maybe_dump_stt_wav(&prepared_samples);
+                let saved = stt::save_last_utterance(&prepared_samples)
+                    .inspect_err(|error| tracing::warn!(%error, "Could not rotate last utterance WAV"))
+                    .is_ok();
+                let wav_dumped = stt::maybe_dump_stt_wav(&prepared_samples) || saved;
                 let _ = reflex_finish.swap(false, Ordering::AcqRel);
                 metrics::log_stt_capture_stats(
                     recording.meta.source,
@@ -1980,6 +1997,10 @@ fn transcribe(
                     recording.meta.channels,
                     recording.meta.format_flags,
                     &prepared_samples,
+                    recording
+                        .samples
+                        .iter()
+                        .fold(0.0_f32, |peak, sample| peak.max(sample.abs())),
                     wav_dumped,
                     recording.whisper_mode,
                     recording.ptt_active_rms,
@@ -1994,7 +2015,7 @@ fn transcribe(
                     }
                     if whisper.is_none() {
                         match whisper_model_path(&models, whisper_model.as_deref())
-                            .and_then(|path| stt::Whisper::open(&path))
+                            .and_then(|path| stt::Whisper::open(&path, &language))
                         {
                             Ok(w) => whisper = Some(w),
                             Err(error) => {
@@ -2215,6 +2236,75 @@ fn strip_wake_prefix(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn min_silence_ms(configured: u32) -> u32 {
+        std::env::var("CHIEF_MIN_SILENCE_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(configured)
+    }
+
+    #[test]
+    #[ignore = "needs ~/.chief/voice_fixtures and the installed Whisper and Silero models"]
+    fn replay_voice_fixture_through_the_production_pipeline() {
+        let config = crate::config::Config::load().audio;
+        let fixture = std::env::var("CHIEF_FIXTURE").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            crate::config::Config::chief_dir().join("voice_fixtures/01_mixed_commands.wav")
+        });
+        let (rate, raw) = stt::read_wav_mono(&fixture).unwrap();
+        let mut resampler = capture::Resampler::new(rate, capture::RATE);
+        let mut pcm = Vec::with_capacity(raw.len());
+        for sample in raw {
+            resampler.push(sample, |value| pcm.push(value));
+        }
+        let models = Models::from_config();
+        let mut endpoint =
+            kws_vad::Endpoint::open(&models, min_silence_ms(config.min_silence_duration_ms)).unwrap();
+        endpoint.reset_with_grace(30_000);
+        let mut segments = Vec::new();
+        for frame in pcm.chunks(capture::FRAME) {
+            if let kws_vad::Utterance::Speech(audio) = endpoint.accept(frame) {
+                segments.push(audio);
+            }
+        }
+        if let kws_vad::Utterance::Speech(audio) = endpoint.finish_now() {
+            segments.push(audio);
+        }
+        if let Ok(cuts) = std::env::var("CHIEF_CUTS") {
+            let mut start = 0;
+            segments.clear();
+            for cut in cuts.split(',').filter_map(|c| c.trim().parse::<f32>().ok()) {
+                let end = ((cut * capture::RATE as f32) as usize).min(pcm.len());
+                segments.push(pcm[start..end].to_vec());
+                start = end;
+            }
+            segments.push(pcm[start..].to_vec());
+        }
+        let whisper = stt::Whisper::open(
+            &whisper_model_path(&models, config.whisper_model_path.as_deref()).unwrap(),
+            &config.language,
+        )
+        .unwrap();
+        let prompt = std::env::var("CHIEF_PROMPT")
+            .unwrap_or_else(|_| build_whisper_prompt(&config.initial_prompt));
+        println!("prompt: {prompt}");
+        let mut joined = Vec::new();
+        for (index, audio) in segments.iter().enumerate() {
+            let peak = audio.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            let prepared = stt::prepare_stt_pcm(audio);
+            let text = whisper
+                .transcribe_prepared(&prepared, &prompt, Arc::new(AtomicBool::new(false)))
+                .unwrap();
+            let voiced = kws_vad::voiced_ms(&models, &prepared).unwrap();
+            println!(
+                "segment {index}: {} ms voiced {voiced} ms rms {:.4} peak {peak:.4} -> {text}",
+                audio.len() * 1000 / capture::RATE as usize,
+                capture::rms(audio),
+            );
+            joined.push(text);
+        }
+        println!("joined: {}", joined.join(" "));
+    }
 
     #[test]
     fn muting_while_listening_can_stop_the_turn_without_deadlocking() {

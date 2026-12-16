@@ -884,6 +884,7 @@ async function saveAsr() {
     await invoke("settings_save_asr", {
       backend: $("#asr-backend").value,
       whisperModelPath: null,
+      language: $("#asr-language").value,
     });
     audioView.backend = $("#asr-backend").value;
     renderEngineState();
@@ -927,6 +928,7 @@ async function saveReplyVoice() {
 }
 
 $("#asr-backend").addEventListener("change", saveAsr);
+$("#asr-language").addEventListener("change", saveAsr);
 
 $("#btn-whisper-download").addEventListener("click", async () => {
   if (audioView.downloading) return;
@@ -1051,6 +1053,7 @@ function renderAudioView(view) {
   audioView.metalActive = Boolean(view.metal_whisper_active);
   audioView.backend = config.audio.asr_backend === "sherpa-onnx" ? "sherpa-onnx" : "whisper";
   $("#asr-backend").value = audioView.backend;
+  $("#asr-language").value = config.audio.language === "auto" ? "auto" : "ru";
 
   const deviceSelect = $("#mic-device");
   deviceSelect.replaceChildren();

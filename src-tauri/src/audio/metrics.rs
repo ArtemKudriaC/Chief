@@ -321,6 +321,7 @@ pub fn log_stt_capture_stats(
     channels: u32,
     format_flags: u32,
     samples: &[f32],
+    raw_peak: f32,
     wav_dumped: bool,
     whisper_mode: bool,
     ptt_active_rms: f32,
@@ -368,6 +369,7 @@ pub fn log_stt_capture_stats(
         clipped_samples = clipped,
         rms_avg = format!("{rms_avg:.4}"),
         rms_peak = format!("{peak:.4}"),
+        raw_peak = format!("{raw_peak:.4}"),
         clipped,
         zero_frames,
         wav_dumped,
@@ -376,7 +378,7 @@ pub fn log_stt_capture_stats(
         "stt_capture_diagnostics"
     );
     let line = format!(
-        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} audio_duration_ms={audio_duration_ms} peak_dbfs={peak_dbfs:.1} rms_dbfs={rms_dbfs:.1} clipped_samples={clipped} rms_avg={rms_avg:.4} rms_peak={peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped} whisper_mode={whisper_mode} ptt_active_rms={ptt_active_rms:.4}",
+        "phase=stt_capture source={source} hw_rate={hw_rate} channels={channels} format_flags=0x{format_flags:x} samples={} audio_duration_ms={audio_duration_ms} peak_dbfs={peak_dbfs:.1} rms_dbfs={rms_dbfs:.1} clipped_samples={clipped} rms_avg={rms_avg:.4} rms_peak={peak:.4} raw_peak={raw_peak:.4} clipped={clipped} zero_frames={zero_frames} wav_dumped={wav_dumped} whisper_mode={whisper_mode} ptt_active_rms={ptt_active_rms:.4}",
         samples.len()
     );
     append_log_line(&line);

@@ -2016,7 +2016,7 @@ mod tests {
         }
 
         let models = Models::from_config();
-        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper")).expect("open whisper");
+        let whisper = Whisper::open(&models.file(WHISPER).expect("whisper"), "auto").expect("open whisper");
         let transcript = whisper
             .transcribe(&pcm_16k, &cfg.initial_prompt, Arc::new(AtomicBool::new(false)))
             .expect("whisper transcribe");
