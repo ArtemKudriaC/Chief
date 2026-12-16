@@ -363,6 +363,36 @@ fn edit_document(text: &str, edit: &MemoryEdit) -> Result<(String, String)> {
     Ok((next, preview))
 }
 
+impl MemoryEdit {
+    pub fn from_input(input: &serde_json::Value) -> Result<Self> {
+        let text = |name: &str| input.get(name).and_then(serde_json::Value::as_str).map(str::trim);
+        let operation = match text("action").or_else(|| text("operation")).unwrap_or("add").to_lowercase().as_str() {
+            "add" | "set" | "save" => Change::Add,
+            "update" | "upsert" | "replace" => Change::Update,
+            "remove" | "delete" | "forget" => Change::Remove,
+            other => bail!("Unknown memory action {other:?}; use add, update or remove"),
+        };
+        let section_name = text("section").unwrap_or("").to_lowercase();
+        let section = if ["people", "channel", "люд", "контакт", "канал"].iter().any(|w| section_name.contains(w)) {
+            Section::PeopleChannels
+        } else if ["project", "path", "проект", "пут"].iter().any(|w| section_name.contains(w)) {
+            Section::ProjectsPaths
+        } else {
+            Section::Preferences
+        };
+        let (key, value) = match (text("key"), text("value"), text("content")) {
+            (Some(key), value, _) => (key.to_owned(), value.map(str::to_owned)),
+            (None, _, Some(content)) => match content.split_once(':') {
+                Some((key, value)) => (key.trim().to_owned(), Some(value.trim().to_owned())),
+                None if matches!(operation, Change::Remove) => (content.to_owned(), None),
+                None => bail!("Write memory content as \"label: fact\""),
+            },
+            _ => bail!("Provide memory content as \"label: fact\""),
+        };
+        Ok(Self { operation, section, key, value })
+    }
+}
+
 pub fn auto_commit_allowed(edit: &MemoryEdit, untrusted_context: bool) -> bool {
     if untrusted_context || matches!(edit.operation, Change::Remove) {
         return false;
@@ -655,6 +685,21 @@ mod tests {
         let mut removal = edit("Браузер", "Dia");
         removal.operation = Change::Remove;
         assert!(!auto_commit_allowed(&removal, false));
+    }
+
+    #[test]
+    fn reads_the_tool_schema_shape_and_the_legacy_shape() {
+        let edit = MemoryEdit::from_input(&serde_json::json!({"action": "add", "section": "Preferences", "content": "Любимый редактор: Zed"})).unwrap();
+        assert!(matches!(edit.operation, Change::Add));
+        assert_eq!((edit.section, edit.key.as_str(), edit.value.as_deref()), (Section::Preferences, "Любимый редактор", Some("Zed")));
+        let edit = MemoryEdit::from_input(&serde_json::json!({"action": "update", "section": "People & Channels", "content": "Boss: Maria"})).unwrap();
+        assert_eq!(edit.section, Section::PeopleChannels);
+        let edit = MemoryEdit::from_input(&serde_json::json!({"operation": "add", "section": "projects_paths", "key": "Chief", "value": "~/IdeaProjects/Chief"})).unwrap();
+        assert_eq!((edit.section, edit.key.as_str()), (Section::ProjectsPaths, "Chief"));
+        let edit = MemoryEdit::from_input(&serde_json::json!({"action": "remove", "content": "Boss"})).unwrap();
+        assert!(matches!(edit.operation, Change::Remove) && edit.value.is_none());
+        assert!(MemoryEdit::from_input(&serde_json::json!({"action": "add", "content": "no label"})).is_err());
+        assert!(MemoryEdit::from_input(&serde_json::json!({"action": "explode", "content": "a: b"})).is_err());
     }
 
     #[test]

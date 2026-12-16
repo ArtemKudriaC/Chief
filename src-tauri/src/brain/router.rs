@@ -1604,6 +1604,10 @@ impl Brain {
                         let content = blocked_payload
                             .map(|payload| payload.to_string())
                             .unwrap_or_else(|| format!("{error:#}"));
+                        if !blocked {
+                            let reason: String = content.chars().take(160).collect();
+                            tracing::warn!(tool = %name, reason = %reason, "Chief tool failed");
+                        }
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
                             "content": content

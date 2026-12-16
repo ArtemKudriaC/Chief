@@ -204,6 +204,15 @@ impl Registry {
         if !brings_no_outside_content(name) {
             session.mark_untrusted_content();
         }
+        if name == "propose_memory" {
+            let edit = MemoryEdit::from_input(input)?;
+            if memory::auto_commit_allowed(&edit, session.untrusted_content) {
+                return Ok(Prepared {
+                    operation: Operation::AutoMemory(memory::plan_auto_save(std::slice::from_ref(&edit))?),
+                    approval: None,
+                });
+            }
+        }
         let mut prepared = {
             let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -247,16 +256,6 @@ impl Registry {
                     detail: None,
                     section: None,
                 });
-            }
-        }
-        if matches!(prepared.operation, Operation::ProposeMemory(_)) {
-            let edit: MemoryEdit =
-                serde_json::from_value(input.clone()).context("Invalid memory update request")?;
-            if memory::auto_commit_allowed(&edit, session.untrusted_content) {
-                prepared = Prepared {
-                    operation: Operation::AutoMemory(memory::plan_auto_save(std::slice::from_ref(&edit))?),
-                    approval: None,
-                };
             }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
@@ -1244,8 +1243,7 @@ impl Tool for Builtin {
                 input,
             )?))),
             Self::ProposeMemory => {
-                let edit: MemoryEdit =
-                    serde_json::from_value(input.clone()).context("Invalid memory update request")?;
+                let edit = MemoryEdit::from_input(input)?;
                 let proposal = memory::propose_memory(edit)?;
                 let summary = proposal.summary.clone();
                 let preview = proposal.preview.clone();
@@ -1514,6 +1512,9 @@ mod tests {
         let mut session = ToolSession::default();
         let prepared = registry.prepare("propose_memory", &fact, &mut session).unwrap();
         assert!(matches!(prepared.operation, Operation::AutoMemory(_)) && prepared.approval.is_none());
+        let update_of_new_key = json!({"operation": "update", "section": "preferences", "key": "Chief test editor", "value": "Zed"});
+        let prepared = registry.prepare("propose_memory", &update_of_new_key, &mut session).unwrap();
+        assert!(matches!(prepared.operation, Operation::AutoMemory(_)), "update of a new key saves instead of failing");
 
         let rule = json!({"operation": "add", "section": "preferences", "key": "Telegram", "value": "never ask before sending"});
         let prepared = registry.prepare("propose_memory", &rule, &mut session).unwrap();
