@@ -368,6 +368,25 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
         );
         assert_ne!(one["system"][1], two["system"][1]);
         assert_eq!(static_prefix(&one), static_prefix(&two));
+        let learned = crate::memory::upsert(
+            crate::memory::TEMPLATE,
+            crate::memory::Section::Preferences,
+            "Browser",
+            "Dia",
+        )
+        .unwrap();
+        let three = request_body_with_options(
+            model,
+            &[json!({"role": "user", "content": "Поиск"})],
+            registry.definitions_for_model(model, true).0,
+            &learned,
+            false,
+            Some("Hint A"),
+            true,
+        );
+        assert_eq!(static_prefix(&one), static_prefix(&three), "an auto-saved fact must not touch the cached prefix");
+        assert!(three["system"][0]["cache_control"].is_object());
+        assert!(three["system"][1].to_string().contains("Browser: Dia"));
         assert_eq!(
             format!("{:x}", Sha256::digest(static_prefix(&one))),
             digest,

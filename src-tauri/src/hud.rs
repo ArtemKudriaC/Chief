@@ -68,6 +68,7 @@ pub enum ChiefEvent {
     Mic { enabled: bool },
     Spend { today_cents: f64 },
     DismissCaption,
+    Notice { text: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

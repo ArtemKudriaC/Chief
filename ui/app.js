@@ -92,6 +92,7 @@ content.addEventListener("scroll", syncScrollEdges, { passive: true });
 let phase = "idle";
 let pill = window.ChiefPill.initial();
 let stopTimer = 0;
+let noticeTimer = 0;
 let dismissTimer = 0;
 let captionHovered = false;
 let captionShown = false;
@@ -582,6 +583,11 @@ const handlers = {
   },
   progress(event) {
     applyPill(event);
+  },
+  notice(event) {
+    applyPill(event);
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => applyPill({ type: "tick" }), window.ChiefPill.NOTICE_MS + 20);
   },
   sources(event) {
     sourceUrls = Array.isArray(event.urls) ? event.urls : [];

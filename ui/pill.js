@@ -3,6 +3,7 @@
 (function (global) {
   const STOP_LABEL = "Остановлено.";
   const STOP_MS = 1200;
+  const NOTICE_MS = 2000;
   const ACTION_ECHO_MAX_CHARS = 80;
   const WORK_LABELS = { thinking: "Thinking…", acting: "Working…", speaking: "Speaking…" };
 
@@ -14,6 +15,8 @@
       transcript: "",
       progress: "",
       stoppedAt: 0,
+      notice: "",
+      noticeAt: 0,
       actionTurn: false,
       reply: "",
       captionOpen: false,
@@ -40,6 +43,7 @@
 
   function labelFor(state) {
     if (state.mode === "stopped") return STOP_LABEL;
+    if (state.mode === "notice") return state.notice;
     if (state.mode === "listening") return state.transcript || "Listening…";
     if (state.mode === "working" || state.mode === "speaking") {
       return state.progress || WORK_LABELS[state.phase] || "Working…";
@@ -64,7 +68,8 @@
           s.stoppedAt = 0;
         }
         s.phase = next;
-        if (s.mode !== "stopped" || next !== "idle") s.mode = modeFor(next);
+        const holdsNotice = s.mode === "notice" && next !== "listening" && now - s.noticeAt < NOTICE_MS;
+        if (!holdsNotice && (s.mode !== "stopped" || next !== "idle")) s.mode = modeFor(next);
         break;
       }
       case "transcript":
@@ -85,8 +90,17 @@
         s.reply = event.reset ? event.delta || "" : s.reply + (event.delta || "");
         s.captionOpen = s.reply.trim().length > 0 && !isActionEcho(s);
         break;
+      case "notice": {
+        const text = typeof event.text === "string" ? event.text.trim() : "";
+        if (!text) return prev;
+        s.mode = "notice";
+        s.notice = text;
+        s.noticeAt = now;
+        break;
+      }
       case "tick":
         if (s.mode === "stopped" && now - s.stoppedAt >= STOP_MS) s.mode = modeFor(s.phase);
+        if (s.mode === "notice" && now - s.noticeAt >= NOTICE_MS) s.mode = modeFor(s.phase);
         break;
       case "dismiss":
         s.captionOpen = false;
@@ -103,7 +117,7 @@
     return Math.min(20000, Math.max(5000, 3000 + chars * 45));
   }
 
-  const api = { STOP_LABEL, STOP_MS, initial, reduce, captionDismissMs };
+  const api = { STOP_LABEL, STOP_MS, NOTICE_MS, initial, reduce, captionDismissMs };
   if (typeof module === "object" && module.exports) module.exports = api;
   else global.ChiefPill = api;
 })(typeof window === "undefined" ? globalThis : window);

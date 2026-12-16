@@ -278,6 +278,8 @@ impl Brain {
                 .try_lock_owned()
                 .map_err(|_| anyhow::anyhow!("Chief is already handling a turn"))?,
         };
+        let previous_prompt = super::reflect::swap_previous_prompt(prompt);
+        let memory_saves_before = crate::memory::auto_saves();
         for id in confirmations.reject_all() {
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
@@ -391,6 +393,21 @@ impl Brain {
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
         self.sync_spend(app).await;
+        if result.is_ok()
+            && !interrupted
+            && !state.cancel.load(Ordering::SeqCst)
+            && crate::memory::auto_saves() == memory_saves_before
+            && super::reflect::wants_reflection(prompt)
+        {
+            let app_handle = app.clone();
+            let prompt = prompt.to_owned();
+            tauri::async_runtime::spawn(async move {
+                let brain = app_handle.state::<Brain>();
+                if let Err(error) = brain.reflect(&app_handle, previous_prompt, prompt).await {
+                    tracing::warn!(error = %format!("{error:#}"), "Memory reflection failed");
+                }
+            });
+        }
 
         let followup_secs = app
             .state::<crate::config::LiveConfig>()
@@ -598,6 +615,9 @@ impl Brain {
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
         let mut tools = ToolSession::default();
+        if history_has_outside_content(&messages) {
+            tools.mark_untrusted_content();
+        }
         let user_save_requested = session_requests_file_save(prompt, &history);
         tools.set_user_requested_file_save(user_save_requested);
         tools.set_user_requested_text_entry(
@@ -1122,6 +1142,9 @@ impl Brain {
                     }
                 }
             }
+            if reply.content.iter().any(|block| block["type"] == "web_search_tool_result") {
+                tools.mark_untrusted_content();
+            }
             match reply.stop_reason.as_str() {
                 "pause_turn" => {
                     messages.push(json!({"role": "assistant", "content": reply.content}));
@@ -1436,7 +1459,15 @@ impl Brain {
                         }
                         return outcome.output.map_err(Into::into);
                     }
-                    self.tools.run(prepared.operation, &mut tools, &state.cancel).await
+                    let memory_notice = match &prepared.operation {
+                        Operation::AutoMemory(save) => Some(save.notice.clone()),
+                        _ => None,
+                    };
+                    let output = self.tools.run(prepared.operation, &mut tools, &state.cancel).await;
+                    if let (Ok(_), Some(notice)) = (&output, memory_notice) {
+                        hud::emit(app, ChiefEvent::Notice { text: format!("Запомнил: {notice}") });
+                    }
+                    output
                 }.await;
                 telemetry.tool_exec_ms += t_tool.elapsed().as_millis() as u64;
 
@@ -1685,6 +1716,51 @@ impl Brain {
         bail!("Chief reached the tool round limit for this turn")
     }
 
+    async fn reflect(&self, app: &AppHandle, previous: Option<String>, prompt: String) -> Result<()> {
+        let model = super::budget::Model::Haiku;
+        let memory = tokio::task::spawn_blocking(crate::memory::memory_text).await??;
+        let body = super::reflect::request(model.id(), &memory, previous.as_deref(), &prompt);
+        let key = self.api.key().await?;
+        let reservation = {
+            let mut budget = self.budget.lock().await;
+            budget.set_limits(app.state::<crate::config::LiveConfig>().get().budget);
+            budget.reserve(model, 1500, super::reflect::MAX_OUTPUT, 0)?
+        };
+        let reply = self
+            .api
+            .stream_with_early_tools(&key, &body, |_| {}, |_| {})
+            .await
+            .map_err(|error| match error {
+                StreamError::Rejected(status) => anyhow::anyhow!("Anthropic returned HTTP {status}"),
+                StreamError::Interrupted(error) => error,
+            })?;
+        self.budget.lock().await.settle(reservation, model, reply.usage)?;
+        self.sync_spend(app).await;
+        let text: String = reply.content.iter().filter_map(|block| block["text"].as_str()).collect();
+        let edits: Vec<_> = super::reflect::parse_facts(&text)
+            .into_iter()
+            .filter(|edit| crate::memory::auto_commit_allowed(edit, false))
+            .collect();
+        tracing::info!(
+            facts = edits.len(),
+            input_tokens = reply.usage.input,
+            output_tokens = reply.usage.output,
+            "Memory reflection"
+        );
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let notice = tokio::task::spawn_blocking(move || {
+            let save = crate::memory::plan_auto_save(&edits)?;
+            let notice = save.notice.clone();
+            save.commit().map(|_| notice)
+        })
+        .await??;
+        crate::show_hud(app);
+        hud::emit(app, ChiefEvent::Notice { text: format!("Запомнил: {notice}") });
+        Ok(())
+    }
+
     async fn sync_spend(&self, app: &AppHandle) {
         let today_cents = self.budget.lock().await.today_cents();
         app.state::<AppState>().set_spend_today_cents(today_cents);
@@ -1824,6 +1900,17 @@ fn previous_user_requested_text_entry(history: &VecDeque<TurnRecord>) -> bool {
     history.back().and_then(|turn| turn.messages.first())
         .and_then(user_prompt_text)
         .is_some_and(|prompt| crate::tools::screen_index::requests_text_entry(&prompt))
+}
+
+pub(crate) fn history_has_outside_content(messages: &[Value]) -> bool {
+    messages.iter().filter_map(|message| message["content"].as_array()).flatten().any(|block| {
+        match block["type"].as_str() {
+            Some("image" | "web_search_tool_result" | "server_tool_use") => true,
+            Some("tool_use") => !crate::tools::brings_no_outside_content(block["name"].as_str().unwrap_or("")),
+            Some("text") => block["text"].as_str().is_some_and(|text| text.contains("[Screen context]")),
+            _ => false,
+        }
+    })
 }
 
 pub(crate) fn last_turn_involved_screen(history: &VecDeque<TurnRecord>) -> bool {
@@ -3470,6 +3557,22 @@ mod tests {
         )
         .unwrap();
         assert!(read_nudge.contains("scan_scroll_ocr"));
+    }
+
+    #[test]
+    fn memory_stays_card_gated_after_screen_ocr_or_web_content_in_history() {
+        let user = json!({"role": "user", "content": [{"type": "text", "text": "Открой Telegram"}]});
+        let tool = |name: &str| json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": name, "input": {}}]});
+        assert!(!history_has_outside_content(&[user.clone(), tool("open_app"), tool("propose_memory")]));
+        for outside in [
+            tool("scan_scroll_ocr"),
+            tool("capture_screen"),
+            tool("read_clipboard"),
+            json!({"role": "user", "content": [{"type": "text", "text": "[Screen context] Dia"}]}),
+            json!({"role": "assistant", "content": [{"type": "web_search_tool_result", "content": []}]}),
+        ] {
+            assert!(history_has_outside_content(&[user.clone(), outside.clone()]), "{outside}");
+        }
     }
 
     #[test]

@@ -95,3 +95,18 @@ test("unknown events return the same state", () => {
   const s = pill.initial();
   assert.equal(pill.reduce(s, { type: "spend" }), s);
 });
+
+test("a memory notice shows for 2 s, survives the turn ending, and yields to listening", () => {
+  let s = run([[{ type: "state", phase: "acting" }, 0], [{ type: "notice", text: "Запомнил: Browser: Dia" }, 100]]);
+  assert.equal(s.mode, "notice");
+  assert.equal(s.label, "Запомнил: Browser: Dia");
+  s = pill.reduce(s, { type: "state", phase: "idle" }, 300);
+  assert.equal(s.label, "Запомнил: Browser: Dia", "turn end keeps the notice");
+  s = pill.reduce(s, { type: "tick" }, 2099);
+  assert.equal(s.mode, "notice");
+  s = pill.reduce(s, { type: "tick" }, 2100);
+  assert.equal(s.mode, "idle");
+  let t = run([[{ type: "notice", text: "Забыл: Browser: Dia" }, 0], [{ type: "state", phase: "listening" }, 500]]);
+  assert.equal(t.mode, "listening");
+  assert.equal(run([[{ type: "notice", text: "  " }, 0]]).mode, "idle");
+});

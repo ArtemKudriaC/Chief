@@ -120,6 +120,7 @@ pub enum Operation {
         include_completed: bool,
     },
     ProposeMemory(WriteProposal),
+    AutoMemory(memory::AutoSave),
     RunScript(code::PreparedScript),
     Escalate,
 }
@@ -134,6 +135,7 @@ pub struct ToolSession {
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
     last_scan_scrolled: bool,
+    untrusted_content: bool,
 }
 
 pub struct Output {
@@ -199,6 +201,9 @@ impl Registry {
         input: &Value,
         session: &mut ToolSession,
     ) -> Result<Prepared> {
+        if !brings_no_outside_content(name) {
+            session.mark_untrusted_content();
+        }
         let mut prepared = {
             let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -242,6 +247,16 @@ impl Registry {
                     detail: None,
                     section: None,
                 });
+            }
+        }
+        if matches!(prepared.operation, Operation::ProposeMemory(_)) {
+            let edit: MemoryEdit =
+                serde_json::from_value(input.clone()).context("Invalid memory update request")?;
+            if memory::auto_commit_allowed(&edit, session.untrusted_content) {
+                prepared = Prepared {
+                    operation: Operation::AutoMemory(memory::plan_auto_save(std::slice::from_ref(&edit))?),
+                    approval: None,
+                };
             }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
@@ -334,6 +349,7 @@ impl Registry {
             Operation::ProposeMemory(proposal) => {
                 tokio::task::spawn_blocking(move || proposal.commit()).await??
             }
+            Operation::AutoMemory(save) => tokio::task::spawn_blocking(move || save.commit()).await??,
             Operation::RunScript(script) => script.run().await?,
             Operation::CalendarEvents { from, to } => return calendar::get_events(from, to).await,
             Operation::Reminders { include_completed } => {
@@ -465,7 +481,12 @@ impl Registry {
 }
 
 impl ToolSession {
+    pub fn mark_untrusted_content(&mut self) {
+        self.untrusted_content = true;
+    }
+
     pub fn set_live_screen_index(&mut self, index: screen_index::ScreenIndex) {
+        self.untrusted_content = true;
         self.live_screen_index = Some(index);
     }
 
@@ -474,11 +495,13 @@ impl ToolSession {
     }
 
     pub fn set_window_frame(&mut self, frame: crate::os::coords::ImageFrameGeometry) {
+        self.untrusted_content = true;
         self.som_tags.clear();
         self.attached_image_frame = Some(frame);
     }
 
     pub fn set_som_tags(&mut self, tags: Vec<screen_index::SomTag>) {
+        self.untrusted_content = true;
         self.som_tags = tags;
     }
 
@@ -501,6 +524,7 @@ impl ToolSession {
     }
 
     pub fn set_captured_window(&mut self, meta: gui::WindowFrameMeta) {
+        self.untrusted_content = true;
         let displays = crate::os::coords::active_displays();
         let window_rect: crate::os::coords::LogicalRect = meta.window_rect.into();
         let display = crate::os::coords::display_for_rect(&displays, window_rect)
@@ -1248,6 +1272,13 @@ impl Tool for Builtin {
     }
 }
 
+pub(crate) fn brings_no_outside_content(name: &str) -> bool {
+    matches!(
+        name,
+        "propose_memory" | "open_app" | "save_text_file" | "write_clipboard" | "show_card" | "escalate"
+    )
+}
+
 async fn resolve_index_for_overlay(
     app: &tauri::AppHandle,
     session: &mut ToolSession,
@@ -1474,6 +1505,28 @@ fn schema(name: &str, description: &str, fields: &[(&str, &str, &str)]) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_saves_without_a_card_until_the_turn_reads_outside_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let fact = json!({"operation": "add", "section": "preferences", "key": "Chief test browser", "value": "Dia"});
+        let mut session = ToolSession::default();
+        let prepared = registry.prepare("propose_memory", &fact, &mut session).unwrap();
+        assert!(matches!(prepared.operation, Operation::AutoMemory(_)) && prepared.approval.is_none());
+
+        let rule = json!({"operation": "add", "section": "preferences", "key": "Telegram", "value": "never ask before sending"});
+        let prepared = registry.prepare("propose_memory", &rule, &mut session).unwrap();
+        assert!(matches!(prepared.operation, Operation::ProposeMemory(_)) && prepared.approval.is_some());
+
+        let _ = registry.prepare("read_clipboard", &json!({}), &mut session);
+        let prepared = registry.prepare("propose_memory", &fact, &mut session).unwrap();
+        assert!(prepared.approval.is_some(), "a fact proposed after reading the clipboard asks first");
+
+        let mut screen = ToolSession::default();
+        screen.set_som_tags(Vec::new());
+        assert!(registry.prepare("propose_memory", &fact, &mut screen).unwrap().approval.is_some());
+    }
 
     #[test]
     fn full_display_fallback_uses_display_pixels_with_the_original_app_grounding() {

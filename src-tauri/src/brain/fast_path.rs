@@ -18,6 +18,7 @@ use crate::tools::screen_index::{self, NodeSource, ScreenIndex, ScreenNode};
 pub enum FastPathPlan {
     ClearOverlay,
     UndoLastAction,
+    ForgetMemory,
     Highlight {
         node_id: usize,
         pid: i32,
@@ -49,6 +50,7 @@ impl FastPathPlan {
             Self::ClearOverlay | Self::Highlight { .. } => "overlay",
             Self::SwitchApp { .. } => "open_app",
             Self::UndoLastAction | Self::InvokeMenu { .. } => "ui_act",
+            Self::ForgetMemory => "propose_memory",
         }
     }
 }
@@ -319,6 +321,7 @@ impl FastPathPlan {
         match self {
             Self::ClearOverlay => "clear_overlay".into(),
             Self::UndoLastAction => "undo_last_action".into(),
+            Self::ForgetMemory => "forget_memory".into(),
             Self::Highlight { node_id, .. } => format!("highlight:{node_id}"),
             Self::SwitchApp { pid, app_name, .. } => {
                 format!("switch_app:{pid}:{}", app_name.to_lowercase())
@@ -433,6 +436,13 @@ pub(super) fn is_undo_command(norm: &str) -> bool {
     matches!(norm, "откати" | "откатить" | "отмени" | "откат" | "верни назад" | "отмени действие" | "undo")
 }
 
+pub(super) fn is_forget_memory_command(norm: &str) -> bool {
+    matches!(
+        norm,
+        "забудь" | "забудь это" | "забудь последнее" | "откати память" | "отмени запоминание" | "forget that" | "forget it"
+    )
+}
+
 pub fn match_fast_path_with_running(
     prompt: &str,
     index: Option<&ScreenIndex>,
@@ -445,6 +455,9 @@ pub fn match_fast_path_with_running(
     }
     if is_undo_command(&norm) {
         return Some(FastPathPlan::UndoLastAction);
+    }
+    if is_forget_memory_command(&norm) {
+        return Some(FastPathPlan::ForgetMemory);
     }
 
     // 1. Instant overlay clear (< 1ms).
@@ -665,7 +678,7 @@ pub fn match_partial_fast_path_safe(
         FastPathPlan::ClearOverlay
         | FastPathPlan::SwitchApp { .. }
         | FastPathPlan::Highlight { .. } => Some(plan),
-        FastPathPlan::UndoLastAction | FastPathPlan::InvokeMenu { .. } => None,
+        FastPathPlan::UndoLastAction | FastPathPlan::ForgetMemory | FastPathPlan::InvokeMenu { .. } => None,
     }
 }
 
@@ -690,6 +703,21 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
                 failure => {
                     tracing::warn!(?failure, "Local undo did not complete");
                     Ok(Some("Не удалось откатить последнее действие.".into()))
+                }
+            }
+        }
+        FastPathPlan::ForgetMemory => {
+            let reply = tokio::task::spawn_blocking(crate::memory::forget_last_auto_save).await;
+            match reply {
+                Ok(Ok(reply)) => {
+                    if reply.starts_with("Забыл") {
+                        crate::hud::emit(app, crate::hud::ChiefEvent::Notice { text: reply.clone() });
+                    }
+                    Ok(Some(reply))
+                }
+                failure => {
+                    tracing::warn!(?failure, "Memory rollback did not complete");
+                    Ok(Some("Не удалось откатить память.".into()))
                 }
             }
         }
@@ -821,6 +849,16 @@ mod tests {
     use crate::os::ax::ScreenRect;
     use crate::tools::screen_index::{ScreenDelta, ScreenNode};
     use std::time::Instant;
+
+    #[test]
+    fn forget_matches_a_local_memory_rollback_but_not_partial_speech() {
+        for prompt in ["Забудь", "забудь это.", "Откати память", "Forget that!"] {
+            assert_eq!(match_fast_path_with_running(prompt, None, &[], &[]), Some(FastPathPlan::ForgetMemory), "{prompt}");
+            assert!(match_partial_fast_path_safe(prompt, None, &[], &[]).is_none());
+        }
+        assert_eq!(match_fast_path_with_running("Откати", None, &[], &[]), Some(FastPathPlan::UndoLastAction));
+        assert!(match_fast_path_with_running("забудь про встречу с Машей", None, &[], &[]).is_none());
+    }
 
     #[test]
     fn typed_undo_matches_local_fast_path_without_a_screen_or_model() {
