@@ -51,6 +51,7 @@ test("a text reply opens the caption card; dismiss closes it", () => {
   ]);
   assert.equal(s.captionOpen, true);
   assert.equal(s.reply, "Tomorrow: 3 meetings, first at 10:00.");
+  assert.equal(s.label, "", "the pill drops the old command once the caption answers it");
   s = pill.reduce(s, { type: "dismiss" });
   assert.equal(s.captionOpen, false);
 });

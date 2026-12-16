@@ -34,6 +34,7 @@
 
   function idleLabel(state) {
     if (isActionEcho(state)) return state.reply.trim();
+    if (state.reply.trim()) return "";
     return state.progress || state.transcript || "";
   }
 
