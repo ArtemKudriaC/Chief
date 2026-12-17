@@ -1538,6 +1538,7 @@ pub async fn build_screen_index_from_frame(
 /// Runs a one-shot `SCScreenshotManager` capture + parallel Vision OCR & `<= 40ms` AX enrichment,
 /// storing the resulting `(ScreenIndex, LiveFrame)` locally in RAM (`ScreenIndexStore`).
 pub async fn prestage_one_shot(app: &tauri::AppHandle) -> Result<PreStagedScreen> {
+    crate::privacy::guard_frontmost()?;
     use tauri::Manager;
     let store = app
         .try_state::<ScreenIndexStore>()
@@ -1568,6 +1569,7 @@ pub async fn prestage_one_shot(app: &tauri::AppHandle) -> Result<PreStagedScreen
 /// Returns a fresh Speech-Onset pre-staged `(ScreenIndex, LiveFrame)` (if within 3.5s) or runs
 /// a fast one-shot `SCScreenshotManager` capture on demand (e.g. for typed HUD queries).
 pub async fn get_or_capture_screen_context(app: &tauri::AppHandle) -> Result<PreStagedScreen> {
+    crate::privacy::guard_frontmost()?;
     use tauri::Manager;
     if let Some(store) = app.try_state::<ScreenIndexStore>() {
         if let Some(fresh) = store.latest_fresh_staged(PRESTAGE_FRESH_MAX_AGE_MS) {

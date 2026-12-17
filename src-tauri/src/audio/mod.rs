@@ -2145,12 +2145,12 @@ fn resolve_barge_in_transcript(app: &AppHandle, playback: &Playback, text: &str)
         BargeInCommand::Steer => {
             if crate::brain::steer::try_deliver_steer(text) {
                 tracing::info!(utterance = %text, "Voice barge-in text delivered as Job::Steer");
-                hud::emit(
-                    app,
-                    ChiefEvent::Progress {
-                        text: "Принял корректировку.".into(),
-                    },
-                );
+                let label = if crate::brain::steer::is_resume_utterance(text) {
+                    "Продолжаю."
+                } else {
+                    "Принял корректировку."
+                };
+                hud::emit(app, ChiefEvent::Progress { text: label.into() });
             } else {
                 playback.halt_now();
                 crate::interrupt_turn(app, "voice_barge_in");

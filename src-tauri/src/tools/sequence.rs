@@ -816,7 +816,13 @@ impl std::error::Error for UiActBlocked {}
 pub struct SequenceRunOutcome {
     pub output: Result<Output, UiActBlocked>,
     pub paused_by_speech: bool,
+    pub paused_by_pointer: bool,
+    pub target_pid: i32,
     pub settle_ms: u64,
+}
+
+pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
+    reason == Some(crate::os::pointer_guard::AbortReason::UserPointerTakeover)
 }
 
 #[cfg(target_os = "macos")]
@@ -951,6 +957,7 @@ pub async fn run_ui_act_sequence(
             if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
                 bail!("The active app changed after capture. Capture it again before using ui_act.");
             }
+            crate::privacy::guard_frontmost()?;
             if speech_frozen() {
                 bail!("User speech paused ui_act.");
             }
@@ -1304,6 +1311,8 @@ pub async fn run_ui_act_sequence(
                 return Ok(SequenceRunOutcome {
                     output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)),
                     paused_by_speech: speech_frozen(),
+                    paused_by_pointer: pauses_turn(crate::os::pointer_guard::tripped_reason()),
+                    target_pid,
                     settle_ms: total_settle_ms,
                 });
             }
@@ -1333,6 +1342,8 @@ pub async fn run_ui_act_sequence(
                 completed_log.len()
             ))),
             paused_by_speech: false,
+            paused_by_pointer: false,
+            target_pid,
             settle_ms: total_settle_ms,
         })
     }
@@ -1429,6 +1440,14 @@ pub(crate) fn replay_verified_undo_edit(rect: ax::ScreenRect, text: &str) -> (i3
 mod tests {
     use super::*;
     use crate::tools::screen_index::{NodeSource, ScreenDelta};
+
+    #[test]
+    fn only_pointer_takeover_pauses_while_double_esc_aborts() {
+        use crate::os::pointer_guard::AbortReason;
+        assert!(pauses_turn(Some(AbortReason::UserPointerTakeover)));
+        assert!(!pauses_turn(Some(AbortReason::DoubleEscape)));
+        assert!(!pauses_turn(None));
+    }
 
     fn editor(value: &str, selection: Option<&str>) -> ax::FocusedTextEdit {
         ax::FocusedTextEdit {

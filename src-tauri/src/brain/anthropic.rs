@@ -289,6 +289,9 @@ pub fn request_body_with_options(
     if model != Model::Haiku {
         body["output_config"] = json!({"effort": "low"});
     }
+    if let Some(messages) = body["messages"].as_array_mut() {
+        crate::redact::redact_message_text(messages);
+    }
     body
 }
 
@@ -479,6 +482,30 @@ fn append_text(value: &mut Value, part: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outgoing_messages_are_redacted_and_the_static_prefix_is_untouched() {
+        let secret = "sk-ant-api03-AbCdEf0123456789_abcdefGHIJKL";
+        let tools = vec![json!({"name": "probe", "input_schema": {"type": "object"}})];
+        let clean = request_body_with_options(Model::Haiku, &[json!({"role": "user", "content": "hi"})], tools.clone(), "", false, None, false);
+        let dirty = request_body_with_options(
+            Model::Haiku,
+            &[json!({"role": "user", "content": [
+                {"type": "text", "text": format!("key {secret}")},
+                {"type": "tool_result", "tool_use_id": "t", "content": "card 4111 1111 1111 1111"}
+            ]})],
+            tools,
+            "",
+            false,
+            None,
+            false,
+        );
+        let sent = dirty["messages"].to_string();
+        assert!(!sent.contains(secret) && !sent.contains("4111 1111"));
+        assert!(sent.contains(crate::redact::API_KEY) && sent.contains(crate::redact::CARD));
+        assert_eq!(clean["system"][0], dirty["system"][0]);
+        assert_eq!(clean["tools"], dirty["tools"]);
+    }
 
     #[test]
     fn reassembles_tool_json_and_preserves_cumulative_usage() {

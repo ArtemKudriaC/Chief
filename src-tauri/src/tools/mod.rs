@@ -125,6 +125,22 @@ pub enum Operation {
     Escalate,
 }
 
+impl Operation {
+    pub fn privacy_guard(&self) -> Result<(), crate::privacy::Block> {
+        match self {
+            Operation::OpenApp { name, .. } => crate::privacy::guard_app_name(name),
+            Operation::ScanScrollOcr(req) => crate::privacy::guard_app_name(&req.app_name),
+            Operation::CaptureScreen(CaptureMode::FullScreen)
+            | Operation::CaptureClip { mode: CaptureMode::FullScreen, .. } => crate::privacy::guard_screen(),
+            Operation::CaptureScreen(_)
+            | Operation::CaptureClip { .. }
+            | Operation::Overlay(_)
+            | Operation::UiAct(_) => crate::privacy::guard_frontmost(),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ToolSession {
     live_screen_index: Option<screen_index::ScreenIndex>,
@@ -227,6 +243,7 @@ impl Registry {
                     }
                 })?
         };
+        prepared.operation.privacy_guard()?;
         if let Operation::ScanScrollOcr(ref mut req) = prepared.operation {
             if let Some(ref target_chat) = req.target_chat {
                 if session.already_switched_to_chat(&req.app_name, target_chat) {
@@ -280,7 +297,7 @@ impl Registry {
                 shell::open_url(url)?
             }
             Operation::OpenApp { name, background } => {
-
+                crate::privacy::guard_app_name(&name)?;
                 let reply = shell::open_app(name, background).await?;
                 session.clear_screen_frame();
                 reply
@@ -288,7 +305,7 @@ impl Registry {
             Operation::ReadClipboard => self.clipboard(|clipboard| {
                 clipboard
                     .get_text()
-                    .map(|text| text.chars().take(4000).collect())
+                    .map(|text| crate::redact::redact(&text.chars().take(4000).collect::<String>()).into_owned())
             })?,
             Operation::WriteClipboard(text) => self
                 .clipboard(|clipboard| clipboard.set_text(text))
@@ -317,7 +334,7 @@ impl Registry {
                 )
             }
             Operation::CaptureScreen(mode) => {
-
+                Operation::CaptureScreen(mode.clone()).privacy_guard()?;
                 match mode {
                     CaptureMode::Region(rect_norm) => {
                         let (output, geom, som_tags) = sequence::inspect_region(
@@ -422,7 +439,7 @@ impl Registry {
         session: &mut ToolSession,
         cancel: &AtomicBool,
     ) -> Result<Output> {
-
+        crate::privacy::guard_app_name(&req.app_name)?;
         let outcome = app_ui::scan_scroll_ocr(req, app, cancel).await?;
         if let Some(frame) = outcome.window_frame {
             session.set_captured_window(frame);

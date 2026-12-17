@@ -12,6 +12,8 @@ mod memory;
 mod models;
 mod onboarding;
 mod os;
+mod privacy;
+mod redact;
 mod region;
 mod settings;
 mod secrets;
@@ -351,6 +353,58 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
 
 pub const INTERRUPT_LABEL: &str = "Остановлено.";
 
+const SESSION_LOSS_NOTIFICATIONS: [&str; 3] = [
+    "com.apple.screenIsLocked",
+    "NSWorkspaceWillSleepNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
+fn on_session_notification(name: &str, stop: impl FnOnce()) -> bool {
+    let lost = SESSION_LOSS_NOTIFICATIONS.contains(&name);
+    if lost {
+        tracing::info!(notification = name, "Screen locked, sleeping or switched user: stopping Chief");
+        stop();
+    }
+    lost
+}
+
+#[cfg(target_os = "macos")]
+fn watch_session_loss(app: &AppHandle) {
+    use block2::RcBlock;
+    use objc2::{class, msg_send, runtime::AnyObject};
+    use objc2_foundation::NSString;
+    use std::ptr::NonNull;
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let workspace_center: *mut AnyObject = msg_send![workspace, notificationCenter];
+        let distributed_center: *mut AnyObject =
+            msg_send![class!(NSDistributedNotificationCenter), defaultCenter];
+        for (index, name) in SESSION_LOSS_NOTIFICATIONS.into_iter().enumerate() {
+            let center = if index == 0 { distributed_center } else { workspace_center };
+            if center.is_null() {
+                continue;
+            }
+            let handle = app.clone();
+            let block = RcBlock::new(move |_note: NonNull<AnyObject>| {
+                on_session_notification(name, || {
+                    kill_switch(&handle);
+                });
+            });
+            let ns_name = NSString::from_str(name);
+            let _observer: *mut AnyObject = msg_send![
+                center,
+                addObserverForName: &*ns_name,
+                object: std::ptr::null::<AnyObject>(),
+                queue: std::ptr::null::<AnyObject>(),
+                usingBlock: &*block,
+            ];
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn watch_session_loss(_app: &AppHandle) {}
+
 pub fn keyboard_interrupt(app: &AppHandle) -> u64 {
     let started = std::time::Instant::now();
     let generation = kill_switch(app);
@@ -644,6 +698,13 @@ impl RollingLogFile {
     }
 }
 
+fn redacted_log_bytes(buf: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match std::str::from_utf8(buf).map(redact::redact) {
+        Ok(std::borrow::Cow::Owned(clean)) => std::borrow::Cow::Owned(clean.into_bytes()),
+        _ => std::borrow::Cow::Borrowed(buf),
+    }
+}
+
 #[derive(Clone)]
 struct TeeLogMakeWriter {
     sink: std::sync::Arc<std::sync::Mutex<RollingLogFile>>,
@@ -655,9 +716,10 @@ struct TeeLogGuard {
 
 impl std::io::Write for TeeLogGuard {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let _ = std::io::stdout().write_all(buf);
+        let clean = redacted_log_bytes(buf);
+        let _ = std::io::stdout().write_all(&clean);
         if let Ok(mut guard) = self.sink.lock() {
-            guard.write_bytes(buf);
+            guard.write_bytes(&clean);
         }
         Ok(buf.len())
     }
@@ -838,6 +900,7 @@ fn main() {
                 }
             });
             os::pointer_guard::start_esc_monitor();
+            watch_session_loss(app.handle());
             tray::build(app.handle())?;
             app.state::<audio::RuntimeAudio>().reload(app.handle(), cfg.audio.clone())?;
             if let Err(error) = settings::register_ptt(app.handle(), &cfg.shortcuts.push_to_talk) {
@@ -898,6 +961,29 @@ fn main() {
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn lock_sleep_and_user_switch_fire_the_kill_switch_once_each() {
+        let mut stops = 0;
+        for name in SESSION_LOSS_NOTIFICATIONS {
+            assert!(on_session_notification(name, || stops += 1));
+        }
+        assert_eq!(stops, 3);
+        assert!(!on_session_notification("com.apple.screenIsUnlocked", || stops += 1));
+        assert!(!on_session_notification("NSWorkspaceDidWakeNotification", || stops += 1));
+        assert_eq!(stops, 3);
+    }
+
+    #[test]
+    fn log_lines_never_carry_raw_secrets() {
+        let line = b"INFO tool ok token=ghp_0123456789abcdefABCDEF0123456789wxyz card 5555555555554444\n";
+        let clean = redacted_log_bytes(line);
+        let text = std::str::from_utf8(&clean).unwrap();
+        assert!(!text.contains("ghp_0123") && !text.contains("5555555555554444"));
+        assert!(text.contains(redact::API_KEY) && text.contains(redact::CARD));
+        let plain = b"INFO Chief tool failed reason=timeout\n";
+        assert!(matches!(redacted_log_bytes(plain), std::borrow::Cow::Borrowed(_)));
+    }
 
     #[test]
     fn rolling_log_rotates_at_cap_and_bounds_to_two_files() {

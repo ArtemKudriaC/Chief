@@ -355,6 +355,10 @@ pub async fn capture_screen_at_size(
     app: Option<&AppHandle>,
     max_edge: u32,
 ) -> Result<CapturedScreen> {
+    match target {
+        ScreenTarget::FullScreen => crate::privacy::guard_screen()?,
+        _ => crate::privacy::guard_frontmost()?,
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (target, app, max_edge);

@@ -1690,6 +1690,26 @@ pub fn focused_text_edit(pid: i32) -> Option<FocusedTextEdit> {
     }
 }
 
+pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return macos_impl::bundle_id_for_pid(pid);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+pub fn focused_is_secure(pid: i32) -> bool {
+    #[cfg(target_os = "macos")]
+    return macos_impl::focused_is_secure(pid);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Posts a layout-independent physical ANSI hotkey (`kVK_ANSI_*`) tagged with `CHIEF_EVENT_TAG`.
 pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -2784,6 +2804,7 @@ pub mod macos_impl {
             })?;
             let names = [
                 "AXRole", "AXPosition", "AXSize", "AXValue", "AXSelectedText", "AXSelectedTextRange",
+                "AXSubrole",
             ].map(cf_str);
             let name_refs = names.each_ref().map(CfRef::as_ptr);
             let attrs = CfRef::wrap_owned(CFArrayCreate(
@@ -2801,7 +2822,8 @@ pub mod macos_impl {
             }
             let attr = |idx| CFArrayGetValueAtIndex(values.as_ptr(), idx);
             let role = cf_to_string(attr(0))?;
-            if !is_text_edit_role(&role) {
+            let subrole = cf_to_string(attr(6)).unwrap_or_default();
+            if !is_text_edit_role(&role) || crate::privacy::is_secure_ax(&role, &subrole) {
                 return None;
             }
             let rect = decode_ax_rect(attr(1), attr(2), 1.0)?;
@@ -2833,6 +2855,55 @@ pub mod macos_impl {
         }
     }
 
+    pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
+        if pid <= 0 {
+            return None;
+        }
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let app: *mut AnyObject = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid
+            ];
+            if app.is_null() {
+                return None;
+            }
+            let bundle: *mut NSString = msg_send![app, bundleIdentifier];
+            bundle.as_ref().map(ToString::to_string)
+        })
+    }
+
+    unsafe fn node_is_secure(el: CFTypeRef, role: &str) -> bool {
+        role == "AXSecureTextField"
+            || (matches!(role, "AXTextField" | "AXComboBox" | "")
+                && ax_string_attr(el, "AXSubrole")
+                    .is_some_and(|subrole| crate::privacy::is_secure_ax(role, &subrole)))
+    }
+
+    unsafe fn value_unless_secure(el: CFTypeRef, role: &str) -> Option<String> {
+        if node_is_secure(el, role) {
+            None
+        } else {
+            ax_string_attr(el, "AXValue")
+        }
+    }
+
+    pub fn focused_is_secure(pid: i32) -> bool {
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return false;
+        }
+        unsafe {
+            let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
+                return false;
+            };
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.15);
+            let Some(focused) = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement") else {
+                return false;
+            };
+            let role = ax_string_attr(focused.as_ptr(), "AXRole").unwrap_or_default();
+            node_is_secure(focused.as_ptr(), &role)
+        }
+    }
+
     pub fn focused_element_for_pid(pid: i32) -> Option<FocusedElementInfo> {
         if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
             return None;
@@ -2856,7 +2927,11 @@ pub mod macos_impl {
             let desc = ax_string_attr(focused.as_ptr(), "AXDescription");
             let help = ax_string_attr(focused.as_ptr(), "AXHelp");
             let placeholder = ax_string_attr(focused.as_ptr(), "AXPlaceholderValue");
-            let value = ax_string_attr(focused.as_ptr(), "AXValue");
+            let value = if crate::privacy::is_secure_ax(&role, &subrole) {
+                None
+            } else {
+                ax_string_attr(focused.as_ptr(), "AXValue")
+            };
             let label = combine_ax_label_parts(
                 title.as_deref(),
                 desc.as_deref(),
@@ -2925,7 +3000,7 @@ pub mod macos_impl {
                         if in_right_chat_header {
                             let title = ax_string_attr(node.as_ptr(), "AXTitle");
                             let desc = ax_string_attr(node.as_ptr(), "AXDescription");
-                            let val = ax_string_attr(node.as_ptr(), "AXValue");
+                            let val = value_unless_secure(node.as_ptr(), &role);
                             let combined = combine_ax_label_parts(
                                 title.as_deref(),
                                 desc.as_deref(),
@@ -3212,7 +3287,7 @@ pub mod macos_impl {
                         || desc.contains("url")
                         || desc.contains("адрес")
                     {
-                        if let Some(val) = ax_string_attr(node.as_ptr(), "AXValue") {
+                        if let Some(val) = value_unless_secure(node.as_ptr(), &role) {
                             if let Some(url) = extract_http_url(&val) {
                                 return Some(url);
                             }
@@ -3382,7 +3457,11 @@ pub mod macos_impl {
             let desc = ax_string_attr(el.as_ptr(), "AXDescription");
             let help = ax_string_attr(el.as_ptr(), "AXHelp");
             let placeholder = ax_string_attr(el.as_ptr(), "AXPlaceholderValue");
-            let value = ax_string_attr(el.as_ptr(), "AXValue");
+            let value = if crate::privacy::is_secure_ax(&role, &subrole) {
+                None
+            } else {
+                ax_string_attr(el.as_ptr(), "AXValue")
+            };
             let label = combine_ax_label_parts(
                 title.as_deref(),
                 desc.as_deref(),
@@ -3822,7 +3901,7 @@ pub mod macos_impl {
                 let desc = ax_string_attr(el.as_ptr(), "AXDescription");
                 let help = ax_string_attr(el.as_ptr(), "AXHelp");
                 let placeholder = ax_string_attr(el.as_ptr(), "AXPlaceholderValue");
-                let value = ax_string_attr(el.as_ptr(), "AXValue");
+                let value = value_unless_secure(el.as_ptr(), &role);
 
                 let label = combine_ax_label_parts(
                     title.as_deref(),

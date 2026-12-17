@@ -45,6 +45,7 @@ pub fn request(model: &str, memory: &str, previous: Option<&str>, prompt: &str) 
         text.push_str(&format!("Previous request: {previous}\n"));
     }
     text.push_str(&format!("Latest request: {prompt}"));
+    let text = crate::redact::redact(&text).into_owned();
     json!({
         "model": model,
         "max_tokens": MAX_OUTPUT,

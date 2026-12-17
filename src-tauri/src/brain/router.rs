@@ -225,6 +225,9 @@ impl Brain {
         self.api.spawn_warm_connection();
         // Steerable Execution (`Job::Steer`): if a `ui_act_sequence` is paused waiting for a
         // mid-task voice correction, route steering utterances straight into the active tool loop!
+        if crate::brain::steer::try_deliver_resume(prompt) {
+            return Ok("Продолжаю.".into());
+        }
         if crate::brain::steer::try_deliver_steer(prompt) {
             return Ok("Принял корректировку.".into());
         }
@@ -650,9 +653,16 @@ impl Brain {
                 prev_turn_used_screen,
             );
 
-        if !needs_screen {
+        let privacy_block = needs_screen
+            .then(crate::privacy::guard_frontmost)
+            .and_then(Result::err);
+        if !needs_screen || privacy_block.is_some() {
             if let Some(store) = app.try_state::<crate::tools::screen_index::ScreenIndexStore>() {
                 store.discard_unused_frame();
+            }
+            if let Some(block) = privacy_block {
+                tracing::info!(reason = ?block, "Privacy shield kept the screen out of this turn");
+                preattached_context = Some(format!("[Screen not attached] {}", block.message()));
             }
         } else if crate::tools::screen::has_screen_recording_permission() {
             match crate::tools::screen_index::get_or_capture_screen_context(app).await {
@@ -1327,6 +1337,7 @@ impl Brain {
                 set_phase(app, Phase::Acting);
                 let t_tool = std::time::Instant::now();
                 let mut paused_seq_report: Option<String> = None;
+                let mut pointer_pause: Option<(i32, String)> = None;
                 let mut paused_resume_steps: Vec<crate::tools::sequence::UiStep> = Vec::new();
                 let mut paused_action_class = crate::tools::ActionClass::ReadNavigation;
                 let mut result = async {
@@ -1362,6 +1373,7 @@ impl Brain {
                     }
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }
+                    prepared.operation.privacy_guard()?;
                     if let Operation::CaptureScreen(mode) = prepared.operation {
                         match mode {
                             crate::tools::CaptureMode::FrontWindow => {
@@ -1449,6 +1461,11 @@ impl Brain {
                             .await?;
                         telemetry.settle_ms += outcome.settle_ms;
                         drop(freeze_guard);
+                        if outcome.paused_by_pointer {
+                            if let Err(blocked) = &outcome.output {
+                                pointer_pause = Some((outcome.target_pid, blocked.payload().to_string()));
+                            }
+                        }
                         if outcome.paused_by_speech {
                             if let Err(blocked) = &outcome.output {
                                 paused_resume_steps = ui_steps_from_blocked(blocked);
@@ -1544,7 +1561,16 @@ impl Brain {
                         }
                     }
                 }
-                if result.is_err() && crate::os::pointer_guard::tripped_reason().is_some() {
+                let mut pointer_resumed = false;
+                if let Some((paused_pid, report)) = pointer_pause.take() {
+                    let injection = self.wait_pointer_resume(app, paused_pid, &report, &mut tools).await?;
+                    pending_steer_injection = Some(injection);
+                    pointer_resumed = true;
+                }
+                if result.is_err()
+                    && !pointer_resumed
+                    && crate::os::pointer_guard::tripped_reason().is_some()
+                {
                     let msg = crate::os::pointer_guard::tripped_reason()
                         .map(|r| r.message())
                         .unwrap_or("You moved the pointer. Chief stopped desktop control.");
@@ -1718,6 +1744,55 @@ impl Brain {
             set_phase(app, Phase::Thinking);
         }
         bail!("Chief reached the tool round limit for this turn")
+    }
+
+    async fn wait_pointer_resume(
+        &self,
+        app: &AppHandle,
+        paused_pid: i32,
+        report: &str,
+        tools: &mut ToolSession,
+    ) -> Result<String> {
+        use crate::brain::steer::{self, PointerResume};
+        let state = app.state::<AppState>();
+        let paused_generation = state.stop_generation();
+        hud::emit(app, ChiefEvent::Progress { text: steer::POINTER_PAUSE_LABEL.into() });
+        tracing::info!(paused_pid, "Pointer takeover paused ui_act; waiting for resume");
+        let waiter = steer::register_steer_waiter();
+        let decision = match tokio::time::timeout(steer::POINTER_PAUSE_TIMEOUT, waiter).await {
+            Ok(Ok(decision)) => Some(decision),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                steer::clear_steer_waiter();
+                bail!("{}", steer::PAUSE_EXPIRED_LABEL);
+            }
+        };
+        let front_pid = {
+            use crate::os::ax::AppAutomation;
+            crate::os::current().frontmost_app().map(|(pid, _)| pid)
+        };
+        match steer::pointer_resume_decision(
+            decision.as_ref(),
+            paused_pid,
+            front_pid,
+            paused_generation,
+            state.stop_generation(),
+        ) {
+            PointerResume::Cancelled => bail!("{}", crate::os::pointer_guard::AbortReason::UserPointerTakeover.message()),
+            PointerResume::WindowChanged => bail!("{}", steer::WINDOW_CHANGED_LABEL),
+            PointerResume::Continue => {}
+        }
+        let fresh = crate::tools::screen_index::prestage_one_shot(app).await.ok().map(|staged| {
+            let text = staged.index.to_dense_prompt_text();
+            tools.set_live_screen_index(staged.index);
+            text
+        });
+        let message = steer::build_pointer_resume_message(report, fresh.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("{}", steer::NO_FRESH_FRAME_LABEL))?;
+        drop(crate::os::pointer_guard::PointerGuardHandle::acquire(true));
+        hud::emit(app, ChiefEvent::Progress { text: "Продолжаю.".into() });
+        tracing::info!(paused_pid, "Resumed after pointer pause with a fresh frame");
+        Ok(message)
     }
 
     async fn reflect(&self, app: &AppHandle, previous: Option<String>, prompt: String) -> Result<()> {

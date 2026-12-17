@@ -15,6 +15,13 @@ pub struct Config {
     pub brain: BrainConfig,
     pub general: GeneralConfig,
     pub ui: UiConfig,
+    pub privacy: PrivacyConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    pub excluded_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -391,6 +398,7 @@ pub struct LiveConfig(std::sync::Mutex<Config>);
 
 impl LiveConfig {
     pub fn new(cfg: Config) -> Self {
+        crate::privacy::set_excluded_apps(&cfg.privacy.excluded_apps);
         Self(std::sync::Mutex::new(cfg))
     }
 
@@ -404,6 +412,7 @@ impl LiveConfig {
         edit(&mut next);
         next.sync_tts_mirrors();
         write_config_atomic(&Config::path(), &next)?;
+        crate::privacy::set_excluded_apps(&next.privacy.excluded_apps);
         *config = next;
         Ok(())
     }

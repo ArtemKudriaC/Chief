@@ -78,10 +78,74 @@ pub fn classify_barge_in_transcript(text: &str) -> BargeInCommand {
     {
         return BargeInCommand::Undo;
     }
-    if is_steer_correction_utterance(text) {
+    if is_steer_correction_utterance(text) || is_resume_utterance(text) {
         return BargeInCommand::Steer;
     }
     BargeInCommand::NewTurn
+}
+
+pub const POINTER_PAUSE_LABEL: &str = "Пауза. Скажи «продолжи», Esc отменит.";
+pub const POINTER_PAUSE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const WINDOW_CHANGED_LABEL: &str = "Окно изменилось, не продолжаю.";
+pub const PAUSE_EXPIRED_LABEL: &str = "Пауза истекла, остановил.";
+pub const NO_FRESH_FRAME_LABEL: &str = "Не удалось заново снять экран, остановил.";
+
+pub fn is_resume_utterance(text: &str) -> bool {
+    let norm = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '…' | '"' | '«' | '»'))
+        .to_lowercase();
+    matches!(
+        norm.as_str(),
+        "продолжи" | "продолжай" | "продолжаем" | "дальше" | "continue" | "resume" | "go on"
+    )
+}
+
+pub fn try_deliver_resume(utterance: &str) -> bool {
+    if !is_resume_utterance(utterance) {
+        return false;
+    }
+    let rt = steer_runtime();
+    let waiter = rt.steer_waiter.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(tx) = waiter else {
+        return false;
+    };
+    rt.sequence_paused.store(false, Ordering::Release);
+    tracing::info!("Delivered resume to a paused sequence");
+    tx.send(SteerDecision::Resume).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointerResume {
+    Continue,
+    WindowChanged,
+    Cancelled,
+}
+
+pub fn pointer_resume_decision(
+    decision: Option<&SteerDecision>,
+    paused_pid: i32,
+    front_pid: Option<i32>,
+    paused_generation: u64,
+    generation_now: u64,
+) -> PointerResume {
+    match decision {
+        Some(SteerDecision::Resume) if generation_now == paused_generation => {
+            if front_pid == Some(paused_pid) {
+                PointerResume::Continue
+            } else {
+                PointerResume::WindowChanged
+            }
+        }
+        _ => PointerResume::Cancelled,
+    }
+}
+
+pub fn build_pointer_resume_message(paused_report: &str, fresh_screen_context: Option<&str>) -> Option<String> {
+    let fresh = fresh_screen_context.map(str::trim).filter(|c| !c.is_empty())?;
+    Some(format!(
+        "<user_resume>\nThe user moved the pointer, Chief paused, and the user said to continue in the same window.\nPaused sequence status:\n{paused_report}\n\nCompleted steps are done: never repeat them. The unconfirmed step may or may not have happened: check the fresh screen before redoing it. Run only the steps still pending.\n\nFresh screen state:\n{fresh}\n</user_resume>"
+    ))
 }
 
 /// Minimum stability window (`>= 80ms`) and consecutive frame count (`2`) before a reversible
@@ -304,6 +368,9 @@ pub fn clear_steer_waiter() {
 ///   delivers `SteerDecision::Correction` and returns `true` (caller skips starting a fresh turn!).
 /// - If unrelated, delivers `SteerDecision::UnrelatedAbort` and returns `false` so a fresh turn runs.
 pub fn try_deliver_steer(utterance: &str) -> bool {
+    if is_resume_utterance(utterance) {
+        return try_deliver_resume(utterance);
+    }
     let rt = steer_runtime();
     let waiter = rt
         .steer_waiter
@@ -788,6 +855,56 @@ pub fn observe_partial_for_fast_path(app: &AppHandle, partial_text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_words_route_to_the_paused_turn_not_a_new_one() {
+        for text in ["Продолжи", "продолжай.", "Дальше!", "continue", "Resume"] {
+            assert!(is_resume_utterance(text), "{text}");
+            assert_eq!(classify_barge_in_transcript(text), BargeInCommand::Steer, "{text}");
+        }
+        for text in ["продолжи писать письмо Саше", "стоп", "открой Telegram"] {
+            assert!(!is_resume_utterance(text), "{text}");
+        }
+        assert_eq!(classify_barge_in_transcript("стоп"), BargeInCommand::Stop);
+    }
+
+    #[test]
+    fn resume_is_delivered_only_to_a_waiting_paused_turn() {
+        clear_steer_waiter();
+        assert!(!try_deliver_resume("продолжи"));
+        let mut rx = register_steer_waiter();
+        assert!(!try_deliver_resume("открой Telegram"));
+        assert!(try_deliver_steer("продолжи"));
+        assert_eq!(rx.try_recv(), Ok(SteerDecision::Resume));
+        clear_steer_waiter();
+    }
+
+    #[test]
+    fn pointer_resume_needs_resume_same_window_and_no_stop_since_pause() {
+        let resume = SteerDecision::Resume;
+        assert_eq!(pointer_resume_decision(Some(&resume), 42, Some(42), 7, 7), PointerResume::Continue);
+        assert_eq!(pointer_resume_decision(Some(&resume), 42, Some(99), 7, 7), PointerResume::WindowChanged);
+        assert_eq!(pointer_resume_decision(Some(&resume), 42, None, 7, 7), PointerResume::WindowChanged);
+        assert_eq!(pointer_resume_decision(Some(&resume), 42, Some(42), 7, 8), PointerResume::Cancelled);
+        assert_eq!(pointer_resume_decision(None, 42, Some(42), 7, 7), PointerResume::Cancelled);
+        assert_eq!(
+            pointer_resume_decision(Some(&SteerDecision::UnrelatedAbort), 42, Some(42), 7, 7),
+            PointerResume::Cancelled
+        );
+    }
+
+    #[test]
+    fn resume_message_keeps_completed_steps_and_requires_a_fresh_frame() {
+        let report = r#"{"ok":false,"blocked":true,"completed_steps":2,"unconfirmed_step":{"op":"click"},"unexecuted_steps":[{"op":"type_text","text":"hi"}]}"#;
+        assert_eq!(build_pointer_resume_message(report, None), None);
+        assert_eq!(build_pointer_resume_message(report, Some("  ")), None);
+        let message = build_pointer_resume_message(report, Some("[1] AXButton Send")).unwrap();
+        assert!(message.contains(r#""completed_steps":2"#));
+        assert!(message.contains("never repeat them"));
+        assert!(message.contains("Run only the steps still pending"));
+        assert!(message.ends_with("[1] AXButton Send\n</user_resume>"));
+        assert!(!POINTER_PAUSE_LABEL.contains('\u{2014}'));
+    }
 
     #[test]
     fn partial_stt_reflexes_classify_abort_clear_click_and_undo_with_zero_tokens() {
