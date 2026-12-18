@@ -1521,6 +1521,47 @@ fn schema(name: &str, description: &str, fields: &[(&str, &str, &str)]) -> Value
 mod tests {
     use super::*;
 
+    fn smallest_input_the_schema_allows(schema: &Value) -> Value {
+        if let Some(first) = schema.get("anyOf").or_else(|| schema.get("oneOf")).and_then(|v| v.get(0)) {
+            return smallest_input_the_schema_allows(first);
+        }
+        if let Some(first) = schema.get("enum").and_then(|v| v.get(0)) {
+            return first.clone();
+        }
+        match schema.get("type").and_then(Value::as_str) {
+            Some("object") => {
+                let props = schema.get("properties").cloned().unwrap_or_default();
+                let required = schema.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut out = Map::new();
+                for name in required.iter().filter_map(Value::as_str) {
+                    out.insert(name.into(), smallest_input_the_schema_allows(props.get(name).unwrap_or(&Value::Null)));
+                }
+                Value::Object(out)
+            }
+            Some("array") => json!([]),
+            Some("integer") | Some("number") => json!(1),
+            Some("boolean") => json!(true),
+            _ => json!("label: fact"),
+        }
+    }
+
+    #[test]
+    fn every_builtin_parses_the_input_shape_its_schema_publishes() {
+        let shape_errors = ["unknown field", "missing field", "unknown variant", "invalid type"];
+        for kind in Builtin::ALL {
+            let definition = kind.definition();
+            let input = smallest_input_the_schema_allows(&definition["input_schema"]);
+            if let Err(error) = kind.prepare(&input) {
+                let text = format!("{error:#}");
+                assert!(
+                    !shape_errors.iter().any(|shape| text.contains(shape)),
+                    "{} rejects the input its own schema publishes ({input}): {text}",
+                    kind.name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn memory_saves_without_a_card_until_the_turn_reads_outside_content() {
         let dir = tempfile::tempdir().unwrap();
