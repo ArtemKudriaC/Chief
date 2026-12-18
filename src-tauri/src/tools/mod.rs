@@ -1521,6 +1521,48 @@ fn schema(name: &str, description: &str, fields: &[(&str, &str, &str)]) -> Value
 mod tests {
     use super::*;
 
+    fn input_naming_every_field_the_schema_publishes(schema: &Value) -> Value {
+        if let Some(first) = schema.get("anyOf").or_else(|| schema.get("oneOf")).and_then(|v| v.get(0)) {
+            return input_naming_every_field_the_schema_publishes(first);
+        }
+        if let Some(first) = schema.get("enum").and_then(|v| v.get(0)) {
+            return first.clone();
+        }
+        match schema.get("type").and_then(Value::as_str) {
+            Some("object") => {
+                let props = schema.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+                Value::Object(
+                    props.iter().map(|(name, field)| (name.clone(), input_naming_every_field_the_schema_publishes(field))).collect(),
+                )
+            }
+            Some("array") => {
+                let count = schema.get("minItems").and_then(Value::as_u64).unwrap_or(1).max(1);
+                let item = input_naming_every_field_the_schema_publishes(schema.get("items").unwrap_or(&Value::Null));
+                Value::Array(vec![item; count as usize])
+            }
+            Some("integer") | Some("number") => json!(1),
+            Some("boolean") => json!(true),
+            _ => json!("label: fact"),
+        }
+    }
+
+    #[test]
+    fn every_builtin_parses_the_input_shape_its_schema_publishes() {
+        let shape_errors = ["unknown field", "missing field", "unknown variant", "invalid type"];
+        for kind in Builtin::ALL {
+            let definition = kind.definition();
+            let input = input_naming_every_field_the_schema_publishes(&definition["input_schema"]);
+            if let Err(error) = kind.prepare(&input) {
+                let text = format!("{error:#}");
+                assert!(
+                    !shape_errors.iter().any(|shape| text.contains(shape)),
+                    "{} rejects the input its own schema publishes ({input}): {text}",
+                    kind.name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn memory_saves_without_a_card_until_the_turn_reads_outside_content() {
         let dir = tempfile::tempdir().unwrap();
