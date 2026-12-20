@@ -934,7 +934,6 @@ async fn wait_for_typed_text(
 ) -> Result<TypedVia> {
     let deadline = Instant::now() + Duration::from_millis(TYPED_TEXT_WAIT_MS);
     loop {
-        tokio::time::sleep(Duration::from_millis(60)).await;
         check_ready()?;
         let (value_after, changed_samples) = observe();
         if let Some(via) = typed_text_observed(text, value_before, value_after.as_deref(), changed_samples) {
@@ -946,6 +945,7 @@ async fn wait_for_typed_text(
                  Capture the window again before retyping, so the text is not entered twice."
             );
         }
+        tokio::time::sleep(Duration::from_millis(60)).await;
     }
 }
 
@@ -1057,6 +1057,7 @@ pub async fn run_ui_act_sequence(
         let mut total_settle_ms: u64 = 0;
         let mut last_click: Option<LogicalPoint> = None;
         let mut typed_via: Vec<TypedVia> = Vec::new();
+        let mut step_ms: Vec<u64> = Vec::with_capacity(total_steps);
 
         let speech_frozen = || speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire));
         let check_ready = || -> Result<()> {
@@ -1083,6 +1084,7 @@ pub async fn run_ui_act_sequence(
         );
         for (step_idx, step) in steps.iter().enumerate() {
             let mut attempted = false;
+            let step_started = Instant::now();
             let step_result: Result<()> = async {
                 check_ready()?;
 
@@ -1393,6 +1395,9 @@ pub async fn run_ui_act_sequence(
                                 .record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
                             typed_via.push(TypedVia::Accessibility);
                         }
+                        crate::brain::input_fast_path::note_text_typed(
+                            target_pid, text, ax::focused_text_edit(target_pid),
+                        );
                         completed_log.push(label);
                     }
 
@@ -1418,9 +1423,10 @@ pub async fn run_ui_act_sequence(
                 }
                 Ok(())
             }.await;
+            step_ms.push(step_started.elapsed().as_millis() as u64);
             if let Err(error) = step_result {
                 let reason = format!("{error:#}");
-                tracing::info!(step = step_idx + 1, attempted, %reason, "ui_act blocked");
+                tracing::info!(step = step_idx + 1, attempted, ?step_ms, %reason, "ui_act blocked");
                 return Ok(SequenceRunOutcome {
                     output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)),
                     paused_by_speech: speech_frozen(),
@@ -1441,6 +1447,7 @@ pub async fn run_ui_act_sequence(
             total_steps,
             settle_ms = total_settle_ms,
             elapsed_ms,
+            ?step_ms,
             "ui_act completed"
         );
 
