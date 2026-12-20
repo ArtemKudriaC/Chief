@@ -1676,6 +1676,10 @@ fn is_text_edit_role(role: &str) -> bool {
     matches!(role, "AXTextArea" | "AXTextField" | "AXSearchField" | "AXComboBox")
 }
 
+fn is_editable_focus(role: &str, has_insertion_point: bool) -> bool {
+    is_text_edit_role(role) || (has_insertion_point && role != "AXStaticText")
+}
+
 fn first_answer<T>(timeouts: &[f32], mut read: impl FnMut(f32) -> Option<T>) -> Option<T> {
     timeouts.iter().find_map(|&timeout| read(timeout))
 }
@@ -2823,7 +2827,9 @@ pub mod macos_impl {
             let attr = |idx| CFArrayGetValueAtIndex(values.as_ptr(), idx);
             let role = cf_to_string(attr(0))?;
             let subrole = cf_to_string(attr(6)).unwrap_or_default();
-            if !is_text_edit_role(&role) || crate::privacy::is_secure_ax(&role, &subrole) {
+            let range = attr(5);
+            let has_insertion_point = !range.is_null() && CFGetTypeID(range) == AXValueGetTypeID();
+            if !is_editable_focus(&role, has_insertion_point) || crate::privacy::is_secure_ax(&role, &subrole) {
                 return None;
             }
             let rect = decode_ax_rect(attr(1), attr(2), 1.0)?;
@@ -4795,5 +4801,17 @@ mod tests {
             None,
             false,
         ));
+    }
+
+    #[test]
+    fn swiftui_and_web_editors_with_an_insertion_point_count_as_editable() {
+        for role in ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"] {
+            assert!(is_editable_focus(role, false), "{role}");
+        }
+        for role in ["AXGroup", "AXWebArea", "AXScrollArea", ""] {
+            assert!(is_editable_focus(role, true), "{role} with AXSelectedTextRange");
+            assert!(!is_editable_focus(role, false), "{role} without an insertion point");
+        }
+        assert!(!is_editable_focus("AXStaticText", true), "selectable labels are not inputs");
     }
 }
