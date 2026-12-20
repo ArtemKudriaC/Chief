@@ -2,6 +2,7 @@
 //! 300ms sustained speech hard-cut, and automatic restore on brief coughs/noise spikes.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use super::capture::{rms, RATE};
 
@@ -10,6 +11,12 @@ pub const DUCK_ONSET_MS: u32 = 96;
 pub const CUT_ONSET_MS: u32 = 128;
 pub const RESTORE_SILENCE_MS: u32 = 300;
 pub const DEFAULT_MIN_RMS: f32 = 0.015;
+pub const TAIL_PREROLL_MS: u32 = 800;
+pub const TAIL_QUIET_TTS_RMS: f32 = 0.002;
+pub const TAIL_SETTLE_MS: u32 = 150;
+pub const TAIL_SPEECH_RMS: f32 = 0.004;
+pub const TAIL_MIN_SPEECH_MS: u32 = 64;
+pub const TAIL_FRESH: Duration = Duration::from_millis(1000);
 
 fn ms_to_samples(ms: u32) -> usize {
     (RATE as u64 * u64::from(ms) / 1000) as usize
@@ -115,9 +122,143 @@ impl BargeInGate {
     }
 }
 
+#[derive(Default)]
+pub struct TtsTail {
+    frames: VecDeque<(Vec<f32>, bool)>,
+    samples: usize,
+    quiet_samples: usize,
+    speech_samples: usize,
+    last_push: Option<Instant>,
+}
+
+impl TtsTail {
+    pub fn push(&mut self, aec_frame: &[f32], vad_detected: bool, tts_rms: f32, now: Instant) {
+        if tts_rms > DEFAULT_MIN_RMS {
+            *self = Self::default();
+            return;
+        }
+        self.last_push = Some(now);
+        self.quiet_samples = if tts_rms < TAIL_QUIET_TTS_RMS {
+            self.quiet_samples + aec_frame.len()
+        } else {
+            0
+        };
+        let speech = vad_detected
+            && rms(aec_frame) >= TAIL_SPEECH_RMS
+            && self.quiet_samples >= ms_to_samples(TAIL_SETTLE_MS);
+        if speech {
+            self.speech_samples += aec_frame.len();
+        }
+        self.samples += aec_frame.len();
+        self.frames.push_back((aec_frame.to_vec(), speech));
+        while self.samples > ms_to_samples(TAIL_PREROLL_MS) {
+            let Some((old, was_speech)) = self.frames.pop_front() else { break };
+            self.samples -= old.len();
+            if was_speech {
+                self.speech_samples -= old.len();
+            }
+        }
+    }
+
+    pub fn take_speech(&mut self, now: Instant) -> Option<Vec<f32>> {
+        let tail = std::mem::take(self);
+        let fresh = tail.last_push.is_some_and(|at| now.saturating_duration_since(at) <= TAIL_FRESH);
+        (fresh && tail.speech_samples >= ms_to_samples(TAIL_MIN_SPEECH_MS))
+            .then(|| tail.frames.into_iter().flat_map(|(frame, _)| frame).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::kws_vad::{SpeechTracker, Utterance, DEFAULT_GRACE_MS};
+
+    const BLOCK: usize = 512;
+
+    fn tail_with_tts_then_user(user_level: f32, user_vad: bool, quiet_blocks_before_user: usize) -> TtsTail {
+        let now = Instant::now();
+        let mut tail = TtsTail::default();
+        for _ in 0..20 {
+            tail.push(&[0.3; BLOCK], true, 0.12, now);
+        }
+        for _ in 0..quiet_blocks_before_user {
+            tail.push(&[0.0002; BLOCK], false, 0.0004, now);
+        }
+        for _ in 0..10 {
+            tail.push(&[user_level; BLOCK], user_vad, 0.0003, now);
+        }
+        tail
+    }
+
+    #[test]
+    fn speech_on_the_tts_tail_is_prepended_to_the_follow_up_utterance() {
+        let mut tail = tail_with_tts_then_user(0.011, true, 5);
+        let preroll = tail.take_speech(Instant::now()).expect("user speech on the quiet TTS tail is kept");
+        assert!(preroll.len() <= ms_to_samples(TAIL_PREROLL_MS));
+        assert!(!preroll.contains(&0.3), "loud TTS frames never enter the follow-up audio");
+        let first_word = preroll.iter().position(|&s| s == 0.011).unwrap();
+        assert!(preroll[..first_word].iter().all(|&s| s == 0.0002));
+
+        let mut tracker = SpeechTracker::new(700, DEFAULT_GRACE_MS);
+        tracker.reset_with_grace(7000);
+        tracker.seed_followup_preroll(&preroll);
+        for _ in 0..10 {
+            let _ = tracker.push(&[0.05; BLOCK], true, false);
+        }
+        let audio = (0..40)
+            .find_map(|_| match tracker.push(&[0.0; BLOCK], false, false) {
+                Utterance::Speech(audio) => Some(audio),
+                _ => None,
+            })
+            .expect("follow-up utterance finishes after the normal hangover");
+        assert_eq!(&audio[..preroll.len()], &preroll[..], "the opening syllables come first");
+        assert_eq!(audio[preroll.len()], 0.05);
+    }
+
+    #[test]
+    fn follow_up_keeps_its_own_hangover_after_a_tail_seed() {
+        let mut tracker = SpeechTracker::new(700, DEFAULT_GRACE_MS);
+        tracker.seed_followup_preroll(&[0.011; BLOCK * 4]);
+        let done_after = (1..=40)
+            .find(|_| matches!(tracker.push(&[0.0; BLOCK], false, false), Utterance::Speech(_)))
+            .unwrap();
+        assert!(done_after * 32 >= 700, "a pause mid-command must not end it at the 280ms barge-in hangover");
+    }
+
+    #[test]
+    fn tts_echo_and_noise_on_the_tail_never_seed_a_follow_up() {
+        let echo_during_tts = {
+            let mut tail = TtsTail::default();
+            for _ in 0..20 {
+                tail.push(&[0.02; BLOCK], true, 0.09, Instant::now());
+            }
+            tail
+        };
+        for (case, mut tail) in [
+            ("echo while TTS is loud", echo_during_tts),
+            ("faint AEC residual", tail_with_tts_then_user(0.0003, true, 5)),
+            ("noise without voice", tail_with_tts_then_user(0.011, false, 5)),
+            ("speech inside the 150ms after TTS", {
+                let now = Instant::now();
+                let mut tail = TtsTail::default();
+                tail.push(&[0.3; BLOCK], true, 0.12, now);
+                tail.push(&[0.011; BLOCK], true, 0.0003, now);
+                tail.push(&[0.011; BLOCK], true, 0.0003, now);
+                tail
+            }),
+        ] {
+            assert_eq!(tail.take_speech(Instant::now()), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_stale_tail_is_dropped_and_take_empties_it() {
+        let mut stale = tail_with_tts_then_user(0.011, true, 5);
+        assert_eq!(stale.take_speech(Instant::now() + TAIL_FRESH + Duration::from_millis(1)), None);
+        let mut fresh = tail_with_tts_then_user(0.011, true, 5);
+        assert!(fresh.take_speech(Instant::now()).is_some());
+        assert_eq!(fresh.take_speech(Instant::now()), None, "one tail seeds at most one follow-up");
+    }
 
     #[test]
     fn brief_noise_ducks_at_96ms_then_restores_without_cutting() {

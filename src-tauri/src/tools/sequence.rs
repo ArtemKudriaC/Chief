@@ -134,6 +134,10 @@ impl LastActionJournal {
         Ok(())
     }
 
+    fn forget_unundoable_edit(&mut self) {
+        self.0 = None;
+    }
+
     fn recent(&mut self, now: Instant) -> Option<&ActionJournalEntry> {
         if self.0.as_ref().is_some_and(|entry| now.duration_since(entry.recorded_at) >= UNDO_TTL) {
             self.0 = None;
@@ -551,6 +555,10 @@ pub fn classify_sequence_safety_with_frame(
 
 /// Computes a 32×32 grayscale luma grid (`1024` bytes) from a BGRA frame inside `crop_logical`.
 pub fn luma_grid_32x32(frame: &LiveFrame, crop_logical: LogicalRect) -> Vec<u8> {
+    luma_grid(frame, crop_logical, 32, 32)
+}
+
+fn luma_grid(frame: &LiveFrame, crop_logical: LogicalRect, cols: u32, rows: u32) -> Vec<u8> {
     let clamped = crop_logical.clamp_to(frame.display.bounds);
     let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
     let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
@@ -560,13 +568,13 @@ pub fn luma_grid_32x32(frame: &LiveFrame, crop_logical: LogicalRect) -> Vec<u8> 
     let cw = ((local.width * scale_x).ceil() as u32).min(frame.width.saturating_sub(x0)).max(1);
     let ch = ((local.height * scale_y).ceil() as u32).min(frame.height.saturating_sub(y0)).max(1);
 
-    let mut grid = Vec::with_capacity(32 * 32);
+    let mut grid = Vec::with_capacity((cols * rows) as usize);
     let stride = (frame.width as usize) * 4;
-    for gy in 0..32u32 {
-        let py = y0 + (gy * ch) / 32;
+    for gy in 0..rows {
+        let py = y0 + (gy * ch) / rows;
         let row_off = (py as usize) * stride;
-        for gx in 0..32u32 {
-            let px = x0 + (gx * cw) / 32;
+        for gx in 0..cols {
+            let px = x0 + (gx * cw) / cols;
             let off = row_off + (px as usize) * 4;
             let b = u32::from(frame.bgra[off]);
             let g = u32::from(frame.bgra[off + 1]);
@@ -586,12 +594,11 @@ pub fn grid_changed_fraction_32x32(a: &[u8], b: &[u8]) -> f64 {
     if n == 0 {
         return 0.0;
     }
-    let changed = a
-        .iter()
-        .zip(b.iter())
-        .filter(|(x, y)| x.abs_diff(**y) > 6)
-        .count();
-    (changed as f64) / (n as f64)
+    (changed_cells(a, b) as f64) / (n as f64)
+}
+
+fn changed_cells(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).filter(|(x, y)| x.abs_diff(**y) > 6).count()
 }
 
 /// Fast FNV-1a hash of a 64×64 logical-pt micro-crop centered on `pt` (used by Local Effect Guard).
@@ -879,6 +886,107 @@ async fn wait_for_text_effect(
     }
 }
 
+const CLICK_TO_TYPE_SETTLE_MS: u64 = 70;
+const TYPED_TEXT_SAMPLE_PT: f64 = 2.0;
+const TYPED_TEXT_MIN_CHANGED_SAMPLES: usize = 24;
+const TYPED_TEXT_INPUT_MAX_HEIGHT: f64 = 240.0;
+const TYPED_TEXT_BAND_HALF_HEIGHT: f64 = 40.0;
+const TYPED_TEXT_WAIT_MS: u64 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypedVia {
+    Accessibility,
+    Screen,
+}
+
+fn pre_type_gate(focused_is_secure: bool) -> Result<()> {
+    if focused_is_secure {
+        bail!("{}", crate::privacy::Block::SecureField.message());
+    }
+    Ok(())
+}
+
+fn typed_text_observed(
+    text: &str,
+    value_before: Option<&str>,
+    value_after: Option<&str>,
+    changed_samples: usize,
+) -> Option<TypedVia> {
+    let wanted = text.trim();
+    let value_shows_new_text = value_after.is_some_and(|after| {
+        !wanted.is_empty() && after.contains(wanted) && value_before != Some(after)
+    });
+    if value_shows_new_text {
+        Some(TypedVia::Accessibility)
+    } else if changed_samples >= TYPED_TEXT_MIN_CHANGED_SAMPLES {
+        Some(TypedVia::Screen)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+async fn wait_for_typed_text(
+    text: &str,
+    value_before: Option<&str>,
+    mut observe: impl FnMut() -> (Option<String>, usize),
+    check_ready: impl Fn() -> Result<()>,
+) -> Result<TypedVia> {
+    let deadline = Instant::now() + Duration::from_millis(TYPED_TEXT_WAIT_MS);
+    loop {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        check_ready()?;
+        let (value_after, changed_samples) = observe();
+        if let Some(via) = typed_text_observed(text, value_before, value_after.as_deref(), changed_samples) {
+            return Ok(via);
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "The text was pasted, but neither Accessibility nor the screen shows it in the field. \
+                 Capture the window again before retyping, so the text is not entered twice."
+            );
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn typed_text_crop(focused_rect: Option<LogicalRect>, anchor: LogicalPoint, win_rect: LogicalRect) -> LogicalRect {
+    focused_rect
+        .filter(|rect| rect.height <= TYPED_TEXT_INPUT_MAX_HEIGHT && rect.width >= 40.0)
+        .unwrap_or_else(|| {
+            LogicalRect::new(
+                win_rect.x,
+                anchor.y - TYPED_TEXT_BAND_HALF_HEIGHT,
+                win_rect.width,
+                TYPED_TEXT_BAND_HALF_HEIGHT * 2.0,
+            )
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn typed_text_grid(crop: LogicalRect) -> Option<Vec<u8>> {
+    let frame = live_capture::capture_active_display_once().ok()?;
+    let cols = (crop.width / TYPED_TEXT_SAMPLE_PT).ceil().clamp(1.0, 1024.0) as u32;
+    let rows = (crop.height / TYPED_TEXT_SAMPLE_PT).ceil().clamp(1.0, 256.0) as u32;
+    Some(luma_grid(&frame, crop, cols, rows))
+}
+
+#[cfg(target_os = "macos")]
+fn focused_value(pid: i32) -> Option<String> {
+    crate::os::current().focused_element_for_pid(pid).and_then(|field| field.value)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn typed_text_summary(typed_via: &[TypedVia]) -> &'static str {
+    if typed_via.contains(&TypedVia::Screen) {
+        " The field does not expose its text to Accessibility, so typed text was confirmed by a visible change in the input area."
+    } else if typed_via.is_empty() {
+        ""
+    } else {
+        " Typed text was verified in the focused field via Accessibility."
+    }
+}
+
 /// Executes a validated `ui_act_sequence` (2–6 atomic steps in one LLM turn) with:
 /// - Hardware-delta `PointerGuardHandle` (`Esc × 2` + real trackpad takeover)
 /// - Speech-Onset Freeze (`freeze_flag` checked before every atomic step -> pauses cleanly!)
@@ -947,6 +1055,8 @@ pub async fn run_ui_act_sequence(
         let pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
         let mut completed_log: Vec<String> = Vec::with_capacity(total_steps);
         let mut total_settle_ms: u64 = 0;
+        let mut last_click: Option<LogicalPoint> = None;
+        let mut typed_via: Vec<TypedVia> = Vec::new();
 
         let speech_frozen = || speech_freeze_flag.is_some_and(|f| f.load(Ordering::Acquire));
         let check_ready = || -> Result<()> {
@@ -1060,18 +1170,6 @@ pub async fn run_ui_act_sequence(
                             }
                         }
 
-                        // 3. Optional Local Effect Guard before snapshot when a dependent `type_text` follows.
-                        let before_probe = if next_is_type_text {
-                            let pt = resolved.point;
-                            tokio::task::spawn_blocking(move || capture_effect_probe(target_pid, win_rect, pt))
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        };
-
-                        // 4. Execute click (prefer native AXPress on single click when supported, else CGEvent).
                         let pt = resolved.point;
                         check_ready()?;
                         attempted = true;
@@ -1082,25 +1180,9 @@ pub async fn run_ui_act_sequence(
                             post_tagged_click(pt, is_double)
                         })
                         .await??;
-
-                        // 5. Verify local effect before continuing into a dependent `type_text`!
-                        if let Some(before) = before_probe {
-                            tokio::time::sleep(Duration::from_millis(90)).await;
-                            let pt = resolved.point;
-                            if let Some(after) = tokio::task::spawn_blocking(move || {
-                                capture_effect_probe(target_pid, win_rect, pt)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                            {
-                                if !detect_local_effect(&before, &after)
-                                    && !ax::focused_text_edit(target_pid)
-                                        .is_some_and(|field| LogicalRect::from(field.rect).contains_point(pt))
-                                {
-                                    bail!("The click produced no visible change and did not verify focus in the target field.");
-                                }
-                            }
+                        last_click = Some(pt);
+                        if next_is_type_text {
+                            tokio::time::sleep(Duration::from_millis(CLICK_TO_TYPE_SETTLE_MS)).await;
                         }
                         completed_log.push(label);
                     }
@@ -1255,8 +1337,28 @@ pub async fn run_ui_act_sequence(
                             tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
                             check_ready()?;
                         }
-                        let before = Some(ax::focused_text_edit(target_pid)
-                            .context("No editable field has focus after targeting the text input.")?);
+                        pre_type_gate(ax::focused_is_secure(target_pid))?;
+                        let before = ax::focused_text_edit(target_pid);
+                        let screen_check = if before.is_none() {
+                            let focused_rect = crate::os::current()
+                                .focused_element_for_pid(target_pid)
+                                .and_then(|field| field.rect)
+                                .map(LogicalRect::from);
+                            let anchor = last_click
+                                .filter(|_| step_idx > 0 && matches!(
+                                    steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
+                                ))
+                                .or_else(|| ax::macos_impl::current_cg_cursor_location()
+                                    .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y))))
+                                .unwrap_or_else(|| win_rect.center());
+                            let crop = typed_text_crop(focused_rect, anchor, win_rect);
+                            let value = focused_value(target_pid);
+                            let grid = tokio::task::spawn_blocking(move || typed_text_grid(crop))
+                                .await.ok().flatten();
+                            Some((crop, value, grid))
+                        } else {
+                            None
+                        };
                         check_ready()?;
                         attempted = true;
                         let payload = text.clone();
@@ -1274,12 +1376,23 @@ pub async fn run_ui_act_sequence(
                             }
                             ax::pasteboard_type_text(&payload)
                         }).await??;
-                        let after = wait_for_text_effect(
-                            before.as_ref(), "type_text", Some(text),
-                            || ax::focused_text_edit(target_pid), check_ready,
-                        ).await?;
-                        action_journal().lock().unwrap_or_else(|e| e.into_inner())
-                            .record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
+                        if let Some((crop, value_before, grid_before)) = screen_check {
+                            let via = wait_for_typed_text(text, value_before.as_deref(), || {
+                                let changed = grid_before.as_ref().zip(typed_text_grid(crop))
+                                    .map_or(0, |(before, after)| changed_cells(before, &after));
+                                (focused_value(target_pid), changed)
+                            }, check_ready).await?;
+                            action_journal().lock().unwrap_or_else(|e| e.into_inner()).forget_unundoable_edit();
+                            typed_via.push(via);
+                        } else {
+                            let after = wait_for_text_effect(
+                                before.as_ref(), "type_text", Some(text),
+                                || ax::focused_text_edit(target_pid), check_ready,
+                            ).await?;
+                            action_journal().lock().unwrap_or_else(|e| e.into_inner())
+                                .record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
+                            typed_via.push(TypedVia::Accessibility);
+                        }
                         completed_log.push(label);
                     }
 
@@ -1331,11 +1444,7 @@ pub async fn run_ui_act_sequence(
             "ui_act completed"
         );
 
-        let verification = if steps.iter().any(|step| matches!(step, UiStep::TypeText { .. })) {
-            " Typed text was verified in the focused field via Accessibility."
-        } else {
-            ""
-        };
+        let verification = typed_text_summary(&typed_via);
         Ok(SequenceRunOutcome {
             output: Ok(Output::text(format!(
                 "ui_act completed {}/{total_steps} step(s) in {target_app} ({elapsed_ms}ms): {summary}.{verification}",
@@ -1582,6 +1691,83 @@ mod tests {
         let blocked_before_dispatch = UiActBlocked::during(&steps, 0, false, "Focus changed.".into()).payload();
         assert!(blocked_before_dispatch["unconfirmed_step"].is_null());
         assert_eq!(blocked_before_dispatch["unexecuted_steps"], json!(steps));
+    }
+
+    fn chatgpt_input() -> LogicalRect {
+        LogicalRect::new(420.0, 860.0, 680.0, 44.0)
+    }
+
+    #[tokio::test]
+    async fn click_then_type_succeeds_when_click_changes_no_pixels_and_ax_hides_the_role() {
+        let window = LogicalRect::new(300.0, 80.0, 900.0, 860.0);
+        let click = LogicalPoint::new(760.0, 882.0);
+        let probe = LocalEffectProbe {
+            patch_hash: 7,
+            window_grid: vec![200; 1024],
+            focused_sig: Some("AXGroup::".into()),
+        };
+        assert!(!detect_local_effect(&probe, &probe.clone()), "focusing a clean input changes no pixels");
+        assert!(pre_type_gate(false).is_ok(), "a non-secure AXGroup focus must not block typing");
+
+        let crop = typed_text_crop(None, click, window);
+        assert_eq!(crop, LogicalRect::new(300.0, 842.0, 900.0, 80.0));
+        assert!(crop.contains_point(click));
+
+        let mut screen = [(None, 0), (None, 3), (None, 41)].into_iter();
+        let via = wait_for_typed_text("привет", None, || screen.next().unwrap(), || Ok(())).await.unwrap();
+        assert_eq!(via, TypedVia::Screen);
+        assert!(typed_text_summary(&[via]).contains("visible change in the input area"));
+    }
+
+    #[tokio::test]
+    async fn direct_type_into_swiftui_focus_runs_and_confirms_through_the_ax_value() {
+        assert!(pre_type_gate(false).is_ok());
+        assert_eq!(typed_text_crop(Some(chatgpt_input()), LogicalPoint::new(10.0, 10.0), chatgpt_input()), chatgpt_input());
+        let mut values = [Some("Ask anything".to_string()), Some("Привет".to_string())].into_iter();
+        let via = wait_for_typed_text(
+            "Привет", Some("Ask anything"),
+            || (values.next().flatten(), 0), || Ok(()),
+        ).await.unwrap();
+        assert_eq!(via, TypedVia::Accessibility);
+        assert_eq!(typed_text_observed("Привет", Some("Привет"), Some("Привет"), 0), None,
+            "text already in the field is not evidence of this paste");
+    }
+
+    #[tokio::test]
+    async fn typing_that_leaves_no_trace_fails_after_the_paste_instead_of_claiming_success() {
+        let error = wait_for_typed_text("привет", None, || (None, 8), || Ok(())).await.unwrap_err();
+        assert!(error.to_string().contains("before retyping"));
+        let steps = [UiStep::TypeText { text: "привет".into() }];
+        let payload = UiActBlocked::during(&steps, 0, true, error.to_string()).payload();
+        assert_eq!(payload["unconfirmed_step"], json!(steps[0]));
+    }
+
+    #[test]
+    fn secure_fields_and_privacy_shield_apps_still_block_before_typing() {
+        let error = pre_type_gate(true).unwrap_err();
+        assert_eq!(error.to_string(), crate::privacy::Block::SecureField.message());
+        let steps = [
+            UiStep::Click {
+                target: StepTarget {
+                    node_id: Some(3),
+                    som_tag: None,
+                    text_query: None,
+                    image_point: None,
+                    x: None,
+                    y: None,
+                    rect_norm: None,
+                },
+            },
+            UiStep::TypeText { text: "hunter2".into() },
+        ];
+        let payload = UiActBlocked::during(&steps, 1, false, error.to_string()).payload();
+        assert!(payload["unconfirmed_step"].is_null(), "attempted=false: nothing was typed");
+        assert_eq!(payload["unexecuted_steps"], json!([steps[1]]));
+        assert!(crate::privacy::is_secure_ax("AXSecureTextField", ""));
+        for (bundle_id, app_name) in [("com.1password.1password", "1Password"), ("com.apple.keychainaccess", "Keychain Access")] {
+            let target = crate::privacy::Target { bundle_id, app_name };
+            assert_eq!(crate::privacy::app_verdict(target, &[]), Some(crate::privacy::Block::SensitiveApp));
+        }
     }
 
     fn make_index(app_name: &str, nodes: Vec<ScreenNode>) -> ScreenIndex {

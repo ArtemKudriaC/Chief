@@ -33,7 +33,7 @@ use crate::{
 };
 
 use capture::{RmsMeter, FRAME};
-use duplex::{BargeInAction, BargeInGate, DuplexBus, VpioUnit};
+use duplex::{BargeInAction, BargeInGate, DuplexBus, TtsTail, VpioUnit};
 use kws_vad::{Endpoint, Utterance, Wake, DEFAULT_GRACE_MS, FOLLOWUP_GRACE_MS};
 use metrics::VoiceTurnMetrics;
 use tts::Playback;
@@ -615,6 +615,7 @@ fn capture_loop(
     let mut rms_meter = RmsMeter::default();
     let mut partial_gate = PartialGate::new(partial_in_flight, partial_generation);
     let mut barge_in_gate = BargeInGate::default();
+    let mut tts_tail = TtsTail::default();
 
     let ensure_duplex = |duplex: &mut Option<VpioUnit>,
                          cpal_stream: &mut Option<cpal::Stream>,
@@ -836,6 +837,13 @@ fn capture_loop(
                             }
                             continue;
                         }
+                        if let (Some(_), Some((_, endpoint))) = (&duplex, &mut detectors) {
+                            while let Ok(aec_frame) = vpio_mic_rx.try_recv() {
+                                let vad = endpoint.detect_barge_in(&aec_frame);
+                                tts_tail.push(&aec_frame, vad, 0.0, Instant::now());
+                            }
+                        }
+                        let tail_preroll = tts_tail.take_speech(Instant::now());
                         // Isolate VpioUnit strictly to Speaking: tear down VpioUnit immediately
                         // after playback_drained and switch FollowUpListening to clean full-gain cpal!
                         teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
@@ -876,6 +884,10 @@ fn capture_loop(
                             if let Some((wake, endpoint)) = &mut detectors {
                                 wake.reset();
                                 endpoint.reset_with_grace(grace_ms);
+                                if let Some(preroll) = &tail_preroll {
+                                    tracing::info!(preroll_samples = preroll.len(), "Follow-up keeps speech from the TTS tail");
+                                    endpoint.seed_followup_preroll(preroll);
+                                }
                             }
                         } else if let Some(m) = metrics {
                             m.log_followup_end("error");
@@ -1289,7 +1301,7 @@ fn capture_loop(
                 // of the speaker past the 350ms AEC convergence window.
                 let vpio_phase = state.phase();
                 let vpio_speaking = playback.is_speaking() || playback.is_actively_playing();
-                if !state.cancel.load(Ordering::Acquire)
+                let vpio_barge_active = !state.cancel.load(Ordering::Acquire)
                     && barge_in_listen_active(
                         config.voice_barge_in,
                         false,
@@ -1298,12 +1310,15 @@ fn capture_loop(
                         state.voice_turn_active(),
                         vpio_speaking,
                         vpio_phase,
-                    )
-                {
+                    );
+                let tts_rms = playback.output_rms();
+                let vad_detected = (vpio_barge_active || vpio_speaking) && endpoint.detect_barge_in(&aec_frame);
+                if vpio_speaking {
+                    tts_tail.push(&aec_frame, vad_detected, tts_rms, Instant::now());
+                }
+                if vpio_barge_active {
                     let residual_rms = capture::rms(&aec_frame);
-                    let tts_rms = playback.output_rms();
                     let threshold = barge_in_gate.threshold();
-                    let vad_detected = endpoint.detect_barge_in(&aec_frame);
                     let action = barge_in_gate.push(&aec_frame, vad_detected);
                     let triggered = matches!(action, BargeInAction::Trigger(_));
                     log_barge_in_eval(
@@ -1518,6 +1533,9 @@ fn capture_loop(
                     let aec_warming = aec_audio_since
                         .is_some_and(|started| now.duration_since(started) < AEC_WARMUP);
                     let vad_detected = endpoint.detect_barge_in(&residual);
+                    if playback.is_speaking() {
+                        tts_tail.push(&residual, vad_detected && !aec_warming, tts_rms, now);
+                    }
                     let action = barge_in_gate.push(&residual, vad_detected && !aec_warming);
                     let triggered = matches!(action, BargeInAction::Trigger(_));
                     log_barge_in_eval(

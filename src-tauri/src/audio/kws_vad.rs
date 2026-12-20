@@ -188,14 +188,18 @@ impl SpeechTracker {
     /// Seeds the speech buffer with a barge-in pre-roll (~500ms) so the first syllable
     /// of an interruption is never clipped when continuing live capture.
     pub fn seed_preroll(&mut self, preroll: &[f32]) {
+        self.seed_followup_preroll(preroll);
+        self.grace_samples = ms_to_samples(DEFAULT_GRACE_MS);
+        self.min_silence_samples = ms_to_samples(BARGE_IN_HANGOVER_MS);
+    }
+
+    pub fn seed_followup_preroll(&mut self, preroll: &[f32]) {
         self.pre_roll.clear();
         self.speech_buf.clear();
         self.speech_buf.extend_from_slice(preroll);
         self.frames = preroll.len();
         self.speech_started = true;
         self.silence_after_speech = 0;
-        self.grace_samples = ms_to_samples(DEFAULT_GRACE_MS);
-        self.min_silence_samples = ms_to_samples(BARGE_IN_HANGOVER_MS);
     }
 
     pub fn speech_started(&self) -> bool {
@@ -358,6 +362,11 @@ impl Endpoint {
     pub fn seed_preroll(&mut self, preroll: &[f32]) {
         self.vad.reset();
         self.tracker.seed_preroll(preroll);
+    }
+
+    pub fn seed_followup_preroll(&mut self, preroll: &[f32]) {
+        self.vad.reset();
+        self.tracker.seed_followup_preroll(preroll);
     }
 
     pub fn finish_now(&mut self) -> Utterance {
