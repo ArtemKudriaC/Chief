@@ -53,6 +53,7 @@ struct TurnTelemetry<'a> {
     tls_warm: bool,
     rounds: usize,
     tool_exec_ms: u64,
+    approval_wait_ms: u64,
     settle_ms: u64,
     escalation: Option<&'static str>,
 }
@@ -68,6 +69,7 @@ impl Drop for TurnTelemetry<'_> {
         tracing::info!(
             final_transcript = %self.transcript,
             model = self.model,
+            fast_path = self.model == "fast_path",
             vision_attached = self.vision_attached,
             tools_called = %self.tools_called.join(","),
             input_tokens = self.usage.input,
@@ -76,6 +78,7 @@ impl Drop for TurnTelemetry<'_> {
             fast_path_ms = self.fast_path_ms,
             tls_warm = self.tls_warm,
             tool_exec_ms = self.tool_exec_ms,
+            approval_wait_ms = self.approval_wait_ms,
             settle_ms = self.settle_ms,
             escalation = self.escalation.unwrap_or("none"),
             e2e_ms = self.started.elapsed().as_millis() as u64,
@@ -477,6 +480,166 @@ impl Brain {
         result
     }
 
+    async fn run_input_fast_path(
+        &self,
+        app: &AppHandle,
+        prompt: &str,
+        speech: Option<&SpeechTurn>,
+        silent_action: bool,
+        telemetry: &mut TurnTelemetry<'_>,
+    ) -> Option<String> {
+        use crate::brain::input_fast_path::{self as input, InputCommand};
+        use crate::os::ax::AppAutomation;
+        use crate::tools::sequence::UiStep;
+
+        let started = std::time::Instant::now();
+        input::parse_input_command(prompt, &[])?;
+        let running = crate::os::ax::running_regular_apps();
+        let running_names: Vec<&str> = running.iter().map(|app| app.app_name.as_str()).collect();
+        let command = input::parse_input_command(prompt, &running_names)?;
+        let (pid, app_name) = crate::os::current().frontmost_app()?;
+        let focused_editor = crate::os::ax::focused_text_edit(pid);
+        let editable = focused_editor.is_some()
+            || crate::os::current()
+                .focused_element_for_pid(pid)
+                .is_some_and(|field| input::is_editable_role(&field.role));
+        let focus = input::FocusState {
+            app_name: &app_name,
+            own_app: pid == std::process::id() as i32,
+            privacy_ok: crate::privacy::guard_frontmost().is_ok(),
+            editable,
+            secure: crate::os::ax::focused_is_secure(pid),
+            confirmation_pending: app.state::<Confirmations>().any_pending(),
+        };
+        if let Some(reason) = input::fallback_reason(&focus) {
+            tracing::info!(kind = command.kind(), reason, app = %app_name, "Input fast path declined; normal routing");
+            return None;
+        }
+
+        let russian = prompt.chars().any(|ch| matches!(ch, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё'));
+        let (steps, needs_card, done_reply) = match &command {
+            InputCommand::Type(text) => (
+                vec![UiStep::TypeText { text: text.clone() }],
+                false,
+                if russian { "Напечатал." } else { "Typed." },
+            ),
+            InputCommand::Submit => {
+                let prev_text_entry = previous_user_requested_text_entry(&*self.history.lock().await);
+                (
+                    vec![UiStep::Hotkey { keys: "return".into() }],
+                    input::submit_needs_confirmation(
+                        prev_text_entry,
+                        input::own_draft_still_focused(pid, focused_editor.as_ref()),
+                    ),
+                    if russian { "Отправил." } else { "Sent." },
+                )
+            }
+        };
+
+        telemetry.model = "fast_path";
+        telemetry.vision_attached = false;
+        if needs_card {
+            let t_approval = std::time::Instant::now();
+            let approval = Approval {
+                summary: format!("Press Return in {app_name}"),
+                detail: None,
+                section: None,
+            };
+            let approved = confirm(app, approval, speech).await;
+            telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
+            let not_sent = if approved.is_err() {
+                Some(if russian { "Не отправляю." } else { "Not sent." })
+            } else {
+                tokio::time::sleep(Duration::from_millis(crate::os::pointer_guard::POST_APPROVAL_GRACE_MS)).await;
+                crate::os::pointer_guard::note_user_approval();
+                (crate::os::current().frontmost_app().map(|(front, _)| front) != Some(pid)).then_some(
+                    if russian { "Активное окно сменилось, не отправляю." } else { "The active window changed; not sent." },
+                )
+            };
+            if let Some(reply) = not_sent {
+                tracing::info!(fast_path = true, kind = command.kind(), app = %app_name, card = true, approval_wait_ms = telemetry.approval_wait_ms, "Input fast path stopped at the confirm card");
+                return Some(self.finish_local_turn(app, prompt, reply.into(), speech, silent_action, telemetry).await);
+            }
+        }
+
+        set_phase(app, Phase::Acting);
+        let t_exec = std::time::Instant::now();
+        let freeze_guard = crate::brain::steer::SequenceFreezeGuard::enter();
+        let outcome = self
+            .tools
+            .run_ui_act(
+                steps,
+                crate::tools::ActionClass::MutatingExternal,
+                Some(app),
+                &mut ToolSession::default(),
+                &app.state::<AppState>().cancel,
+                Some(freeze_guard.freeze_flag()),
+            )
+            .await;
+        drop(freeze_guard);
+        let exec_ms = t_exec.elapsed().as_millis() as u64;
+        telemetry.tool_exec_ms += exec_ms;
+        telemetry.tools_called.push("ui_act".into());
+        let reply = match outcome {
+            Ok(outcome) => {
+                telemetry.settle_ms += outcome.settle_ms;
+                match outcome.output {
+                    Ok(_) => done_reply.to_owned(),
+                    Err(blocked) => {
+                        let payload = blocked.payload();
+                        if !needs_card && payload["unconfirmed_step"].is_null() && payload["completed_steps"] == 0 {
+                            tracing::info!(kind = command.kind(), reason = %blocked, "Input fast path blocked before acting; normal routing");
+                            telemetry.tools_called.clear();
+                            return None;
+                        }
+                        blocked.to_string()
+                    }
+                }
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        telemetry.fast_path_ms = Some(started.elapsed().as_millis() as u64);
+        tracing::info!(
+            fast_path = true,
+            kind = command.kind(),
+            app = %app_name,
+            card = needs_card,
+            approval_wait_ms = telemetry.approval_wait_ms,
+            exec_ms,
+            "Input fast path executed"
+        );
+
+        Some(self.finish_local_turn(app, prompt, reply, speech, silent_action, telemetry).await)
+    }
+
+    async fn finish_local_turn(
+        &self,
+        app: &AppHandle,
+        prompt: &str,
+        reply: String,
+        speech: Option<&SpeechTurn>,
+        silent_action: bool,
+        telemetry: &mut TurnTelemetry<'_>,
+    ) -> String {
+        hud::emit(app, ChiefEvent::Assistant { delta: reply.clone(), reset: false });
+        if !silent_action {
+            if let Some(speech) = speech {
+                speech.sentence(&reply);
+            }
+        }
+        push_turn_history(
+            &mut *self.history.lock().await,
+            TurnRecord {
+                messages: vec![
+                    build_user_message_with_context(prompt, None, Some("Local GUI action")),
+                    json!({"role": "assistant", "content": reply}),
+                ],
+            },
+        );
+        telemetry.saved.store(true, Ordering::Release);
+        reply
+    }
+
     async fn run(
         &self,
         app: &AppHandle,
@@ -502,6 +665,7 @@ impl Brain {
             tls_warm: false,
             rounds: 0,
             tool_exec_ms: 0,
+            approval_wait_ms: 0,
             settle_ms: 0,
             escalation: None,
         };
@@ -528,6 +692,15 @@ impl Brain {
                     },
                 );
                 turn_saved.store(true, Ordering::Release);
+                return Ok(reply);
+            }
+        }
+
+        if image_base64.is_none() {
+            if let Some(reply) = self
+                .run_input_fast_path(app, prompt, speech, silent_action, &mut telemetry)
+                .await
+            {
                 return Ok(reply);
             }
         }
@@ -1336,6 +1509,7 @@ impl Brain {
                 }
                 set_phase(app, Phase::Acting);
                 let t_tool = std::time::Instant::now();
+                let approval_wait_before = telemetry.approval_wait_ms;
                 let mut paused_seq_report: Option<String> = None;
                 let mut pointer_pause: Option<(i32, String)> = None;
                 let mut paused_resume_steps: Vec<crate::tools::sequence::UiStep> = Vec::new();
@@ -1362,9 +1536,10 @@ impl Brain {
                     }
                     let prepared_class = prepared.action_class();
                     if let Some(approval) = prepared.approval {
-                        confirm(app, approval, speech)
-                            .await
-                            .map_err(anyhow::Error::from)?;
+                        let t_approval = std::time::Instant::now();
+                        let approved = confirm(app, approval, speech).await;
+                        telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
+                        approved.map_err(anyhow::Error::from)?;
                         tokio::time::sleep(Duration::from_millis(
                             crate::os::pointer_guard::POST_APPROVAL_GRACE_MS,
                         ))
@@ -1486,7 +1661,8 @@ impl Brain {
                     }
                     output
                 }.await;
-                telemetry.tool_exec_ms += t_tool.elapsed().as_millis() as u64;
+                telemetry.tool_exec_ms += (t_tool.elapsed().as_millis() as u64)
+                    .saturating_sub(telemetry.approval_wait_ms - approval_wait_before);
 
                 while let Some(report_text) = paused_seq_report.take() {
                     let steer_rx = crate::brain::steer::register_steer_waiter();
@@ -1890,7 +2066,7 @@ pub(crate) fn select_initial_model(
     config.brain.primary
 }
 
-const ACTION_VERBS: &[&str] = &[
+pub(crate) const ACTION_VERBS: &[&str] = &[
     "кликни", "нажми", "щёлкни", "щелкни", "напиши", "напечатай", "введи", "заполни", "выбери",
     "кликнуть", "нажать", "написать", "напечатать", "ввести",
     "перетащи", "открой", "найди", "скопируй", "вставь", "отправь", "закрой", "прокрути",

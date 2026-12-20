@@ -117,7 +117,7 @@ const UI_SYNONYMS: &[(&str, &[&str])] = &[
     ("save", &["сохранить"]),
 ];
 
-const APP_ALIASES: &[(&str, &[&str])] = &[
+pub(crate) const APP_ALIASES: &[(&str, &[&str])] = &[
     (
         "telegram",
         &["телеграм", "телеграмм", "телегу", "телеге", "телега", "тг", "tg"],
