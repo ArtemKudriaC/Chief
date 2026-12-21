@@ -847,6 +847,30 @@ pub fn is_keyboard_only_command(prompt: &str) -> bool {
     matches!(parse_input_command(prompt, &[]), Some(InputCommand::Submit | InputCommand::Escape))
 }
 
+/// The user asked to send or press Enter, so a Return after typing is theirs, not the model's.
+/// Fails closed: the request must end in its own clause that is exactly a submit command
+/// ("напиши привет и отправь", "type hi and press enter"). Quoted text is what gets typed, and a
+/// send word inside the text or a negated one ("no enter", "но не отправляй") does not count.
+pub fn requests_submit(prompt: &str) -> bool {
+    use crate::brain::input_fast_path::{parse_input_command, InputCommand};
+    let mut unquoted = String::new();
+    let mut quote: Option<char> = None;
+    for ch in prompt.to_lowercase().chars() {
+        match (quote, ch) {
+            (None, '"' | '\'' | '«' | '“' | '`') => quote = Some(match ch { '«' => '»', '“' => '”', c => c }),
+            (Some(close), c) if c == close => quote = None,
+            (None, c) => unquoted.push(c),
+            _ => {}
+        }
+    }
+    let tail = [" и ", " and ", " then ", " затем ", " потом ", ","]
+        .iter()
+        .filter_map(|sep| unquoted.rfind(sep).map(|at| at + sep.len()))
+        .max()
+        .map(|at| &unquoted[at..]);
+    tail.is_some_and(|clause| matches!(parse_input_command(clause, &[]), Some(InputCommand::Submit)))
+}
+
 pub fn requests_text_entry(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
     if lower.contains("спроси здесь") || lower.contains("спроси сюда")

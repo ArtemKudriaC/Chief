@@ -148,6 +148,7 @@ pub struct ToolSession {
     som_tags: Vec<screen_index::SomTag>,
     user_requested_file_save: bool,
     user_requested_text_entry: bool,
+    user_requested_submit: bool,
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
     last_scan_scrolled: bool,
@@ -258,6 +259,7 @@ impl Registry {
                 &session.som_tags,
                 session.attached_image_frame.as_ref(),
                 session.user_requested_text_entry,
+                session.user_requested_submit,
             )
             .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?;
             if class == ActionClass::ReadNavigation {
@@ -578,6 +580,10 @@ impl ToolSession {
 
     pub fn set_user_requested_text_entry(&mut self, requested: bool) {
         self.user_requested_text_entry = requested;
+    }
+
+    pub fn set_user_requested_submit(&mut self, requested: bool) {
+        self.user_requested_submit = requested;
     }
 
     pub fn set_user_requested_file_save(&mut self, requested: bool) {
@@ -1767,21 +1773,21 @@ mod tests {
         });
 
         session.set_user_requested_text_entry(true);
+        let gemini_steps = json!({
+            "steps": [
+                {"op": "click", "target": {"x": 520, "y": 540}},
+                {"op": "type_text", "text": "Что делать дальше?"},
+                {"op": "hotkey", "keys": "Return"}
+            ]
+        });
 
-        // Clicking screenshot (x, y) on Gemini composer + typing + Return runs cleanly without modal!
-        let gemini_type = registry
-            .prepare(
-                "ui_act",
-                &json!({
-                    "steps": [
-                        {"op": "click", "target": {"x": 520, "y": 540}},
-                        {"op": "type_text", "text": "Что делать дальше?"},
-                        {"op": "hotkey", "keys": "Return"}
-                    ]
-                }),
-                &mut session,
-            )
-            .unwrap();
+        // "Type ..." alone: the Return the model added still asks, since Return sends.
+        let typed_only = registry.prepare("ui_act", &gemini_steps, &mut session).unwrap();
+        assert_eq!(typed_only.action_class(), ActionClass::MutatingExternal);
+
+        // "Type ... and send": click + type + Return runs without a card.
+        session.set_user_requested_submit(true);
+        let gemini_type = registry.prepare("ui_act", &gemini_steps, &mut session).unwrap();
         assert_eq!(gemini_type.action_class(), ActionClass::ReadNavigation);
 
         // Clicking a destructive button ("Delete chat") STILL requires confirmation!
