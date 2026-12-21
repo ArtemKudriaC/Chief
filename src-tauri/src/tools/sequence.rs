@@ -1989,6 +1989,9 @@ mod tests {
         assert_eq!(cmd_v.flags, ax::CG_FLAG_CMD);
 
         assert!(ax::parse_ansi_hotkey("Cmd+UnknownKey").is_err());
+        assert_eq!(ax::parse_ansi_hotkey("cmd+End").unwrap(), ax::parse_ansi_hotkey("cmd+down").unwrap(), "Cmd+End moves the caret on macOS");
+        assert_eq!(ax::parse_ansi_hotkey("cmd+Home").unwrap(), ax::parse_ansi_hotkey("cmd+up").unwrap());
+        assert_ne!(ax::parse_ansi_hotkey("End").unwrap(), ax::parse_ansi_hotkey("down").unwrap(), "plain End is left alone");
     }
 
     #[test]
