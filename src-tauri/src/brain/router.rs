@@ -429,19 +429,27 @@ impl Brain {
             crate::os::confirm_panel::hide_confirm(app);
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
+        let cancelled = interrupted || state.cancel.load(Ordering::SeqCst);
         if let Err(error) = &result {
-            if !interrupted && !state.cancel.load(Ordering::SeqCst) {
+            if !cancelled {
+                let err_text = format!("{error:#}");
                 hud::emit(
                     app,
                     ChiefEvent::Assistant {
-                        delta: format!("\n{error:#}"),
+                        delta: format!("\n{err_text}"),
                         reset: false,
                     },
+                );
+                crate::os::overlay::finish_reply(
+                    app,
+                    crate::os::overlay::reply_fade_ms(&err_text),
                 );
             }
         }
         let no_action = matches!(&result, Ok(reply) if reply == NO_ACTION);
-        if let Some(reply) = result.as_ref().ok().filter(|_| !no_action && !interrupted) {
+        if cancelled || no_action {
+            crate::os::overlay::clear_reply(app);
+        } else if let Ok(reply) = result.as_ref() {
             self.rolling_context().note_reply(reply, std::time::Instant::now());
             crate::os::overlay::finish_reply(app, crate::os::overlay::reply_fade_ms(reply));
         }
