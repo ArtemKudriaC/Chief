@@ -6,6 +6,7 @@ pub mod input_fast_path;
 mod reflect;
 mod router;
 pub mod steer;
+pub mod turn_gate;
 
 pub use router::Brain;
 #[cfg(test)]

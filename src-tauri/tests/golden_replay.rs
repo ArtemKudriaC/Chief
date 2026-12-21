@@ -249,7 +249,7 @@ async fn single_action_routes_to_haiku_chains_to_sonnet_and_registers_round_one_
 }
 
 #[test]
-fn affirmative_immediately_after_a_screen_turn_keeps_sonnet_and_vision() {
+fn affirmative_immediately_after_a_screen_turn_starts_on_haiku_with_text_screen_context() {
     let index = dia().index();
     let history = VecDeque::from([TurnRecord {
         messages: vec![build_user_message_with_context(
@@ -263,7 +263,7 @@ fn affirmative_immediately_after_a_screen_turn_keeps_sonnet_and_vision() {
     let config = Config::default();
     assert_eq!(
         select_initial_model(&config, "Да.", previous_screen, &[]).id(),
-        "claude-sonnet-5-5"
+        "claude-haiku-5-5"
     );
     assert!(should_attach_screen_context_with_history(
         "Да.",
@@ -272,7 +272,7 @@ fn affirmative_immediately_after_a_screen_turn_keeps_sonnet_and_vision() {
     ));
     assert!(matches!(
         decide_visual_attachment_with_history("Да.", &index, previous_screen),
-        VisualAttachDecision::AttachLatestCrop { .. }
+        VisualAttachDecision::TextOnly
     ));
     assert_eq!(select_initial_model(&config, "Да.", false, &[]), Model::Haiku);
 }
@@ -337,8 +337,8 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new(dir.path()).unwrap();
     for (model, tool_count, digest) in [
-        (Model::Haiku, 16, "df52c6405a028ad35091ca298fd04ac3989dc71b2c13d4601ee8d0f6cc8535a4"),
-        (Model::Sonnet, 15, "b1889d589e259db47c4d4762f2e6e40b5448054e22e0bc8fc544f28530901549"),
+        (Model::Haiku, 16, "100e2163e5de665543f02579329a36d2937a19535de218298faf00e450f02036"),
+        (Model::Sonnet, 15, "40ef7705e5cddcd9f94bf566c2fca81c2fc3008cf538643e213c9a93e6bf0a6d"),
     ] {
         let build = |text, memory, voice, hint| {
             request_body_with_options(
@@ -355,7 +355,7 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
         let two = build("Ответь", "B", true, "Hint B");
         assert_eq!(
             one["system"][0]["text"].as_str().unwrap().chars().count(),
-            2603
+            2841
         );
         assert_eq!(
             one["tools"]

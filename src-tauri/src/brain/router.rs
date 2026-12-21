@@ -14,6 +14,10 @@ use super::{
         parse_voice_confirm, route_voice_confirmation, ConfirmDecision, VoiceConfirmOutcome,
         CONFIRM_LISTEN_GRACE_MS,
     },
+    turn_gate::{
+        classify, join_hints, prompt_switches_window, stale_command_reason, turn_context_hint,
+        Classification, CommandFocus, RollingContext, NO_ACTION,
+    },
 };
 use crate::{
     audio::{sentence_stream::IncrementalSentenceSplitter, tts::SpeechTurn},
@@ -56,6 +60,24 @@ struct TurnTelemetry<'a> {
     approval_wait_ms: u64,
     settle_ms: u64,
     escalation: Option<&'static str>,
+    classification: &'static str,
+    dropped_reason: Option<&'static str>,
+}
+
+impl TurnTelemetry<'_> {
+    fn route(&self) -> &'static str {
+        if self.classification != Classification::Action.as_str() {
+            "no_action"
+        } else if self.model == "fast_path" {
+            "fast_path"
+        } else if self.model.contains("haiku") {
+            "haiku"
+        } else if self.model.contains("sonnet") {
+            "sonnet"
+        } else {
+            self.model
+        }
+    }
 }
 
 impl Drop for TurnTelemetry<'_> {
@@ -69,11 +91,16 @@ impl Drop for TurnTelemetry<'_> {
         tracing::info!(
             final_transcript = %self.transcript,
             model = self.model,
+            route = self.route(),
+            classification = self.classification,
             fast_path = self.model == "fast_path",
             vision_attached = self.vision_attached,
             tools_called = %self.tools_called.join(","),
             input_tokens = self.usage.input,
             cache_read_input_tokens = self.usage.cache_read,
+            cache_read_tokens = self.usage.cache_read,
+            cache_creation_tokens = self.usage.cache_write,
+            dropped_reason = self.dropped_reason.unwrap_or("none"),
             api_ttft_ms = self.api_ttft_ms.unwrap_or(0),
             fast_path_ms = self.fast_path_ms,
             tls_warm = self.tls_warm,
@@ -94,6 +121,7 @@ pub struct Brain {
     budget: Mutex<Budget>,
     tools: Registry,
     history: Mutex<VecDeque<TurnRecord>>,
+    rolling: std::sync::Mutex<RollingContext>,
 }
 
 impl Brain {
@@ -109,6 +137,7 @@ impl Brain {
             )?),
             tools: Registry::new(&home.join("tools"))?,
             history: Mutex::default(),
+            rolling: std::sync::Mutex::default(),
         })
     }
 
@@ -343,6 +372,7 @@ impl Brain {
                     .run(
                         app,
                         prompt,
+                        voice,
                         speech.as_ref(),
                         image_base64.as_deref(),
                         &turn_saved,
@@ -396,10 +426,15 @@ impl Brain {
                 );
             }
         }
+        let no_action = matches!(&result, Ok(reply) if reply == NO_ACTION);
+        if let Some(reply) = result.as_ref().ok().filter(|_| !no_action && !interrupted) {
+            self.rolling_context().note_reply(reply, std::time::Instant::now());
+        }
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
         self.sync_spend(app).await;
         if result.is_ok()
+            && !no_action
             && !interrupted
             && !state.cancel.load(Ordering::SeqCst)
             && crate::memory::auto_saves() == memory_saves_before
@@ -421,6 +456,7 @@ impl Brain {
             .audio
             .voice_followup_secs;
         let should_followup = enable_followup
+            && !no_action
             && followup_secs > 0
             && state.mic_enabled()
             && !interrupted
@@ -480,12 +516,19 @@ impl Brain {
         result
     }
 
+    fn rolling_context(&self) -> std::sync::MutexGuard<'_, RollingContext> {
+        self.rolling.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_input_fast_path(
         &self,
         app: &AppHandle,
         prompt: &str,
         speech: Option<&SpeechTurn>,
         silent_action: bool,
+        context_active: bool,
+        command_focus: Option<&CommandFocus>,
         telemetry: &mut TurnTelemetry<'_>,
     ) -> Option<String> {
         use crate::brain::input_fast_path::{self as input, InputCommand};
@@ -511,7 +554,8 @@ impl Brain {
             secure: crate::os::ax::focused_is_secure(pid),
             confirmation_pending: app.state::<Confirmations>().any_pending(),
         };
-        if let Some(reason) = input::fallback_reason(&focus) {
+        let context_active = context_active || input::draft_is_fresh();
+        if let Some(reason) = input::fallback_reason_for(&command, &focus, context_active) {
             tracing::info!(kind = command.kind(), reason, app = %app_name, "Input fast path declined; normal routing");
             return None;
         }
@@ -534,6 +578,11 @@ impl Brain {
                     if russian { "Отправил." } else { "Sent." },
                 )
             }
+            InputCommand::Escape => (
+                vec![UiStep::Hotkey { keys: "escape".into() }],
+                false,
+                if russian { "Готово." } else { "Done." },
+            ),
         };
 
         telemetry.model = "fast_path";
@@ -561,6 +610,13 @@ impl Brain {
                 return Some(self.finish_local_turn(app, prompt, reply.into(), speech, silent_action, telemetry).await);
             }
         }
+        let front_now = crate::os::current().frontmost_app().map(|(front, _)| front);
+        if let Some(reason) = stale_command_reason(command_focus, front_now, false, false) {
+            telemetry.dropped_reason = Some(reason);
+            tracing::info!(kind = command.kind(), reason, app = %app_name, "Input fast path dropped a stale command");
+            let reply = if russian { "Активное окно сменилось, команду отменил." } else { "The active window changed; command dropped." };
+            return Some(self.finish_local_turn(app, prompt, reply.into(), speech, silent_action, telemetry).await);
+        }
 
         set_phase(app, Phase::Acting);
         let t_exec = std::time::Instant::now();
@@ -580,11 +636,15 @@ impl Brain {
         let exec_ms = t_exec.elapsed().as_millis() as u64;
         telemetry.tool_exec_ms += exec_ms;
         telemetry.tools_called.push("ui_act".into());
+        let mut acted_ok = false;
         let reply = match outcome {
             Ok(outcome) => {
                 telemetry.settle_ms += outcome.settle_ms;
                 match outcome.output {
-                    Ok(_) => done_reply.to_owned(),
+                    Ok(_) => {
+                        acted_ok = true;
+                        done_reply.to_owned()
+                    }
                     Err(blocked) => {
                         let payload = blocked.payload();
                         if !needs_card && payload["unconfirmed_step"].is_null() && payload["completed_steps"] == 0 {
@@ -608,8 +668,9 @@ impl Brain {
             exec_ms,
             "Input fast path executed"
         );
+        self.rolling_context().note_action(command.kind(), &app_name, acted_ok, std::time::Instant::now());
 
-        Some(self.finish_local_turn(app, prompt, reply, speech, silent_action, telemetry).await)
+        Some(self.finish_local_turn(app, prompt, reply, speech, silent_action || acted_ok, telemetry).await)
     }
 
     async fn finish_local_turn(
@@ -640,10 +701,12 @@ impl Brain {
         reply
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         app: &AppHandle,
         prompt: &str,
+        voice: bool,
         speech: Option<&SpeechTurn>,
         image_base64: Option<&str>,
         turn_saved: &AtomicBool,
@@ -668,7 +731,34 @@ impl Brain {
             approval_wait_ms: 0,
             settle_ms: 0,
             escalation: None,
+            classification: Classification::Action.as_str(),
+            dropped_reason: None,
         };
+
+        let command_focus = {
+            use crate::os::ax::AppAutomation;
+            let own_pid = std::process::id() as i32;
+            crate::os::current()
+                .frontmost_app()
+                .filter(|(pid, _)| *pid != own_pid)
+                .map(|(pid, app)| CommandFocus { pid, app })
+        };
+        let now = std::time::Instant::now();
+        let (classification, context_hint, followup_active) = {
+            let mut rolling = self.rolling_context();
+            let classification = classify(prompt, voice, rolling.awaiting_answer(now));
+            let hint = turn_context_hint(prompt, &rolling, now);
+            let active = !voice || rolling.followup_active(now);
+            rolling.push_utterance(prompt, if voice { "mic" } else { "typed" }, classification, now);
+            (classification, hint, active)
+        };
+        telemetry.classification = classification.as_str();
+        if classification.is_silent() && image_base64.is_none() {
+            tracing::info!(classification = classification.as_str(), "Turn gate: no action");
+            hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+            turn_saved.store(true, Ordering::Release);
+            return Ok(NO_ACTION.into());
+        }
 
         // -1. Partial-STT Fast-Path deduplication: if a reversible read-only Fast-Path command
         //     already committed during speech and the final VAD transcript matches that single-clause
@@ -698,7 +788,15 @@ impl Brain {
 
         if image_base64.is_none() {
             if let Some(reply) = self
-                .run_input_fast_path(app, prompt, speech, silent_action, &mut telemetry)
+                .run_input_fast_path(
+                    app,
+                    prompt,
+                    speech,
+                    silent_action,
+                    followup_active,
+                    command_focus.as_ref(),
+                    &mut telemetry,
+                )
                 .await
             {
                 return Ok(reply);
@@ -786,7 +884,9 @@ impl Brain {
             Vec::new()
         };
         let mut model = select_initial_model(&config, prompt, prev_turn_used_screen, &other_apps);
-        let haiku_gui_route = gui_action && model == config.brain.primary;
+        let post_screen_affirmative =
+            prev_turn_used_screen && crate::tools::screen_index::is_short_affirmative_followup(prompt);
+        let haiku_gui_route = (gui_action || post_screen_affirmative) && model == config.brain.primary;
         telemetry.model = model.id();
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
@@ -1093,11 +1193,14 @@ impl Brain {
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
         let pointing_has_screen = screen_index_attached || vision_attached;
-        let execution_hint = turn_execution_hint_with_pointing(
-            prompt,
-            !history.is_empty(),
-            user_save_requested,
-            pointing_query && pointing_has_screen,
+        let execution_hint = join_hints(
+            turn_execution_hint_with_pointing(
+                prompt,
+                !history.is_empty(),
+                user_save_requested,
+                pointing_query && pointing_has_screen,
+            ),
+            context_hint,
         );
         let mut used_scroll_tool = false;
         let mut used_overlay_tool = false;
@@ -1337,6 +1440,19 @@ impl Brain {
                     let mut final_output = round_text.trim().to_owned();
                     if final_output.is_empty() {
                         bail!("Claude did not return any reply text");
+                    }
+                    if is_no_action_reply(&final_output) && !acted_ui {
+                        stream_sentences.reset();
+                        if streamed_any_sentence {
+                            if let Some(speech) = speech {
+                                speech.stop_playback();
+                            }
+                        }
+                        hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                        hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                        telemetry.classification = Classification::SideTalk.as_str();
+                        turn_saved.store(true, Ordering::Release);
+                        return Ok(NO_ACTION.into());
                     }
                     let rounds_remaining = MAX_ROUNDS.saturating_sub(round_idx + 1);
                     if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, !acted_ui)
@@ -1622,6 +1738,20 @@ impl Brain {
                         return self.tools.run_overlay(req, app, &mut tools).await;
                     }
                     if let Operation::UiAct(steps) = prepared.operation {
+                        let prior_tools = &telemetry.tools_called[..telemetry.tools_called.len().saturating_sub(1)];
+                        let front_now = {
+                            use crate::os::ax::AppAutomation;
+                            crate::os::current().frontmost_app().map(|(pid, _)| pid)
+                        };
+                        if let Some(reason) = stale_command_reason(
+                            command_focus.as_ref(),
+                            front_now,
+                            prompt_switches_window(prompt),
+                            prior_tools.iter().any(|tool| !matches!(tool.as_str(), "capture_screen" | "overlay")),
+                        ) {
+                            telemetry.dropped_reason = Some(reason);
+                            bail!("Dropped stale command: the active app changed after the request");
+                        }
                         let freeze_guard = crate::brain::steer::SequenceFreezeGuard::enter();
                         let outcome = self
                             .tools
@@ -1663,6 +1793,20 @@ impl Brain {
                 }.await;
                 telemetry.tool_exec_ms += (t_tool.elapsed().as_millis() as u64)
                     .saturating_sub(telemetry.approval_wait_ms - approval_wait_before);
+                if let Some(reason) = telemetry.dropped_reason {
+                    tracing::info!(reason, tool = %name, "Dropped a stale UI command");
+                    stream_sentences.reset();
+                    hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    let reply = if is_russian_prompt(prompt) {
+                        "Активное окно сменилось, команду отменил."
+                    } else {
+                        "The active window changed; command dropped."
+                    };
+                    return Ok(self
+                        .finish_local_turn(app, prompt, reply.into(), speech, silent_action, &mut telemetry)
+                        .await);
+                }
 
                 while let Some(report_text) = paused_seq_report.take() {
                     let steer_rx = crate::brain::steer::register_steer_waiter();
@@ -1751,6 +1895,13 @@ impl Brain {
                         .map(|r| r.message())
                         .unwrap_or("You moved the pointer. Chief stopped desktop control.");
                     bail!("{msg}");
+                }
+                if name == "ui_act" {
+                    let front_app = {
+                        use crate::os::ax::AppAutomation;
+                        crate::os::current().frontmost_app().map(|(_, app)| app).unwrap_or_default()
+                    };
+                    self.rolling_context().note_action("ui_act", &front_app, result.is_ok(), std::time::Instant::now());
                 }
                 match result {
                     Ok(result) => {
@@ -2049,14 +2200,21 @@ pub(crate) async fn register_round_one_crop(
 ///   turn route directly to `config.brain.escalation` (`Sonnet`) on Round 1.
 /// - Pure Q&A, conversation, info queries, and fast pointing/highlight turns use `config.brain.primary`
 ///   (`Haiku`).
+pub(crate) fn is_no_action_reply(reply: &str) -> bool {
+    reply.trim().trim_end_matches(['.', '!']) == NO_ACTION
+}
+
 pub(crate) fn select_initial_model(
     config: &Config,
     prompt: &str,
-    prev_turn_used_screen: bool,
+    _prev_turn_used_screen: bool,
     other_apps: &[String],
 ) -> super::budget::Model {
-    if prev_turn_used_screen && crate::tools::screen_index::is_short_affirmative_followup(prompt) {
-        return config.brain.escalation;
+    let other: Vec<&str> = other_apps.iter().map(String::as_str).collect();
+    if crate::tools::screen_index::is_short_affirmative_followup(prompt)
+        || crate::brain::input_fast_path::parse_input_command(prompt, &other).is_some()
+    {
+        return config.brain.primary;
     }
     if crate::tools::screen_index::is_gui_action_prompt(prompt)
         && !is_single_intent_frontmost_action(prompt, other_apps)
@@ -3835,6 +3993,8 @@ mod tests {
         assert_eq!(haiku_fallback_reason(true, false, true, false), Some("haiku_tool_error"));
         assert_eq!(haiku_fallback_reason(true, false, false, true), Some("haiku_no_action"));
         assert_eq!(haiku_fallback_reason(true, false, false, false), None);
+        assert!(is_no_action_reply("NO_ACTION") && is_no_action_reply(" NO_ACTION.\n"));
+        assert!(!is_no_action_reply("Готово. NO_ACTION не нужен") && !is_no_action_reply("Отправил."));
         assert_eq!(haiku_fallback_reason(true, true, true, true), None);
         assert_eq!(haiku_fallback_reason(false, false, true, true), None);
         assert!(HAIKU_NO_ACTION_ESCALATION.contains("ui_act"));
@@ -3894,13 +4054,21 @@ mod tests {
             );
         }
 
-        // Short affirmative follow-up after a screen/action turn stays on Sonnet!
         for affirm in ["Да.", "давай", "ок", "yes", "go ahead"] {
             assert_eq!(
                 select_initial_model(&cfg, affirm, true, &[]),
-                super::super::budget::Model::Sonnet,
-                "expected Sonnet for post-screen affirmative {affirm:?}"
+                super::super::budget::Model::Haiku,
+                "post-screen affirmative {affirm:?} starts on Haiku; a failed action still escalates"
             );
+        }
+        for keyboard in ["отправь", "Отправь.", "нажми enter", "enter", "escape", "напечатай привет"] {
+            for prev_screen in [false, true] {
+                assert_eq!(
+                    select_initial_model(&cfg, keyboard, prev_screen, &running),
+                    super::super::budget::Model::Haiku,
+                    "isolated command {keyboard:?} never starts on Sonnet"
+                );
+            }
         }
 
         // Verify `last_turn_involved_screen` detects prior screen snapshots and GUI tools.

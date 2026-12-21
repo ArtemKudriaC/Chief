@@ -1,0 +1,309 @@
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+pub const NO_ACTION: &str = "NO_ACTION";
+
+const MAX_UTTERANCES: usize = 5;
+const MAX_UTTERANCE_CHARS: usize = 120;
+const FOLLOWUP_ACTIVE_FOR: Duration = Duration::from_secs(60);
+const CONTEXT_FRESH_FOR: Duration = Duration::from_secs(300);
+const CONTEXT_MAX_PROMPT_WORDS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Classification {
+    Action,
+    SideTalk,
+    Acknowledgement,
+}
+
+impl Classification {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::SideTalk => "side_talk",
+            Self::Acknowledgement => "acknowledgement",
+        }
+    }
+
+    pub fn is_silent(self) -> bool {
+        self != Self::Action
+    }
+}
+
+fn words(prompt: &str) -> Vec<String> {
+    prompt
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.replace('ё', "е"))
+        .collect()
+}
+
+const ACK_WORDS: &[&str] = &[
+    "да", "ок", "окей", "ok", "okay", "понял", "поняла", "понятно", "ясно", "ага", "угу", "хорошо",
+    "ладно", "спасибо", "благодарю", "отлично", "супер", "класс", "круто", "норм", "нормально",
+    "сработал", "сработало", "сработала", "работает", "получилось", "он", "оно", "она", "все",
+    "вроде", "ну", "вот", "так", "и", "же", "thanks", "thank", "you", "got", "it", "cool", "nice",
+    "great", "worked", "works", "yes", "yeah", "yep", "fine", "alright", "good",
+];
+const OPENERS: &[&str] = &["слушай", "слышь", "смотри", "короче", "кстати", "listen", "btw"];
+const THIRD_PERSON: &[&str] = &["ему", "ей", "им", "него", "нее", "нему", "ней", "ними", "him", "her", "them"];
+const DEFERRED_TIME: &[&str] = &[
+    "завтра", "послезавтра", "вечером", "утром", "потом", "позже", "попозже", "обеда", "неделе",
+    "понедельник", "вторник", "среду", "четверг", "пятницу", "tomorrow", "later", "tonight", "lunch",
+];
+const ASSISTANT_VERBS: &[&str] = &[
+    "напомни", "запиши", "добавь", "создай", "поставь", "запланируй", "remind", "schedule", "add", "create",
+];
+const CHIEF_NAMES: &[&str] = &["chief", "чиф", "шеф"];
+const SIDE_TALK_MIN_SIGNALS: usize = 2;
+
+pub fn classify(prompt: &str, voice: bool, awaiting_answer: bool) -> Classification {
+    let words = words(prompt);
+    if words.is_empty() {
+        return Classification::SideTalk;
+    }
+    if !awaiting_answer && words.len() <= 6 && words.iter().all(|word| ACK_WORDS.contains(&word.as_str())) {
+        return Classification::Acknowledgement;
+    }
+    if !voice
+        || words.iter().any(|word| CHIEF_NAMES.contains(&word.as_str()) || ASSISTANT_VERBS.contains(&word.as_str()))
+    {
+        return Classification::Action;
+    }
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    let signals = [OPENERS.contains(&words[0].as_str()), has(THIRD_PERSON), has(DEFERRED_TIME)];
+    if signals.iter().filter(|signal| **signal).count() >= SIDE_TALK_MIN_SIGNALS {
+        Classification::SideTalk
+    } else {
+        Classification::Action
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Utterance {
+    text: String,
+    source: &'static str,
+    classification: Classification,
+    at: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct LastAction {
+    action: String,
+    app: String,
+    ok: bool,
+    at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct RollingContext {
+    utterances: VecDeque<Utterance>,
+    last_action: Option<LastAction>,
+    last_reply: Option<(String, Instant)>,
+}
+
+fn clip(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX_UTTERANCE_CHARS {
+        line
+    } else {
+        line.chars().take(MAX_UTTERANCE_CHARS - 1).chain(['…']).collect()
+    }
+}
+
+impl RollingContext {
+    pub fn push_utterance(&mut self, text: &str, source: &'static str, classification: Classification, now: Instant) {
+        if self.utterances.len() == MAX_UTTERANCES {
+            self.utterances.pop_front();
+        }
+        self.utterances.push_back(Utterance { text: clip(text), source, classification, at: now });
+    }
+
+    pub fn note_action(&mut self, action: &str, app: &str, ok: bool, now: Instant) {
+        self.last_action = Some(LastAction { action: clip(action), app: app.to_owned(), ok, at: now });
+    }
+
+    pub fn note_reply(&mut self, reply: &str, now: Instant) {
+        self.last_reply = Some((reply.to_owned(), now));
+    }
+
+    pub fn awaiting_answer(&self, now: Instant) -> bool {
+        self.last_reply.as_ref().is_some_and(|(reply, at)| {
+            now.duration_since(*at) <= FOLLOWUP_ACTIVE_FOR && crate::brain::router::expects_followup(reply, false)
+        })
+    }
+
+    pub fn followup_active(&self, now: Instant) -> bool {
+        let recent = |at: Instant| now.duration_since(at) <= FOLLOWUP_ACTIVE_FOR;
+        self.last_reply.as_ref().is_some_and(|(_, at)| recent(*at))
+            || self.last_action.as_ref().is_some_and(|action| recent(action.at))
+    }
+
+    pub fn context_block(&self, now: Instant) -> Option<String> {
+        let fresh = |at: Instant| now.duration_since(at) <= CONTEXT_FRESH_FOR;
+        let mut lines: Vec<String> = self
+            .utterances
+            .iter()
+            .filter(|utterance| fresh(utterance.at))
+            .map(|utterance| {
+                format!(
+                    "- -{}s [{}] {}: {}",
+                    now.duration_since(utterance.at).as_secs(),
+                    utterance.source,
+                    utterance.classification.as_str(),
+                    utterance.text
+                )
+            })
+            .collect();
+        if !lines.is_empty() {
+            lines.insert(0, "[rolling_context] Recent utterances, oldest first:".into());
+        }
+        if let Some(action) = self.last_action.as_ref().filter(|action| fresh(action.at)) {
+            lines.push(format!(
+                "[last_action] {} in {} -{}s: {}",
+                action.action,
+                action.app,
+                now.duration_since(action.at).as_secs(),
+                if action.ok { "ok" } else { "failed" }
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+pub fn turn_context_hint(prompt: &str, context: &RollingContext, now: Instant) -> Option<String> {
+    (words(prompt).len() <= CONTEXT_MAX_PROMPT_WORDS)
+        .then(|| context.context_block(now))
+        .flatten()
+}
+
+pub fn join_hints(execution_hint: Option<String>, context: Option<String>) -> Option<String> {
+    match (execution_hint, context) {
+        (Some(hint), Some(context)) => Some(format!("{hint}\n\n{context}")),
+        (hint, context) => hint.or(context),
+    }
+}
+
+const SWITCH_WORDS: &[&str] = &[
+    "открой", "переключись", "запусти", "перейди", "вернись", "open", "switch", "launch", "go",
+];
+
+pub fn prompt_switches_window(prompt: &str) -> bool {
+    words(prompt).iter().any(|word| SWITCH_WORDS.contains(&word.as_str()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandFocus {
+    pub pid: i32,
+    pub app: String,
+}
+
+pub fn stale_command_reason(
+    at_command: Option<&CommandFocus>,
+    now_pid: Option<i32>,
+    prompt_switches: bool,
+    turn_switched_app: bool,
+) -> Option<&'static str> {
+    let at_command = at_command?;
+    if prompt_switches || turn_switched_app {
+        return None;
+    }
+    (now_pid != Some(at_command.pid)).then_some("frontmost_changed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_with_a_submit_verb_is_side_talk_not_a_command() {
+        for prompt in [
+            "слушай, отправь ему документ после обеда",
+            "Слушай, отправь ему инвойс завтра.",
+            "короче, ей потом напишем",
+            "listen, send him the deck tomorrow",
+        ] {
+            assert_eq!(classify(prompt, true, false), Classification::SideTalk, "{prompt}");
+            assert!(classify(prompt, true, false).is_silent());
+        }
+        for prompt in ["отправь", "отправь ему документ", "напомни завтра отправить ему инвойс", "шеф, слушай, отправь ему"] {
+            assert_eq!(classify(prompt, true, false), Classification::Action, "{prompt}");
+        }
+        assert_eq!(classify("слушай, отправь ему документ после обеда", false, false), Classification::Action, "typed");
+    }
+
+    #[test]
+    fn acknowledgements_are_silent_unless_they_answer_a_question() {
+        for prompt in ["да сработал он", "Ок.", "понял", "ага", "Да, сработало, спасибо!", "ok thanks"] {
+            assert_eq!(classify(prompt, true, false), Classification::Acknowledgement, "{prompt}");
+            assert_eq!(classify(prompt, false, false), Classification::Acknowledgement, "{prompt}");
+        }
+        assert_eq!(classify("да", true, true), Classification::Action, "answers Chief's question");
+        for prompt in ["давай", "попробуй ещё раз", "да отправь", "ок открой хром"] {
+            assert_eq!(classify(prompt, true, false), Classification::Action, "{prompt}");
+        }
+    }
+
+    #[test]
+    fn awaiting_answer_and_followup_window_follow_the_last_reply() {
+        let start = Instant::now();
+        let mut context = RollingContext::default();
+        assert!(!context.followup_active(start) && !context.awaiting_answer(start));
+        context.note_reply("Хочешь, отправлю?", start);
+        assert!(context.awaiting_answer(start) && context.followup_active(start));
+        context.note_reply("Напечатал.", start);
+        assert!(!context.awaiting_answer(start) && context.followup_active(start));
+        assert!(!context.followup_active(start + FOLLOWUP_ACTIVE_FOR + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn short_referential_prompts_get_rolling_context_and_last_action() {
+        let start = Instant::now();
+        let mut context = RollingContext::default();
+        context.push_utterance("напечатай привет", "mic", Classification::Action, start);
+        context.push_utterance("да не работает", "mic", Classification::Action, start);
+        context.note_action("type_text", "Notes", false, start);
+        let now = start + Duration::from_secs(4);
+        for prompt in ["попробуй ещё раз", "просто напечатай"] {
+            let hint = turn_context_hint(prompt, &context, now).expect(prompt);
+            assert!(hint.contains("[rolling_context]") && hint.contains("напечатай привет"), "{hint}");
+            assert!(hint.contains("[last_action] type_text in Notes -4s: failed"), "{hint}");
+        }
+        let long = "найди в почте письмо от бухгалтера за прошлую неделю и перешли его Пете";
+        assert_eq!(turn_context_hint(long, &context, now), None);
+        assert_eq!(turn_context_hint("попробуй ещё раз", &context, now + CONTEXT_FRESH_FOR), None, "stale");
+        assert_eq!(turn_context_hint("ещё раз", &RollingContext::default(), now), None);
+    }
+
+    #[test]
+    fn rolling_context_keeps_the_last_five_clipped_utterances() {
+        let now = Instant::now();
+        let mut context = RollingContext::default();
+        for index in 0..7 {
+            context.push_utterance(&format!("фраза {index} {}", "а".repeat(200)), "mic", Classification::SideTalk, now);
+        }
+        let block = context.context_block(now).unwrap();
+        assert!(!block.contains("фраза 1 ") && block.contains("фраза 2 ") && block.contains("фраза 6 "));
+        assert!(block.lines().all(|line| line.chars().count() < MAX_UTTERANCE_CHARS + 40), "{block}");
+    }
+
+    #[test]
+    fn manual_app_switch_drops_the_stale_ui_command() {
+        let focus = CommandFocus { pid: 100, app: "Notes".into() };
+        assert_eq!(stale_command_reason(Some(&focus), Some(200), false, false), Some("frontmost_changed"));
+        assert_eq!(stale_command_reason(Some(&focus), None, false, false), Some("frontmost_changed"));
+        assert_eq!(stale_command_reason(Some(&focus), Some(100), false, false), None);
+        assert_eq!(stale_command_reason(Some(&focus), Some(200), true, false), None, "switch command");
+        assert_eq!(stale_command_reason(Some(&focus), Some(200), false, true), None, "Chief switched");
+        assert_eq!(stale_command_reason(None, Some(200), false, false), None, "unknown focus");
+        assert!(prompt_switches_window("открой хром и нажми поиск") && !prompt_switches_window("отправь"));
+    }
+
+    #[test]
+    fn hints_join_in_order() {
+        assert_eq!(join_hints(Some("a".into()), Some("b".into())).as_deref(), Some("a\n\nb"));
+        assert_eq!(join_hints(None, Some("b".into())).as_deref(), Some("b"));
+        assert_eq!(join_hints(None, None), None);
+    }
+}
