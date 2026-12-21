@@ -597,6 +597,13 @@ impl ToolSession {
         self.live_screen_index = Some(index);
     }
 
+    /// See [`sequence::needs_screen_text`].
+    pub fn ui_act_needs_screen_text(&self, input: &Value) -> bool {
+        self.live_screen_index.as_ref().is_some_and(|index| {
+            sequence::needs_screen_text(input, index, &self.som_tags, self.attached_image_frame.as_ref())
+        })
+    }
+
     pub fn live_screen_index(&self) -> Option<&screen_index::ScreenIndex> {
         self.live_screen_index.as_ref()
     }

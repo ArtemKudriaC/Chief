@@ -561,8 +561,23 @@ impl ScreenIndex {
 
     /// `false` for an index built during a click loop from the AX tree alone: it lacks plain text,
     /// so it must not stand in for a full one.
-    fn has_ocr_text(&self) -> bool {
+    pub(crate) fn has_ocr_text(&self) -> bool {
         has_ocr(&self.nodes)
+    }
+
+    /// `true` when the innermost AX element at `point` is a control with a name of its own.
+    pub(crate) fn is_on_named_control(&self, point: LogicalPoint) -> bool {
+        let area = |n: &ScreenNode| n.rect.width * n.rect.height;
+        self.nodes
+            .iter()
+            .filter(|n| n.source != NodeSource::Ocr && n.rect.contains_point(point))
+            .min_by(|a, b| area(a).total_cmp(&area(b)))
+            .is_some_and(|n| {
+                matches!(
+                    n.role.as_str(),
+                    "button" | "link" | "tab" | "menu" | "checkbox" | "radio" | "dropdown" | "input"
+                ) && is_named_control(&n.role, &n.text)
+            })
     }
 
     pub fn node_by_id(&self, id: usize) -> Option<&ScreenNode> {
@@ -1645,6 +1660,36 @@ pub async fn build_screen_index_from_frame(
     build_screen_index(frame, previous, Some("full_index"), None).await.map(|(index, _)| index)
 }
 
+/// The pixels of `container` inside the display frame.
+fn pixel_crop_of(container: LogicalRect, frame: &LiveFrame) -> PixelCropRect {
+    let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
+    let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
+    let local = container.to_display_local(&frame.display);
+    let x = (local.x * scale_x).floor().clamp(0.0, f64::from(frame.width.saturating_sub(1))) as u32;
+    let y = (local.y * scale_y).floor().clamp(0.0, f64::from(frame.height.saturating_sub(1))) as u32;
+    PixelCropRect {
+        x,
+        y,
+        width: ((local.width * scale_x).ceil() as u32).min(frame.width.saturating_sub(x)).max(1),
+        height: ((local.height * scale_y).ceil() as u32).min(frame.height.saturating_sub(y)).max(1),
+    }
+}
+
+/// Adds the visible text to an index built without OCR. Existing node ids stay valid. Returns the
+/// OCR time in ms.
+pub async fn add_screen_text(index: &mut ScreenIndex, frame: LiveFrame) -> Result<u64> {
+    let container =
+        if index.window_rect.is_valid() { index.window_rect } else { frame.display.bounds };
+    let crop = pixel_crop_of(container, &frame);
+    let started = Instant::now();
+    let boxes = tokio::task::spawn_blocking(move || {
+        vision_ocr::ocr_bgra_boxes(&frame.bgra, frame.width, frame.height, Some(crop))
+    })
+    .await??;
+    index.nodes.extend(merge_and_deduplicate_nodes(&boxes, &[], container, MAX_INDEX_NODES));
+    Ok(started.elapsed().as_millis() as u64)
+}
+
 /// Builds a `ScreenIndex`. With `force_ocr = Some(reason)` Vision OCR runs in parallel with the AX
 /// walk. With `None` the AX walk goes first and OCR runs only when [`ax_needs_ocr`] asks for it.
 pub async fn build_screen_index(
@@ -1659,31 +1704,7 @@ pub async fn build_screen_index(
     let container = live_window_rect.unwrap_or(frame.display.bounds);
 
     // Compute exact backing-pixel crop rect for the active window inside the SCStream display frame.
-    let pixel_crop = if live_window_rect.is_some() {
-        let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
-        let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
-        let local = container.to_display_local(&frame.display);
-        let cx = (local.x * scale_x)
-            .floor()
-            .clamp(0.0, f64::from(frame.width.saturating_sub(1))) as u32;
-        let cy = (local.y * scale_y)
-            .floor()
-            .clamp(0.0, f64::from(frame.height.saturating_sub(1))) as u32;
-        let cw = ((local.width * scale_x).ceil() as u32)
-            .min(frame.width.saturating_sub(cx))
-            .max(1);
-        let ch = ((local.height * scale_y).ceil() as u32)
-            .min(frame.height.saturating_sub(cy))
-            .max(1);
-        Some(PixelCropRect {
-            x: cx,
-            y: cy,
-            width: cw,
-            height: ch,
-        })
-    } else {
-        None
-    };
+    let pixel_crop = live_window_rect.map(|rect| pixel_crop_of(rect, &frame));
 
     let bgra = frame.bgra.clone();
     let fw = frame.width;

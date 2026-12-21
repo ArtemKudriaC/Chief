@@ -1942,6 +1942,25 @@ impl Brain {
                     if app.state::<AppState>().cancel.load(Ordering::SeqCst) {
                         bail!("Turn stopped");
                     }
+                    if name == "ui_act" && tools.ui_act_needs_screen_text(&args) {
+                        // Read the text before judging the click: a "Delete" that is not a named
+                        // AX control must still ask the user. No text, no click.
+                        crate::privacy::guard_frontmost()?;
+                        let frame = match pre_action_frame.clone() {
+                            Some(frame) => frame,
+                            None => tokio::task::spawn_blocking(
+                                crate::os::live_capture::capture_active_display_once,
+                            ).await??,
+                        };
+                        let mut index = tools.live_screen_index().cloned().context("No screen index")?;
+                        let ocr_ms = crate::tools::screen_index::add_screen_text(&mut index, frame)
+                            .await
+                            .map_err(|error| crate::tools::sequence::UiActBlocked::before(
+                                &args, format!("Could not read the text on the screen: {error:#}"),
+                            ))?;
+                        tracing::info!(ocr_ms, "screen text read before a click");
+                        tools.set_live_screen_index(index);
+                    }
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
                         tool = %name,
@@ -2955,18 +2974,26 @@ impl LoopDigest {
 
     fn record(&mut self, step: &str) {
         // Node ids die with their index: `click(#28 "Save")` counts as `click("Save")`.
-        let key = match step.split_once("(#") {
-            Some((op, rest)) => {
-                format!("{op}({}", rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start())
+        let mut parts = step.split('#');
+        let mut key = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            match part.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(" \"") {
+                Some(label) if part.starts_with(|c: char| c.is_ascii_digit()) => {
+                    key.push('"');
+                    key.push_str(label);
+                }
+                _ => {
+                    key.push('#');
+                    key.push_str(part);
+                }
             }
-            None => step.to_owned(),
-        };
-        let key: String = key.chars().take(48).collect();
+        }
+        let key: String = key.chars().take(160).collect();
         match self.all.iter_mut().find(|(known, _)| *known == key) {
             Some((_, count)) => *count += 1,
             None => self.all.push((key, 1)),
         }
-        self.push_recent(step.chars().take(48).collect());
+        self.push_recent(step.chars().take(160).collect());
     }
 
     fn push_recent(&mut self, entry: String) {
@@ -5969,6 +5996,8 @@ mod tests {
             .payload();
         digest.absorb(&json!({"type": "tool_result", "content": payload.to_string()}));
         digest.absorb(&json!({"type": "tool_result", "content": "plain error"}));
+        digest.record("drag(#7 \"Card\" to #8 \"Done #2\")");
+        assert!(digest.line().contains("drag(\"Card\" to \"Done #2\") x1"), "{}", digest.line());
         let line = digest.line();
         assert!(line.contains("click(\"One\") x1"), "{line}");
         assert!(line.contains("unconfirmed click(\"Two\") x1") && line.contains("1 steps not run"), "{line}");

@@ -262,13 +262,12 @@ impl UiStep {
         match self {
             UiStep::Click { target } => format!("click({})", target.describe()),
             UiStep::DoubleClick { target } => format!("double_click({})", target.describe()),
-            UiStep::Drag { from, to, .. } => format!("drag({} -> {})", from.describe(), to.describe()),
+            UiStep::Drag { from, to, .. } => format!("drag({} to {})", from.describe(), to.describe()),
             UiStep::Hover { target } => format!("hover({})", target.describe()),
             UiStep::ScrollAt { delta_x, delta_y, .. } => format!("scroll_at({delta_x},{delta_y})"),
             UiStep::Hotkey { keys } => format!("hotkey({keys})"),
             UiStep::TypeText { text } => {
-                let preview: String = text.chars().take(24).collect();
-                format!("type_text(\"{preview}\")")
+                format!("type_text(\"{}\")", clip_label(text))
             }
             UiStep::AxMenuInvoke { path } => format!("ax_menu_invoke({})", path.join(" > ")),
             UiStep::WaitSettled { .. } => "wait_settled".into(),
@@ -1036,9 +1035,53 @@ impl SequenceRunOutcome {
     }
 }
 
-fn click_label(target: &StepTarget, node: &ScreenNode) -> String {
-    let text: String = node.text.chars().take(24).collect();
-    format!("click({} \"{text}\")", target.describe())
+/// Keeps both ends, where names that look alike usually differ ("Invoice 1001", "Invoice 1002").
+/// ` -> ` separates steps in the summary, so it must not appear inside a label.
+fn clip_label(text: &str) -> String {
+    let text = text.replace(" -> ", " > ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 60 {
+        return text;
+    }
+    let (head, tail) = (&chars[..40], &chars[chars.len() - 19..]);
+    head.iter().chain(['…'].iter()).chain(tail).collect()
+}
+
+/// A step by what was on the screen: the label outlives the node id, which the next index retires.
+fn step_label(step: &UiStep, index: Option<&ScreenIndex>) -> String {
+    let name = |target: &StepTarget| match target.node_id.and_then(|id| index?.node_by_id(id)) {
+        Some(node) => format!("{} \"{}\"", target.describe(), clip_label(&node.text)),
+        None => target.describe(),
+    };
+    match step {
+        UiStep::Click { target } => format!("click({})", name(target)),
+        UiStep::DoubleClick { target } => format!("double_click({})", name(target)),
+        UiStep::Hover { target } => format!("hover({})", name(target)),
+        UiStep::Drag { from, to, .. } => format!("drag({} to {})", name(from), name(to)),
+        _ => step.short_label(),
+    }
+}
+
+/// `true` when a click in this `ui_act` call cannot be judged from an index built without OCR: its
+/// target is not a control with a name of its own, so a visible "Delete" there is not in the index.
+pub fn needs_screen_text(
+    input: &serde_json::Value,
+    index: &ScreenIndex,
+    som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
+) -> bool {
+    if index.has_ocr_text() {
+        return false;
+    }
+    let Ok(by_label) = resolve_click_labels(input, Some(index)) else { return true };
+    let Ok(steps) = steps_from_input(by_label.as_ref().unwrap_or(input)) else { return false };
+    steps.iter().any(|step| match step {
+        UiStep::Click { target } | UiStep::DoubleClick { target } => {
+            resolve_step_target_with_frame(target, Some(index), som_tags, attached_frame)
+                .map_or(true, |resolved| !index.is_on_named_control(resolved.point))
+        }
+        _ => false,
+    })
 }
 
 pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
@@ -1487,7 +1530,7 @@ pub async fn run_ui_act_sequence(
                 check_ready()?;
 
                 let next_is_type_text = matches!(steps.get(step_idx + 1), Some(UiStep::TypeText { .. }));
-                let label = step.short_label();
+                let label = step_label(step, index.as_ref());
 
                 match step {
                     UiStep::Click { target } | UiStep::DoubleClick { target } => {
@@ -1611,13 +1654,7 @@ pub async fn run_ui_act_sequence(
                                     .is_some_and(|edit| LogicalRect::from(edit.rect).contains_point(pt))
                             }).await;
                         }
-                        // The label outlives the node id, which the next index retires.
-                        completed_log.push(match &resolved.expected_node {
-                            Some(node) if !is_double && target.node_id.is_some() => {
-                                click_label(target, node)
-                            }
-                            _ => label,
-                        });
+                        completed_log.push(label);
                     }
 
                     UiStep::Drag {
@@ -1927,13 +1964,7 @@ pub async fn run_ui_act_sequence(
                     speech_frozen(),
                 );
                 tracing::info!(step = step_idx + 1, attempted, ?step_ms, dropped_reason, %reason, "ui_act blocked");
-                let unconfirmed = match step {
-                    UiStep::Click { target } | UiStep::DoubleClick { target } if attempted => index
-                        .as_ref()
-                        .and_then(|idx| idx.node_by_id(target.node_id?))
-                        .map(|node| click_label(target, node)),
-                    _ => None,
-                };
+                let unconfirmed = attempted.then(|| step_label(step, index.as_ref()));
                 return Ok(SequenceRunOutcome {
                     output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)
                         .labelled(completed_log, unconfirmed)
@@ -2905,6 +2936,56 @@ mod tests {
         ] {
             assert!(steps_from_input(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_click_off_a_named_control_needs_the_screen_text_first() {
+        let node = |id: usize, role: &str, text: &str, x: f64, w: f64, source| ScreenNode {
+            id, role: role.into(), text: text.into(), rect: LogicalRect::new(x, 300.0, w, 30.0), source,
+        };
+        let mut index = make_index("Google Chrome", vec![
+            node(1, "button", "Next", 100.0, 50.0, NodeSource::Ax),
+            node(2, "button", "button", 200.0, 50.0, NodeSource::Ax),
+            node(3, "row", "Order 12", 300.0, 200.0, NodeSource::Ax),
+        ]);
+        let needs = |index: &ScreenIndex, input: serde_json::Value| needs_screen_text(&input, index, &[], None);
+        let at = |x: f64| json!({"steps": [{"op": "click", "target": {"x": x, "y": 310.0}}]});
+        assert!(!needs(&index, json!({"click_nodes": [1]})));
+        assert!(!needs(&index, json!({"click_labels": ["Next"]})));
+        assert!(needs(&index, json!({"click_nodes": [1, 2]})), "a button without a name");
+        assert!(needs(&index, json!({"click_labels": ["Delete"]})), "not in the tree, maybe on the screen");
+        assert!(!needs(&index, at(110.0)));
+        assert!(needs(&index, at(320.0)), "a row can hold an unnamed button");
+        assert!(needs(&index, at(700.0)), "nothing known there");
+
+        // With the text added, the check that asks for approval sees it.
+        let class = |index: &ScreenIndex| {
+            let steps = steps_from_input(&at(320.0)).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(index), &[], None, false, false).unwrap()
+        };
+        assert_eq!(class(&index), ActionClass::ReadNavigation);
+        index.nodes.push(node(4, "text", "Delete", 310.0, 40.0, NodeSource::Ocr));
+        assert!(!needs(&index, at(320.0)));
+        assert_eq!(class(&index), ActionClass::MutatingExternal);
+    }
+
+    #[test]
+    fn step_labels_name_every_target_and_keep_lookalikes_apart() {
+        let index = make_index("Finder", vec![
+            ScreenNode { id: 7, role: "row".into(), text: "a -> b.txt".into(), rect: LogicalRect::new(1.0, 1.0, 9.0, 9.0), source: NodeSource::Ax },
+            ScreenNode { id: 8, role: "row".into(), text: "Done".into(), rect: LogicalRect::new(1.0, 20.0, 9.0, 9.0), source: NodeSource::Ax },
+        ]);
+        let label = |step: serde_json::Value| step_label(&serde_json::from_value(step).unwrap(), Some(&index));
+        assert_eq!(label(json!({"op": "double_click", "target": {"node_id": 7}})), "double_click(#7 \"a > b.txt\")");
+        assert_eq!(
+            label(json!({"op": "drag", "from": {"node_id": 7}, "to": {"node_id": 8}})),
+            "drag(#7 \"a > b.txt\" to #8 \"Done\")"
+        );
+        let typed = |n: u32| label(json!({"op": "type_text", "text": format!("Invoice for customer number {n}")}));
+        assert_ne!(typed(1001), typed(1002));
+        let long = |n: u32| clip_label(&format!("{} {n}", "word ".repeat(30)));
+        assert_ne!(long(1), long(2));
+        assert_eq!(long(1).chars().count(), 60);
     }
 
     #[test]
