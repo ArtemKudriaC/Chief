@@ -186,6 +186,12 @@ impl Budget {
     }
 }
 
+pub fn ledger_over_soft_cap() -> bool {
+    let config = crate::config::Config::load();
+    Budget::load(crate::config::Config::chief_dir().join("spending.json"), config.budget)
+        .is_ok_and(|budget| budget.over_soft_cap())
+}
+
 fn limit(dollars: f64) -> u64 {
     (dollars * NANOS_PER_DOLLAR as f64) as u64
 }

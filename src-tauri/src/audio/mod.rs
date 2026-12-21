@@ -279,6 +279,9 @@ impl Audio {
             configured = %config.stt_provider,
             "stt_provider_selected"
         );
+        if let Some(cloud) = &cloud {
+            cloud.set_over_soft_cap(crate::brain::ledger_over_soft_cap());
+        }
         let worker_cloud = cloud.clone();
         std::thread::Builder::new()
             .name("chief-stt".into())
@@ -1999,6 +2002,7 @@ fn transcribe(
                 let is_confirm = matches!(recording.target, Target::Confirmation(_));
                 let is_barge_in = matches!(recording.target, Target::BargeIn);
                 if state.cancel.load(Ordering::Acquire) || !state.mic_enabled() {
+                    bill_abandoned_cloud(&app, cloud.as_deref());
                     if is_barge_in {
                         barge_in_busy.store(false, Ordering::Release);
                         crate::brain::steer::unfreeze_after_false_positive(Some(&app));
@@ -2022,6 +2026,7 @@ fn transcribe(
                     if let Ok(voiced) = kws_vad::voiced_ms(&models, &prepared_samples) {
                         if voiced < kws_vad::MIN_VOICED_MS {
                             tracing::info!(voiced_ms = voiced, "stt_rejected_short_burst");
+                            bill_abandoned_cloud(&app, cloud.as_deref());
                             finish_capture(&app, Some(recording.target), &mut dummy_meter);
                             let _ = mic_ctrl.send(Control::EndVoiceSession);
                             continue;
@@ -2194,6 +2199,20 @@ fn transcribe(
                     }
                 }
             }
+        }
+    }
+}
+
+fn bill_abandoned_cloud(app: &AppHandle, cloud: Option<&stt_cloud::CloudStt>) {
+    let Some(cloud) = cloud else { return };
+    let billed = cloud.abandon();
+    if billed <= 0.0 {
+        return;
+    }
+    if let Some(brain) = app.try_state::<Brain>() {
+        match brain.record_stt_blocking(cloud.provider(), billed) {
+            Ok(charge) => cloud.set_over_soft_cap(charge.over_soft_cap),
+            Err(error) => tracing::warn!(%error, "Could not record STT spend"),
         }
     }
 }

@@ -41,7 +41,7 @@ enum Cmd {
 struct Session {
     tx: Sender<Cmd>,
     done: Receiver<Result<String>>,
-    reached_provider: Arc<AtomicBool>,
+    never_connected: Arc<AtomicBool>,
     sent: usize,
     utterance: u64,
     head: Vec<f32>,
@@ -53,6 +53,14 @@ impl Session {
         self.head.extend_from_slice(&audio[..room.min(audio.len())]);
         let _ = self.tx.send(Cmd::Audio(audio.to_vec()));
         self.sent += audio.len();
+    }
+
+    fn billable_sec(&self) -> BilledSeconds {
+        if self.never_connected.load(Ordering::Acquire) {
+            0.0
+        } else {
+            self.sent as f64 / f64::from(RATE)
+        }
     }
 
     fn started_like(&self, samples: &[f32]) -> bool {
@@ -123,6 +131,14 @@ impl CloudStt {
         *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    pub fn abandon(&self) -> BilledSeconds {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map_or(0.0, |session| session.billable_sec())
+    }
+
     pub fn finish(&self, samples: &[f32]) -> Result<CloudResult, BilledSeconds> {
         if self.over_soft_cap() || samples.is_empty() {
             self.abort();
@@ -147,11 +163,7 @@ impl CloudStt {
         let outcome = session.done.recv_timeout(FINAL_TIMEOUT);
         let final_ms = started.elapsed().as_millis() as u64;
         let audio_sec = session.sent as f64 / f64::from(RATE);
-        let billed = if session.reached_provider.load(Ordering::Acquire) {
-            audio_sec
-        } else {
-            0.0
-        };
+        let billed = session.billable_sec();
         match outcome {
             Ok(Ok(text)) => Ok(CloudResult {
                 text: text.trim().to_owned(),
@@ -173,12 +185,12 @@ impl CloudStt {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (done_tx, done) = crossbeam_channel::bounded(1);
         let connector = self.connector.clone();
-        let reached_provider = Arc::new(AtomicBool::new(false));
-        let reached = reached_provider.clone();
+        let never_connected = Arc::new(AtomicBool::new(false));
+        let connect_state = never_connected.clone();
         let spawned = std::thread::Builder::new()
             .name("chief-cloud-stt".into())
             .spawn(move || {
-                if let Some(result) = run_session(connector.as_ref(), &rx, &reached) {
+                if let Some(result) = run_session(connector.as_ref(), &rx, &connect_state) {
                     let _ = done_tx.send(result);
                 }
             });
@@ -188,7 +200,7 @@ impl CloudStt {
         Session {
             tx,
             done,
-            reached_provider,
+            never_connected,
             sent: 0,
             utterance,
             head: Vec::with_capacity(CHUNK_SAMPLES),
@@ -206,7 +218,7 @@ pub fn stt_cost_usd(provider: &str, usd_per_hour: f64, audio_sec: f64) -> f64 {
 fn run_session(
     connector: &dyn Connector,
     rx: &Receiver<Cmd>,
-    reached_provider: &AtomicBool,
+    never_connected: &AtomicBool,
 ) -> Option<Result<String>> {
     let mut history: Vec<f32> = Vec::new();
     let mut pending: Vec<f32> = Vec::new();
@@ -215,6 +227,7 @@ fn run_session(
         Ok(transport) => Some(transport),
         Err(error) => {
             tracing::warn!(%error, "cloud_stt_connect_failed");
+            never_connected.store(true, Ordering::Release);
             None
         }
     };
@@ -225,7 +238,7 @@ fn run_session(
                 pending.extend_from_slice(&samples);
                 if pending.len() >= CHUNK_SAMPLES {
                     if send_or_reconnect(connector, &mut transport, &mut may_reconnect, &history, &pending, false) {
-                        reached_provider.store(true, Ordering::Release);
+                        never_connected.store(false, Ordering::Release);
                     }
                     pending.clear();
                 }
@@ -233,7 +246,7 @@ fn run_session(
             Ok(Cmd::Commit) => {
                 let result = commit(connector, &mut transport, &mut may_reconnect, &history, &pending);
                 if transport.is_some() {
-                    reached_provider.store(true, Ordering::Release);
+                    never_connected.store(false, Ordering::Release);
                 }
                 if let Some(t) = transport.as_mut() {
                     t.close();
@@ -656,6 +669,14 @@ mod tests {
         cloud.feed(0, &[0.3; 8000]);
         assert!(cloud.finish(&[0.3; 8000]).is_err());
         assert_eq!(mock.connects.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn abandoned_short_burst_still_bills_what_was_streamed() {
+        let cloud = CloudStt::new("mock", Arc::new(Mock::default()));
+        cloud.feed(0, &[0.3; 8000]);
+        assert_eq!(cloud.abandon(), 0.5);
+        assert_eq!(cloud.abandon(), 0.0, "billed once");
     }
 
     #[test]
