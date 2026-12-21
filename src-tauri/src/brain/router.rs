@@ -1996,15 +1996,24 @@ impl Brain {
                     }
                     let prepared_class = prepared.action_class();
                     if let Some(approval) = prepared.approval {
-                        // The card can wait for a minute: no 60 fps capture meanwhile, and no
-                        // comparison with a screen from before it.
+                        // The card can wait for a minute: no 60 fps capture meanwhile, also not
+                        // from a stream that is still starting.
                         burst = None;
+                        burst_starting = None;
                         pre_action_frame = None;
                         let t_approval = std::time::Instant::now();
                         let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
                         approved.map_err(anyhow::Error::from)?;
                         crate::os::pointer_guard::note_user_approval();
+                        if name == "ui_act" && crate::privacy::guard_frontmost().is_ok() {
+                            let now = tokio::task::spawn_blocking(
+                                crate::os::live_capture::capture_active_display_once,
+                            );
+                            if let Ok(Ok(frame)) = now.await {
+                                tools.set_action_baseline(&frame);
+                            }
+                        }
                     }
                     let state = app.state::<AppState>();
                     if state.cancel.load(Ordering::SeqCst) { bail!("Turn stopped"); }

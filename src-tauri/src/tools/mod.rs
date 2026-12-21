@@ -307,6 +307,22 @@ impl Registry {
                     .map(|step| sequence::step_label(step, session.live_screen_index.as_ref()))
                     .collect::<Vec<_>>()
                     .join(" → ");
+                // A control can be named "Confirm" and read "Delete": show the word that matters.
+                let on_screen: Vec<String> = sequence::risky_texts(
+                    steps,
+                    session.live_screen_index.as_ref(),
+                    &session.som_tags,
+                    session.attached_image_frame.as_ref(),
+                )
+                .into_iter()
+                .filter(|text| !summary_steps.contains(text.as_str()))
+                .map(|text| format!("\"{text}\""))
+                .collect();
+                let summary_steps = if on_screen.is_empty() {
+                    summary_steps
+                } else {
+                    format!("{summary_steps}, on screen: {}", on_screen.join(", "))
+                };
                 let anchor = steps
                     .iter()
                     .find_map(|step| match step {
@@ -633,6 +649,17 @@ impl ToolSession {
         self.last_window_grid.clone()
     }
 
+    /// The screen right before an action that had to wait for the user: what changed meanwhile is
+    /// not the effect of the action.
+    pub fn set_action_baseline(&mut self, frame: &crate::os::live_capture::LiveFrame) {
+        let Some(index) = self.live_screen_index.as_mut() else { return };
+        let window = if index.window_rect.is_valid() { index.window_rect } else { index.display.bounds };
+        if frame.display.bounds.contains_point(window.center()) {
+            index.frame_fingerprint = frame.fingerprint;
+            self.last_window_grid = Some((window, sequence::luma_grid_32x32(frame, window)));
+        }
+    }
+
     pub fn set_som_tags(&mut self, tags: Vec<screen_index::SomTag>) {
         self.untrusted_content = true;
         self.som_tags = tags;
@@ -652,6 +679,7 @@ impl ToolSession {
 
     pub fn clear_screen_frame(&mut self) {
         self.attached_image_frame = None;
+        self.pending_screen_text = None;
         self.live_screen_index = None;
         self.last_window_grid = None;
         self.som_tags.clear();
@@ -670,7 +698,9 @@ impl ToolSession {
             display: meta.captured_display.unwrap_or(display),
         });
         // Always clear stale AX/OCR nodes whenever a fresh screenshot is captured so earlier
-        // `node_id` / `text_query` targets cannot resolve to pre-click element positions.
+        // `node_id` / `text_query` targets cannot resolve to pre-click element positions. Text still
+        // being read from the earlier screen goes with them.
+        self.pending_screen_text = None;
         self.live_screen_index = Some(screen_index::ScreenIndex {
             captured_at: std::time::Instant::now(),
             app_name: meta.app_name,
@@ -1949,6 +1979,21 @@ mod tests {
         let card = by_label.approval.unwrap().summary;
         assert!(card.contains(&label), "the card must say what will be clicked: {card}");
 
+        // Named one way, reading another: the card shows the word on the screen.
+        let mut disguised = session.live_screen_index().unwrap().clone();
+        let button = disguised.nodes.iter_mut().find(|n| n.id == 1).unwrap();
+        button.text = "Confirm".into();
+        button.role = "button".into();
+        let mut text = button.clone();
+        text.id = 9001;
+        text.text = "Удалить".into();
+        text.source = screen_index::NodeSource::Ocr;
+        disguised.nodes.push(text);
+        session.set_live_screen_index(disguised);
+        let card = registry.prepare("ui_act", &json!({"click_nodes": [1]}), &mut session).unwrap();
+        let card = card.approval.expect("a visible delete asks").summary;
+        assert!(card.contains("Confirm") && card.contains("on screen: \"Удалить\""), "{card}");
+
         // Messaging app (Telegram) STILL strictly blocks clicks in message/composer pane!
         let tg_idx = screen_index::ScreenIndex {
             captured_at: std::time::Instant::now(),
@@ -1996,5 +2041,30 @@ mod tests {
         session.set_live_screen_index(tg);
         assert!(registry.prepare("ui_act", &json!({"click_nodes": [5]}), &mut session).is_err());
         assert!(registry.prepare("ui_act", &json!({"click_labels": ["some link"]}), &mut session).is_err());
+    }
+
+    #[tokio::test]
+    async fn text_read_from_an_earlier_screen_never_joins_a_new_one() {
+        let task = || tokio::spawn(async { Ok(Vec::new()) });
+        let mut session = ToolSession::default();
+        session.set_pending_screen_text(task());
+        session.set_captured_window(gui::WindowFrameMeta {
+            app_name: "Safari".into(),
+            pid: 1,
+            window_rect: crate::os::ax::ScreenRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+            image_width: 800,
+            image_height: 600,
+            captured_display: None,
+        });
+        assert!(session.take_pending_screen_text().is_none(), "capture_screen replaced the screen");
+
+        session.set_pending_screen_text(task());
+        let index = session.live_screen_index().unwrap().clone();
+        session.set_live_screen_index(index);
+        assert!(session.take_pending_screen_text().is_none());
+
+        session.set_pending_screen_text(task());
+        session.clear_screen_frame();
+        assert!(session.take_pending_screen_text().is_none());
     }
 }

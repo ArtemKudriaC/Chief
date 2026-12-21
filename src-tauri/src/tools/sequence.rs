@@ -1073,6 +1073,29 @@ pub fn needs_screen_text(input: &serde_json::Value, index: &ScreenIndex) -> bool
     })
 }
 
+/// Destructive texts visible where these steps click, for the approval card.
+pub(crate) fn risky_texts(
+    steps: &[UiStep],
+    index: Option<&ScreenIndex>,
+    som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for step in steps {
+        let (UiStep::Click { target } | UiStep::DoubleClick { target }, Some(idx)) = (step, index) else {
+            continue;
+        };
+        let Ok(at) = resolve_step_target_with_frame(target, index, som_tags, attached_frame) else { continue };
+        for text in idx.texts_at(at.point).filter(|text| is_destructive_ui_label(text)) {
+            let text = clip_label(text);
+            if !found.contains(&text) {
+                found.push(text);
+            }
+        }
+    }
+    found
+}
+
 pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
     reason == Some(crate::os::pointer_guard::AbortReason::UserPointerTakeover)
 }
@@ -2973,6 +2996,17 @@ mod tests {
             assert_eq!(class(risky.clone()), ActionClass::MutatingExternal, "{risky}");
         }
         assert_eq!(class(at(290.0, 310.0)), ActionClass::ReadNavigation, "between the buttons");
+
+        // A chat row exposed as one big button: its preview line is not the name of the action.
+        let row = make_index("Google Chrome", vec![
+            node(7, "button", "Open conversation", (100.0, 400.0, 320.0, 72.0), NodeSource::Merged),
+            node(8, "text", "please delete the old file", (110.0, 448.0, 180.0, 14.0), NodeSource::Ocr),
+        ]);
+        let steps = steps_from_input(&json!({"click_nodes": [7]})).unwrap();
+        assert_eq!(
+            classify_sequence_safety_with_frame(&steps, Some(&row), &[], None, false, false).unwrap(),
+            ActionClass::ReadNavigation
+        );
     }
 
     #[test]

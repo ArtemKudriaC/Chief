@@ -566,7 +566,8 @@ impl ScreenIndex {
     }
 
     /// Every text the user can read at `point`: the nodes under it and whatever is written on the
-    /// innermost clickable control there, because a button reacts to its padding as well.
+    /// innermost clickable control there, because a button reacts to its padding as well. A big
+    /// control (a chat row, a card) counts only when the text fills it: a preview line is content.
     pub(crate) fn texts_at(&self, point: LogicalPoint) -> impl Iterator<Item = &str> {
         let area = |n: &ScreenNode| n.rect.width * n.rect.height;
         let control = self
@@ -586,7 +587,8 @@ impl ScreenIndex {
         let written_on = |control: LogicalRect, text: LogicalRect| {
             let across = control.right().min(text.right()) - control.x.max(text.x);
             let down = (control.y + control.height).min(text.y + text.height) - control.y.max(text.y);
-            across >= 8.0 && down >= text.height / 2.0
+            let fills = control.width * control.height <= 3.5 * text.width * text.height;
+            across >= 8.0 && down >= text.height / 2.0 && (control.height <= 60.0 || fills)
         };
         self.nodes
             .iter()
