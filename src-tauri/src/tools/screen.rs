@@ -341,15 +341,6 @@ pub fn select_frontmost_non_chief_window(
         .find(|w| eligible(w) && w.on_current_space)
 }
 
-/// Captures the requested screen target (`front_window` or `full_screen`), returning a compact
-/// base64 JPEG alongside active window / browser URL metadata.
-pub async fn capture_screen(
-    target: ScreenTarget,
-    app: Option<&AppHandle>,
-) -> Result<CapturedScreen> {
-    capture_screen_at_size(target, app, MAX_SCREEN_VISION_EDGE).await
-}
-
 pub async fn capture_screen_at_size(
     target: ScreenTarget,
     app: Option<&AppHandle>,
@@ -401,7 +392,33 @@ pub async fn capture_screen_at_size(
 
         let (front_window, browser_url, front_window_rect) = front_info;
 
+        let resolution = if max_edge <= crate::os::live_capture::VisionResolution::Medium.max_edge() {
+            crate::os::live_capture::VisionResolution::Medium
+        } else {
+            crate::os::live_capture::VisionResolution::High
+        };
+        let mut serve = crate::os::live_capture::FrameServe { frame_age_ms: 0, frame_encode_skipped: false };
+        let from_ring = match (target, front_window_rect) {
+            (ScreenTarget::FrontWindow, Some(rect)) => {
+                let crop: crate::os::coords::LogicalRect = rect.into();
+                crate::os::live_capture::frame_ring()
+                    .encoded(crop, resolution, Instant::now(), |frame| {
+                        let (cx, cy) = (crop.x + crop.width / 2.0, crop.y + crop.height / 2.0);
+                        let b = frame.display.bounds;
+                        if !(cx >= b.x && cx < b.x + b.width && cy >= b.y && cy < b.y + b.height) {
+                            bail!("the window is on another display than the held frame");
+                        }
+                        let (base64, width, height) =
+                            crate::os::live_capture::encode_frame_jpeg(frame, Some(crop), max_edge, 82)?;
+                        let bytes = base64.len() * 3 / 4;
+                        Ok(crate::os::live_capture::EncodedFrame { base64, width, height, bytes })
+                    })
+                    .and_then(Result::ok)
+            }
+            _ => None,
+        };
         let captured_window = match target {
+            _ if from_ring.is_some() => None,
             ScreenTarget::FrontWindow => {
                 if let Some(ref win) = front_window {
                     match capture_window_id_to_jpeg(win.window_id, max_edge).await {
@@ -424,7 +441,10 @@ pub async fn capture_screen_at_size(
         };
 
         let ((image_base64, width, height, jpeg_bytes), used_full_screen) =
-            if let Some((encoded, _)) = captured_window {
+            if let Some((encoded, ring_serve)) = from_ring {
+                serve = ring_serve;
+                ((encoded.base64.clone(), encoded.width, encoded.height, encoded.bytes), false)
+            } else if let Some((encoded, _)) = captured_window {
                 (encoded, false)
             } else {
                 let encoded = capture_full_display_to_jpeg(app, max_edge).await?;
@@ -466,6 +486,9 @@ pub async fn capture_screen_at_size(
             height,
             jpeg_bytes,
             elapsed_ms = started.elapsed().as_millis() as u64,
+            frame_age_ms = serve.frame_age_ms,
+            frame_encode_skipped = serve.frame_encode_skipped,
+            vision_resolution = resolution.label(),
             context = %context_line,
             "Captured screen for vision"
         );
@@ -483,12 +506,13 @@ pub async fn capture_screen_at_size(
 pub async fn run_capture_screen_tool(
     target: ScreenTarget,
     app: Option<&AppHandle>,
+    resolution: crate::os::live_capture::VisionResolution,
 ) -> Result<(
     Output,
     Option<String>,
     Option<crate::tools::gui::WindowFrameMeta>,
 )> {
-    match capture_screen(target, app).await {
+    match capture_screen_at_size(target, app, resolution.max_edge()).await {
         Ok(captured) => {
             let output = Output {
                 content: vec![

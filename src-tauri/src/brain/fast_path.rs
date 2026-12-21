@@ -42,13 +42,84 @@ pub enum FastPathPlan {
         menu_candidates: Vec<Vec<String>>,
         spoken_reply: String,
     },
+    /// "Открой Notes" when Notes is installed but not running.
+    LaunchApp {
+        app_name: String,
+        path: std::path::PathBuf,
+    },
+}
+
+/// One `.app` bundle found in the system application folders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub name: String,
+    pub path: std::path::PathBuf,
+}
+
+const APP_DIRS: &[&str] = &[
+    "/Applications",
+    "/Applications/Utilities",
+    "/System/Applications",
+    "/System/Applications/Utilities",
+];
+
+/// Lists `.app` bundles in the standard folders (and `~/Applications`), one level deep.
+/// Names come from the bundle file name, so nothing from the prompt ever becomes a path.
+pub fn installed_apps() -> Vec<InstalledApp> {
+    let mut dirs: Vec<std::path::PathBuf> = APP_DIRS.iter().map(std::path::PathBuf::from).collect();
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join("Applications"));
+    }
+    let mut apps = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "app") {
+                if let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    apps.push(InstalledApp { name: name.to_owned(), path });
+                }
+            }
+        }
+    }
+    apps
+}
+
+const LAUNCH_PREFIXES: &[&str] = &["открой ", "запусти ", "open ", "launch ", "start "];
+
+/// Matches "открой <App>" against installed apps by exact name or a known alias; a prefix or
+/// fuzzy hit is not enough to start a program the user did not clearly name.
+pub fn match_launch_installed(prompt: &str, installed: &[InstalledApp]) -> Option<FastPathPlan> {
+    let norm = clean_prompt(prompt);
+    if is_compound_or_long(&norm, 5) {
+        return None;
+    }
+    let target = strip_leading_fillers(extract_after_prefix(&norm, LAUNCH_PREFIXES)?);
+    let mut needles = vec![target.clone()];
+    for (canonical, aliases) in APP_ALIASES {
+        if target == *canonical || aliases.iter().any(|alias| target == *alias) {
+            needles.push((*canonical).to_owned());
+        }
+    }
+    let mut hits: Vec<&InstalledApp> = installed
+        .iter()
+        .filter(|app| needles.iter().any(|needle| app.name.to_lowercase() == *needle))
+        .collect();
+    hits.dedup_by(|a, b| a.name == b.name);
+    match hits.as_slice() {
+        [only] => Some(FastPathPlan::LaunchApp {
+            app_name: only.name.clone(),
+            path: only.path.clone(),
+        }),
+        _ => None,
+    }
 }
 
 impl FastPathPlan {
     pub fn tool_name(&self) -> &'static str {
         match self {
             Self::ClearOverlay | Self::Highlight { .. } => "overlay",
-            Self::SwitchApp { .. } => "open_app",
+            Self::SwitchApp { .. } | Self::LaunchApp { .. } => "open_app",
             Self::UndoLastAction | Self::InvokeMenu { .. } => "ui_act",
             Self::ForgetMemory => "propose_memory",
         }
@@ -329,6 +400,7 @@ impl FastPathPlan {
             Self::InvokeMenu { pid, spoken_reply, .. } => {
                 format!("invoke_menu:{pid}:{}", spoken_reply.to_lowercase())
             }
+            Self::LaunchApp { app_name, .. } => format!("launch_app:{}", app_name.to_lowercase()),
         }
     }
 }
@@ -678,7 +750,10 @@ pub fn match_partial_fast_path_safe(
         FastPathPlan::ClearOverlay
         | FastPathPlan::SwitchApp { .. }
         | FastPathPlan::Highlight { .. } => Some(plan),
-        FastPathPlan::UndoLastAction | FastPathPlan::ForgetMemory | FastPathPlan::InvokeMenu { .. } => None,
+        FastPathPlan::UndoLastAction
+        | FastPathPlan::ForgetMemory
+        | FastPathPlan::InvokeMenu { .. }
+        | FastPathPlan::LaunchApp { .. } => None,
     }
 }
 
@@ -812,6 +887,20 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
                 }
                 Err(_) => Ok(None),
             }
+        }
+        FastPathPlan::LaunchApp { app_name, path } => {
+            tracing::info!(app_name = %app_name, path = %path.display(), "Rust Fast-Path launching installed app (0 tokens)");
+            // Reply as soon as `open` starts; waiting for it to exit cost ~70 ms in the live run.
+            let mut child = match tokio::process::Command::new("/usr/bin/open").arg("-a").arg(&path).spawn() {
+                Ok(child) => child,
+                Err(_) => return Ok(None),
+            };
+            tokio::spawn(async move {
+                if !child.wait().await.is_ok_and(|status| status.success()) {
+                    tracing::warn!(path = %path.display(), "open -a failed after the fast-path reply");
+                }
+            });
+            Ok(Some(format!("Открыл {app_name}.")))
         }
         FastPathPlan::InvokeMenu {
             pid,
@@ -1008,6 +1097,22 @@ mod tests {
         for prompt in ["Открой Notes", "Открой Notes.", "открой notes"] {
             assert_eq!(match_fast_path_with_running(prompt, None, &[], &running), notes, "{prompt}");
             assert_eq!(match_partial_fast_path_safe(prompt, None, &[], &running), notes, "{prompt}");
+        }
+        let installed = vec![
+            InstalledApp { name: "Notes".into(), path: "/System/Applications/Notes.app".into() },
+            InstalledApp { name: "Calendar".into(), path: "/System/Applications/Calendar.app".into() },
+        ];
+        let launch = Some(FastPathPlan::LaunchApp {
+            app_name: "Notes".into(),
+            path: "/System/Applications/Notes.app".into(),
+        });
+        for prompt in ["Открой Notes", "Открой Notes.", "открой заметки", "запусти notes"] {
+            assert_eq!(match_fast_path_with_running(prompt, None, &[], &[]), None, "not running: {prompt}");
+            assert_eq!(match_launch_installed(prompt, &installed), launch, "installed: {prompt}");
+            assert_eq!(match_partial_fast_path_safe(prompt, None, &[], &[]), None, "{prompt}");
+        }
+        for prompt in ["Открой Swag", "открой no", "открой notes и напиши привет", "переключись на notes"] {
+            assert_eq!(match_launch_installed(prompt, &installed), None, "{prompt}");
         }
         for multi_step in ["Напиши привет в Slack", "Push в Git"] {
             assert_eq!(match_fast_path_with_running(multi_step, None, &[], &running), None, "{multi_step}");

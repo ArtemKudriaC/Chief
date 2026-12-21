@@ -138,9 +138,20 @@ impl Budget {
         self.update(reservation.day, amount)
     }
 
+    #[cfg(test)]
     pub fn record_stt(&mut self, provider: &str, audio_sec: f64) -> Result<SttCharge> {
+        self.record_stt_with(provider, audio_sec, false)
+    }
+
+    pub fn record_stt_with(&mut self, provider: &str, audio_sec: f64, keyterms: bool) -> Result<SttCharge> {
         let day = Local::now().date_naive();
-        let cost_usd = crate::audio::stt_cost_usd(provider, self.limits.stt_usd_per_hour, audio_sec);
+        let cost_usd = crate::audio::stt_cost_with_keyterms_usd(
+            provider,
+            self.limits.stt_usd_per_hour,
+            self.limits.stt_keyterms_usd_per_hour,
+            keyterms,
+            audio_sec,
+        );
         let amount = (cost_usd * NANOS_PER_DOLLAR as f64).round() as u64;
         let daily = self.days.get(&day).copied().unwrap_or(0);
         if amount > 0 {

@@ -146,16 +146,39 @@ fn mic_toggle(app: AppHandle) {
         return;
     }
     let phase = app.state::<AppState>().phase();
-    if matches!(phase, Phase::Thinking | Phase::Acting | Phase::Speaking) {
-        if !app.state::<AppState>().mic_enabled() {
-            toggle_mic(&app);
+    match mic_click_action(phase) {
+        MicClick::BargeIn => {
+            if !app.state::<AppState>().mic_enabled() {
+                toggle_mic(&app);
+            }
+            if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                audio.barge_in_listen();
+            }
         }
-        if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
-            audio.barge_in_listen();
+        MicClick::EndCapture => {
+            if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                audio.end_capture();
+            }
         }
-        return;
+        MicClick::ToggleMute => toggle_mic(&app),
     }
-    toggle_mic(&app);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MicClick {
+    BargeIn,
+    EndCapture,
+    ToggleMute,
+}
+
+/// A click while Chief listens ends that window; it never mutes the mic (a muted Chief
+/// hears nothing, not even its wake word, and writes nothing to the log).
+fn mic_click_action(phase: Phase) -> MicClick {
+    match phase {
+        Phase::Thinking | Phase::Acting | Phase::Speaking => MicClick::BargeIn,
+        Phase::Listening => MicClick::EndCapture,
+        Phase::Idle => MicClick::ToggleMute,
+    }
 }
 
 #[tauri::command]
@@ -961,6 +984,15 @@ fn main() {
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn a_mic_click_while_listening_ends_the_window_and_never_mutes() {
+        assert_eq!(mic_click_action(Phase::Listening), MicClick::EndCapture);
+        for phase in [Phase::Thinking, Phase::Acting, Phase::Speaking] {
+            assert_eq!(mic_click_action(phase), MicClick::BargeIn, "{phase:?}");
+        }
+        assert_eq!(mic_click_action(Phase::Idle), MicClick::ToggleMute);
+    }
 
     #[test]
     fn lock_sleep_and_user_switch_fire_the_kill_switch_once_each() {

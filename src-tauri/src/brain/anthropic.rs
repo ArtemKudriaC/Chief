@@ -645,6 +645,17 @@ mod tests {
     }
 
     #[test]
+    fn static_prefix_before_the_cache_breakpoint_is_byte_identical() {
+        fn fnv(text: &str) -> u64 {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+        }
+        let req = request_body_with_hint(Model::Haiku, &[], vec![], "", true, None);
+        let static_system = req["system"][0]["text"].as_str().unwrap();
+        let pinned = (static_system.chars().count(), fnv(static_system));
+        assert_eq!(pinned, (2841, 1_462_380_411_307_854_212), "static system prefix changed: every turn rebuilds the prompt cache");
+    }
+
+    #[test]
     fn system_prompt_is_compact_and_preserves_core_rules_and_cache_boundary() {
         assert_eq!(
             SYSTEM.chars().count(),

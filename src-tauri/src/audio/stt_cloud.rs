@@ -13,11 +13,45 @@ pub const FINAL_TIMEOUT: Duration = Duration::from_millis(2500);
 pub const IDLE_CLOSE: Duration = Duration::from_secs(2);
 const CHUNK_SAMPLES: usize = RATE as usize / 10;
 const URL: &str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&audio_format=pcm_16000&commit_strategy=manual";
+/// Scribe v3 Live accepts at most 100 keyterms, 1000 characters in all.
+pub const MAX_KEYTERMS: usize = 100;
+pub const MAX_KEYTERM_CHARS: usize = 1000;
+
+/// The realtime URL with each keyterm as its own `keyterms` query parameter (URL-encoded).
+pub fn realtime_url(keyterms: &[String]) -> String {
+    let mut url = url::Url::parse(URL).expect("static URL parses");
+    {
+        let mut query = url.query_pairs_mut();
+        for term in keyterms {
+            query.append_pair("keyterms", term);
+        }
+    }
+    url.into()
+}
+
+/// Trims, drops empties and duplicates, and keeps the list inside the provider limits.
+pub fn clean_keyterms(raw: &[String]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    let mut chars = 0;
+    for term in raw.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        let len = term.chars().count();
+        if kept.len() == MAX_KEYTERMS || chars + len > MAX_KEYTERM_CHARS {
+            break;
+        }
+        if !kept.iter().any(|k| k == term) {
+            chars += len;
+            kept.push(term.to_owned());
+        }
+    }
+    kept
+}
 
 pub trait Transport: Send {
     fn send(&mut self, text: String) -> Result<()>;
     fn recv(&mut self, timeout: Duration) -> Result<Option<String>>;
     fn close(&mut self);
+    /// Called once per socket right after `close`, with the reason that `stt_ws_closed` logs.
+    fn closed(&mut self, _reason: &'static str) {}
 }
 
 pub trait Connector: Send + Sync {
@@ -74,6 +108,7 @@ pub struct CloudStt {
     connector: Arc<dyn Connector>,
     session: Mutex<Option<Session>>,
     over_soft_cap: AtomicBool,
+    keyterms: bool,
 }
 
 impl CloudStt {
@@ -83,17 +118,26 @@ impl CloudStt {
             connector,
             session: Mutex::new(None),
             over_soft_cap: AtomicBool::new(false),
+            keyterms: false,
         }
     }
 
-    pub fn from_config(provider: &str) -> Option<Self> {
+    pub fn from_config(provider: &str, keyterms: &[String]) -> Option<Self> {
         match provider {
             "elevenlabs" => {
                 let key = crate::secrets::elevenlabs_key()?;
-                Some(Self::new("elevenlabs", Arc::new(ElevenLabs { key })))
+                let keyterms = clean_keyterms(keyterms);
+                let mut cloud = Self::new("elevenlabs", Arc::new(ElevenLabs { key, url: realtime_url(&keyterms) }));
+                cloud.keyterms = !keyterms.is_empty();
+                Some(cloud)
             }
             _ => None,
         }
+    }
+
+    /// Whether sessions carry keyterms, which the provider bills on top of audio time.
+    pub fn keyterms_active(&self) -> bool {
+        self.keyterms
     }
 
     pub fn provider(&self) -> &'static str {
@@ -215,6 +259,28 @@ pub fn stt_cost_usd(provider: &str, usd_per_hour: f64, audio_sec: f64) -> f64 {
     }
 }
 
+/// Audio time plus the keyterms surcharge when the session carried keyterms.
+pub fn stt_cost_with_keyterms_usd(
+    provider: &str,
+    usd_per_hour: f64,
+    keyterms_usd_per_hour: f64,
+    keyterms: bool,
+    audio_sec: f64,
+) -> f64 {
+    let surcharge = if keyterms { keyterms_usd_per_hour } else { 0.0 };
+    stt_cost_usd(provider, usd_per_hour + surcharge, audio_sec)
+}
+
+/// Closes the socket and logs `stt_ws_closed`, so the log shows that no connection stays open.
+fn close_socket(transport: &mut Option<Box<dyn Transport>>, opened: &mut Option<Instant>, reason: &'static str) {
+    if let Some(mut t) = transport.take() {
+        t.close();
+        let session_ms = opened.take().map_or(0, |at| at.elapsed().as_millis() as u64);
+        tracing::info!(reason, session_ms, "stt_ws_closed");
+        t.closed(reason);
+    }
+}
+
 fn run_session(
     connector: &dyn Connector,
     rx: &Receiver<Cmd>,
@@ -223,8 +289,12 @@ fn run_session(
     let mut history: Vec<f32> = Vec::new();
     let mut pending: Vec<f32> = Vec::new();
     let mut may_reconnect = true;
+    let mut opened = None;
     let mut transport = match connector.connect() {
-        Ok(transport) => Some(transport),
+        Ok(transport) => {
+            opened = Some(Instant::now());
+            Some(transport)
+        }
         Err(error) => {
             tracing::warn!(%error, "cloud_stt_connect_failed");
             never_connected.store(true, Ordering::Release);
@@ -237,26 +307,26 @@ fn run_session(
                 history.extend_from_slice(&samples);
                 pending.extend_from_slice(&samples);
                 if pending.len() >= CHUNK_SAMPLES {
-                    if send_or_reconnect(connector, &mut transport, &mut may_reconnect, &history, &pending, false) {
+                    if send_or_reconnect(connector, &mut transport, &mut opened, &mut may_reconnect, &history, &pending, false) {
                         never_connected.store(false, Ordering::Release);
                     }
                     pending.clear();
                 }
             }
             Ok(Cmd::Commit) => {
-                let result = commit(connector, &mut transport, &mut may_reconnect, &history, &pending);
+                let result = commit(connector, &mut transport, &mut opened, &mut may_reconnect, &history, &pending);
                 if transport.is_some() {
                     never_connected.store(false, Ordering::Release);
                 }
-                if let Some(t) = transport.as_mut() {
-                    t.close();
-                }
+                close_socket(&mut transport, &mut opened, if result.is_ok() { "committed" } else { "commit_failed" });
                 return Some(result);
             }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                if let Some(t) = transport.as_mut() {
-                    t.close();
-                }
+            Err(RecvTimeoutError::Timeout) => {
+                close_socket(&mut transport, &mut opened, "idle");
+                return None;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                close_socket(&mut transport, &mut opened, "aborted");
                 return None;
             }
         }
@@ -266,6 +336,7 @@ fn run_session(
 fn send_or_reconnect(
     connector: &dyn Connector,
     transport: &mut Option<Box<dyn Transport>>,
+    opened: &mut Option<Instant>,
     may_reconnect: &mut bool,
     history: &[f32],
     chunk: &[f32],
@@ -275,14 +346,16 @@ fn send_or_reconnect(
         if t.send(audio_message(chunk, commit)).is_ok() {
             return true;
         }
-        t.close();
-        *transport = None;
+        close_socket(transport, opened, "send_failed");
     }
     if !std::mem::take(may_reconnect) {
         return false;
     }
     tracing::info!("cloud_stt_reconnect");
     *transport = connector.connect().ok();
+    if transport.is_some() {
+        *opened = Some(Instant::now());
+    }
     match transport.as_mut() {
         Some(t) => t.send(audio_message(history, commit)).is_ok(),
         None => false,
@@ -292,11 +365,12 @@ fn send_or_reconnect(
 fn commit(
     connector: &dyn Connector,
     transport: &mut Option<Box<dyn Transport>>,
+    opened: &mut Option<Instant>,
     may_reconnect: &mut bool,
     history: &[f32],
     pending: &[f32],
 ) -> Result<String> {
-    if !send_or_reconnect(connector, transport, may_reconnect, history, pending, true) {
+    if !send_or_reconnect(connector, transport, opened, may_reconnect, history, pending, true) {
         bail!("cloud STT connection is down");
     }
     let deadline = Instant::now() + FINAL_TIMEOUT;
@@ -343,12 +417,13 @@ pub fn audio_message(samples: &[f32], commit: bool) -> String {
 
 struct ElevenLabs {
     key: String,
+    url: String,
 }
 
 impl Connector for ElevenLabs {
     fn connect(&self) -> Result<Box<dyn Transport>> {
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
-        let mut request = URL.into_client_request()?;
+        let mut request = self.url.as_str().into_client_request()?;
         let mut key_header = HeaderValue::from_str(&self.key).context("ElevenLabs key is not a valid header")?;
         key_header.set_sensitive(true);
         request.headers_mut().insert("xi-api-key", key_header);
@@ -392,7 +467,10 @@ impl Transport for Ws {
     }
 
     fn close(&mut self) {
-        let _ = tauri::async_runtime::block_on(self.0.close(None));
+        // Bounded: a stalled peer must not keep the session thread alive.
+        let _ = tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), self.0.close(None)).await
+        });
     }
 }
 
@@ -412,9 +490,11 @@ mod tests {
         connect_delay: Duration,
         closes: Arc<AtomicUsize>,
         by_socket: Arc<Mutex<Vec<Vec<String>>>>,
+        close_reasons: Arc<Mutex<Vec<&'static str>>>,
     }
 
     struct MockTransport {
+        close_reasons: Arc<Mutex<Vec<&'static str>>>,
         closes: Arc<AtomicUsize>,
         by_socket: Arc<Mutex<Vec<Vec<String>>>>,
         index: usize,
@@ -450,6 +530,9 @@ mod tests {
         fn close(&mut self) {
             self.closes.fetch_add(1, Ordering::SeqCst);
         }
+        fn closed(&mut self, reason: &'static str) {
+            self.close_reasons.lock().unwrap().push(reason);
+        }
     }
 
     impl Connector for Mock {
@@ -465,6 +548,7 @@ mod tests {
                 sockets.len() - 1
             };
             Ok(Box::new(MockTransport {
+                close_reasons: self.close_reasons.clone(),
                 closes: self.closes.clone(),
                 by_socket: self.by_socket.clone(),
                 index,
@@ -688,6 +772,42 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(mock.connects.load(Ordering::SeqCst), 1);
         assert!(!mock.sent.lock().unwrap().iter().any(|m| m.contains("\"commit\":true")));
+    }
+
+    #[test]
+    fn every_closed_websocket_is_logged_with_reason_and_duration() {
+        let mock = Mock::default();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(Cmd::Audio(vec![0.3; CHUNK_SAMPLES])).unwrap();
+        tx.send(Cmd::Commit).unwrap();
+        let result = run_session(&mock, &rx, &AtomicBool::new(false));
+        assert_eq!(result.unwrap().unwrap().trim(), "Открой Notes");
+
+        let (tx, rx) = crossbeam_channel::unbounded::<Cmd>();
+        tx.send(Cmd::Audio(vec![0.3; 10])).unwrap();
+        drop(tx);
+        assert!(run_session(&mock, &rx, &AtomicBool::new(false)).is_none());
+
+        assert_eq!(*mock.close_reasons.lock().unwrap(), vec!["committed", "aborted"], "stt_ws_closed fires once per socket");
+        assert_eq!(mock.closes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn keyterms_reach_the_url_and_are_billed_only_when_set() {
+        assert_eq!(realtime_url(&[]), URL, "no keyterms: the URL is unchanged");
+        let terms = clean_keyterms(&[" Chief ".into(), "".into(), "Chief".into(), "Notes & Co".into()]);
+        assert_eq!(terms, vec!["Chief".to_string(), "Notes & Co".to_string()]);
+        let url = realtime_url(&terms);
+        assert!(url.ends_with("&keyterms=Chief&keyterms=Notes+%26+Co"), "{url}");
+        assert_eq!(clean_keyterms(&["a1".to_string()]).len(), 1);
+        let many: Vec<String> = (0..150).map(|i| format!("t{i}")).collect();
+        assert_eq!(clean_keyterms(&many).len(), MAX_KEYTERMS);
+        assert_eq!(clean_keyterms(&["x".repeat(600), "y".repeat(600)]).len(), 1, "1000 characters at most");
+
+        let plain = stt_cost_with_keyterms_usd("elevenlabs", 0.22, 0.05, false, 3600.0);
+        let with_terms = stt_cost_with_keyterms_usd("elevenlabs", 0.22, 0.05, true, 3600.0);
+        assert!((plain - 0.22).abs() < 1e-12 && (with_terms - 0.27).abs() < 1e-12);
+        assert_eq!(stt_cost_with_keyterms_usd("local", 0.22, 0.05, true, 3600.0), 0.0);
     }
 
     #[test]

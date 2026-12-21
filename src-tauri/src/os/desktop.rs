@@ -17,6 +17,8 @@ pub fn init_main_thread(app: tauri::AppHandle) {
 pub fn with_input<T: Send + 'static>(
     f: impl FnOnce(&mut NativeInput) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    // Synthetic input changes the screen: frames held before it must not be served.
+    crate::os::live_capture::frame_ring().invalidate_at(std::time::Instant::now());
     #[cfg(target_os = "macos")]
     {
         extern "C" {

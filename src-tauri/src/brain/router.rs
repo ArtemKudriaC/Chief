@@ -141,9 +141,9 @@ impl Brain {
         })
     }
 
-    pub fn record_stt_blocking(&self, provider: &str, audio_sec: f64) -> Result<super::budget::SttCharge> {
+    pub fn record_stt_blocking(&self, provider: &str, audio_sec: f64, keyterms: bool) -> Result<super::budget::SttCharge> {
         let mut budget = self.budget.blocking_lock();
-        let charge = budget.record_stt(provider, audio_sec)?;
+        let charge = budget.record_stt_with(provider, audio_sec, keyterms)?;
         if charge.over_soft_cap {
             tracing::warn!(
                 month_usd = charge.month_usd,
@@ -844,6 +844,10 @@ impl Brain {
                     &running_apps,
                 );
             }
+            if plan.is_none() {
+                let installed = crate::brain::fast_path::installed_apps();
+                plan = crate::brain::fast_path::match_launch_installed(prompt, &installed);
+            }
             if let Some(plan) = plan {
                 let tool_name = plan.tool_name();
                 if let Ok(Some(reply)) =
@@ -1086,6 +1090,7 @@ impl Brain {
                                     &mut tools, frame, crop_rect, som_tags.clone(),
                                 ).await {
                                     let (img_w, img_h) = (geom.image_width, geom.image_height);
+                                    tracing::info!(vision_resolution = "round_one_crop", image_w = img_w, image_h = img_h, "vision_image_attached");
                                     if !som_tags.is_empty() {
                                         let legend = som_tags
                                             .iter()
@@ -1691,6 +1696,7 @@ impl Brain {
                                     crate::tools::screen::run_capture_screen_tool(
                                         crate::tools::screen::ScreenTarget::FrontWindow,
                                         Some(app),
+                                        tools.next_vision_resolution(),
                                     )
                                     .await?;
                                 if let Some(frame) = window_frame {
@@ -1714,6 +1720,7 @@ impl Brain {
                                     crate::tools::screen::run_capture_screen_tool(
                                         crate::tools::screen::ScreenTarget::FullScreen,
                                         Some(app),
+                                        tools.next_vision_resolution(),
                                     )
                                     .await?;
                                 if let Some(frame) = window_frame {
@@ -2913,6 +2920,16 @@ async fn confirm(
     speech: Option<&SpeechTurn>,
 ) -> Result<(), ConfirmationEnded> {
     let id = hud::new_card_id("confirm");
+    // The app in front when the card appeared; if that was Chief, the one the user spoke over.
+    let front_before_card = {
+        use crate::os::ax::AppAutomation;
+        let own = std::process::id() as i32;
+        crate::os::current()
+            .frontmost_app()
+            .map(|(pid, _)| pid)
+            .filter(|&pid| pid != own)
+            .or_else(|| crate::os::live_capture::speculative_context().map(|c| c.pid))
+    };
     let (sender, mut receiver) = oneshot::channel();
     let pending = app.state::<Confirmations>();
     pending.register(id.clone(), sender);
@@ -2979,10 +2996,43 @@ async fn confirm(
     pending.resolve(&id, false);
     hud::emit(app, ChiefEvent::DismissCard { id });
     match answer {
-        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(true)) => {
+            restore_focus_after_card(front_before_card).await;
+            Ok(())
+        }
         Ok(_) => Err(ConfirmationEnded::Declined),
         Err(_) => Err(ConfirmationEnded::TimedOut),
     }
+}
+
+const FOCUS_RESTORE_WAIT: Duration = Duration::from_millis(800);
+
+/// The app to bring back after an approval: the one in front when the card appeared, unless it
+/// is Chief itself or is still in front.
+fn focus_to_restore(before: Option<i32>, now: Option<i32>, own_pid: i32) -> Option<i32> {
+    before.filter(|&pid| pid > 0 && pid != own_pid && Some(pid) != now)
+}
+
+/// Clicking the card (or approving from another window) can leave another app in front, and a
+/// paste would land there. Reactivate the app the action was planned for and wait for focus.
+async fn restore_focus_after_card(before: Option<i32>) {
+    use crate::os::ax::AppAutomation;
+    let os = crate::os::current();
+    let now = os.frontmost_app().map(|(pid, _)| pid);
+    let Some(pid) = focus_to_restore(before, now, std::process::id() as i32) else { return };
+    let started = std::time::Instant::now();
+    if let Err(error) = os.activate_pid(pid) {
+        tracing::warn!(pid, %error, "focus_restore_after_card failed");
+        return;
+    }
+    while started.elapsed() < FOCUS_RESTORE_WAIT {
+        if os.frontmost_app().map(|(front, _)| front) == Some(pid) {
+            tracing::info!(pid, ms = started.elapsed().as_millis() as u64, "focus_restored_after_card");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tracing::warn!(pid, waited_ms = FOCUS_RESTORE_WAIT.as_millis() as u64, "focus_restore_after_card timed out");
 }
 
 fn ui_steps_from_blocked(
@@ -3492,6 +3542,15 @@ impl Sentences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approved_card_hands_focus_back_to_the_app_the_action_was_planned_for() {
+        let chief = 10;
+        assert_eq!(focus_to_restore(Some(501), Some(777), chief), Some(501), "Claude came to the front: bring Notes back");
+        assert_eq!(focus_to_restore(Some(501), Some(501), chief), None, "still in front");
+        assert_eq!(focus_to_restore(Some(chief), Some(777), chief), None, "never activate Chief itself");
+        assert_eq!(focus_to_restore(None, Some(777), chief), None);
+    }
 
     #[test]
     fn splits_bilingual_chunks_without_splitting_decimals() {

@@ -66,8 +66,28 @@ fn words_with_offsets(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// Trailing "don't send" clauses are an instruction to Chief, not text to type
+/// ("напиши тест, но не отправляй" types only "тест").
+const NO_SEND_SUFFIXES: &[&str] = &[
+    "но не отправляй", "и не отправляй", "не отправляй", "пока не отправляй",
+    "but don't send it", "but don't send", "and don't send it", "and don't send", "don't send it", "don't send",
+];
+
+fn strip_no_send(raw: &str) -> &str {
+    let lower = raw.trim_end().trim_end_matches(['.', '!']).to_lowercase();
+    for suffix in NO_SEND_SUFFIXES {
+        if lower.ends_with(suffix) {
+            let cut = lower.len() - suffix.len();
+            if raw.is_char_boundary(cut) {
+                return raw[..cut].trim_end().trim_end_matches([',', ';', ' ']);
+            }
+        }
+    }
+    raw
+}
+
 fn clean_payload(raw: &str) -> Option<String> {
-    let mut text = raw.trim();
+    let mut text = strip_no_send(raw).trim();
     for (open, close) in [('«', '»'), ('"', '"'), ('“', '”'), ('\'', '\'')] {
         if text.chars().count() > 1 && text.starts_with(open) && text.ends_with(close) {
             text = text[open.len_utf8()..text.len() - close.len_utf8()].trim();
@@ -92,6 +112,30 @@ fn names_app(word: &str, running_app_names: &[&str]) -> bool {
         || running_app_names.iter().any(|name| {
             word_names(word, &name.split_whitespace().next().unwrap_or("").to_lowercase())
         })
+}
+
+/// "напиши привет в Swag": a preposition before a capitalized or Latin word names a target app.
+/// Chief cannot tell an app it does not know from text, so it never types such a request into
+/// whatever window happens to be in front; the router resolves (or refuses) the target instead.
+fn names_unknown_target(payload: &str) -> bool {
+    let words: Vec<&str> = payload.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        let target = pair[1].trim_matches(|ch: char| !ch.is_alphanumeric());
+        TARGET_PREPOSITIONS.contains(&norm_word(pair[0]).as_str())
+            && target.chars().next().is_some_and(|ch| ch.is_uppercase() || ch.is_ascii_alphabetic())
+    })
+}
+
+/// Speech-to-text can drop the "в" ("напиши привет в Swag" heard as «Привіт, Swag»), so a
+/// Cyrillic dictation that ends in a capitalized Latin word is treated as naming an app too.
+fn ends_with_latin_name(payload: &str) -> bool {
+    let cyrillic = payload.chars().any(|ch| matches!(ch, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё' | 'і' | 'І' | 'ї' | 'Ї' | 'є' | 'Є'));
+    let last = payload
+        .split_whitespace()
+        .last()
+        .map(|word| word.trim_matches(|ch: char| !ch.is_alphanumeric()))
+        .unwrap_or("");
+    cyrillic && last.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && last.chars().all(|ch| ch.is_ascii_alphanumeric())
 }
 
 pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<InputCommand> {
@@ -138,6 +182,8 @@ pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<I
         || payload_words.windows(2).any(|pair| {
             TARGET_PREPOSITIONS.contains(&pair[0].as_str()) && names_app(&pair[1], running_app_names)
         })
+        || names_unknown_target(&payload)
+        || ends_with_latin_name(&payload)
     {
         return None;
     }
@@ -298,10 +344,20 @@ mod tests {
             "напечатай отчёт и удали черновик",
             "type of document is this?",
             "что такое напечатай",
+            "Напиши привет в Swag",
+            "напечатай «Привет» в Swag.",
+            "напиши привет в swag",
+            "Напиши: «Привіт, Swag».",
+            "напечатай привет Swag",
         ] {
             assert_eq!(parse_input_command(prompt, &["Google Chrome", "Notes"]), None, "{prompt}");
         }
         assert_eq!(typed(&format!("напечатай {}", "а".repeat(MAX_TYPED_CHARS + 1))), None);
+        assert_eq!(typed("напиши встреча в пятницу").as_deref(), Some("встреча в пятницу"), "a lowercase noun is text, not an app");
+        assert_eq!(typed("Type hello Bob").as_deref(), Some("hello Bob"), "an all-Latin dictation keeps its last word");
+        assert_eq!(typed("Напиши «тест», но не отправляй.").as_deref(), Some("тест"), "live run 17:55:07 typed the instruction too");
+        assert_eq!(typed("type hello, but don't send it").as_deref(), Some("hello"));
+        assert_eq!(typed("напиши версия 2.0 готова").as_deref(), Some("версия 2.0 готова"));
     }
 
     fn focus(app_name: &str) -> FocusState<'_> {
