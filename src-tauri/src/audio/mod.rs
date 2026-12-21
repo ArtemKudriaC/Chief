@@ -10,6 +10,8 @@ pub mod model_manager;
 pub mod qwen_tts;
 pub mod sentence_stream;
 mod stt;
+mod stt_cloud;
+pub use stt_cloud::stt_cost_usd;
 pub mod text_norm;
 pub mod tts;
 mod vpio;
@@ -271,6 +273,13 @@ impl Audio {
         let worker_generation = partial_generation.clone();
         let worker_mic = mic.clone();
         let capture_playback = playback.clone();
+        let cloud = stt_cloud::CloudStt::from_config(&config.stt_provider).map(Arc::new);
+        tracing::info!(
+            stt_provider = cloud.as_ref().map_or("local", |c| c.provider()),
+            configured = %config.stt_provider,
+            "stt_provider_selected"
+        );
+        let worker_cloud = cloud.clone();
         std::thread::Builder::new()
             .name("chief-stt".into())
             .spawn(move || {
@@ -290,6 +299,7 @@ impl Audio {
                     worker_mic,
                     worker_reflex_finish,
                     worker_barge_in_busy,
+                    worker_cloud,
                 )
             })?;
         std::thread::Builder::new()
@@ -308,6 +318,7 @@ impl Audio {
                     capture_reflex_finish,
                     capture_barge_in_busy,
                     aec_processor,
+                    cloud,
                 )
             })?;
         Ok(Self {
@@ -392,6 +403,7 @@ struct PartialGate {
     generation: Arc<AtomicU64>,
     active_cancel: Option<Arc<AtomicBool>>,
     last_dispatched: Option<Instant>,
+    cloud: Option<Arc<stt_cloud::CloudStt>>,
 }
 
 impl PartialGate {
@@ -401,6 +413,7 @@ impl PartialGate {
             generation,
             active_cancel: None,
             last_dispatched: None,
+            cloud: None,
         }
     }
 
@@ -592,6 +605,7 @@ fn capture_loop(
     reflex_finish: Arc<AtomicBool>,
     barge_in_busy: Arc<AtomicBool>,
     aec_processor: Arc<webrtc_audio_processing::Processor>,
+    cloud: Option<Arc<stt_cloud::CloudStt>>,
 ) {
     let state = app.state::<AppState>();
     let mut capture_aec = aec::CaptureAec::new(aec_processor);
@@ -614,6 +628,12 @@ fn capture_loop(
     let mut level_at = Instant::now() - LEVEL_INTERVAL;
     let mut rms_meter = RmsMeter::default();
     let mut partial_gate = PartialGate::new(partial_in_flight, partial_generation);
+    let silence_ms = if cloud.is_some() {
+        config.stt_silence_ms
+    } else {
+        config.min_silence_duration_ms
+    };
+    partial_gate.cloud = cloud;
     let mut barge_in_gate = BargeInGate::default();
     let mut tts_tail = TtsTail::default();
 
@@ -664,7 +684,7 @@ fn capture_loop(
                 if detectors.is_none() {
                     detectors = Some((
                         Wake::open(&models)?,
-                        Endpoint::open(&models, config.min_silence_duration_ms)?,
+                        Endpoint::open(&models, silence_ms)?,
                     ));
                 }
                 capture::start(
@@ -1698,6 +1718,9 @@ fn maybe_dispatch_partial(
     partials: &Sender<PartialRequest>,
     samples: &[f32],
 ) {
+    if let Some(cloud) = &gate.cloud {
+        cloud.feed(gate.generation.load(Ordering::Acquire), samples);
+    }
     let Some((generation, cancel)) = gate.try_claim(samples.len(), Instant::now()) else {
         return;
     };
@@ -1883,6 +1906,7 @@ fn transcribe(
     mic_ctrl: Sender<Control>,
     reflex_finish: Arc<AtomicBool>,
     barge_in_busy: Arc<AtomicBool>,
+    cloud: Option<Arc<stt_cloud::CloudStt>>,
 ) {
     let mut whisper = None;
     loop {
@@ -2049,7 +2073,48 @@ fn transcribe(
                     let whisper = whisper.as_ref().expect("Whisper initialized");
                     whisper.transcribe_prepared(&prepared_samples, decode_prompt, state.cancel.clone())
                 };
-                let text = match run() {
+                let stt_started = Instant::now();
+                let brain = app.try_state::<Brain>();
+                let cloud_result = match (&cloud, &recording.target) {
+                    (Some(cloud), Target::Turn(_)) => {
+                        if let Some(brain) = &brain {
+                            cloud.set_over_soft_cap(brain.over_soft_cap_blocking());
+                        }
+                        cloud.finish(&recording.samples)
+                    }
+                    (Some(cloud), _) => {
+                        cloud.abort();
+                        None
+                    }
+                    _ => None,
+                };
+                let (stt_provider, result, stt_audio_sec) = match (&cloud, cloud_result) {
+                    (Some(cloud), Some(heard)) => (cloud.provider(), Ok(heard.text), heard.audio_sec),
+                    _ => (
+                        if asr_backend == "sherpa-onnx" { "sherpa-onnx" } else { "local" },
+                        run(),
+                        prepared_samples.len() as f64 / f64::from(capture::RATE),
+                    ),
+                };
+                let stt_final_ms = stt_started.elapsed().as_millis() as u64;
+                let cost_usd = match &brain {
+                    Some(brain) if stt_provider != "local" && stt_provider != "sherpa-onnx" => {
+                        match brain.record_stt_blocking(stt_provider, stt_audio_sec) {
+                            Ok(charge) => {
+                                if let Some(cloud) = &cloud {
+                                    cloud.set_over_soft_cap(charge.over_soft_cap);
+                                }
+                                charge.cost_usd
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Could not record STT spend");
+                                0.0
+                            }
+                        }
+                    }
+                    _ => 0.0,
+                };
+                let text = match result {
                     Ok(text) if !state.cancel.load(Ordering::Acquire) && state.mic_enabled() => {
                         text
                     }
@@ -2082,7 +2147,7 @@ fn transcribe(
                 } else {
                     strip_wake_prefix(&text)
                 };
-                tracing::info!(final_transcript = %text, "stt_final_transcript");
+                metrics::log_stt_final(stt_provider, stt_final_ms, stt_audio_sec, cost_usd, text);
                 if text.is_empty() {
                     if is_barge_in {
                         barge_in_busy.store(false, Ordering::Release);

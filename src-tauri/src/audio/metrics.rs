@@ -314,6 +314,18 @@ impl VoiceTurnMetrics {
     }
 }
 
+pub fn log_stt_final(provider: &str, final_ms: u64, audio_sec: f64, cost_usd: f64, transcript: &str) {
+    tracing::info!(
+        target: "chief::audio",
+        stt_provider = provider,
+        stt_final_ms = final_ms,
+        stt_audio_sec = format!("{audio_sec:.2}"),
+        cost_usd = format!("{cost_usd:.6}"),
+        final_transcript = %transcript,
+        "stt_final_transcript"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn log_stt_capture_stats(
     source: &str,
@@ -441,5 +453,39 @@ mod tests {
         );
         assert_eq!(snap.followup_frames, 3);
         assert!((snap.followup_rms_peak - 0.085).abs() < 1e-5);
+    }
+
+    #[test]
+    fn final_stt_log_line_carries_provider_latency_audio_and_cost() {
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_stt_final("elevenlabs", 212, 1.5, 0.0000917, "Открой Notes");
+        });
+        let line = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        for field in [
+            "stt_provider=\"elevenlabs\"",
+            "stt_final_ms=212",
+            "stt_audio_sec=\"1.50\"",
+            "cost_usd=\"0.000092\"",
+            "final_transcript=Открой Notes",
+        ] {
+            assert!(line.contains(field), "missing {field} in {line}");
+        }
     }
 }

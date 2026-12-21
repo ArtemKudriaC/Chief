@@ -141,6 +141,22 @@ impl Brain {
         })
     }
 
+    pub fn record_stt_blocking(&self, provider: &str, audio_sec: f64) -> Result<super::budget::SttCharge> {
+        let mut budget = self.budget.blocking_lock();
+        let charge = budget.record_stt(provider, audio_sec)?;
+        if charge.over_soft_cap {
+            tracing::warn!(
+                month_usd = charge.month_usd,
+                "budget_soft_cap_reached_stt_switches_to_local"
+            );
+        }
+        Ok(charge)
+    }
+
+    pub fn over_soft_cap_blocking(&self) -> bool {
+        self.budget.blocking_lock().over_soft_cap()
+    }
+
     pub fn initial_spend(&self) -> f64 {
         // Called before the router is installed in app state.
         self.budget
@@ -1390,6 +1406,10 @@ impl Brain {
                         cache_read_input_tokens = reply.usage.cache_read,
                         cache_creation_input_tokens = reply.usage.cache_write,
                         output_tokens = reply.usage.output,
+                        cost_usd = model.cost_usd(
+                            reply.usage,
+                            &app.state::<crate::config::LiveConfig>().get().budget.prices
+                        ),
                         "Anthropic response usage & prompt cache telemetry"
                     );
                     self.budget
