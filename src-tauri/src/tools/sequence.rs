@@ -293,6 +293,37 @@ impl StepTarget {
     }
 }
 
+/// Nodes named exactly `label`. The index shows long labels cut, with an ellipsis at the end: that
+/// form matches by its start, only when nothing has the exact name.
+fn label_matches<'a>(label: &str, index: &'a ScreenIndex) -> Vec<&'a ScreenNode> {
+    let key = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let wanted = key(label);
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<&ScreenNode> = index.nodes.iter().filter(|n| key(&n.text) == wanted).collect();
+    let cut = wanted.strip_suffix('…').map(str::trim_end).filter(|start| start.chars().count() >= 20);
+    match cut {
+        Some(start) if exact.is_empty() => {
+            index.nodes.iter().filter(|n| key(&n.text).starts_with(start)).collect()
+        }
+        _ => exact,
+    }
+}
+
+/// `true` when some `click_labels` entry names nothing in the index. An ambiguous label is not
+/// missing: looking again must never turn it into a guess.
+pub fn has_missing_label(input: &serde_json::Value, index: &ScreenIndex) -> bool {
+    let found: Vec<usize> = input["click_labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.as_str())
+        .map(|label| label_matches(label, index).len())
+        .collect();
+    found.contains(&0)
+}
+
 /// Turns `click_labels: ["1", "2"]` into the `click_nodes` form. Copying a label off the screen is
 /// more reliable for the model than looking up its node id. Every label must match exactly one
 /// control (or, failing that, exactly one piece of text), so nothing is clicked on a guess.
@@ -313,18 +344,10 @@ pub fn resolve_click_labels(
     let labels: Vec<String> = serde_json::from_value(labels.clone())
         .context("ui_act click_labels must be an array of strings")?;
     let index = index.context("click_labels needs a current [Live ScreenIndex]")?;
-    let key = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let ids = labels
         .iter()
         .map(|label| {
-            let wanted = key(label);
-            // The index shows long labels cut, with an ellipsis at the end.
-            let cut = wanted.strip_suffix('…').map(str::trim_end).filter(|start| start.chars().count() >= 20);
-            let matches = |text: &str| {
-                let text = key(text);
-                !wanted.is_empty() && (text == wanted || cut.is_some_and(|start| text.starts_with(start)))
-            };
-            let same: Vec<&ScreenNode> = index.nodes.iter().filter(|n| matches(&n.text)).collect();
+            let same = label_matches(label, index);
             let controls: Vec<&ScreenNode> = same
                 .iter()
                 .copied()
@@ -3029,22 +3052,21 @@ mod tests {
     }
 
     #[test]
-    fn controls_that_appeared_after_the_index_make_a_label_clickable_and_keep_the_visible_text() {
+    fn a_missing_label_is_looked_up_again_and_judged_by_the_new_text() {
         let node = |id: usize, text: &str, x: f64, source| ScreenNode {
             id, role: "button".into(), text: text.into(), rect: LogicalRect::new(x, 300.0, 72.0, 44.0), source,
         };
         // First command after launch: Chrome had no tree yet and OCR read "3" as a Cyrillic letter.
-        let mut index = make_index("Google Chrome", vec![
-            node(1, "З", 100.0, NodeSource::Merged),
-            node(2, "Удалить", 300.0, NodeSource::Merged),
-        ]);
+        let old = make_index("Google Chrome", vec![node(1, "З", 100.0, NodeSource::Merged)]);
         let call = json!({"click_labels": ["3"]});
-        assert!(resolve_click_labels(&call, Some(&index)).is_err());
+        assert!(has_missing_label(&call, &old));
         let element = |label: &str, x: f64| ax::InteractiveAxElement {
             role: "AXButton".into(), label: label.into(),
             rect: ax::ScreenRect { x, y: 300.0, width: 72.0, height: 44.0 },
         };
-        index.replace_controls(&[element("3", 100.0), element("Confirm", 300.0)]);
+        let mut index = old.with_controls(&[element("3", 100.0), element("Confirm", 300.0)]);
+        assert!(!index.has_ocr_text(), "text of the older screen must not vouch for new controls");
+        index.nodes.push(node(9001, "Удалить", 300.0, NodeSource::Ocr));
         let class = |input: serde_json::Value| {
             let input = resolve_click_labels(&input, Some(&index)).unwrap().unwrap();
             let steps = steps_from_input(&input).unwrap();
@@ -3052,6 +3074,10 @@ mod tests {
         };
         assert_eq!(class(call), ActionClass::ReadNavigation);
         assert_eq!(class(json!({"click_labels": ["Confirm"]})), ActionClass::MutatingExternal);
+
+        let twice = make_index("Finder", vec![node(1, "Open", 100.0, NodeSource::Ax), node(2, "Open", 300.0, NodeSource::Ax)]);
+        assert!(!has_missing_label(&json!({"click_labels": ["Open"]}), &twice), "ambiguous is not missing");
+        assert!(!has_missing_label(&json!({"steps": [{"op": "wait_ms", "ms": 1}]}), &twice));
     }
 
     #[test]
@@ -3105,6 +3131,12 @@ mod tests {
         let cut = json!({"click_labels": ["Quarterly report for the north…"]});
         assert_eq!(resolve_click_labels(&cut, Some(&mails)).unwrap().unwrap()["click_nodes"], json!([21]));
         assert!(resolve_click_labels(&json!({"click_labels": ["Q…"]}), Some(&mails)).is_err());
+        let menu = make_index("Photos", vec![
+            node(31, "button", "Export selected photos…", NodeSource::Ax),
+            node(32, "button", "Export selected photos to iCloud", NodeSource::Ax),
+        ]);
+        let exact = json!({"click_labels": ["Export selected photos…"]});
+        assert_eq!(resolve_click_labels(&exact, Some(&menu)).unwrap().unwrap()["click_nodes"], json!([31]));
         assert!(resolve_click_labels(&json!({"click_labels": ["1"]}), None).is_err(), "no index, no click");
         assert!(resolve_click_labels(&json!({"click_labels": ["1"], "click_nodes": [13]}), Some(&index)).is_err());
         assert!(resolve_click_labels(&json!({"click_nodes": [13]}), Some(&index)).unwrap().is_none());

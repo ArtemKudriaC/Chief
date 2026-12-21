@@ -565,15 +565,11 @@ impl ScreenIndex {
         has_ocr(&self.nodes)
     }
 
-    /// Swaps in the controls of a newer AX walk. What was read from the pixels stays, as plain text,
-    /// so the approval check still sees it.
-    pub(crate) fn replace_controls(&mut self, elements: &[InteractiveAxElement]) {
-        self.nodes.retain(|n| n.source != NodeSource::Ax);
-        for node in &mut self.nodes {
-            node.source = NodeSource::Ocr;
-        }
-        let container = self.window_rect;
-        self.nodes.extend(merge_and_deduplicate_nodes(&[], elements, container, MAX_INDEX_NODES));
+    /// This index with only the controls of a newer AX walk: the text read earlier belongs to an
+    /// older screen, so the caller reads the pixels again before a click.
+    pub(crate) fn with_controls(&self, elements: &[InteractiveAxElement]) -> Self {
+        let nodes = merge_and_deduplicate_nodes(&[], elements, self.window_rect, MAX_INDEX_NODES);
+        Self { nodes, ..self.clone() }
     }
 
     /// Every text the user can read at `point`: the nodes under it and whatever is written on the
@@ -1708,12 +1704,16 @@ fn pixel_crop_of(container: LogicalRect, frame: &LiveFrame) -> PixelCropRect {
     }
 }
 
-/// Blocking AX walk of the clickable controls of one app.
-pub fn read_controls(pid: i32) -> Vec<InteractiveAxElement> {
-    ax::query_interactive_elements_budgeted(
-        pid, AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS, |_| true,
-    )
-    .elements
+/// Blocking AX walk of the clickable controls of one app. `None` when it did not see the whole
+/// tree: a label that looks unique in a part of the window may exist twice.
+pub fn read_controls(pid: i32) -> Option<Vec<InteractiveAxElement>> {
+    complete_controls(ax::query_interactive_elements_budgeted(
+        pid, 2 * AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS, |_| true,
+    ))
+}
+
+fn complete_controls(walk: ax::InteractiveAxQueryResult) -> Option<Vec<InteractiveAxElement>> {
+    (!walk.truncated && !walk.timed_out && !walk.changed_midway).then_some(walk.elements)
 }
 
 /// Blocking OCR of `container` for an index built without it. The result is added to that index as
@@ -2047,6 +2047,15 @@ mod tests {
 
     fn sample_display() -> DisplayGeometry {
         DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0)
+    }
+
+    #[test]
+    fn a_partial_controls_walk_is_not_used() {
+        let walk = ax::InteractiveAxQueryResult::default;
+        assert!(complete_controls(walk()).is_some());
+        assert!(complete_controls(ax::InteractiveAxQueryResult { truncated: true, ..walk() }).is_none());
+        assert!(complete_controls(ax::InteractiveAxQueryResult { timed_out: true, ..walk() }).is_none());
+        assert!(complete_controls(ax::InteractiveAxQueryResult { changed_midway: true, ..walk() }).is_none());
     }
 
     #[test]

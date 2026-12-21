@@ -1960,24 +1960,10 @@ impl Brain {
                             Some(task) => task,
                             None => {
                                 let covered = burst.as_ref().is_some_and(|stream| stream.covers(window));
-                                let ready = pre_action_frame.clone().filter(|_| covered);
-                                tokio::task::spawn_blocking(move || {
-                                    let frame = match ready {
-                                        Some(frame) => frame,
-                                        None => crate::os::live_capture::capture_active_display_once()?,
-                                    };
-                                    crate::tools::screen_index::read_screen_text(window, &frame)
-                                })
+                                spawn_screen_text(window, pre_action_frame.clone().filter(|_| covered))
                             }
                         };
-                        let text = match tokio::time::timeout(Duration::from_secs(3), task).await {
-                            Ok(Ok(read)) => read,
-                            Ok(Err(error)) => Err(error.into()),
-                            Err(_) => Err(anyhow::anyhow!("text recognition timed out")),
-                        };
-                        index.nodes.extend(text.map_err(|error| crate::tools::sequence::UiActBlocked::before(
-                            &args, format!("Could not read the text on the screen: {error:#}"),
-                        ))?);
+                        index.nodes.extend(finish_screen_text(task, &args).await?);
                         tools.set_live_screen_index(index);
                         tracing::info!(
                             screen_text_wait_ms = started.elapsed().as_millis() as u64,
@@ -1986,22 +1972,38 @@ impl Brain {
                     }
                     // A browser publishes its controls a moment after Chief first asks, so the index
                     // of the first command after a launch can lack them. Look again before refusing.
-                    for _ in 0..3 {
-                        if name != "ui_act" || !tools.has_unresolved_labels(&args) {
+                    // The new index is kept only when every label is found in it: the model knows
+                    // the ids of the old one.
+                    let stale = (name == "ui_act").then(|| tools.index_missing_a_label(&args)).flatten();
+                    if let Some(stale) = stale {
+                        for attempt in 0..3 {
+                            if attempt > 0 {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            crate::privacy::guard_frontmost()?;
+                            let pid = stale.pid;
+                            let walk = tokio::task::spawn_blocking(move || {
+                                crate::tools::screen_index::read_controls(pid)
+                            });
+                            let walked = tokio::time::timeout(Duration::from_millis(400), walk).await;
+                            let controls = walked.ok().and_then(Result::ok).flatten();
+                            tracing::info!(
+                                controls = controls.as_ref().map(Vec::len),
+                                "controls read again for click_labels"
+                            );
+                            let Some(controls) = controls else { continue };
+                            let mut fresh = stale.with_controls(&controls);
+                            if crate::tools::sequence::resolve_click_labels(&args, Some(&fresh)).is_err() {
+                                continue;
+                            }
+                            // New controls are judged by the text on the screen now.
+                            let window =
+                                if fresh.window_rect.is_valid() { fresh.window_rect } else { fresh.display.bounds };
+                            let task = spawn_screen_text(window, None);
+                            fresh.nodes.extend(finish_screen_text(task, &args).await?);
+                            tools.set_live_screen_index(fresh);
                             break;
                         }
-                        crate::privacy::guard_frontmost()?;
-                        let Some(mut index) = tools.live_screen_index().cloned() else { break };
-                        let pid = index.pid;
-                        let walk = tokio::task::spawn_blocking(move || {
-                            crate::tools::screen_index::read_controls(pid)
-                        });
-                        let Ok(Ok(controls)) = tokio::time::timeout(Duration::from_millis(300), walk).await else {
-                            break;
-                        };
-                        tracing::info!(controls = controls.len(), "controls read again for click_labels");
-                        index.replace_controls(&controls);
-                        tools.set_live_screen_index(index);
                     }
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
@@ -2808,6 +2810,37 @@ struct BurstContext<'a> {
 fn start_burst() -> tokio::task::JoinHandle<Result<BurstStream>> {
     // If the turn ends first, the detached task drops the stream it just started.
     tokio::task::spawn_blocking(BurstStream::start)
+}
+
+/// Reads the text of `window` off the async threads, from `frame` or from a new capture.
+fn spawn_screen_text(
+    window: crate::os::coords::LogicalRect,
+    frame: Option<crate::os::live_capture::LiveFrame>,
+) -> crate::tools::PendingScreenText {
+    tokio::task::spawn_blocking(move || {
+        let frame = match frame {
+            Some(frame) => frame,
+            None => crate::os::live_capture::capture_active_display_once()?,
+        };
+        crate::tools::screen_index::read_screen_text(window, &frame)
+    })
+}
+
+/// Text unreadable, no click.
+async fn finish_screen_text(
+    task: crate::tools::PendingScreenText,
+    args: &Value,
+) -> Result<Vec<crate::tools::screen_index::ScreenNode>> {
+    let text = match tokio::time::timeout(Duration::from_secs(3), task).await {
+        Ok(Ok(read)) => read,
+        Ok(Err(error)) => Err(error.into()),
+        Err(_) => Err(anyhow::anyhow!("text recognition timed out")),
+    };
+    text.map_err(|error| {
+        crate::tools::sequence::UiActBlocked::before(
+            args, format!("Could not read the text on the screen: {error:#}"),
+        ).into()
+    })
 }
 
 async fn finish_burst_start(

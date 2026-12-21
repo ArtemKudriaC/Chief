@@ -621,11 +621,9 @@ impl ToolSession {
         self.live_screen_index.as_ref().is_some_and(|index| sequence::needs_screen_text(input, index))
     }
 
-    /// `true` when `click_labels` name something the live index does not have (exactly once).
-    pub fn has_unresolved_labels(&self, input: &Value) -> bool {
-        self.live_screen_index
-            .as_ref()
-            .is_some_and(|index| sequence::resolve_click_labels(input, Some(index)).is_err())
+    /// The live index when it lacks one of `click_labels`; see [`sequence::has_missing_label`].
+    pub fn index_missing_a_label(&self, input: &Value) -> Option<screen_index::ScreenIndex> {
+        self.live_screen_index.as_ref().filter(|index| sequence::has_missing_label(input, index)).cloned()
     }
 
     /// OCR of the live index's own frame, running while the model answers.
