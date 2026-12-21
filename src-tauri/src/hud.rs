@@ -66,6 +66,12 @@ pub enum ChiefEvent {
         label: Option<String>,
     },
     Mic { enabled: bool },
+    /// Always-On top-orb visual state (`"off" | "listening" | "paused"`).
+    AlwaysOn {
+        state: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
     Spend { today_cents: f64 },
     DismissCaption,
     Notice { text: String },
