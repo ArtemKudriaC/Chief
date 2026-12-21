@@ -234,6 +234,48 @@ impl SpeechTracker {
         }
     }
 
+    /// Continuous Always-On push: never expires with `Utterance::Empty` during silence; keeps the
+    /// local 420ms pre-roll ring warm and emits `Utterance::Speech` only after real speech ends.
+    pub fn push_continuous(&mut self, frame: &[f32], vad_detected: bool, vad_segment_ready: bool) -> Utterance {
+        if !self.speech_started {
+            if vad_detected {
+                self.speech_started = true;
+                self.frames = self.pre_roll.len() + frame.len();
+                self.silence_after_speech = 0;
+                self.speech_buf.reserve(self.pre_roll.len() + frame.len());
+                self.speech_buf.extend(self.pre_roll.drain(..));
+                self.speech_buf.extend_from_slice(frame);
+            } else {
+                let excess = (self.pre_roll.len() + frame.len()).saturating_sub(self.pre_roll_cap);
+                self.pre_roll.drain(..excess.min(self.pre_roll.len()));
+                self.pre_roll.extend(frame.iter().copied());
+            }
+            return Utterance::Waiting;
+        }
+        self.frames += frame.len();
+        self.speech_buf.extend_from_slice(frame);
+        if vad_detected {
+            self.silence_after_speech = 0;
+        } else {
+            self.silence_after_speech += frame.len();
+        }
+        let capped = self.frames >= MAX_CAPTURE;
+        let hangover_elapsed = self.silence_after_speech >= self.min_silence_samples;
+        if vad_segment_ready || hangover_elapsed || capped {
+            let mut audio = std::mem::take(&mut self.speech_buf);
+            self.speech_started = false;
+            self.frames = 0;
+            let trailing_pad = ms_to_samples(TRAILING_PAD_MS);
+            let trim = self.silence_after_speech.saturating_sub(trailing_pad);
+            if trim > 0 && audio.len() > trim {
+                audio.truncate(audio.len() - trim);
+            }
+            self.silence_after_speech = 0;
+            return Utterance::Speech(audio);
+        }
+        Utterance::Waiting
+    }
+
     pub fn push(&mut self, frame: &[f32], vad_detected: bool, vad_segment_ready: bool) -> Utterance {
         self.frames += frame.len();
         if !self.speech_started {
@@ -393,6 +435,15 @@ impl Endpoint {
     }
 
     pub fn accept(&mut self, frame: &[f32]) -> Utterance {
+        self.accept_inner(frame, false)
+    }
+
+    /// Continuous Always-On VAD push: never expires with `Utterance::Empty` during silence.
+    pub fn accept_continuous(&mut self, frame: &[f32]) -> Utterance {
+        self.accept_inner(frame, true)
+    }
+
+    fn accept_inner(&mut self, frame: &[f32], continuous: bool) -> Utterance {
         let boosted = boost_quiet_frame_for_vad(frame);
         self.vad.accept_waveform(&boosted);
         let detected = self.vad.detected();
@@ -407,7 +458,11 @@ impl Endpoint {
             fallback_segment = Some(segment.samples().to_vec());
             self.vad.pop();
         }
-        let outcome = self.tracker.push(frame, detected, segment_ready);
+        let outcome = if continuous {
+            self.tracker.push_continuous(frame, detected, segment_ready)
+        } else {
+            self.tracker.push(frame, detected, segment_ready)
+        };
         if matches!(outcome, Utterance::Waiting | Utterance::Empty) {
             if let Some(audio) = fallback_segment {
                 if !audio.is_empty() {

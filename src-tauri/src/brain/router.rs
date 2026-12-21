@@ -59,6 +59,10 @@ struct TurnTelemetry<'a> {
     escalation: Option<&'static str>,
     classification: &'static str,
     dropped_reason: Option<&'static str>,
+    input_source: crate::audio::always_on::InputSource,
+    conversation_mode: bool,
+    side_talk_layer: &'static str,
+    ambient_ctx_turns: usize,
 }
 
 impl TurnTelemetry<'_> {
@@ -85,11 +89,22 @@ impl Drop for TurnTelemetry<'_> {
             active_scan_pane_streams = crate::os::live_capture::active_scan_pane_streams(),
             "Debug eval state"
         );
+        let ao_state = crate::audio::always_on::shared_runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state;
         tracing::info!(
             final_transcript = %self.transcript,
             model = self.model,
             route = self.route(),
             classification = self.classification,
+            input_source = self.input_source.as_str(),
+            always_on_state = ao_state.as_str(),
+            always_on_paused_reason = ao_state.paused_reason(),
+            vad_proximity_dropped = false,
+            conversation_mode = self.conversation_mode,
+            side_talk_layer = self.side_talk_layer,
+            ambient_ctx_turns = self.ambient_ctx_turns,
             fast_path = self.model == "fast_path",
             vision_attached = self.vision_attached,
             tools_called = %self.tools_called.join(","),
@@ -184,6 +199,10 @@ impl Brain {
         self.route(app, input, None, None, image_b64, false).await
     }
 
+    pub fn awaiting_answer_now(&self) -> bool {
+        self.rolling_context().awaiting_answer(std::time::Instant::now())
+    }
+
     pub async fn submit_voice(
         &self,
         app: &AppHandle,
@@ -191,6 +210,33 @@ impl Brain {
         guard: OwnedMutexGuard<()>,
         speech: Option<SpeechTurn>,
         whisper_mode: bool,
+    ) -> Result<String> {
+        self.submit_voice_with_source(
+            app,
+            input,
+            guard,
+            speech,
+            whisper_mode,
+            crate::audio::always_on::InputSource::Hotkey,
+            false,
+            false,
+            0.0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_voice_with_source(
+        &self,
+        app: &AppHandle,
+        input: String,
+        guard: OwnedMutexGuard<()>,
+        speech: Option<SpeechTurn>,
+        whisper_mode: bool,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+        conversation_mode: bool,
+        stt_audio_sec: f64,
     ) -> Result<String> {
         if matches!(
             normalized_command(&input).as_str(),
@@ -217,7 +263,18 @@ impl Brain {
         let state = app.state::<AppState>();
         state.set_voice_turn_active(true);
         let result = self
-            .route(app, input, Some(guard), speech, image_b64, whisper_mode)
+            .route_with_source(
+                app,
+                input,
+                Some(guard),
+                speech,
+                image_b64,
+                whisper_mode,
+                input_source,
+                explicit_wake_word,
+                conversation_mode,
+                stt_audio_sec,
+            )
             .await;
         state.set_voice_turn_active(false);
         result
@@ -261,6 +318,29 @@ impl Brain {
         speech: Option<SpeechTurn>,
         image_base64: Option<String>,
         whisper_mode: bool,
+    ) -> Result<String> {
+        let source = if guard.is_some() {
+            crate::audio::always_on::InputSource::Hotkey
+        } else {
+            crate::audio::always_on::InputSource::Typed
+        };
+        self.route_with_source(app, input, guard, speech, image_base64, whisper_mode, source, false, false, 0.0)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_with_source(
+        &self,
+        app: &AppHandle,
+        input: String,
+        guard: Option<OwnedMutexGuard<()>>,
+        speech: Option<SpeechTurn>,
+        image_base64: Option<String>,
+        whisper_mode: bool,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+        conversation_mode: bool,
+        stt_audio_sec: f64,
     ) -> Result<String> {
         let prompt = input.trim();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
@@ -390,6 +470,10 @@ impl Brain {
                         image_base64.as_deref(),
                         &turn_saved,
                         silent_action,
+                        input_source,
+                        explicit_wake_word,
+                        conversation_mode,
+                        stt_audio_sec,
                     )
                     .await?;
                 if let Some(speech) = &speech {
@@ -443,6 +527,14 @@ impl Brain {
         let no_action = matches!(&result, Ok(reply) if reply == NO_ACTION);
         if let Some(reply) = result.as_ref().ok().filter(|_| !no_action && !interrupted) {
             self.rolling_context().note_reply(reply, std::time::Instant::now());
+            if input_source == crate::audio::always_on::InputSource::AlwaysOn {
+                let now = std::time::Instant::now();
+                let mut rt = crate::audio::always_on::shared_runtime()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                rt.ambient_ctx.push(prompt, false, now);
+                rt.budget_guard.record(stt_audio_sec, false, now);
+            }
             crate::os::overlay::finish_reply(app, crate::os::overlay::reply_fade_ms(reply));
         }
         let _ = state.transition(Phase::Idle);
@@ -544,6 +636,8 @@ impl Brain {
         silent_action: bool,
         context_active: bool,
         command_focus: Option<&CommandFocus>,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
         telemetry: &mut TurnTelemetry<'_>,
     ) -> Option<String> {
         use crate::brain::input_fast_path::{self as input, InputCommand};
@@ -570,6 +664,20 @@ impl Brain {
             confirmation_pending: app.state::<Confirmations>().any_pending(),
         };
         let context_active = context_active || input::draft_is_fresh();
+        if crate::audio::always_on::always_on_requires_confirmation(
+            input_source,
+            explicit_wake_word,
+            Some(&app_name),
+            !matches!(command, InputCommand::Escape),
+        ) {
+            tracing::info!(
+                kind = command.kind(),
+                reason = "always_on_confirm_required",
+                app = %app_name,
+                "Input fast path declined; Always-On requires confirmation"
+            );
+            return None;
+        }
         if let Some(reason) = input::fallback_reason_for(&command, &focus, context_active) {
             tracing::info!(kind = command.kind(), reason, app = %app_name, "Input fast path declined; normal routing");
             return None;
@@ -736,6 +844,10 @@ impl Brain {
         image_base64: Option<&str>,
         turn_saved: &AtomicBool,
         silent_action: bool,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+        conversation_mode: bool,
+        stt_audio_sec: f64,
     ) -> Result<String> {
         let voice_mode = speech.is_some();
         let mut telemetry = TurnTelemetry {
@@ -758,6 +870,10 @@ impl Brain {
             escalation: None,
             classification: Classification::Action.as_str(),
             dropped_reason: None,
+            input_source,
+            conversation_mode,
+            side_talk_layer: "none",
+            ambient_ctx_turns: 0,
         };
 
         let command_focus = {
@@ -820,6 +936,8 @@ impl Brain {
                     silent_action,
                     followup_active,
                     command_focus.as_ref(),
+                    input_source,
+                    explicit_wake_word,
                     &mut telemetry,
                 )
                 .await
@@ -920,6 +1038,7 @@ impl Brain {
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
         let mut tools = ToolSession::default();
+        tools.set_input_source(input_source, explicit_wake_word);
         if history_has_outside_content(&messages) {
             tools.mark_untrusted_content();
         }
@@ -1212,10 +1331,26 @@ impl Brain {
         let effective_image = image_base64.or(preattached_image.as_deref());
         let vision_attached = effective_image.is_some();
         telemetry.vision_attached = vision_attached;
+        let (ambient_block, ambient_turns) = if input_source == crate::audio::always_on::InputSource::AlwaysOn {
+            crate::audio::always_on::shared_runtime()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ambient_ctx
+                .dynamic_context_block(std::time::Instant::now())
+        } else {
+            (None, 0)
+        };
+        telemetry.ambient_ctx_turns = ambient_turns;
+        let combined_context = match (preattached_context.take(), ambient_block) {
+            (Some(scr), Some(amb)) => Some(format!("{scr}\n{amb}")),
+            (Some(scr), None) => Some(scr),
+            (None, Some(amb)) => Some(amb),
+            (None, None) => None,
+        };
         messages.push(build_user_message_with_context(
             prompt,
             effective_image,
-            preattached_context.as_deref(),
+            combined_context.as_deref(),
         ));
 
         let key = self.api.key().await?;
@@ -1224,12 +1359,17 @@ impl Brain {
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
         let pointing_has_screen = screen_index_attached || vision_attached;
+        let always_on_hint = (input_source == crate::audio::always_on::InputSource::AlwaysOn)
+            .then(|| crate::audio::always_on::ALWAYS_ON_EXECUTION_HINT.to_owned());
         let execution_hint = join_hints(
-            turn_execution_hint_with_pointing(
-                prompt,
-                !history.is_empty(),
-                user_save_requested,
-                pointing_query && pointing_has_screen,
+            join_hints(
+                turn_execution_hint_with_pointing(
+                    prompt,
+                    !history.is_empty(),
+                    user_save_requested,
+                    pointing_query && pointing_has_screen,
+                ),
+                always_on_hint,
             ),
             context_hint,
         );
@@ -1493,6 +1633,30 @@ impl Brain {
                         hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
                         hud::emit(app, ChiefEvent::Progress { text: String::new() });
                         telemetry.classification = Classification::SideTalk.as_str();
+                        telemetry.side_talk_layer = "layer2_haiku";
+                        if input_source == crate::audio::always_on::InputSource::AlwaysOn {
+                            let now = std::time::Instant::now();
+                            let (conv_mode, tripped, ao_state) = {
+                                let mut rt = crate::audio::always_on::shared_runtime()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                rt.ambient_ctx.push(prompt, true, now);
+                                let conv = rt.filter.record_model_side_talk(now);
+                                let tripped = rt.budget_guard.record(stt_audio_sec, true, now)
+                                    && rt.pause_for_budget();
+                                (conv, tripped, rt.state)
+                            };
+                            telemetry.conversation_mode = conv_mode;
+                            if tripped {
+                                crate::audio::publish_always_on(app, ao_state);
+                                hud::emit(
+                                    app,
+                                    ChiefEvent::Notice {
+                                        text: "Always-On на паузе: много фоновой речи.".into(),
+                                    },
+                                );
+                            }
+                        }
                         turn_saved.store(true, Ordering::Release);
                         return Ok(NO_ACTION.into());
                     }

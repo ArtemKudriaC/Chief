@@ -628,6 +628,20 @@ const handlers = {
     syncWave();
     syncContent();
   },
+  always_on(event) {
+    const state = typeof event.state === "string" ? event.state : "off";
+    hud.dataset.alwaysOn = state;
+    if (orbButton) {
+      if (state === "listening") orbButton.title = "Always-On listening (click to disable)";
+      else if (state === "paused") {
+        orbButton.title = event.reason === "active_call"
+          ? "Always-On paused during call (hotkey still works)"
+          : "Always-On paused (click to resume)";
+      } else {
+        orbButton.title = "Click to enable Always-On listening";
+      }
+    }
+  },
   dismiss_caption: () => dismissCaption(),
 };
 
@@ -683,7 +697,7 @@ Promise.all([
 ]).then(() => invoke("hud_ready")).catch(console.error);
 
 stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
-orbButton?.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
+orbButton?.addEventListener("click", () => invoke("hud_toggle_always_on").catch(console.error));
 orbButton?.addEventListener("contextmenu", (event) => {
   event.preventDefault();
   invoke("hud_menu").catch(console.error);

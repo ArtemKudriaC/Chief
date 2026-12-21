@@ -271,6 +271,26 @@ p, h2, h3, pre { margin: 0; }
   animation: none;
 }
 
+/* Always-On active ready state (subtle luminous cyan-teal aura) */
+.hud[data-always-on="listening"][data-mode="idle"]:not(.muted) .orb {
+  background: radial-gradient(circle at 32% 28%, #ecfeff 0%, #38bdf8 52%, #0284c7 100%);
+  box-shadow: 0 0 11px rgba(56, 189, 248, 0.5), inset 0 1px 1.5px rgba(255, 255, 255, 0.7);
+  animation: orb-idle 2.4s ease-in-out infinite;
+}
+
+.hud[data-always-on="listening"][data-mode="idle"]:not(.muted) .orb-halo {
+  opacity: 0.42;
+  background: radial-gradient(circle, rgba(56, 189, 248, 0.32) 0%, transparent 72%);
+}
+
+/* Always-On paused (active call or ambient budget guard) */
+.hud[data-always-on="paused"][data-mode="idle"] .orb {
+  background: radial-gradient(circle at 35% 30%, rgba(254, 243, 199, 0.65), rgba(245, 158, 11, 0.55) 60%, rgba(180, 83, 9, 0.72));
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.25);
+  opacity: 0.68;
+  animation: none;
+}
+
 .pill .icon.stop {
   inline-size: 24px;
   block-size: 24px;

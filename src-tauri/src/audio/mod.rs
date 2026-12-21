@@ -1,4 +1,5 @@
 mod aec;
+pub mod always_on;
 mod barge_in;
 pub mod capture;
 pub mod duplex;
@@ -56,6 +57,7 @@ const BARGE_IN_WHISPER_PROMPT: &str =
 
 enum Control {
     Mic,
+    SetAlwaysOn(bool),
     Push(bool),
     FollowUp {
         grace_ms: u32,
@@ -171,6 +173,27 @@ impl RuntimeAudio {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|audio| audio.mic.clone())
+    }
+
+    pub fn toggle_always_on(&self, app: &AppHandle) {
+        let next = {
+            let mut rt = always_on::shared_runtime()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let enable = rt.state != always_on::AlwaysOnState::Listening;
+            rt.set_enabled(enable)
+        };
+        let enabled = next == always_on::AlwaysOnState::Listening;
+        if enabled && !app.state::<AppState>().mic_enabled() {
+            self.toggle(app);
+        }
+        let _ = app
+            .state::<crate::config::LiveConfig>()
+            .edit(|cfg| cfg.audio.always_on = enabled);
+        publish_always_on(app, next);
+        if let Some(mic) = self.mic() {
+            let _ = mic.send(Control::SetAlwaysOn(enabled));
+        }
     }
 
     pub fn push_to_talk(&self, pressed: bool) {
@@ -364,6 +387,7 @@ struct Recording {
     meta: CaptureMeta,
     whisper_mode: bool,
     ptt_active_rms: f32,
+    input_source: always_on::InputSource,
 }
 
 /// Computes active-speech RMS over the top 50% loudest 20ms frames in a raw capture buffer,
@@ -660,6 +684,16 @@ fn capture_loop(
     partial_gate.cloud = cloud;
     let mut barge_in_gate = BargeInGate::default();
     let mut tts_tail = TtsTail::default();
+    let mut always_on_enabled = config.always_on;
+    let mut always_on_active_utterance = false;
+    let mut last_call_poll = Instant::now() - Duration::from_secs(10);
+    {
+        let mut rt = always_on::shared_runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let st = rt.set_enabled(always_on_enabled);
+        publish_always_on(&app, st);
+    }
 
     let ensure_duplex = |duplex: &mut Option<VpioUnit>,
                          cpal_stream: &mut Option<cpal::Stream>,
@@ -745,7 +779,23 @@ fn capture_loop(
                         teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                         return;
                     }
+                    Ok(Control::SetAlwaysOn(enabled)) => {
+                        always_on_enabled = enabled;
+                        always_on_active_utterance = false;
+                        if let Some((wake, endpoint)) = &mut detectors {
+                            wake.reset();
+                            endpoint.reset();
+                        }
+                    }
                     Ok(Control::Push(true)) if held.is_none() && state.mic_enabled() && (duplex.is_some() || cpal_stream.is_some()) => {
+                        // Hotkey always has high priority and clears Always-On conversation_mode.
+                        always_on_active_utterance = false;
+                        {
+                            let mut rt = always_on::shared_runtime()
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            rt.filter.reset();
+                        }
                         if in_followup {
                             in_followup = false;
                             if let Some(m) = followup_metrics.take() {
@@ -851,6 +901,7 @@ fn capture_loop(
                                         meta,
                                         whisper_mode,
                                         active_rms,
+                                        always_on::InputSource::Hotkey,
                                         &mut rms_meter,
                                     );
                                     barge_in_gate.reset();
@@ -1280,6 +1331,7 @@ fn capture_loop(
                             meta,
                             whisper_mode,
                             active_rms,
+                            always_on::InputSource::Hotkey,
                             &mut rms_meter,
                         );
                         held = None;
@@ -1368,6 +1420,7 @@ fn capture_loop(
                                 meta,
                                 false,
                                 active_rms,
+                                always_on::InputSource::Hotkey,
                                 &mut rms_meter,
                             );
                             barge_in_gate.reset();
@@ -1547,6 +1600,7 @@ fn capture_loop(
                             meta,
                             whisper_mode,
                             active_rms,
+                            always_on::InputSource::Hotkey,
                             &mut rms_meter,
                         );
                         held = None;
@@ -1667,6 +1721,77 @@ fn capture_loop(
                         }
                     }
                     continue;
+                } else if poll_always_on_listening(&app, always_on_enabled, &mut last_call_poll) {
+                    // Continuous Always-On local VAD in silence:
+                    // ElevenLabs WS stays closed ($0) and `live_capture` 2fps ring does NOT run
+                    // until Silero VAD confirms `speech_detected` AND passes the proximity floor!
+                    let was_speaking = endpoint.speech_started();
+                    let outcome = endpoint.accept_continuous(&frame.samples);
+                    if !was_speaking && endpoint.speech_started() {
+                        let onset_rms = ptt_active_rms(endpoint.live_samples());
+                        let (near_enough, rms_db) =
+                            always_on::passes_proximity_gate(onset_rms, config.always_on_min_rms_db);
+                        if !near_enough {
+                            tracing::info!(
+                                input_source = "always_on",
+                                always_on_state = "listening",
+                                vad_proximity_dropped = true,
+                                rms_db = format!("{rms_db:.1}"),
+                                min_rms_db = format!("{:.1}", config.always_on_min_rms_db),
+                                "Always-On proximity gate dropped quiet/distant speech locally"
+                            );
+                            endpoint.reset();
+                            continue;
+                        }
+                        if always_on::should_activate_cloud_and_capture(true, true) {
+                            target = begin_capture(&app, "always_on");
+                            if target.is_some() {
+                                always_on_active_utterance = true;
+                                rms_meter.reset();
+                                level_at = Instant::now() - LEVEL_INTERVAL;
+                                crate::os::live_capture::trigger_speech_onset_prestage(&app);
+                                maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
+                            } else {
+                                endpoint.reset();
+                            }
+                        }
+                        continue;
+                    }
+                    match outcome {
+                        Utterance::Speech(samples) => {
+                            let active_rms = ptt_active_rms(&samples);
+                            let (near_enough, rms_db) =
+                                always_on::passes_proximity_gate(active_rms, config.always_on_min_rms_db);
+                            if !near_enough {
+                                tracing::info!(
+                                    input_source = "always_on",
+                                    always_on_state = "listening",
+                                    vad_proximity_dropped = true,
+                                    rms_db = format!("{rms_db:.1}"),
+                                    min_rms_db = format!("{:.1}", config.always_on_min_rms_db),
+                                    "Always-On proximity gate dropped quiet utterance locally"
+                                );
+                                partial_gate.reset_and_abort();
+                                continue;
+                            }
+                            if let Some(guard_target) = begin_capture(&app, "always_on") {
+                                let meta = capture_meta(None);
+                                submit_recording(
+                                    &app,
+                                    &utterances,
+                                    Some(guard_target),
+                                    samples,
+                                    meta,
+                                    false,
+                                    active_rms,
+                                    always_on::InputSource::AlwaysOn,
+                                    &mut rms_meter,
+                                );
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    }
                 } else if let Some(tail) = wake.accept(&frame.samples) {
                     tracing::debug!("Chief wake word detected");
                     partial_gate.reset_and_abort();
@@ -1723,9 +1848,33 @@ fn capture_loop(
                             hud::emit(&app, ChiefEvent::FollowUp { active: false });
                         }
                         let is_turn = matches!(target, Some(Target::Turn(_)));
+                        let source = if std::mem::take(&mut always_on_active_utterance) {
+                            always_on::InputSource::AlwaysOn
+                        } else {
+                            always_on::InputSource::Hotkey
+                        };
                         partial_gate.reset_and_abort();
                         let meta = capture_meta(None);
                         let active_rms = ptt_active_rms(&samples);
+                        if source == always_on::InputSource::AlwaysOn {
+                            let (near_enough, rms_db) =
+                                always_on::passes_proximity_gate(active_rms, config.always_on_min_rms_db);
+                            if !near_enough {
+                                tracing::info!(
+                                    input_source = "always_on",
+                                    always_on_state = "listening",
+                                    vad_proximity_dropped = true,
+                                    rms_db = format!("{rms_db:.1}"),
+                                    min_rms_db = format!("{:.1}", config.always_on_min_rms_db),
+                                    "Always-On proximity gate dropped quiet speech before STT"
+                                );
+                                bill_abandoned_cloud(&app, partial_gate.cloud.as_deref());
+                                finish_capture(&app, target.take(), &mut rms_meter);
+                                wake.reset();
+                                endpoint.reset();
+                                continue;
+                            }
+                        }
                         if is_turn && config.tts_active() {
                             playback.prewarm_sidecar();
                         }
@@ -1737,6 +1886,7 @@ fn capture_loop(
                             meta,
                             false,
                             active_rms,
+                            source,
                             &mut rms_meter,
                         );
                         barge_in_gate.reset();
@@ -1833,6 +1983,7 @@ fn submit_recording(
     meta: CaptureMeta,
     whisper_mode: bool,
     ptt_active_rms: f32,
+    input_source: always_on::InputSource,
     rms_meter: &mut RmsMeter,
 ) {
     if let Some(target) = target {
@@ -1856,11 +2007,55 @@ fn submit_recording(
                 meta,
                 whisper_mode,
                 ptt_active_rms,
+                input_source,
             })
         {
             finish_capture(app, Some(recording.target), rms_meter);
         }
     }
+}
+
+pub(crate) fn publish_always_on(app: &AppHandle, st: always_on::AlwaysOnState) {
+    tracing::info!(
+        always_on_state = st.as_str(),
+        always_on_paused_reason = st.paused_reason(),
+        "Always-On state updated"
+    );
+    hud::emit(
+        app,
+        ChiefEvent::AlwaysOn {
+            state: st.ui_state(),
+            reason: (st.paused_reason() != "none").then(|| st.paused_reason()),
+        },
+    );
+}
+
+fn poll_always_on_listening(
+    app: &AppHandle,
+    always_on_enabled: bool,
+    last_call_poll: &mut Instant,
+) -> bool {
+    if !always_on_enabled {
+        return false;
+    }
+    if last_call_poll.elapsed() >= Duration::from_secs(2) {
+        *last_call_poll = Instant::now();
+        let call_active = always_on::detect_active_call();
+        let changed = always_on::shared_runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_call_status(call_active);
+        if let Some(new_state) = changed {
+            publish_always_on(app, new_state);
+        }
+    }
+    app.state::<AppState>().phase() == Phase::Idle
+        && !app.state::<Confirmations>().any_pending()
+        && always_on::shared_runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .is_listening()
 }
 
 fn begin_barge_in_capture(app: &AppHandle) -> Option<Target> {
@@ -2280,6 +2475,8 @@ fn transcribe(
                         continue;
                     }
                 };
+                let raw_transcript = text.clone();
+                let had_explicit_wake = always_on::has_explicit_wake_word(&raw_transcript);
                 let text = if is_confirm {
                     clean_partial(&text)
                 } else {
@@ -2307,6 +2504,67 @@ fn transcribe(
                         let _ = mic_ctrl.send(Control::EndVoiceSession);
                     }
                     Target::Turn(guard) => {
+                        let input_source = recording.input_source;
+                        let mut conversation_mode = false;
+                        if input_source == always_on::InputSource::AlwaysOn {
+                            let now = Instant::now();
+                            let confirm_pending = app.state::<Confirmations>().any_pending();
+                            let awaiting_answer = app.state::<Brain>().awaiting_answer_now();
+                            let (verdict, budget_tripped, ao_state) = {
+                                let mut rt = always_on::shared_runtime()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let verdict = rt.filter.evaluate(
+                                    &raw_transcript,
+                                    confirm_pending,
+                                    awaiting_answer,
+                                    now,
+                                );
+                                let mut tripped = false;
+                                if matches!(verdict, always_on::Layer1Verdict::Drop { .. }) {
+                                    rt.ambient_ctx.push(&raw_transcript, true, now);
+                                    if rt.budget_guard.record(stt_audio_sec, true, now) {
+                                        tripped = rt.pause_for_budget();
+                                    }
+                                }
+                                (verdict, tripped, rt.state)
+                            };
+                            if budget_tripped {
+                                publish_always_on(&app, ao_state);
+                                hud::emit(
+                                    &app,
+                                    ChiefEvent::Notice {
+                                        text: "Always-On на паузе: много фоновой речи.".into(),
+                                    },
+                                );
+                            }
+                            match verdict {
+                                always_on::Layer1Verdict::Drop {
+                                    layer,
+                                    conversation_mode: conv_mode,
+                                } => {
+                                    tracing::info!(
+                                        input_source = input_source.as_str(),
+                                        always_on_state = ao_state.as_str(),
+                                        always_on_paused_reason = ao_state.paused_reason(),
+                                        vad_proximity_dropped = false,
+                                        conversation_mode = conv_mode,
+                                        side_talk_layer = layer,
+                                        ambient_ctx_turns = 0usize,
+                                        "Always-On Layer-1 side_talk filtered silently"
+                                    );
+                                    finish_capture(&app, Some(Target::Turn(guard)), &mut dummy_meter);
+                                    let _ = mic_ctrl.send(Control::EndVoiceSession);
+                                    continue;
+                                }
+                                always_on::Layer1Verdict::Pass {
+                                    conversation_mode: conv_mode,
+                                    ..
+                                } => {
+                                    conversation_mode = conv_mode;
+                                }
+                            }
+                        }
                         let whisper_mode = recording.whisper_mode;
                         let tts_enabled = app
                             .state::<crate::config::LiveConfig>()
@@ -2324,7 +2582,17 @@ fn transcribe(
                         tauri::async_runtime::spawn(async move {
                             if let Err(error) = app
                                 .state::<Brain>()
-                                .submit_voice(&app, text, guard, voice, whisper_mode)
+                                .submit_voice_with_source(
+                                    &app,
+                                    text,
+                                    guard,
+                                    voice,
+                                    whisper_mode,
+                                    input_source,
+                                    had_explicit_wake,
+                                    conversation_mode,
+                                    stt_audio_sec,
+                                )
                                 .await
                             {
                                 tracing::debug!(%error, "Chief voice turn finished with an error");

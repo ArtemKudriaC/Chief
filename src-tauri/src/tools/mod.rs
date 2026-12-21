@@ -153,6 +153,8 @@ pub struct ToolSession {
     user_requested_file_save: bool,
     user_requested_text_entry: bool,
     user_requested_submit: bool,
+    input_source: crate::audio::always_on::InputSource,
+    explicit_wake_word: bool,
     active_chat_target: Option<(String, String)>,
     pending_unverified_chat: Option<(String, String)>,
     last_scan_scrolled: bool,
@@ -257,7 +259,7 @@ impl Registry {
             }
         }
         if let Operation::UiAct(ref steps) = prepared.operation {
-            let class = sequence::classify_sequence_safety_with_frame(
+            let mut class = sequence::classify_sequence_safety_with_frame(
                 steps,
                 session.live_screen_index.as_ref(),
                 &session.som_tags,
@@ -266,6 +268,27 @@ impl Registry {
                 session.user_requested_submit,
             )
             .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?;
+            let target_app = session
+                .live_screen_index
+                .as_ref()
+                .map(|idx| idx.app_name.as_str());
+            let has_mutating_step = steps.iter().any(|step| {
+                matches!(
+                    step,
+                    sequence::UiStep::TypeText { .. }
+                        | sequence::UiStep::Drag { .. }
+                        | sequence::UiStep::Hotkey { .. }
+                        | sequence::UiStep::AxMenuInvoke { .. }
+                )
+            });
+            if crate::audio::always_on::always_on_requires_confirmation(
+                session.input_source,
+                session.explicit_wake_word,
+                target_app,
+                has_mutating_step,
+            ) {
+                class = ActionClass::MutatingExternal;
+            }
             if class == ActionClass::ReadNavigation {
                 prepared.approval = None;
             } else {
@@ -318,9 +341,16 @@ impl Registry {
             }
         }
         // Writing/updating a safe user-requested text/markdown output file after the user
-        // explicitly asked to collect and save items does not require a second confirmation.
+        // explicitly asked to collect and save items does not require a second confirmation,
+        // EXCEPT when originating from Always-On without an explicit wake word (fail-closed).
         if matches!(prepared.operation, Operation::SaveTextFile { .. })
             && session.user_requested_file_save
+            && !crate::audio::always_on::always_on_requires_confirmation(
+                session.input_source,
+                session.explicit_wake_word,
+                None,
+                true,
+            )
         {
             prepared.approval = None;
         }
@@ -635,6 +665,15 @@ impl ToolSession {
 
     pub fn set_user_requested_file_save(&mut self, requested: bool) {
         self.user_requested_file_save = requested;
+    }
+
+    pub fn set_input_source(
+        &mut self,
+        source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+    ) {
+        self.input_source = source;
+        self.explicit_wake_word = explicit_wake_word;
     }
 
     pub fn record_active_chat(&mut self, app_name: &str, target_chat: &str) {
