@@ -752,4 +752,18 @@ mod tests {
         );
         assert_eq!(sonnet_req["tool_choice"]["type"], "auto");
     }
+
+    #[test]
+    fn forcing_the_tool_call_keeps_the_cached_prefix_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::Registry::new(dir.path()).unwrap();
+        let tools = registry.definitions_for_model(Model::Haiku, true).0;
+        let body = |forced| request_body_with_options(Model::Haiku, &[], tools.clone(), "memo", true, None, forced);
+        let (auto, any) = (body(false), body(true));
+        assert_eq!(any["tool_choice"]["type"], "any");
+        assert_eq!(serde_json::to_string(&auto["tools"]).unwrap(), serde_json::to_string(&any["tools"]).unwrap());
+        assert_eq!(auto["system"][0], any["system"][0], "static system block");
+        assert_eq!(auto["system"][1], any["system"][1], "memory block");
+        assert_eq!(serde_json::to_string(&any["tools"]).unwrap().len(), 7338, "Haiku tools pin unchanged");
+    }
 }
