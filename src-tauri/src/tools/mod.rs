@@ -539,11 +539,16 @@ impl Registry {
 }
 
 impl ToolSession {
-    /// MEDIUM for the first `capture_screen` of a turn, HIGH for every retry after it.
+    /// MEDIUM for the first `capture_screen` of a turn (or after a successful `ui_act`),
+    /// HIGH when consecutive `capture_screen` retries are requested without an intervening action.
     pub fn next_vision_resolution(&mut self) -> crate::os::live_capture::VisionResolution {
         let res = crate::os::live_capture::VisionResolution::for_attempt(self.vision_captures);
         self.vision_captures += 1;
         res
+    }
+
+    pub fn reset_vision_captures(&mut self) {
+        self.vision_captures = 0;
     }
 
     pub fn mark_untrusted_content(&mut self) {
@@ -600,29 +605,27 @@ impl ToolSession {
             image_height: meta.image_height,
             display: meta.captured_display.unwrap_or(display),
         });
-        if !self.live_screen_index.as_ref().is_some_and(|index| {
-            index.pid == meta.pid && index.window_rect == window_rect
-        }) {
-            self.live_screen_index = Some(screen_index::ScreenIndex {
-                captured_at: std::time::Instant::now(),
-                app_name: meta.app_name,
-                pid: meta.pid,
-                window_title: String::new(),
-                display,
-                window_rect,
-                frame_fingerprint: 0,
-                nodes: Vec::new(),
-                ax_elapsed_ms: 0,
-                ax_timed_out: false,
-                ocr_elapsed_ms: 0,
-                delta: Default::default(),
-                cursor: None,
-                hovered_node_id: None,
-                selected_text: None,
-                active_url: None,
-                open_windows: Vec::new(),
-            });
-        }
+        // Always clear stale AX/OCR nodes whenever a fresh screenshot is captured so earlier
+        // `node_id` / `text_query` targets cannot resolve to pre-click element positions.
+        self.live_screen_index = Some(screen_index::ScreenIndex {
+            captured_at: std::time::Instant::now(),
+            app_name: meta.app_name,
+            pid: meta.pid,
+            window_title: String::new(),
+            display,
+            window_rect,
+            frame_fingerprint: 0,
+            nodes: Vec::new(),
+            ax_elapsed_ms: 0,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 0,
+            delta: Default::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
+        });
     }
 
     pub fn set_user_requested_text_entry(&mut self, requested: bool) {
@@ -868,10 +871,11 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Run 1–6 macOS GUI steps. For a target visible in the first screenshot, batch [click, type_text] or [click, type_text, hotkey] in one call. Include a hotkey only when requested. Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query.",
+                "description": "Run 1–6 macOS GUI steps. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
+                        "done": {"type": "boolean"},
                         "steps": {
                             "type": "array",
                             "minItems": 1,
@@ -1162,6 +1166,11 @@ impl Tool for Builtin {
                 }))
             }
             Self::UiAct => {
+                if let Some(done) = input.get("done") {
+                    if !done.is_null() && !done.is_boolean() {
+                        bail!("ui_act done must be a boolean");
+                    }
+                }
                 let raw_steps = input
                     .get("steps")
                     .context("ui_act requires a steps array")?;

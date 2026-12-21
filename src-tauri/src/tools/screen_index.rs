@@ -825,8 +825,10 @@ pub fn is_gui_action_prompt(prompt: &str) -> bool {
         || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
             matches!(
                 word,
-                "кликни" | "нажми" | "отправь" | "выбери" | "перетащи" | "сюда" | "туда"
-                    | "click" | "press" | "send" | "submit" | "drag" | "select"
+                "кликни" | "кликай" | "кликнуть" | "нажми" | "нажимай" | "нажимать"
+                    | "щёлкни" | "щелкни" | "щёлкай" | "щелкай" | "тапни" | "тапай"
+                    | "отправь" | "выбери" | "выбирай" | "перетащи" | "сюда" | "туда"
+                    | "click" | "press" | "tap" | "send" | "submit" | "drag" | "select"
             )
         })
 }
@@ -836,8 +838,10 @@ pub fn needs_visual_target(prompt: &str) -> bool {
         || prompt.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).any(|word| {
             matches!(
                 word,
-                "кликни" | "нажми" | "выбери" | "перетащи" | "сюда" | "туда" | "click" | "press" | "drag"
-                    | "select"
+                "кликни" | "кликай" | "кликнуть" | "нажми" | "нажимай" | "нажимать"
+                    | "щёлкни" | "щелкни" | "щёлкай" | "щелкай" | "тапни" | "тапай"
+                    | "выбери" | "выбирай" | "перетащи" | "сюда" | "туда"
+                    | "click" | "press" | "tap" | "drag" | "select"
             )
         })
 }
@@ -1277,18 +1281,27 @@ pub fn encode_logical_crop_with_som_jpeg(
     let out_h = resized.height();
     let mut rgb_out = resized.to_rgb8();
 
+    // Derive the exact logical rectangle corresponding to the cropped pixel region [x0..x0+cw, y0..y0+ch]
+    // so Retina/fractional-scale/offset window crops invert back to global logical coordinates without drift.
+    let actual_container = LogicalRect::new(
+        frame.display.bounds.x + f64::from(x0) / scale_x,
+        frame.display.bounds.y + f64::from(y0) / scale_y,
+        f64::from(cw) / scale_x,
+        f64::from(ch) / scale_y,
+    );
+
     // Stamp compact OCR-subtracted Set-of-Mark badges on unlabeled icon controls inside this crop.
     if !som_tags.is_empty() {
-        let sx = f64::from(out_w) / clamped.width.max(1.0);
-        let sy = f64::from(out_h) / clamped.height.max(1.0);
+        let sx = f64::from(out_w) / actual_container.width.max(1.0);
+        let sy = f64::from(out_h) / actual_container.height.max(1.0);
         let buf = rgb_out.as_mut();
         for tag in som_tags {
             let center = tag.rect.center();
-            if !clamped.contains_point(center) {
+            if !actual_container.contains_point(center) {
                 continue;
             }
-            let px = ((tag.rect.x - clamped.x) * sx).round() as i32;
-            let py = ((tag.rect.y - clamped.y) * sy).round() as i32;
+            let px = ((tag.rect.x - actual_container.x) * sx).round() as i32;
+            let py = ((tag.rect.y - actual_container.y) * sy).round() as i32;
             draw_som_badge(buf, out_w, out_h, px, py, tag.id);
         }
     }
@@ -1298,7 +1311,7 @@ pub fn encode_logical_crop_with_som_jpeg(
     enc.encode_image(&image::DynamicImage::ImageRgb8(rgb_out)).ok()?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     let geom = ImageFrameGeometry {
-        container: clamped,
+        container: actual_container,
         image_width: out_w,
         image_height: out_h,
         display: frame.display,
