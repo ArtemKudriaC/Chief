@@ -928,6 +928,8 @@ pub struct UiActBlocked {
     completed_steps: usize,
     /// Labels of the steps that ran, as in the success summary.
     completed: Vec<String>,
+    /// Label of the step that may or may not have taken effect.
+    unconfirmed: Option<String>,
     unconfirmed_step: Option<serde_json::Value>,
     unexecuted_steps: Vec<serde_json::Value>,
 }
@@ -939,6 +941,7 @@ impl UiActBlocked {
             dropped_reason: "precheck",
             completed_steps: 0,
             completed: Vec::new(),
+            unconfirmed: None,
             unconfirmed_step: None,
             unexecuted_steps: [("click_labels", "text_query"), ("click_nodes", "node_id")]
                 .iter()
@@ -957,14 +960,23 @@ impl UiActBlocked {
             dropped_reason: "step_error",
             completed_steps,
             completed: Vec::new(),
+            unconfirmed: attempted.then(|| remaining[0].short_label()),
             unconfirmed_step: attempted.then(|| json!(remaining[0])),
             unexecuted_steps: remaining[usize::from(attempted)..].iter().map(|step| json!(step)).collect(),
         }
     }
 
-    pub(crate) fn completed(mut self, labels: Vec<String>) -> Self {
-        self.completed = labels;
+    /// Names the steps by what was on the screen: node ids mean nothing once the index is replaced.
+    pub(crate) fn labelled(mut self, completed: Vec<String>, unconfirmed: Option<String>) -> Self {
+        self.completed = completed;
+        self.unconfirmed = unconfirmed.or(self.unconfirmed);
         self
+    }
+
+    /// Adds the steps that ran before a pause to the report of the resumed rest.
+    pub(crate) fn add_earlier_steps(&mut self, earlier: Vec<String>) {
+        self.completed_steps += earlier.len();
+        self.completed.splice(0..0, earlier);
     }
 
     fn dropped(mut self, reason: &'static str) -> Self {
@@ -980,6 +992,7 @@ impl UiActBlocked {
             "dropped_reason": self.dropped_reason,
             "completed_steps": self.completed_steps,
             "completed": self.completed,
+            "unconfirmed": self.unconfirmed,
             "unconfirmed_step": self.unconfirmed_step,
             "unexecuted_steps": self.unexecuted_steps,
         })
@@ -1002,6 +1015,30 @@ pub struct SequenceRunOutcome {
     pub settle_ms: u64,
     /// Where the last click landed, so the post-action wait can watch that spot repaint.
     pub last_click: Option<LogicalPoint>,
+}
+
+impl SequenceRunOutcome {
+    /// The model and the loop digest read only the last result, so a resumed batch has to name the
+    /// steps that ran before the pause as well.
+    pub(crate) fn add_earlier_steps(&mut self, earlier: Vec<String>) {
+        if earlier.is_empty() {
+            return;
+        }
+        match &mut self.output {
+            Ok(output) => {
+                if let Some(text) = output.content[0]["text"].as_str() {
+                    output.content[0]["text"] =
+                        json!(text.replacen("ms): ", &format!("ms): {} -> ", earlier.join(" -> ")), 1));
+                }
+            }
+            Err(blocked) => blocked.add_earlier_steps(earlier),
+        }
+    }
+}
+
+fn click_label(target: &StepTarget, node: &ScreenNode) -> String {
+    let text: String = node.text.chars().take(24).collect();
+    format!("click({} \"{text}\")", target.describe())
 }
 
 pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
@@ -1577,8 +1614,7 @@ pub async fn run_ui_act_sequence(
                         // The label outlives the node id, which the next index retires.
                         completed_log.push(match &resolved.expected_node {
                             Some(node) if !is_double && target.node_id.is_some() => {
-                                let text: String = node.text.chars().take(24).collect();
-                                format!("click({} \"{text}\")", target.describe())
+                                click_label(target, node)
                             }
                             _ => label,
                         });
@@ -1891,9 +1927,16 @@ pub async fn run_ui_act_sequence(
                     speech_frozen(),
                 );
                 tracing::info!(step = step_idx + 1, attempted, ?step_ms, dropped_reason, %reason, "ui_act blocked");
+                let unconfirmed = match step {
+                    UiStep::Click { target } | UiStep::DoubleClick { target } if attempted => index
+                        .as_ref()
+                        .and_then(|idx| idx.node_by_id(target.node_id?))
+                        .map(|node| click_label(target, node)),
+                    _ => None,
+                };
                 return Ok(SequenceRunOutcome {
                     output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)
-                        .completed(completed_log)
+                        .labelled(completed_log, unconfirmed)
                         .dropped(dropped_reason)),
                     paused_by_speech: speech_frozen(),
                     paused_by_pointer: pauses_turn(crate::os::pointer_guard::tripped_reason()),

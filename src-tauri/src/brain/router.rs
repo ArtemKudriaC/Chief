@@ -2165,8 +2165,10 @@ impl Brain {
                                 telemetry.settle_ms += outcome.settle_ms;
                             }
                             drop(freeze_guard);
+                            let earlier = completed_labels(&report_text);
                             match resumed {
-                                Ok(outcome) => {
+                                Ok(mut outcome) => {
+                                    outcome.add_earlier_steps(earlier);
                                     acted_at = std::time::Instant::now();
                                     last_click = outcome.last_click;
                                     if outcome.paused_by_speech {
@@ -2185,7 +2187,13 @@ impl Brain {
                                     }
                                 }
                                 Err(error) => {
-                                    result = Err(error);
+                                    result = Err(match error.downcast::<crate::tools::sequence::UiActBlocked>() {
+                                        Ok(mut blocked) => {
+                                            blocked.add_earlier_steps(earlier);
+                                            blocked.into()
+                                        }
+                                        Err(error) => error,
+                                    });
                                     break;
                                 }
                             }
@@ -2937,9 +2945,11 @@ impl LoopDigest {
             for step in blocked["completed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 self.record(step);
             }
+            if let Some(step) = blocked["unconfirmed"].as_str() {
+                self.record(&format!("unconfirmed {step}"));
+            }
             let left = blocked["unexecuted_steps"].as_array().map_or(0, Vec::len);
-            let unsure = if blocked["unconfirmed_step"].is_null() { "" } else { "one step unconfirmed, " };
-            self.push_recent(format!("[batch stopped: {unsure}{left} steps not run]"));
+            self.push_recent(format!("[batch stopped: {left} steps not run]"));
         }
     }
 
@@ -2980,7 +2990,8 @@ impl LoopDigest {
 
 /// Keeps an active loop's request small: the user's message, then the last `keep` rounds. Only
 /// whole `ui_act` / `capture_screen` pairs go, so every `tool_result` keeps its `tool_use`; a pair
-/// that also carries user text (a steer or a nudge) stays.
+/// that also carries user text (a steer or a nudge) stays, and so does one with the model's own
+/// text or thinking: it may hold the only copy of something read on an earlier screen.
 fn slide_loop_window(
     messages: &mut Vec<Value>,
     turn_start: usize,
@@ -2988,15 +2999,14 @@ fn slide_loop_window(
     digest: &mut LoopDigest,
 ) {
     let is_droppable = |pair: &[Value]| {
-        let tools: Vec<&Value> = pair[0]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|b| b["type"] == "tool_use")
-            .collect();
         pair[0]["role"] == "assistant"
-            && !tools.is_empty()
-            && tools.iter().all(|b| matches!(b["name"].as_str(), Some("ui_act" | "capture_screen")))
+            && pair[0]["content"].as_array().is_some_and(|blocks| {
+                !blocks.is_empty()
+                    && blocks.iter().all(|b| {
+                        b["type"] == "tool_use"
+                            && matches!(b["name"].as_str(), Some("ui_act" | "capture_screen"))
+                    })
+            })
             && pair[1]["role"] == "user"
             && pair[1]["content"]
                 .as_array()
@@ -4021,6 +4031,12 @@ async fn restore_focus_after_card(before: Option<i32>) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tracing::warn!(pid, waited_ms = FOCUS_RESTORE_WAIT.as_millis() as u64, "focus_restore_after_card timed out");
+}
+
+/// Labels of the steps that ran, from a blocked `ui_act` payload.
+fn completed_labels(report: &str) -> Vec<String> {
+    let report: Value = serde_json::from_str(report).unwrap_or_default();
+    serde_json::from_value(report["completed"].clone()).unwrap_or_default()
 }
 
 fn ui_steps_from_blocked(
@@ -5949,13 +5965,64 @@ mod tests {
             .map(|id| serde_json::from_value(json!({"op": "click", "target": {"node_id": id}})).unwrap())
             .collect();
         let payload = crate::tools::sequence::UiActBlocked::during(&steps, 1, true, "boom".into())
-            .completed(vec!["click(#1 \"One\")".into()])
+            .labelled(vec!["click(#1 \"One\")".into()], Some("click(#2 \"Two\")".into()))
             .payload();
         digest.absorb(&json!({"type": "tool_result", "content": payload.to_string()}));
         digest.absorb(&json!({"type": "tool_result", "content": "plain error"}));
         let line = digest.line();
         assert!(line.contains("click(\"One\") x1"), "{line}");
-        assert!(line.contains("one step unconfirmed, 1 steps not run"), "{line}");
+        assert!(line.contains("unconfirmed click(\"Two\") x1") && line.contains("1 steps not run"), "{line}");
+    }
+
+    #[test]
+    fn a_resumed_batch_still_names_the_steps_from_before_the_pause() {
+        use crate::tools::sequence::{SequenceRunOutcome, UiActBlocked};
+        let steps: Vec<_> = (1..=3)
+            .map(|id| serde_json::from_value(json!({"op": "click", "target": {"node_id": id}})).unwrap())
+            .collect();
+        let paused = UiActBlocked::during(&steps, 1, false, "speech".into())
+            .labelled(vec!["click(#1 \"A\")".into()], None)
+            .payload()
+            .to_string();
+        let outcome = |output| SequenceRunOutcome {
+            output, paused_by_speech: false, paused_by_pointer: false, target_pid: 1, settle_ms: 0, last_click: None,
+        };
+
+        let mut finished = outcome(Ok(crate::tools::Output {
+            content: vec![json!({"type": "text", "text":
+                "ui_act completed 2/2 step(s) in Chrome (9ms): click(#2 \"B\") -> click(#3 \"C\")."})],
+            card: None,
+        }));
+        finished.add_earlier_steps(completed_labels(&paused));
+        let mut digest = LoopDigest::default();
+        digest.absorb(&json!({"type": "tool_result", "content": finished.output.unwrap().content}));
+        for label in ["A", "B", "C"] {
+            assert!(digest.line().contains(&format!("click(\"{label}\") x1")), "{}", digest.line());
+        }
+
+        // Paused a second time: the report for the next resume holds everything done so far.
+        let mut again = outcome(Err(UiActBlocked::during(&steps[1..], 1, false, "speech".into())
+            .labelled(vec!["click(#2 \"B\")".into()], None)));
+        again.add_earlier_steps(completed_labels(&paused));
+        let report = again.output.err().unwrap().payload();
+        assert_eq!(completed_labels(&report.to_string()).len(), 2);
+        assert_eq!(report["completed_steps"], 2);
+    }
+
+    #[test]
+    fn loop_window_keeps_rounds_where_the_model_wrote_something_down() {
+        let mut messages = vec![json!({"role": "user", "content": "собери коды"})];
+        for n in 1..=5 {
+            loop_round(&mut messages, n);
+            if n == 1 {
+                messages[1]["content"].as_array_mut().unwrap()
+                    .insert(0, json!({"type": "text", "text": "Page 1 code: 4821"}));
+            }
+            slide_loop_window(&mut messages, 0, LOOP_WINDOW_PAIRS, &mut LoopDigest::default());
+        }
+        assert_valid_for_the_api(&messages);
+        assert!(serde_json::to_string(&messages).unwrap().contains("4821"));
+        assert_eq!(messages.len(), 1 + 2 * (1 + LOOP_WINDOW_PAIRS));
     }
 
     #[test]
