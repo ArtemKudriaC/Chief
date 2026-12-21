@@ -1275,7 +1275,16 @@ pub fn parse_ansi_hotkey(combo: &str) -> Result<AnsiHotkeySpec> {
             }
         }
     }
-    let key = main_key.ok_or_else(|| anyhow::anyhow!("Hotkey '{combo}' is missing a primary key"))?;
+    let mut key = main_key.ok_or_else(|| anyhow::anyhow!("Hotkey '{combo}' is missing a primary key"))?;
+    // Cmd+End / Cmd+Home only scroll a Cocoa text view; the caret moves with Cmd+Down / Cmd+Up.
+    // A model plan reaching for the Windows habit typed mid-word in the live run (18:01:21).
+    if flags & CG_FLAG_CMD != 0 {
+        key = match key {
+            "end" => "down",
+            "home" => "up",
+            other => other,
+        };
+    }
     let keycode: u16 = match key {
         "a" => 0x00,
         "s" => 0x01,
