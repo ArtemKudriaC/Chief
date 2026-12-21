@@ -28,7 +28,9 @@ use crate::os::vision_ocr::{self, RawOcrBox};
 use crate::tools::screen::PixelCropRect;
 
 /// Hard wall-clock cap (ms) for secondary AX enrichment so heavy Electron/Qt/Chrome trees never hang.
-pub const AX_ENRICHMENT_BUDGET_MS: u64 = 45;
+/// Runs concurrently with Apple Vision OCR (~85–150ms), so 95ms adds 0ms wall-clock latency while
+/// preventing Chrome's depth-10 web DOM buttons from being truncated mid-BFS.
+pub const AX_ENRICHMENT_BUDGET_MS: u64 = 95;
 /// Maximum BFS depth for secondary AX interactive control discovery (deep enough for Chromium/Angular/React AXWebArea buttons at depth 10–14).
 pub const AX_MAX_DEPTH: usize = 16;
 /// Maximum AX elements gathered per enrichment pass.
@@ -451,7 +453,7 @@ impl ScreenIndex {
         let mut meta_parts: Vec<String> = Vec::new();
         if let Some(cur) = self.cursor {
             if let Some(hid) = self.hovered_node_id {
-                meta_parts.push(format!("Cursor: ({:.0},{:.0}) over #{hid}", cur.x, cur.y));
+                meta_parts.push(format!("Cursor: ({:.0},{:.0}) over node_id={hid}", cur.x, cur.y));
             } else {
                 meta_parts.push(format!("Cursor: ({:.0},{:.0}) [non-text area]", cur.x, cur.y));
             }
@@ -537,10 +539,10 @@ impl ScreenIndex {
         for (idx, node) in self.nodes.iter().enumerate() {
             let text = truncate_chars(&node.text, 88);
             out.push_str(&format!(
-                "#{} [{}] \"{}\" @({:.0},{:.0} {:.0}x{:.0})\n",
-                node.id,
-                node.role,
+                "\"{}\" [{}] node_id={} @({:.0},{:.0} {:.0}x{:.0})\n",
                 text,
+                node.role,
+                node.id,
                 node.rect.x,
                 node.rect.y,
                 node.rect.width,
@@ -1146,9 +1148,12 @@ pub fn select_ocr_subtracted_som_candidates(
             && node.rect.width <= 64.0
             && node.rect.height >= 14.0
             && node.rect.height <= 64.0;
-        let is_unlabeled_control = node.text.eq_ignore_ascii_case(&node.role)
-            || node.text.chars().count() <= 2
-            || is_compact_icon;
+        let has_alnum_label = !node.text.eq_ignore_ascii_case(&node.role)
+            && node.text.chars().any(char::is_alphanumeric);
+        let is_unlabeled_control = !has_alnum_label
+            && (node.text.eq_ignore_ascii_case(&node.role)
+                || node.text.chars().count() <= 2
+                || is_compact_icon);
         if !is_unlabeled_control {
             continue;
         }
@@ -1571,13 +1576,13 @@ pub async fn build_screen_index_from_frame(
     });
 
     let ax_bounded = async move {
-        match tokio::time::timeout(Duration::from_millis(120), ax_task).await {
+        match tokio::time::timeout(Duration::from_millis(160), ax_task).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => ax::InteractiveAxQueryResult::default(),
             Err(_) => {
-                tracing::warn!(pid = front_pid, "ScreenIndex AX enrichment hit 120ms hard cap");
+                tracing::warn!(pid = front_pid, "ScreenIndex AX enrichment hit 160ms hard cap");
                 ax::InteractiveAxQueryResult {
-                    elapsed_ms: 120,
+                    elapsed_ms: 160,
                     timed_out: true,
                     ..Default::default()
                 }
@@ -2330,5 +2335,77 @@ mod tests {
             store.latest_fresh_staged(PRESTAGE_FRESH_MAX_AGE_MS).is_none(),
             "frameless snapshot must not be served as a fresh pre-staged screen"
         );
+    }
+
+    #[test]
+    fn som_never_stamps_numeric_badges_over_alphanumeric_labeled_buttons() {
+        let nodes = vec![
+            // Single-digit buttons missed by Vision OCR (source=Ax) must NOT get conflicting [1]/[2] SoM badges.
+            ScreenNode {
+                id: 10,
+                role: "button".into(),
+                text: "3".into(),
+                rect: LogicalRect::new(234.0, 216.0, 72.0, 44.0),
+                source: NodeSource::Ax,
+            },
+            ScreenNode {
+                id: 11,
+                role: "button".into(),
+                text: "1".into(),
+                rect: LogicalRect::new(711.0, 668.0, 72.0, 44.0),
+                source: NodeSource::Ax,
+            },
+            // Labeled compact toolbar icon already present in ScreenIndex by name.
+            ScreenNode {
+                id: 12,
+                role: "button".into(),
+                text: "Back".into(),
+                rect: LogicalRect::new(88.0, 110.0, 28.0, 28.0),
+                source: NodeSource::Ax,
+            },
+            // Genuinely unlabeled icon control (generic role name) MUST still receive a SoM badge.
+            ScreenNode {
+                id: 13,
+                role: "button".into(),
+                text: "button".into(),
+                rect: LogicalRect::new(300.0, 110.0, 24.0, 24.0),
+                source: NodeSource::Ax,
+            },
+            // Symbol-only icon control ("+") MUST still receive a SoM badge.
+            ScreenNode {
+                id: 14,
+                role: "button".into(),
+                text: "+".into(),
+                rect: LogicalRect::new(340.0, 110.0, 24.0, 24.0),
+                source: NodeSource::Ax,
+            },
+        ];
+        let som = select_ocr_subtracted_som_candidates(&nodes, 24);
+        assert_eq!(som.len(), 2, "only unlabeled/symbol-only AX controls should get SoM tags");
+        assert_eq!(som[0].label, "button");
+        assert_eq!(som[1].label, "+");
+
+        let idx = ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Google Chrome".into(),
+            pid: 1,
+            window_title: "CPM bench".into(),
+            display: sample_display(),
+            window_rect: LogicalRect::new(80.0, 60.0, 960.0, 725.0),
+            frame_fingerprint: 1,
+            nodes,
+            ax_elapsed_ms: 10,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 20,
+            delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
+        };
+        let prompt = idx.to_dense_prompt_text();
+        assert!(prompt.contains("\"3\" [button] node_id=10 @(234,216 72x44)"), "{prompt}");
+        assert!(prompt.contains("\"1\" [button] node_id=11 @(711,668 72x44)"), "{prompt}");
     }
 }

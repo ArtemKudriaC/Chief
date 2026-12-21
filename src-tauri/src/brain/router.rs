@@ -2224,11 +2224,25 @@ impl Brain {
                             performed_type_text: false,
                         });
                         let content = blocked_payload
+                            .as_ref()
                             .map(|payload| payload.to_string())
                             .unwrap_or_else(|| format!("{error:#}"));
                         if !blocked {
                             let reason: String = content.chars().take(160).collect();
                             tracing::warn!(tool = %name, reason = %reason, "Chief tool failed");
+                        } else if blocked_payload
+                            .as_ref()
+                            .and_then(|p| p["dropped_reason"].as_str())
+                            == Some("precheck")
+                        {
+                            let reason: String = blocked_payload
+                                .as_ref()
+                                .and_then(|p| p["reason"].as_str())
+                                .unwrap_or("")
+                                .chars()
+                                .take(160)
+                                .collect();
+                            tracing::warn!(tool = %name, blocked = true, dropped_reason = "precheck", reason = %reason, "Chief tool blocked in prepare");
                         }
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
@@ -2603,7 +2617,7 @@ pub(crate) async fn build_post_action_observation_from_index(
         context_text.push_str(&format!("[OCR-Subtracted Set-of-Mark Tags]: {legend}\n"));
     }
     context_text.push_str(&format!(
-        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: use these updated #node_id values or screenshot pixel x/y directly in the next `ui_act` call without calling `capture_screen`.\n",
+        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: match each target by its visible label/position (index rows are ordered top-to-bottom, NOT by task order), then pass its node_id or screenshot pixel x/y directly in the next `ui_act` call without calling `capture_screen`.\n",
         geom.container.x,
         geom.container.y,
         geom.container.width,
@@ -5496,9 +5510,9 @@ mod tests {
         assert_eq!(index_count, 1, "strictly 1 freshest [Live ScreenIndex] table must remain");
 
         let serialized = serde_json::to_string(&messages).unwrap();
-        assert!(!serialized.contains(&format!("#{id0} [")));
-        assert!(!serialized.contains(&format!("#{id1} [")));
-        assert!(serialized.contains(&format!("#{id2} [")), "newest monotonic node_id must stay");
+        assert!(!serialized.contains(&format!("node_id={id0} ")));
+        assert!(!serialized.contains(&format!("node_id={id1} ")));
+        assert!(serialized.contains(&format!("node_id={id2} ")), "newest monotonic node_id must stay");
         // Compact summary of earlier ui_act remains intact while its stale image/index were pruned.
         assert!(serialized.contains("ui_act completed 1/1 step(s) in Google Chrome (6ms)"));
         assert!(serialized.contains("ui_act completed 1/1 step(s) in Google Chrome (5ms)"));
@@ -5508,7 +5522,7 @@ mod tests {
         messages.push(json!({"role": "assistant", "content": "Готово."}));
         push_turn_history(&mut history, TurnRecord { messages });
         let saved = serde_json::to_string(&flatten_history(&history)).unwrap();
-        assert!(!saved.contains(&format!("#{id2} [")));
+        assert!(!saved.contains(&format!("node_id={id2} ")));
         assert!(!saved.contains("\"type\":\"image\""));
     }
 
