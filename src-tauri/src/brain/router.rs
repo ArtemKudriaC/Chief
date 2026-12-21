@@ -1252,8 +1252,11 @@ impl Brain {
                 tracing::warn!(%error, "Cannot read local memory context");
                 String::new()
             });
-            let require_tool_use =
-                round_idx == 0 && pointing_query && pointing_has_screen && !used_overlay_tool;
+            let require_tool_use = forces_tool_call(
+                round_idx,
+                pointing_query && pointing_has_screen && !used_overlay_tool,
+                haiku_gui_route && model == super::budget::Model::Haiku && !escalated,
+            );
             let (request, input_tokens) = loop {
                 let request = anthropic::request_body_with_options(
                     model,
@@ -1411,6 +1414,8 @@ impl Brain {
                         cache_read_input_tokens = reply.usage.cache_read,
                         cache_creation_input_tokens = reply.usage.cache_write,
                         output_tokens = reply.usage.output,
+                        llm_round_ms = t_api_round.elapsed().as_millis() as u64,
+                        pre_tool_text = pre_tool_text(&reply.content),
                         cost_usd = model.cost_usd(
                             reply.usage,
                             &app.state::<crate::config::LiveConfig>().get().budget.prices
@@ -2304,6 +2309,23 @@ pub(crate) fn is_single_intent_frontmost_action(prompt: &str, other_apps: &[Stri
         let name = app.trim().to_lowercase();
         name.len() > 1 && words.iter().any(|word| *word == name || name.split_whitespace().next() == Some(word))
     })
+}
+
+/// Round one of a pointing turn or a Haiku GUI action goes out with `tool_choice: any`, so Haiku
+/// calls the tool at once instead of speaking a sentence first (134 to 162 output tokens on
+/// a 2-step `ui_act` in the 2026-12-21 live run). `tool_choice` only touches the messages cache.
+pub(crate) fn forces_tool_call(round_idx: usize, pointing_needs_overlay: bool, haiku_gui_action: bool) -> bool {
+    round_idx == 0 && (pointing_needs_overlay || haiku_gui_action)
+}
+
+/// True when the reply has non-blank text before its first tool call: the spoken preface
+/// that `forces_tool_call` removes.
+pub(crate) fn pre_tool_text(content: &[Value]) -> bool {
+    content
+        .iter()
+        .take_while(|block| block["type"] != "tool_use")
+        .any(|block| block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
+        && content.iter().any(|block| block["type"] == "tool_use")
 }
 
 const HAIKU_NO_ACTION_ESCALATION: &str = "[Chief moved this turn to a stronger model because the requested UI action was not done. Do it now with ui_act, or say briefly why it cannot be done.]";
@@ -3542,6 +3564,24 @@ impl Sentences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_haiku_gui_action_forces_the_tool_call_on_round_one_only() {
+        assert!(forces_tool_call(0, false, true), "Haiku GUI action: no spoken preface");
+        assert!(forces_tool_call(0, true, false), "pointing turns keep forcing overlay");
+        assert!(!forces_tool_call(1, false, true), "round two may answer in text after the tool result");
+        assert!(!forces_tool_call(0, false, false), "chat and Sonnet turns stay on auto");
+    }
+
+    #[test]
+    fn pre_tool_text_flags_only_text_spoken_before_a_tool_call() {
+        let tool = json!({"type": "tool_use", "id": "t", "name": "ui_act", "input": {}});
+        assert!(pre_tool_text(&[json!({"type": "text", "text": "Пишу."}), tool.clone()]));
+        assert!(!pre_tool_text(std::slice::from_ref(&tool)));
+        assert!(!pre_tool_text(&[json!({"type": "text", "text": " \n"}), tool.clone()]));
+        assert!(!pre_tool_text(&[tool, json!({"type": "text", "text": "after"})]));
+        assert!(!pre_tool_text(&[json!({"type": "text", "text": "Готово."})]), "a plain reply is not a preface");
+    }
 
     #[test]
     fn an_approved_card_hands_focus_back_to_the_app_the_action_was_planned_for() {

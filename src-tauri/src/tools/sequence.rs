@@ -950,6 +950,23 @@ async fn wait_for_typing_focus(
     }
 }
 
+/// Polls `ready` every `interval_ms` and returns `true` as soon as it holds, or `false` once
+/// `cap_ms` passed: a fixed settle sleep becomes a ceiling instead of a constant cost.
+#[cfg(any(test, target_os = "macos"))]
+async fn poll_until(cap_ms: u64, interval_ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(cap_ms);
+    loop {
+        if ready() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(interval_ms).min(deadline - now)).await;
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn typing_focus(pid: i32) -> TypingFocus {
     if ax::focused_text_edit(pid).is_some() {
@@ -1003,7 +1020,7 @@ async fn wait_for_text_effect(
     check_ready: impl Fn() -> Result<()>,
 ) -> Result<Option<ax::FocusedTextEdit>> {
     // The Chromium renderer and its AX tree can update after the key event returns.
-    let deadline = Instant::now() + Duration::from_millis(350);
+    let deadline = Instant::now() + Duration::from_millis(AX_TEXT_EFFECT_WAIT_MS);
     loop {
         check_ready()?;
         let after = read_focused();
@@ -1016,6 +1033,14 @@ async fn wait_for_text_effect(
 }
 
 const CLICK_TO_TYPE_SETTLE_MS: u64 = 70;
+const AX_TEXT_EFFECT_WAIT_MS: u64 = 350;
+const TYPED_POLL_MS: u64 = 25;
+const FOCUS_POLL_MS: u64 = 20;
+const HOTKEY_EFFECT_WAIT_MS: u64 = 90;
+/// AX gets this long to confirm a paste before pixels may: an AX-confirmed edit is journaled for
+/// undo, a screen-confirmed one is not.
+// ponytail: an editor whose AX lags pixels by more than this loses its undo journal entry.
+const SCREEN_AFTER_AX_GRACE_MS: u64 = 80;
 const TYPED_TEXT_SAMPLE_PT: f64 = 2.0;
 const TYPED_TEXT_MIN_CHANGED_SAMPLES: usize = 24;
 const TYPED_TEXT_INPUT_MAX_HEIGHT: f64 = 240.0;
@@ -1074,7 +1099,7 @@ async fn wait_for_typed_text(
                  Capture the window again before retyping, so the text is not entered twice."
             );
         }
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(Duration::from_millis(TYPED_POLL_MS)).await;
     }
 }
 
@@ -1093,17 +1118,30 @@ async fn wait_for_typed_effect(
     let Some(before) = before else {
         return wait_for_typed_text(text, value_before, observe, check_ready).await.map(|via| (via, None));
     };
-    let ax_error = match wait_for_text_effect(Some(before), "type_text", Some(text), &mut read_focused, &check_ready).await {
-        Ok(after) => return Ok((TypedVia::Accessibility, after)),
-        Err(error) => error,
-    };
-    check_ready()?;
-    if read_focused().is_some_and(|after| !before.same_editor(&after)) {
-        return Err(ax_error);
-    }
-    match wait_for_typed_text(text, value_before, observe, check_ready).await {
-        Ok(via) => Ok((via, None)),
-        Err(_) => Err(ax_error),
+    // One loop for both checks, so an editor with a stale AXValue (Notes) is confirmed by pixels
+    // within a few polls instead of after the whole AX wait.
+    let mut observe = observe;
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(AX_TEXT_EFFECT_WAIT_MS + TYPED_TEXT_WAIT_MS);
+    loop {
+        check_ready()?;
+        let after = read_focused();
+        let ax_error = match verify_text_effect(Some(before), after.as_ref(), "type_text", Some(text)) {
+            Ok(()) => return Ok((TypedVia::Accessibility, after)),
+            Err(error) => error,
+        };
+        // Focus moved to another field: pixels prove nothing.
+        let same_editor = after.as_ref().is_none_or(|after| before.same_editor(after));
+        if same_editor && started.elapsed() >= Duration::from_millis(SCREEN_AFTER_AX_GRACE_MS) {
+            let (value_after, changed) = observe();
+            if let Some(via) = typed_text_observed(text, value_before, value_after.as_deref(), changed) {
+                return Ok((via, None));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ax_error);
+        }
+        tokio::time::sleep(Duration::from_millis(TYPED_POLL_MS)).await;
     }
 }
 
@@ -1352,7 +1390,11 @@ pub async fn run_ui_act_sequence(
                         .await??;
                         last_click = Some(pt);
                         if next_is_type_text {
-                            tokio::time::sleep(Duration::from_millis(CLICK_TO_TYPE_SETTLE_MS)).await;
+                            // Done once the clicked field holds the focus; the old fixed settle is the cap.
+                            poll_until(CLICK_TO_TYPE_SETTLE_MS, FOCUS_POLL_MS, || {
+                                ax::focused_text_edit(target_pid)
+                                    .is_some_and(|edit| LogicalRect::from(edit.rect).contains_point(pt))
+                            }).await;
                         }
                         completed_log.push(label);
                     }
@@ -1484,14 +1526,26 @@ pub async fn run_ui_act_sequence(
                             }
                         }
                         if let Some(before) = before_probe {
-                            tokio::time::sleep(Duration::from_millis(90)).await;
+                            // Probe every 30 ms and stop at the first change; 90 ms stays the ceiling.
                             let center = win_rect.center();
-                            if let Some(after) = tokio::task::spawn_blocking(move || {
-                                capture_effect_probe(target_pid, win_rect, center)
-                            }).await.ok().flatten() {
-                                if !detect_local_effect(&before, &after) {
-                                    bail!("The shortcut produced no detectable focus or UI change before typing.");
+                            let started = Instant::now();
+                            let mut probed = false;
+                            let effect = loop {
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                if let Some(after) = tokio::task::spawn_blocking(move || {
+                                    capture_effect_probe(target_pid, win_rect, center)
+                                }).await.ok().flatten() {
+                                    probed = true;
+                                    if detect_local_effect(&before, &after) {
+                                        break true;
+                                    }
                                 }
+                                if started.elapsed() >= Duration::from_millis(HOTKEY_EFFECT_WAIT_MS) {
+                                    break false;
+                                }
+                            };
+                            if probed && !effect {
+                                bail!("The shortcut produced no detectable focus or UI change before typing.");
                             }
                         }
                         completed_log.push(label);
@@ -1504,13 +1558,14 @@ pub async fn run_ui_act_sequence(
                             let point = ax::macos_impl::current_cg_cursor_location()
                                 .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)))
                                 .unwrap_or_else(|| win_rect.center());
+                            // The reticle shows while the text goes in; the 200 ms dwell before it was
+                            // the largest fixed cost of a fast-path type step.
                             let _ = overlay::show_action_preview(
                                 app_h, display, "reticle", point, None,
                                 Some("Type text".into()), Some("#F59E0B"), 520,
                             );
-                            tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
-                            check_ready()?;
                         }
+                        let t_focus = Instant::now();
                         let after_click = step_idx > 0 && matches!(
                             steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
                         );
@@ -1540,11 +1595,19 @@ pub async fn run_ui_act_sequence(
                             Some(edit) => Some(edit.value.clone()),
                             None => focused_value(target_pid),
                         };
+                        let focus_ms = t_focus.elapsed().as_millis() as u64;
+                        let t_grid = Instant::now();
                         let grid_before = tokio::task::spawn_blocking(move || typed_text_grid(crop))
                             .await.ok().flatten();
+                        let grid_ms = t_grid.elapsed().as_millis() as u64;
                         check_ready()?;
                         attempted = true;
                         let payload = text.clone();
+                        // Restores the user's clipboard when the step ends: after the paste is
+                        // confirmed, or at once if the paste or its check fails. Skipped if anyone
+                        // copied in between.
+                        let mut clipboard = ax::PasteboardRestore::default();
+                        let t_paste = Instant::now();
                         tokio::task::spawn_blocking(move || {
                             if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
                                 bail!("The active app changed before typing");
@@ -1559,6 +1622,8 @@ pub async fn run_ui_act_sequence(
                             }
                             ax::pasteboard_type_text(&payload)
                         }).await??;
+                        let paste_ms = t_paste.elapsed().as_millis() as u64;
+                        let t_verify = Instant::now();
                         let (via, after) = wait_for_typed_effect(
                             before.as_ref(), text, value_before.as_deref(),
                             || ax::focused_text_edit(target_pid),
@@ -1569,6 +1634,13 @@ pub async fn run_ui_act_sequence(
                             },
                             &check_ready,
                         ).await?;
+                        clipboard.confirmed = true;
+                        drop(clipboard);
+                        tracing::info!(
+                            focus_ms, grid_ms, paste_ms,
+                            verify_ms = t_verify.elapsed().as_millis() as u64,
+                            ?via, "type_text breakdown"
+                        );
                         let mut journal = action_journal().lock().unwrap_or_else(|e| e.into_inner());
                         if after.is_some() {
                             journal.record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
@@ -2278,6 +2350,43 @@ mod tests {
             LogicalRect::new(560.0, 120.0, 820.0, 640.0),
             "a tall editor is watched whole, wherever the caret lands"
         );
+    }
+
+    #[tokio::test]
+    async fn poll_until_returns_at_the_first_ready_read_not_at_the_cap() {
+        let started = Instant::now();
+        let mut reads = 0;
+        assert!(poll_until(2_000, 20, || { reads += 1; reads == 3 }).await);
+        assert_eq!(reads, 3);
+        assert!(started.elapsed() < Duration::from_millis(200), "exited after two polls, not the 2 s cap");
+
+        let started = Instant::now();
+        assert!(!poll_until(60, 20, || false).await, "never ready: false at the cap");
+        assert!(started.elapsed() >= Duration::from_millis(60));
+    }
+
+    #[tokio::test]
+    async fn a_stale_ax_paste_is_confirmed_by_pixels_soon_after_the_grace_not_after_the_ax_wait() {
+        let before = notes_body("Shopping");
+        let started = Instant::now();
+        let (via, _) = wait_for_typed_effect(
+            Some(&before), "привет", Some(&before.value),
+            || Some(before.clone()), || (None, 60), || Ok(()),
+        ).await.unwrap();
+        assert_eq!(via, TypedVia::Screen);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(SCREEN_AFTER_AX_GRACE_MS), "AX keeps its grace for the undo journal");
+        assert!(elapsed < Duration::from_millis(AX_TEXT_EFFECT_WAIT_MS), "no longer waits out the AX phase: {elapsed:?}");
+
+        let mut ax = [None, None, Some(notes_body("Shopping привет"))].into_iter();
+        let started = Instant::now();
+        let (via, after) = wait_for_typed_effect(
+            Some(&before), "привет", Some(&before.value),
+            || ax.next().flatten().or_else(|| Some(notes_body("Shopping привет"))), || (None, 0), || Ok(()),
+        ).await.unwrap();
+        assert_eq!(via, TypedVia::Accessibility);
+        assert!(after.is_some(), "AX-confirmed edits stay journaled for undo");
+        assert!(started.elapsed() < Duration::from_millis(SCREEN_AFTER_AX_GRACE_MS), "AX confirms on the third poll");
     }
 
     #[tokio::test]

@@ -1736,8 +1736,66 @@ pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
     }
 }
 
+/// The user's clipboard text saved by a paste, and the pasteboard `changeCount` right after
+/// Chief wrote its own text. Restoring is safe only while the count is still that one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRestore {
+    pub saved: Option<String>,
+    pub change_count: isize,
+    pub pasted_at: std::time::Instant,
+}
+
+/// The target app reads the pasteboard after Cmd+V arrives. A step that fails right after the
+/// paste must not restore before that, or the user's own clipboard is what gets pasted.
+// Counted from just before Cmd+V is posted (12 ms key press), so 55 ms after the key as before.
+pub const PASTE_READ_GRACE: std::time::Duration = std::time::Duration::from_millis(67);
+
+pub fn restore_wait(since_paste: std::time::Duration) -> std::time::Duration {
+    PASTE_READ_GRACE.saturating_sub(since_paste)
+}
+
+static PENDING_RESTORE: std::sync::Mutex<Option<PendingRestore>> = std::sync::Mutex::new(None);
+
+/// What a new paste must save: the text still waiting from an earlier paste whose restore has
+/// not run (the clipboard now holds Chief's own text), else what the clipboard holds now.
+pub fn text_to_save(pending: Option<PendingRestore>, current_count: isize, current: impl FnOnce() -> Option<String>) -> Option<String> {
+    match pending {
+        Some(pending) if pending.change_count == current_count => pending.saved,
+        _ => current(),
+    }
+}
+
+/// Restores the saved text only when nobody wrote to the clipboard since Chief's paste:
+/// a copy by the user or a later step bumps `changeCount` and the restore is skipped.
+pub fn restore_if_unchanged(pending: Option<PendingRestore>, current_count: isize, write: impl FnOnce(Option<String>)) -> bool {
+    match pending {
+        Some(pending) if pending.change_count == current_count => {
+            write(pending.saved);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Dropped once a typed paste is confirmed or its step fails (a failed paste included):
+/// restores the clipboard right then. The restore itself takes well under a millisecond; it runs
+/// in line, not on a thread, so it can never land after the next step's paste.
+/// `confirmed` is set once the pasted text is seen in the field: the app has read the clipboard,
+/// so the restore needs no grace.
+#[derive(Default)]
+pub struct PasteboardRestore {
+    pub confirmed: bool,
+}
+
+impl Drop for PasteboardRestore {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        macos_impl::restore_pasteboard(self.confirmed);
+    }
+}
+
 /// Types arbitrary UTF-8 / Cyrillic / multi-word text reliably across RU/EN layouts via
-/// NSPasteboard save -> set -> physical ANSI `Cmd+V` -> restore.
+/// NSPasteboard save -> set -> physical ANSI `Cmd+V`; `PasteboardRestore` puts the old text back.
 pub fn pasteboard_type_text(text: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -3724,42 +3782,60 @@ pub mod macos_impl {
         Ok(())
     }
 
+    fn general_pasteboard() -> Option<&'static AnyObject> {
+        unsafe {
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            pb.as_ref()
+        }
+    }
+
     /// Types arbitrary UTF-8 / Cyrillic / multi-word text reliably on RU/EN macOS layouts via
-    /// NSPasteboard save -> set -> physical ANSI `Cmd+V` -> restore.
+    /// NSPasteboard save -> set -> physical ANSI `Cmd+V`. The saved text is restored later by
+    /// `restore_pasteboard`, guarded by `changeCount`.
     pub fn pasteboard_type_text(text: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
+        let pb = general_pasteboard().context("Could not access NSPasteboard.generalPasteboard")?;
+        let pb_type = NSString::from_str("public.utf8-plain-text");
+        let mut pending = super::PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
-            if pb.is_null() {
-                bail!("Could not access NSPasteboard.generalPasteboard");
-            }
-            let pb_type = NSString::from_str("public.utf8-plain-text");
-            let prev_ns: *mut NSString = msg_send![pb, stringForType: &*pb_type];
-            let saved_prev: Option<String> = if prev_ns.is_null() {
-                None
-            } else {
-                Some((*prev_ns).to_string())
-            };
-
+            let count: isize = msg_send![pb, changeCount];
+            let saved = super::text_to_save(pending.take(), count, || {
+                let prev_ns: *mut NSString = msg_send![pb, stringForType: &*pb_type];
+                prev_ns.as_ref().map(|prev| prev.to_string())
+            });
             let _: isize = msg_send![pb, clearContents];
             let new_ns = NSString::from_str(text);
             let ok: bool = msg_send![pb, setString: &*new_ns, forType: &*pb_type];
+            let change_count: isize = msg_send![pb, changeCount];
+            // Even a failed write cleared the user's text, so it is still owed back.
+            *pending = Some(super::PendingRestore { saved, change_count, pasted_at: std::time::Instant::now() });
             if !ok {
                 bail!("Failed to write text to NSPasteboard");
             }
+        }
+        drop(pending);
+        post_ansi_hotkey("cmd+v")
+    }
 
-            let paste_res = post_ansi_hotkey("cmd+v");
-            std::thread::sleep(std::time::Duration::from_millis(55));
-
-            // Always restore the user's previous clipboard text.
-            let _: isize = msg_send![pb, clearContents];
-            if let Some(prev) = saved_prev {
-                let prev_str = NSString::from_str(&prev);
-                let _: bool = msg_send![pb, setString: &*prev_str, forType: &*pb_type];
-            }
-            paste_res
+    /// Puts back the clipboard text a paste saved, unless the clipboard changed since.
+    pub fn restore_pasteboard(confirmed: bool) {
+        let Some(pb) = general_pasteboard() else { return };
+        let mut pending = super::PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pasted_at) = pending.as_ref().map(|p| p.pasted_at).filter(|_| !confirmed) {
+            std::thread::sleep(super::restore_wait(pasted_at.elapsed()));
+        }
+        unsafe {
+            let count: isize = msg_send![pb, changeCount];
+            super::restore_if_unchanged(pending.take(), count, |saved| {
+                let _: isize = msg_send![pb, clearContents];
+                if let Some(prev) = saved {
+                    let prev_str = NSString::from_str(&prev);
+                    let pb_type = NSString::from_str("public.utf8-plain-text");
+                    let _: bool = msg_send![pb, setString: &*prev_str, forType: &*pb_type];
+                }
+            });
         }
     }
 
@@ -4005,6 +4081,36 @@ pub mod macos_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_restore_puts_the_text_back_only_if_nobody_copied_since() {
+        let now = std::time::Instant::now();
+        let pending = || Some(PendingRestore { saved: Some("user copy".into()), change_count: 7, pasted_at: now });
+        let mut restored = None;
+        assert!(restore_if_unchanged(pending(), 7, |saved| restored = saved));
+        assert_eq!(restored.as_deref(), Some("user copy"));
+
+        let mut wrote = false;
+        assert!(!restore_if_unchanged(pending(), 8, |_| wrote = true), "the user copied after the paste");
+        assert!(!wrote, "their new copy is not overwritten");
+        assert!(!restore_if_unchanged(None, 7, |_| wrote = true));
+        assert!(!wrote);
+    }
+
+    #[test]
+    fn a_second_paste_before_the_restore_saves_the_users_text_not_chiefs() {
+        let pending = Some(PendingRestore { saved: Some("user copy".into()), change_count: 7, pasted_at: std::time::Instant::now() });
+        assert_eq!(text_to_save(pending.clone(), 7, || Some("привет".into())).as_deref(), Some("user copy"));
+        assert_eq!(text_to_save(pending, 9, || Some("newer copy".into())).as_deref(), Some("newer copy"), "the user copied meanwhile");
+        assert_eq!(text_to_save(None, 3, || None), None);
+    }
+
+    #[test]
+    fn a_restore_right_after_the_paste_waits_for_the_app_to_read_it_and_a_late_one_does_not() {
+        use std::time::Duration;
+        assert_eq!(restore_wait(Duration::from_millis(5)), Duration::from_millis(62), "a step that failed at once");
+        assert_eq!(restore_wait(Duration::from_millis(120)), Duration::ZERO, "a confirmed paste restores at once");
+    }
 
     #[test]
     fn gemini_composer_is_a_text_edit_but_read_only_regions_are_not() {
