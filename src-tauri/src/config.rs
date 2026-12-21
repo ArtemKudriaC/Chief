@@ -166,11 +166,38 @@ pub struct BudgetConfig {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct TokenPrices {
     pub input: f64,
     pub cache_write: f64,
     pub cache_read: f64,
     pub output: f64,
+}
+
+impl Default for TokenPrices {
+    fn default() -> Self {
+        Self {
+            input: f64::NAN,
+            cache_write: f64::NAN,
+            cache_read: f64::NAN,
+            output: f64::NAN,
+        }
+    }
+}
+
+impl TokenPrices {
+    fn fill_unset_from(&mut self, fallback: &Self) {
+        for (value, fallback) in [
+            (&mut self.input, fallback.input),
+            (&mut self.cache_write, fallback.cache_write),
+            (&mut self.cache_read, fallback.cache_read),
+            (&mut self.output, fallback.output),
+        ] {
+            if !value.is_finite() || *value < 0.0 {
+                *value = fallback;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -182,6 +209,18 @@ pub struct LlmPrices {
     pub opus: TokenPrices,
     pub long_context_tokens: u64,
     pub web_search_usd: f64,
+}
+
+impl LlmPrices {
+    fn fill_unset_from(&mut self, fallback: &Self) {
+        self.haiku.fill_unset_from(&fallback.haiku);
+        self.haiku_long_context.fill_unset_from(&fallback.haiku_long_context);
+        self.sonnet.fill_unset_from(&fallback.sonnet);
+        self.opus.fill_unset_from(&fallback.opus);
+        if !self.web_search_usd.is_finite() || self.web_search_usd < 0.0 {
+            self.web_search_usd = fallback.web_search_usd;
+        }
+    }
 }
 
 impl Default for LlmPrices {
@@ -337,9 +376,10 @@ impl Config {
         cfg.audio.min_silence_duration_ms = cfg.audio.min_silence_duration_ms.clamp(300, 4000);
         cfg.audio.stt_silence_ms = cfg.audio.stt_silence_ms.clamp(300, 4000);
         cfg.audio.stt_provider = match cfg.audio.stt_provider.trim().to_ascii_lowercase().as_str() {
-            "local" | "whisper" => "local".into(),
-            _ => "elevenlabs".into(),
+            "elevenlabs" => "elevenlabs".into(),
+            _ => "local".into(),
         };
+        cfg.budget.prices.fill_unset_from(&LlmPrices::default());
         cfg.audio.tts_rate = if cfg.audio.tts_rate.is_finite() {
             cfg.audio.tts_rate.clamp(0.5, 2.0)
         } else {
@@ -565,6 +605,31 @@ mod tests {
         assert_eq!(cfg.hud.margin_top, 10.0);
         assert_eq!(cfg.shortcuts, ShortcutConfig::default());
         assert_eq!(cfg.budget.monthly_cap_usd, 100.0);
+    }
+
+    #[test]
+    fn partial_price_override_keeps_other_rates_and_settings() {
+        let cfg = Config::parse(
+            "[audio]\nstt_provider = \"ElevenLabs\"\n[budget]\ndaily_cap_usd = 3.0\n[budget.prices.haiku]\ninput = 0.2\n",
+        )
+        .unwrap();
+        let defaults = LlmPrices::default();
+        assert_eq!(cfg.budget.daily_cap_usd, 3.0);
+        assert_eq!(cfg.budget.prices.haiku.input, 0.2);
+        assert_eq!(cfg.budget.prices.haiku.output, defaults.haiku.output);
+        assert_eq!(cfg.budget.prices.sonnet, defaults.sonnet);
+        assert_eq!(cfg.budget.soft_monthly_usd, 15.0);
+        assert_eq!(cfg.budget.stt_usd_per_hour, 0.22);
+        assert_eq!(cfg.audio.stt_provider, "elevenlabs");
+        assert_eq!(cfg.audio.stt_silence_ms, 350);
+    }
+
+    #[test]
+    fn unknown_stt_provider_stays_on_device() {
+        for value in ["off", "none", "sherpa-onnx", "local", "assemblyai"] {
+            let cfg = Config::parse(&format!("[audio]\nstt_provider = \"{value}\"\n")).unwrap();
+            assert_eq!(cfg.audio.stt_provider, "local", "{value}");
+        }
     }
 
     #[test]

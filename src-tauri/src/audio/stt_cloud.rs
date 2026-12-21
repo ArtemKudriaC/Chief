@@ -24,6 +24,8 @@ pub trait Connector: Send + Sync {
     fn connect(&self) -> Result<Box<dyn Transport>>;
 }
 
+pub type BilledSeconds = f64;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CloudResult {
     pub text: String,
@@ -39,6 +41,7 @@ enum Cmd {
 struct Session {
     tx: Sender<Cmd>,
     done: Receiver<Result<String>>,
+    reached_provider: Arc<AtomicBool>,
     sent: usize,
     utterance: u64,
     head: Vec<f32>,
@@ -120,10 +123,10 @@ impl CloudStt {
         *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    pub fn finish(&self, samples: &[f32]) -> Option<CloudResult> {
+    pub fn finish(&self, samples: &[f32]) -> Result<CloudResult, BilledSeconds> {
         if self.over_soft_cap() || samples.is_empty() {
             self.abort();
-            return None;
+            return Err(0.0);
         }
         let started = Instant::now();
         let session = {
@@ -143,19 +146,25 @@ impl CloudStt {
         let _ = session.tx.send(Cmd::Commit);
         let outcome = session.done.recv_timeout(FINAL_TIMEOUT);
         let final_ms = started.elapsed().as_millis() as u64;
+        let audio_sec = session.sent as f64 / f64::from(RATE);
+        let billed = if session.reached_provider.load(Ordering::Acquire) {
+            audio_sec
+        } else {
+            0.0
+        };
         match outcome {
-            Ok(Ok(text)) => Some(CloudResult {
+            Ok(Ok(text)) => Ok(CloudResult {
                 text: text.trim().to_owned(),
                 final_ms,
-                audio_sec: session.sent as f64 / f64::from(RATE),
+                audio_sec,
             }),
             Ok(Err(error)) => {
-                tracing::warn!(provider = self.provider, %error, "cloud_stt_failed_local_fallback");
-                None
+                tracing::warn!(provider = self.provider, %error, billed, "cloud_stt_failed_local_fallback");
+                Err(billed)
             }
             Err(_) => {
-                tracing::warn!(provider = self.provider, final_ms, "cloud_stt_timeout_local_fallback");
-                None
+                tracing::warn!(provider = self.provider, final_ms, billed, "cloud_stt_timeout_local_fallback");
+                Err(billed)
             }
         }
     }
@@ -164,10 +173,12 @@ impl CloudStt {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (done_tx, done) = crossbeam_channel::bounded(1);
         let connector = self.connector.clone();
+        let reached_provider = Arc::new(AtomicBool::new(false));
+        let reached = reached_provider.clone();
         let spawned = std::thread::Builder::new()
             .name("chief-cloud-stt".into())
             .spawn(move || {
-                if let Some(result) = run_session(connector.as_ref(), &rx) {
+                if let Some(result) = run_session(connector.as_ref(), &rx, &reached) {
                     let _ = done_tx.send(result);
                 }
             });
@@ -177,6 +188,7 @@ impl CloudStt {
         Session {
             tx,
             done,
+            reached_provider,
             sent: 0,
             utterance,
             head: Vec::with_capacity(CHUNK_SAMPLES),
@@ -191,7 +203,11 @@ pub fn stt_cost_usd(provider: &str, usd_per_hour: f64, audio_sec: f64) -> f64 {
     }
 }
 
-fn run_session(connector: &dyn Connector, rx: &Receiver<Cmd>) -> Option<Result<String>> {
+fn run_session(
+    connector: &dyn Connector,
+    rx: &Receiver<Cmd>,
+    reached_provider: &AtomicBool,
+) -> Option<Result<String>> {
     let mut history: Vec<f32> = Vec::new();
     let mut pending: Vec<f32> = Vec::new();
     let mut may_reconnect = true;
@@ -208,12 +224,17 @@ fn run_session(connector: &dyn Connector, rx: &Receiver<Cmd>) -> Option<Result<S
                 history.extend_from_slice(&samples);
                 pending.extend_from_slice(&samples);
                 if pending.len() >= CHUNK_SAMPLES {
-                    send_or_reconnect(connector, &mut transport, &mut may_reconnect, &history, &pending, false);
+                    if send_or_reconnect(connector, &mut transport, &mut may_reconnect, &history, &pending, false) {
+                        reached_provider.store(true, Ordering::Release);
+                    }
                     pending.clear();
                 }
             }
             Ok(Cmd::Commit) => {
                 let result = commit(connector, &mut transport, &mut may_reconnect, &history, &pending);
+                if transport.is_some() {
+                    reached_provider.store(true, Ordering::Release);
+                }
                 if let Some(t) = transport.as_mut() {
                     t.close();
                 }
@@ -532,7 +553,7 @@ mod tests {
                 drive_like_capture_loop(&cloud, utterance, &mut tracker, &[0.5; FRAME], true);
             }
             let live = tracker.live_samples().to_vec();
-            assert!(cloud.finish(&live).is_some());
+            assert!(cloud.finish(&live).is_ok());
             utterances.push(live);
             tracker.reset_with_grace(600_000);
         }
@@ -559,8 +580,8 @@ mod tests {
         let second = vec![0.6_f32; CHUNK_SAMPLES * 2];
         cloud.feed(0, &first[..CHUNK_SAMPLES]);
         cloud.feed(1, &second[..CHUNK_SAMPLES]);
-        assert!(cloud.finish(&first).is_some());
-        assert!(cloud.finish(&second).is_some());
+        assert!(cloud.finish(&first).is_ok());
+        assert!(cloud.finish(&second).is_ok());
         let first_value = (0.1_f32 * 32767.0).round() as i16;
         let second_value = (0.6_f32 * 32767.0).round() as i16;
         let committed: Vec<Vec<i16>> = mock
@@ -614,7 +635,7 @@ mod tests {
         let cloud = CloudStt::new("mock", down);
         let started = Instant::now();
         cloud.feed(0, &[0.3; 4000]);
-        assert!(cloud.finish(&[0.3; 8000]).is_none());
+        assert_eq!(cloud.finish(&[0.3; 8000]), Err(0.0), "nothing reached the provider, nothing billed");
         assert!(started.elapsed() < Duration::from_millis(500), "a dead network fails fast");
 
         let silent = Arc::new(Mock {
@@ -623,7 +644,7 @@ mod tests {
         });
         let cloud = CloudStt::new("mock", silent);
         let started = Instant::now();
-        assert!(cloud.finish(&[0.3; 8000]).is_none());
+        assert_eq!(cloud.finish(&[0.3; 8000]), Err(0.5), "streamed audio is billed even without a transcript");
         assert!(started.elapsed() <= FINAL_TIMEOUT + Duration::from_millis(500));
     }
 
@@ -633,7 +654,7 @@ mod tests {
         let cloud = CloudStt::new("mock", mock.clone());
         cloud.set_over_soft_cap(true);
         cloud.feed(0, &[0.3; 8000]);
-        assert!(cloud.finish(&[0.3; 8000]).is_none());
+        assert!(cloud.finish(&[0.3; 8000]).is_err());
         assert_eq!(mock.connects.load(Ordering::SeqCst), 0);
     }
 

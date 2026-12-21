@@ -37,7 +37,7 @@ impl Model {
             .saturating_add(nanos(usage.cache_write, rates.cache_write))
             .saturating_add(nanos(usage.cache_read, rates.cache_read))
             .saturating_add(nanos(usage.output, rates.output))
-            .saturating_add(nanos(usage.web_searches, prices.web_search_usd * 1000.0))
+            .saturating_add((usage.web_searches as f64 * prices.web_search_usd * NANOS_PER_DOLLAR as f64).round() as u64)
     }
 
     pub fn cost_usd(self, usage: Usage, prices: &LlmPrices) -> f64 {
@@ -214,6 +214,16 @@ mod tests {
             ),
             50_002_100
         );
+    }
+
+    #[test]
+    fn web_searches_cost_their_configured_price_each() {
+        let prices = LlmPrices::default();
+        let searches = Usage {
+            web_searches: 5,
+            ..Usage::default()
+        };
+        assert_eq!(Model::Sonnet.price(searches, &prices), 50_000_000, "5 x $0.01");
     }
 
     #[test]

@@ -2075,12 +2075,12 @@ fn transcribe(
                 };
                 let stt_started = Instant::now();
                 let brain = app.try_state::<Brain>();
-                let cloud_result = match (&cloud, &recording.target) {
+                let cloud_attempt = match (&cloud, &recording.target) {
                     (Some(cloud), Target::Turn(_)) => {
                         if let Some(brain) = &brain {
                             cloud.set_over_soft_cap(brain.over_soft_cap_blocking());
                         }
-                        cloud.finish(&recording.samples)
+                        Some(cloud.finish(&recording.samples))
                     }
                     (Some(cloud), _) => {
                         cloud.abort();
@@ -2088,8 +2088,13 @@ fn transcribe(
                     }
                     _ => None,
                 };
-                let (stt_provider, result, stt_audio_sec) = match (&cloud, cloud_result) {
-                    (Some(cloud), Some(heard)) => (cloud.provider(), Ok(heard.text), heard.audio_sec),
+                let billed_sec = match &cloud_attempt {
+                    Some(Ok(heard)) => heard.audio_sec,
+                    Some(Err(billed)) => *billed,
+                    None => 0.0,
+                };
+                let (stt_provider, result, stt_audio_sec) = match (&cloud, cloud_attempt) {
+                    (Some(cloud), Some(Ok(heard))) => (cloud.provider(), Ok(heard.text), heard.audio_sec),
                     _ => (
                         if asr_backend == "sherpa-onnx" { "sherpa-onnx" } else { "local" },
                         run(),
@@ -2097,13 +2102,11 @@ fn transcribe(
                     ),
                 };
                 let stt_final_ms = stt_started.elapsed().as_millis() as u64;
-                let cost_usd = match &brain {
-                    Some(brain) if stt_provider != "local" && stt_provider != "sherpa-onnx" => {
-                        match brain.record_stt_blocking(stt_provider, stt_audio_sec) {
+                let cost_usd = match (&brain, &cloud) {
+                    (Some(brain), Some(cloud)) if billed_sec > 0.0 => {
+                        match brain.record_stt_blocking(cloud.provider(), billed_sec) {
                             Ok(charge) => {
-                                if let Some(cloud) = &cloud {
-                                    cloud.set_over_soft_cap(charge.over_soft_cap);
-                                }
+                                cloud.set_over_soft_cap(charge.over_soft_cap);
                                 charge.cost_usd
                             }
                             Err(error) => {
