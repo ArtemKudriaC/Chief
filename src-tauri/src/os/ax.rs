@@ -1780,12 +1780,17 @@ pub fn restore_if_unchanged(pending: Option<PendingRestore>, current_count: isiz
 /// Dropped once a typed paste is confirmed or its step fails (a failed paste included):
 /// restores the clipboard right then. The restore itself takes well under a millisecond; it runs
 /// in line, not on a thread, so it can never land after the next step's paste.
-pub struct PasteboardRestore;
+/// `confirmed` is set once the pasted text is seen in the field: the app has read the clipboard,
+/// so the restore needs no grace.
+#[derive(Default)]
+pub struct PasteboardRestore {
+    pub confirmed: bool,
+}
 
 impl Drop for PasteboardRestore {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        macos_impl::restore_pasteboard();
+        macos_impl::restore_pasteboard(self.confirmed);
     }
 }
 
@@ -3815,10 +3820,10 @@ pub mod macos_impl {
     }
 
     /// Puts back the clipboard text a paste saved, unless the clipboard changed since.
-    pub fn restore_pasteboard() {
+    pub fn restore_pasteboard(confirmed: bool) {
         let Some(pb) = general_pasteboard() else { return };
         let mut pending = super::PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pasted_at) = pending.as_ref().map(|p| p.pasted_at) {
+        if let Some(pasted_at) = pending.as_ref().map(|p| p.pasted_at).filter(|_| !confirmed) {
             std::thread::sleep(super::restore_wait(pasted_at.elapsed()));
         }
         unsafe {

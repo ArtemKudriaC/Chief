@@ -1606,7 +1606,7 @@ pub async fn run_ui_act_sequence(
                         // Restores the user's clipboard when the step ends: after the paste is
                         // confirmed, or at once if the paste or its check fails. Skipped if anyone
                         // copied in between.
-                        let _clipboard = ax::PasteboardRestore;
+                        let mut clipboard = ax::PasteboardRestore::default();
                         let t_paste = Instant::now();
                         tokio::task::spawn_blocking(move || {
                             if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
@@ -1634,6 +1634,8 @@ pub async fn run_ui_act_sequence(
                             },
                             &check_ready,
                         ).await?;
+                        clipboard.confirmed = true;
+                        drop(clipboard);
                         tracing::info!(
                             focus_ms, grid_ms, paste_ms,
                             verify_ms = t_verify.elapsed().as_millis() as u64,
