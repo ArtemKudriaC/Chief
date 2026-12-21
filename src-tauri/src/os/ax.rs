@@ -2647,6 +2647,7 @@ pub mod macos_impl {
                 out.timed_out = Instant::now() >= deadline;
                 return out;
             };
+            let _ = AXUIElementSetMessagingTimeout(win.as_ptr(), 0.025);
 
             out.window_title = ax_string_attr(win.as_ptr(), "AXTitle");
             out.window_rect = ax_element_rect(win.as_ptr());
@@ -2684,6 +2685,7 @@ pub mod macos_impl {
                 if visited > 700 || out.elements.len() >= elem_cap {
                     break;
                 }
+                let _ = AXUIElementSetMessagingTimeout(node.as_ptr(), 0.025);
 
                 let mut values: CFArrayRef = ptr::null();
                 if AXUIElementCopyMultipleAttributeValues(
@@ -2777,6 +2779,7 @@ pub mod macos_impl {
         let Some(hit_ref) = CfRef::wrap_owned(hit) else {
             return true;
         };
+        let _ = AXUIElementSetMessagingTimeout(hit_ref.as_ptr(), 0.025);
         let hit_role = ax_string_attr(hit_ref.as_ptr(), "AXRole").unwrap_or_default();
         // If another window/menu bar is currently over this app during background capture, do not
         // falsely mark the app's own controls as occluded.
@@ -2785,6 +2788,9 @@ pub mod macos_impl {
         }
         let mut same_or_related = CFEqual(hit_ref.as_ptr(), candidate_node);
         let hit_parent = ax_copy_attr(hit_ref.as_ptr(), "AXParent");
+        if let Some(ref parent) = hit_parent {
+            let _ = AXUIElementSetMessagingTimeout(parent.as_ptr(), 0.025);
+        }
         if !same_or_related {
             if let Some(ref parent) = hit_parent {
                 if CFEqual(parent.as_ptr(), candidate_node) {
@@ -3517,14 +3523,20 @@ pub mod macos_impl {
     /// Best-effort browser URL lookup via Accessibility without triggering Automation dialogs.
     /// Returns `None` immediately if Accessibility is not trusted or no HTTP(S) URL is exposed.
     pub fn active_window_url(pid: i32) -> Option<String> {
+        use std::time::{Duration, Instant};
+
         if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
             return None;
         }
+        let deadline = Instant::now() + Duration::from_millis(35);
         unsafe {
             let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
-            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.25);
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.025);
 
             let win = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow").or_else(|| {
+                if Instant::now() >= deadline {
+                    return None;
+                }
                 let arr = ax_copy_attr(app_el.as_ptr(), "AXWindows")?;
                 if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID()
                     || CFArrayGetCount(arr.as_ptr()) <= 0
@@ -3533,9 +3545,13 @@ pub mod macos_impl {
                 }
                 CfRef::retain(CFArrayGetValueAtIndex(arr.as_ptr(), 0))
             })?;
+            AXUIElementSetMessagingTimeout(win.as_ptr(), 0.025);
 
             // Check direct AXDocument / AXURL on the window first.
             for attr in ["AXDocument", "AXURL"] {
+                if Instant::now() >= deadline {
+                    return None;
+                }
                 if let Some(raw) = ax_url_or_string_attr(win.as_ptr(), attr) {
                     if let Some(url) = extract_http_url(&raw) {
                         return Some(url);
@@ -3543,15 +3559,19 @@ pub mod macos_impl {
                 }
             }
 
-            // Shallow BFS (<= 60 nodes) for AXWebArea AXURL or an address bar AXTextField.
+            // Shallow time-budgeted BFS (<= 60 nodes, <= 35ms) for AXWebArea AXURL or an address bar AXTextField.
             let mut queue = VecDeque::new();
             queue.push_back((win, 0usize));
             let mut visited = 0usize;
             while let Some((node, depth)) = queue.pop_front() {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 visited += 1;
                 if visited > 60 {
                     break;
                 }
+                AXUIElementSetMessagingTimeout(node.as_ptr(), 0.025);
                 let role = ax_string_attr(node.as_ptr(), "AXRole").unwrap_or_default();
                 if role == "AXWebArea" {
                     if let Some(raw) = ax_url_or_string_attr(node.as_ptr(), "AXURL") {
@@ -3707,8 +3727,9 @@ pub mod macos_impl {
         }
         unsafe {
             let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
-            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.08);
+            AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.04);
             let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            AXUIElementSetMessagingTimeout(focused.as_ptr(), 0.04);
             let raw = ax_string_attr(focused.as_ptr(), "AXSelectedText")?;
             let cleaned: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
             if cleaned.is_empty() {

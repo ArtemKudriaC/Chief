@@ -30,6 +30,7 @@ use crate::{
 };
 
 const MAX_ROUNDS: usize = 12;
+pub(crate) const MAX_ESCALATED_SONNET_ROUNDS: usize = 4;
 const CONTEXT_CEILING: u64 = 72_000;
 const MAX_TURNS: usize = 8;
 const STALE_TOOL_RESULT_BYTES: usize = 1024;
@@ -1216,9 +1217,12 @@ impl Brain {
                                 } else {
                                     idx.window_rect
                                 };
+                                let crop_grid =
+                                    crate::tools::sequence::luma_grid_32x32(&frame, crop_rect);
                                 if let Some((b64, geom)) = register_round_one_crop(
                                     &mut tools, frame, crop_rect, som_tags.clone(),
                                 ).await {
+                                    tools.set_last_window_grid(crop_rect, crop_grid);
                                     let (img_w, img_h) = (geom.image_width, geom.image_height);
                                     tracing::info!(vision_resolution = "round_one_crop", image_w = img_w, image_h = img_h, "vision_image_attached");
                                     if !som_tags.is_empty() {
@@ -1269,7 +1273,7 @@ impl Brain {
                     );
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "One-shot ScreenIndex capture unavailable; falling back to capture_screen");
+                    tracing::warn!(%error, "One-shot ScreenIndex capture unavailable; falling back to capture_screen");
                 }
             }
 
@@ -1357,6 +1361,8 @@ impl Brain {
         let key = self.api.key().await?;
         telemetry.tls_warm = self.api.is_tls_warm();
         let mut escalated = model == config.brain.escalation;
+        let mut mid_turn_escalated = false;
+        let mut escalated_sonnet_rounds = 0usize;
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
         let pointing_has_screen = screen_index_attached || vision_attached;
@@ -1389,6 +1395,9 @@ impl Brain {
             self.tools.definitions_for_model(super::budget::Model::Sonnet, false);
 
         for round_idx in 0..MAX_ROUNDS {
+            if mid_turn_escalated && model == config.brain.escalation {
+                escalated_sonnet_rounds += 1;
+            }
             telemetry.model = model.id();
             telemetry.rounds = round_idx + 1;
             let (definitions, max_searches) = if model == super::budget::Model::Haiku {
@@ -1623,6 +1632,35 @@ impl Brain {
             match reply.stop_reason.as_str() {
                 "pause_turn" => {
                     messages.push(json!({"role": "assistant", "content": reply.content}));
+                    if sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds) {
+                        tracing::warn!(
+                            sonnet_rounds = escalated_sonnet_rounds,
+                            cap = MAX_ESCALATED_SONNET_ROUNDS,
+                            total_rounds = round_idx + 1,
+                            escalation = telemetry.escalation.unwrap_or("unknown"),
+                            "sonnet_escalation_cap_reached"
+                        );
+                        let cap_reply = sonnet_escalation_cap_reply(prompt, acted_ui);
+                        hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                        hud::emit(
+                            app,
+                            ChiefEvent::Assistant {
+                                delta: cap_reply.clone(),
+                                reset: true,
+                            },
+                        );
+                        if !silent_action {
+                            if let Some(speech) = speech {
+                                speech.sentence(&cap_reply);
+                            }
+                        }
+                        let mut turn_messages = messages[turn_start..].to_vec();
+                        turn_messages.push(json!({"role": "assistant", "content": cap_reply}));
+                        push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+                        *self.history.lock().await = history;
+                        turn_saved.store(true, Ordering::Release);
+                        return Ok(cap_reply);
+                    }
                     continue;
                 }
                 "end_turn" | "stop_sequence" => {
@@ -1668,12 +1706,15 @@ impl Brain {
                         return Ok(NO_ACTION.into());
                     }
                     let rounds_remaining = MAX_ROUNDS.saturating_sub(round_idx + 1);
+                    let sonnet_cap_hit =
+                        sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds);
                     if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, !acted_ui)
                         .filter(|_| rounds_remaining >= 2)
                     {
                         tracing::info!(reason, "Escalating Haiku GUI turn to Sonnet");
                         model = config.brain.escalation;
                         escalated = true;
+                        mid_turn_escalated = true;
                         telemetry.escalation = Some(reason);
                         stream_sentences.reset();
                         if streamed_any_sentence {
@@ -1687,7 +1728,8 @@ impl Brain {
                         set_phase(app, Phase::Thinking);
                         continue;
                     }
-                    if pointing_query
+                    if !sonnet_cap_hit
+                        && pointing_query
                         && (pointing_has_screen || tools.attached_image_frame().is_some())
                         && !used_overlay_tool
                         && overlay_nudges == 0
@@ -1721,7 +1763,7 @@ impl Brain {
                         set_phase(app, Phase::Thinking);
                         continue;
                     }
-                    if auto_nudges < 3 && rounds_remaining >= 2 {
+                    if !sonnet_cap_hit && auto_nudges < 3 && rounds_remaining >= 2 {
                         if let Some(nudge) = mid_task_continuation_nudge(
                             &final_output,
                             user_save_requested,
@@ -2182,11 +2224,25 @@ impl Brain {
                             performed_type_text: false,
                         });
                         let content = blocked_payload
+                            .as_ref()
                             .map(|payload| payload.to_string())
                             .unwrap_or_else(|| format!("{error:#}"));
                         if !blocked {
                             let reason: String = content.chars().take(160).collect();
                             tracing::warn!(tool = %name, reason = %reason, "Chief tool failed");
+                        } else if blocked_payload
+                            .as_ref()
+                            .and_then(|p| p["dropped_reason"].as_str())
+                            == Some("precheck")
+                        {
+                            let reason: String = blocked_payload
+                                .as_ref()
+                                .and_then(|p| p["reason"].as_str())
+                                .unwrap_or("")
+                                .chars()
+                                .take(160)
+                                .collect();
+                            tracing::warn!(tool = %name, blocked = true, dropped_reason = "precheck", reason = %reason, "Chief tool blocked in prepare");
                         }
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
@@ -2263,10 +2319,40 @@ impl Brain {
                 turn_saved.store(true, Ordering::Release);
                 return Ok(short_reply);
             }
+            let rounds_remaining_after = MAX_ROUNDS.saturating_sub(round_idx + 1);
+            let sonnet_cap_hit =
+                sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds);
+            // Attach a fresh post-action screenshot + monotonic [Live ScreenIndex] directly inside
+            // the continuing `ui_act` tool_result so the next round can act without `capture_screen`.
+            // One-shot turns (`done: true` or `try_action_short_circuit`) returned above and pay 0ms.
+            let mut post_action_attached = false;
+            if should_attach_post_ui_act_observation(
+                &round_tool_records,
+                false,
+                rounds_remaining_after,
+                sonnet_cap_hit,
+            ) && pending_steer_injection.is_none()
+                && !app.state::<AppState>().cancel.load(Ordering::SeqCst)
+                && crate::tools::screen::has_screen_recording_permission()
+                && crate::privacy::guard_frontmost().is_ok()
+            {
+                let full_display =
+                    crate::tools::screen_index::requests_full_display_vision(prompt);
+                if let Some(obs) = capture_post_action_observation(app, &mut tools, full_display).await {
+                    if append_post_action_observation_to_results(
+                        &mut results,
+                        &round_tool_records,
+                        obs,
+                    ) {
+                        post_action_attached = true;
+                    }
+                }
+            }
             // In GUI tasks on Haiku:
-            // - After `ui_act` in a continuous loop (`!done`), force the next round to call a tool
-            //   (`capture_screen` / `ui_act`) with `tool_choice: any` so Haiku keeps looping with
-            //   `pre_tool_text=false`.
+            // - After `ui_act` in a continuous loop (`!done`), if post-action observation already
+            //   attached the fresh frame + index, keep `tool_choice: auto` so Haiku can either call
+            //   `ui_act` directly or finish cleanly once the stop condition is visible. Only force
+            //   `tool_choice: any` when post-action capture was unavailable.
             // - After `capture_screen` in a single-shot GUI action (not yet acted), force the next
             //   round to invoke `ui_act` directly with `tool_choice: any`.
             let all_ui_act_continuing = !round_tool_records.is_empty()
@@ -2280,8 +2366,8 @@ impl Brain {
                     .iter()
                     .all(|r| r.tool_name == "capture_screen" && r.succeeded);
             last_round_needs_followup_tool = haiku_gui_route
-                && ((continuous_loop && all_ui_act_continuing) || only_capture_before_action);
-            let rounds_remaining_after = MAX_ROUNDS.saturating_sub(round_idx + 1);
+                && ((continuous_loop && all_ui_act_continuing && !post_action_attached)
+                    || only_capture_before_action);
             if user_save_requested
                 && !saved_output_file
                 && used_scroll_tool
@@ -2297,9 +2383,39 @@ impl Brain {
             }
             messages.push(json!({"role": "user", "content": results}));
             trim_images(&mut messages);
+            if sonnet_cap_hit {
+                tracing::warn!(
+                    sonnet_rounds = escalated_sonnet_rounds,
+                    cap = MAX_ESCALATED_SONNET_ROUNDS,
+                    total_rounds = round_idx + 1,
+                    escalation = telemetry.escalation.unwrap_or("unknown"),
+                    "sonnet_escalation_cap_reached"
+                );
+                let cap_reply = sonnet_escalation_cap_reply(prompt, acted_ui);
+                hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                hud::emit(
+                    app,
+                    ChiefEvent::Assistant {
+                        delta: cap_reply.clone(),
+                        reset: true,
+                    },
+                );
+                if !silent_action {
+                    if let Some(speech) = speech {
+                        speech.sentence(&cap_reply);
+                    }
+                }
+                let mut turn_messages = messages[turn_start..].to_vec();
+                turn_messages.push(json!({"role": "assistant", "content": cap_reply}));
+                push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+                *self.history.lock().await = history;
+                turn_saved.store(true, Ordering::Release);
+                return Ok(cap_reply);
+            }
             if escalate {
                 model = config.brain.escalation;
                 escalated = true;
+                mid_turn_escalated = true;
                 telemetry.escalation = Some("escalate_tool");
             } else if let Some(reason) = haiku_fallback_reason(
                 haiku_gui_route,
@@ -2310,6 +2426,7 @@ impl Brain {
                 tracing::info!(reason, "Escalating Haiku GUI turn to Sonnet");
                 model = config.brain.escalation;
                 escalated = true;
+                mid_turn_escalated = true;
                 telemetry.escalation = Some(reason);
             }
             set_phase(app, Phase::Thinking);
@@ -2436,6 +2553,257 @@ pub(crate) async fn register_round_one_crop(
     .ok()??;
     tools.set_window_frame(geometry);
     Some((jpeg, geometry))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PostActionObservation {
+    pub(crate) image_base64: String,
+    pub(crate) context_text: String,
+    pub(crate) badge_label: String,
+}
+
+/// Returns `true` when a continuing `ui_act` round should attach a fresh post-action screenshot
+/// and `[Live ScreenIndex]` directly inside its `tool_result`.
+///
+/// Guarantees zero overhead on one-shot turns (`done: true` or `try_action_short_circuit`),
+/// blocked/failed steps, final-round turns, and turns hitting the Sonnet escalation round cap.
+fn should_attach_post_ui_act_observation(
+    outcomes: &[RoundOverlayOutcome],
+    short_circuited: bool,
+    rounds_remaining_after: usize,
+    sonnet_cap_reached: bool,
+) -> bool {
+    if short_circuited || rounds_remaining_after == 0 || sonnet_cap_reached || outcomes.is_empty() {
+        return false;
+    }
+    outcomes.iter().any(|o| {
+        o.tool_name == "ui_act"
+            && o.succeeded
+            && !o.blocked
+            && !o.done
+            && o.remaining_steps == 0
+    })
+}
+
+/// Formats and registers a post-action crop + `[Live ScreenIndex]` from an already-built
+/// `(ScreenIndex, LiveFrame)` pair, updating `tools` coordinates/nodes/tags for the next round.
+pub(crate) async fn build_post_action_observation_from_index(
+    tools: &mut ToolSession,
+    idx: crate::tools::screen_index::ScreenIndex,
+    frame: crate::os::live_capture::LiveFrame,
+    full_display: bool,
+) -> Option<(PostActionObservation, crate::os::coords::ImageFrameGeometry, usize)> {
+    let som_tags = crate::tools::screen_index::select_ocr_subtracted_som_candidates(&idx.nodes, 24);
+    let crop_rect = if full_display || !idx.window_rect.is_valid() {
+        idx.display.bounds
+    } else {
+        idx.window_rect
+    };
+    let crop_grid = crate::tools::sequence::luma_grid_32x32(&frame, crop_rect);
+    let (b64, geom) = register_round_one_crop(tools, frame, crop_rect, som_tags.clone()).await?;
+    tools.set_last_window_grid(crop_rect, crop_grid);
+
+    let (img_w, img_h) = (geom.image_width, geom.image_height);
+    let node_count = idx.nodes.len();
+    let badge_label = idx.app_name.clone();
+    let mut context_text = idx.to_dense_prompt_text();
+    if !som_tags.is_empty() {
+        let legend = som_tags
+            .iter()
+            .map(|t| format!("[{}] {}", t.id, t.label))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tools.set_som_tags(som_tags);
+        context_text.push_str(&format!("[OCR-Subtracted Set-of-Mark Tags]: {legend}\n"));
+    }
+    context_text.push_str(&format!(
+        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: match each target by its visible label/position (index rows are ordered top-to-bottom, NOT by task order), then pass its node_id or screenshot pixel x/y directly in the next `ui_act` call without calling `capture_screen`.\n",
+        geom.container.x,
+        geom.container.y,
+        geom.container.width,
+        geom.container.height,
+        idx.display.bounds.x,
+        idx.display.bounds.y,
+        idx.display.bounds.width,
+        idx.display.bounds.height,
+        idx.display.backing_scale,
+    ));
+    tools.set_live_screen_index(idx);
+
+    Some((
+        PostActionObservation {
+            image_base64: b64,
+            context_text,
+            badge_label,
+        },
+        geom,
+        node_count,
+    ))
+}
+
+async fn capture_post_action_observation(
+    app: &AppHandle,
+    tools: &mut ToolSession,
+    full_display: bool,
+) -> Option<PostActionObservation> {
+    let prev_index = tools.live_screen_index().cloned();
+    let prev_fp = prev_index.as_ref().map(|i| i.frame_fingerprint).filter(|&fp| fp != 0);
+    let prev_grid = tools.last_window_grid();
+
+    let (frame, post_action_capture_ms, attempts, changed) =
+        match crate::tools::screen_index::capture_post_action_frame(prev_fp, prev_grid).await {
+            Ok(captured) => captured,
+            Err(error) => {
+                tracing::warn!(%error, "Post-action frame capture failed");
+                return None;
+            }
+        };
+
+    let t_idx = std::time::Instant::now();
+    let index_res = tokio::time::timeout(
+        Duration::from_millis(900),
+        crate::tools::screen_index::build_screen_index_from_frame(frame.clone(), prev_index.clone()),
+    )
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("Post-action ScreenIndex timed out after 900ms")));
+    match index_res {
+        Ok(idx) => {
+            let ocr_ms = idx.ocr_elapsed_ms;
+            let ax_ms = idx.ax_elapsed_ms;
+            if let Some(store) = app.try_state::<crate::tools::screen_index::ScreenIndexStore>() {
+                store.update(idx.clone(), None);
+            }
+            let (obs, geom, node_count) =
+                build_post_action_observation_from_index(tools, idx, frame, full_display).await?;
+            let post_action_index_ms = t_idx.elapsed().as_millis() as u64;
+            tracing::info!(
+                post_action_capture_ms,
+                post_action_index_ms,
+                ocr_ms,
+                ax_ms,
+                capture_attempts = attempts,
+                frame_changed = changed,
+                nodes = node_count,
+                image_w = geom.image_width,
+                image_h = geom.image_height,
+                vision_resolution = "round_one_crop",
+                "post_action_observation_attached"
+            );
+            hud::emit(
+                app,
+                ChiefEvent::ScreenCaptured {
+                    active: true,
+                    label: Some(obs.badge_label.clone()),
+                },
+            );
+            Some(obs)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                post_action_capture_ms,
+                "Post-action ScreenIndex build failed; attaching image-only crop"
+            );
+            let crop_rect = prev_index
+                .as_ref()
+                .map(|i| i.window_rect)
+                .filter(|r| !full_display && r.is_valid())
+                .unwrap_or(frame.display.bounds);
+            let crop_grid = crate::tools::sequence::luma_grid_32x32(&frame, crop_rect);
+            let (b64, geom) =
+                register_round_one_crop(tools, frame, crop_rect, Vec::new()).await?;
+            tools.set_last_window_grid(crop_rect, crop_grid);
+            // Clear stale nodes while preserving active app/window metadata for safety checks.
+            if let Some(mut idx) = prev_index {
+                idx.nodes.clear();
+                idx.frame_fingerprint = 0;
+                tools.set_live_screen_index(idx);
+            }
+            let post_action_index_ms = t_idx.elapsed().as_millis() as u64;
+            tracing::info!(
+                post_action_capture_ms,
+                post_action_index_ms,
+                capture_attempts = attempts,
+                frame_changed = changed,
+                nodes = 0usize,
+                image_w = geom.image_width,
+                image_h = geom.image_height,
+                vision_resolution = "round_one_crop",
+                "post_action_observation_attached"
+            );
+            let context_text = format!(
+                "[Attached screenshot] {}x{} px mapped to ({:.0},{:.0} {:.0}x{:.0}). Fresh post-action screenshot: use this screenshot's pixel x/y directly in the next `ui_act` call without calling `capture_screen`.\n",
+                geom.image_width,
+                geom.image_height,
+                geom.container.x,
+                geom.container.y,
+                geom.container.width,
+                geom.container.height,
+            );
+            Some(PostActionObservation {
+                image_base64: b64,
+                context_text,
+                badge_label: "Screen".into(),
+            })
+        }
+    }
+}
+
+fn append_post_action_observation_to_results(
+    results: &mut [Value],
+    outcomes: &[RoundOverlayOutcome],
+    obs: PostActionObservation,
+) -> bool {
+    let Some(target_idx) = outcomes.iter().rposition(|o| {
+        o.tool_name == "ui_act"
+            && o.succeeded
+            && !o.blocked
+            && !o.done
+            && o.remaining_steps == 0
+    }) else {
+        return false;
+    };
+    let Some(result_block) = results.get_mut(target_idx) else {
+        return false;
+    };
+    let Some(content) = result_block.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    content.push(json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/jpeg",
+            "data": obs.image_base64,
+        }
+    }));
+    content.push(json!({
+        "type": "text",
+        "text": obs.context_text,
+    }));
+    true
+}
+
+/// Returns `true` when a mid-turn Haiku -> Sonnet escalation has exhausted its round cap.
+pub(crate) fn sonnet_escalation_cap_reached(
+    mid_turn_escalated: bool,
+    escalated_sonnet_rounds: usize,
+) -> bool {
+    mid_turn_escalated && escalated_sonnet_rounds >= MAX_ESCALATED_SONNET_ROUNDS
+}
+
+pub(crate) fn sonnet_escalation_cap_reply(prompt: &str, acted_ui: bool) -> String {
+    if is_russian_prompt(prompt) {
+        if acted_ui {
+            "Остановил попытки после лимита шагов — проверь окно и уточни команду, если нужно продолжить.".into()
+        } else {
+            "Не удалось выполнить команду за лимит попыток — проверь активное окно и попробуй ещё раз.".into()
+        }
+    } else if acted_ui {
+        "Stopped after reaching the retry limit — please check the window and repeat if you want me to continue.".into()
+    } else {
+        "Could not complete the action within the retry limit — please check the active window and try again.".into()
+    }
 }
 
 /// Selects the starting model tier for a turn:
@@ -3111,19 +3479,24 @@ fn sanitize_turn_for_history(turn: &mut TurnRecord, compact_tool_results: bool) 
                             for part in parts.iter_mut() {
                                 if part["type"] == "image" {
                                     *part = json!({"type": "text", "text": "[previous screenshot omitted]"});
-                                } else if compact_tool_results && part["type"] == "text" {
+                                } else if part["type"] == "text" {
                                     if let Some(t) = part["text"].as_str() {
-                                        if t.len() > STALE_TOOL_RESULT_BYTES {
+                                        if is_stale_screen_context_block(t) {
+                                            *part = json!({
+                                                "type": "text",
+                                                "text": "[prior screen snapshot omitted]"
+                                            });
+                                        } else if compact_tool_results && t.len() > STALE_TOOL_RESULT_BYTES {
                                             part["text"] = json!(compact_text(t, STALE_TOOL_RESULT_BYTES));
                                         }
                                     }
                                 }
                             }
-                        } else if compact_tool_results {
-                            if let Some(t) = block["content"].as_str() {
-                                if t.len() > STALE_TOOL_RESULT_BYTES {
-                                    block["content"] = json!(compact_text(t, STALE_TOOL_RESULT_BYTES));
-                                }
+                        } else if let Some(t) = block["content"].as_str() {
+                            if is_stale_screen_context_block(t) {
+                                block["content"] = json!("[prior screen snapshot omitted]");
+                            } else if compact_tool_results && t.len() > STALE_TOOL_RESULT_BYTES {
+                                block["content"] = json!(compact_text(t, STALE_TOOL_RESULT_BYTES));
                             }
                         }
                     }
@@ -3807,6 +4180,7 @@ fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
 /// latest screen snapshot so the model never reads stale coordinates or stale `#node_id`s.
 pub(crate) fn trim_images(messages: &mut [Value]) {
     let mut kept_latest_image = false;
+    let mut kept_latest_index = false;
     let mut seen_newer_snapshot = false;
     for message in messages.iter_mut().rev() {
         let Some(blocks) = message["content"].as_array_mut() else {
@@ -3827,8 +4201,10 @@ pub(crate) fn trim_images(messages: &mut [Value]) {
                     if let Some(t) = block["text"].as_str() {
                         if is_stale_screen_context_block(t) {
                             msg_has_snapshot = true;
-                            if seen_newer_snapshot {
+                            if seen_newer_snapshot || kept_latest_index {
                                 *block = json!({"type": "text", "text": "[prior screen index omitted]"});
+                            } else {
+                                kept_latest_index = true;
                             }
                         }
                     }
@@ -3847,8 +4223,10 @@ pub(crate) fn trim_images(messages: &mut [Value]) {
                                 if let Some(t) = part["text"].as_str() {
                                     if is_stale_screen_context_block(t) {
                                         msg_has_snapshot = true;
-                                        if seen_newer_snapshot {
+                                        if seen_newer_snapshot || kept_latest_index {
                                             *part = json!({"type": "text", "text": "[prior screen index omitted]"});
+                                        } else {
+                                            kept_latest_index = true;
                                         }
                                     }
                                 }
@@ -3857,8 +4235,10 @@ pub(crate) fn trim_images(messages: &mut [Value]) {
                     } else if let Some(t) = block["content"].as_str() {
                         if is_stale_screen_context_block(t) {
                             msg_has_snapshot = true;
-                            if seen_newer_snapshot {
+                            if seen_newer_snapshot || kept_latest_index {
                                 block["content"] = json!("[prior screen index omitted]");
+                            } else {
+                                kept_latest_index = true;
                             }
                         }
                     }
@@ -4955,5 +5335,244 @@ mod tests {
         assert_eq!(messages[0]["content"][1]["text"], "[prior screen index omitted]");
         assert_eq!(messages[1]["content"][0]["content"][0]["text"], "[prior screen index omitted]");
         assert_eq!(messages[2]["content"][0]["content"][1]["type"], "image");
+    }
+
+    #[test]
+    fn post_ui_act_observation_skips_one_shot_done_short_circuit_and_capped_rounds() {
+        let continuing = vec![ui_act_outcome(true, false, 0)];
+        // Continuing turn with rounds left attaches fresh frame + ScreenIndex.
+        assert!(should_attach_post_ui_act_observation(&continuing, false, 5, false));
+
+        // One-shot short-circuit (Telegram / single-shot typing) MUST NOT trigger post-capture.
+        let telegram_short = try_action_short_circuit(&continuing, "Напиши привет в Telegram", false);
+        assert!(telegram_short.is_some());
+        assert!(!should_attach_post_ui_act_observation(&continuing, true, 5, false));
+
+        // Explicit `done: true` on ui_act MUST NOT trigger post-capture even if short_circuited=false.
+        let mut done_outcome = ui_act_outcome(true, false, 0);
+        done_outcome.done = true;
+        assert!(!should_attach_post_ui_act_observation(&[done_outcome], false, 5, false));
+
+        // Last round (`rounds_remaining_after == 0`), Sonnet escalation cap, blocked/failed ui_act,
+        // or non-ui_act tools MUST NOT trigger post-capture.
+        assert!(!should_attach_post_ui_act_observation(&continuing, false, 0, false));
+        assert!(!should_attach_post_ui_act_observation(&continuing, false, 5, true));
+        assert!(!should_attach_post_ui_act_observation(&[ui_act_outcome(false, true, 1)], false, 5, false));
+        assert!(!should_attach_post_ui_act_observation(&[ui_act_outcome(true, true, 0)], false, 5, false));
+        assert!(!should_attach_post_ui_act_observation(&[ui_act_outcome(true, false, 1)], false, 5, false));
+        let capture_only = vec![RoundOverlayOutcome {
+            tool_name: "capture_screen".into(),
+            is_clear: false,
+            succeeded: true,
+            label: None,
+            blocked: false,
+            remaining_steps: 0,
+            done: false,
+            performed_type_text: false,
+        }];
+        assert!(!should_attach_post_ui_act_observation(&capture_only, false, 5, false));
+    }
+
+    #[tokio::test]
+    async fn continuing_ui_act_attaches_fresh_crop_and_monotonic_index_and_trim_images_prunes_prior() {
+        use crate::os::coords::{DisplayGeometry, LogicalRect};
+        use crate::os::live_capture::LiveFrame;
+        use crate::os::vision_ocr::RawOcrBox;
+        use crate::tools::screen_index::{merge_and_deduplicate_nodes, ScreenDelta, ScreenIndex};
+
+        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1200.0, 800.0), 2.0, 800.0);
+        let win = LogicalRect::new(80.0, 60.0, 960.0, 720.0);
+        let make_frame = |val: u8, fp: u64| LiveFrame {
+            display,
+            width: 2400,
+            height: 1600,
+            bgra: std::sync::Arc::new(vec![val; 2400 * 1600 * 4]),
+            fingerprint: fp,
+        };
+        let make_index = |label: &str, x_left: f64, fp: u64| {
+            let nodes = merge_and_deduplicate_nodes(
+                &[RawOcrBox {
+                    text: label.into(),
+                    x_left,
+                    y_top: 0.25,
+                    width: 0.10,
+                    height: 0.06,
+                }],
+                &[],
+                win,
+                50,
+            );
+            ScreenIndex {
+                captured_at: std::time::Instant::now(),
+                app_name: "Google Chrome".into(),
+                pid: 42,
+                window_title: "CPM bench".into(),
+                display,
+                window_rect: win,
+                frame_fingerprint: fp,
+                nodes,
+                ax_elapsed_ms: 4,
+                ax_timed_out: false,
+                ocr_elapsed_ms: 12,
+                delta: ScreenDelta::default(),
+                cursor: None,
+                hovered_node_id: None,
+                selected_text: None,
+                active_url: Some("http://127.0.0.1:8765/?mode=single".into()),
+                open_windows: Vec::new(),
+            }
+        };
+
+        let idx0 = make_index("КЛИК", 0.10, 10);
+        let id0 = idx0.nodes[0].id;
+        let idx1 = make_index("КЛИК", 0.40, 20);
+        let id1 = idx1.nodes[0].id;
+        let idx2 = make_index("КЛИК", 0.70, 30);
+        let id2 = idx2.nodes[0].id;
+        assert!(id1 > id0 && id2 > id1, "node IDs must strictly increase: {id0} < {id1} < {id2}");
+
+        let mut tools = ToolSession::default();
+        let outcomes = vec![ui_act_outcome(true, false, 0)];
+
+        // Round 1 user message with initial image + ScreenIndex.
+        let mut messages = vec![build_user_message_with_context(
+            "Нажимай кнопку КЛИК каждый раз",
+            Some("ROUND1_IMG"),
+            Some(&idx0.to_dense_prompt_text()),
+        )];
+
+        // Round 1 continuing ui_act attaches post-action observation #1.
+        let (obs1, geom1, _) =
+            build_post_action_observation_from_index(&mut tools, idx1, make_frame(120, 20), false)
+                .await
+                .expect("post-action observation 1");
+        assert_eq!(geom1.container, win);
+        assert!(tools.live_screen_index().unwrap().node_by_id(id1).is_some());
+        assert!(tools.live_screen_index().unwrap().node_by_id(id0).is_none());
+
+        let mut res1 = vec![json!({
+            "type": "tool_result",
+            "tool_use_id": "call_1",
+            "content": [{"type": "text", "text": "ui_act completed 1/1 step(s) in Google Chrome (6ms): click(#1)."}]
+        })];
+        assert!(append_post_action_observation_to_results(&mut res1, &outcomes, obs1));
+        messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "ui_act", "input": {"steps": []}}]}));
+        messages.push(json!({"role": "user", "content": res1}));
+        trim_images(&mut messages);
+
+        // Round 2 continuing ui_act attaches post-action observation #2.
+        let (obs2, _geom2, _) =
+            build_post_action_observation_from_index(&mut tools, idx2, make_frame(200, 30), false)
+                .await
+                .expect("post-action observation 2");
+        assert!(tools.live_screen_index().unwrap().node_by_id(id2).is_some());
+        assert!(tools.live_screen_index().unwrap().node_by_id(id1).is_none());
+
+        let mut res2 = vec![json!({
+            "type": "tool_result",
+            "tool_use_id": "call_2",
+            "content": [{"type": "text", "text": "ui_act completed 1/1 step(s) in Google Chrome (5ms): click(#2)."}]
+        })];
+        assert!(append_post_action_observation_to_results(&mut res2, &outcomes, obs2));
+        messages.push(json!({"role": "assistant", "content": [{"type": "tool_use", "id": "call_2", "name": "ui_act", "input": {"steps": []}}]}));
+        messages.push(json!({"role": "user", "content": res2}));
+        trim_images(&mut messages);
+
+        // Count total remaining `image` blocks and `[Live ScreenIndex]` tables across ALL messages.
+        let mut image_count = 0usize;
+        let mut index_count = 0usize;
+        for msg in &messages {
+            if let Some(blocks) = msg["content"].as_array() {
+                for block in blocks {
+                    if block["type"] == "image" {
+                        image_count += 1;
+                    } else if block["type"] == "text"
+                        && block["text"].as_str().is_some_and(is_stale_screen_context_block)
+                    {
+                        index_count += 1;
+                    } else if block["type"] == "tool_result" {
+                        if let Some(parts) = block["content"].as_array() {
+                            for part in parts {
+                                if part["type"] == "image" {
+                                    image_count += 1;
+                                } else if part["type"] == "text"
+                                    && part["text"].as_str().is_some_and(is_stale_screen_context_block)
+                                {
+                                    index_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(image_count, 1, "strictly 1 freshest image block must remain");
+        assert_eq!(index_count, 1, "strictly 1 freshest [Live ScreenIndex] table must remain");
+
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(!serialized.contains(&format!("node_id={id0} ")));
+        assert!(!serialized.contains(&format!("node_id={id1} ")));
+        assert!(serialized.contains(&format!("node_id={id2} ")), "newest monotonic node_id must stay");
+        // Compact summary of earlier ui_act remains intact while its stale image/index were pruned.
+        assert!(serialized.contains("ui_act completed 1/1 step(s) in Google Chrome (6ms)"));
+        assert!(serialized.contains("ui_act completed 1/1 step(s) in Google Chrome (5ms)"));
+
+        // Saving completed turn into rolling history also strips [Live ScreenIndex] inside tool_results.
+        let mut history = VecDeque::new();
+        messages.push(json!({"role": "assistant", "content": "Готово."}));
+        push_turn_history(&mut history, TurnRecord { messages });
+        let saved = serde_json::to_string(&flatten_history(&history)).unwrap();
+        assert!(!saved.contains(&format!("node_id={id2} ")));
+        assert!(!saved.contains("\"type\":\"image\""));
+    }
+
+    #[test]
+    fn sonnet_escalation_round_cap_stops_mid_turn_escalation_cleanly_without_http400_shape() {
+        // Initial Sonnet turns (not mid-turn escalated) are not affected by the mid-turn cap.
+        assert!(!sonnet_escalation_cap_reached(false, 4));
+        assert!(!sonnet_escalation_cap_reached(false, 8));
+
+        // Mid-turn escalated turns allow 1..=MAX_ESCALATED_SONNET_ROUNDS-1 to continue and cap at MAX_ESCALATED_SONNET_ROUNDS.
+        for r in 0..MAX_ESCALATED_SONNET_ROUNDS {
+            assert!(
+                !sonnet_escalation_cap_reached(true, r),
+                "round {r} should stay under cap {}",
+                MAX_ESCALATED_SONNET_ROUNDS
+            );
+        }
+        assert!(sonnet_escalation_cap_reached(true, MAX_ESCALATED_SONNET_ROUNDS));
+        assert!(sonnet_escalation_cap_reached(true, MAX_ESCALATED_SONNET_ROUNDS + 1));
+
+        let ru_reply = sonnet_escalation_cap_reply("Напиши привет", false);
+        assert!(ru_reply.contains("лимит"));
+        let en_reply = sonnet_escalation_cap_reply("Type hello", true);
+        assert!(en_reply.contains("retry limit"));
+
+        // Verify the graceful turn history saved when the cap triggers pairs every tool_use with a
+        // tool_result and ends with an assistant text message, so the next turn builds a valid payload.
+        let mut history = VecDeque::new();
+        let turn_messages = vec![
+            json!({"role": "user", "content": "Напиши привет"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "h1", "name": "ui_act", "input": {"steps": []}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "h1", "is_error": true, "content": "No editable field"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "s4", "name": "capture_screen", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s4", "content": [{"type": "text", "text": "Active window screenshot"}]}]}),
+            json!({"role": "assistant", "content": ru_reply}),
+        ];
+        push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+        let mut next_turn = flatten_history(&history);
+        next_turn.push(json!({"role": "user", "content": "Попробуй ещё раз"}));
+        let req = anthropic::request_body_with_options(
+            crate::brain::Model::Sonnet,
+            &next_turn,
+            vec![json!({"name": "ui_act"})],
+            "",
+            false,
+            None,
+            false,
+        );
+        // Active turn has no unthought assistant tool_use, so next turn cleanly resumes normal mode.
+        assert_eq!(req["thinking"]["type"], "adaptive");
+        assert!(anthropic::count_tokens_body(&req).is_ok());
     }
 }

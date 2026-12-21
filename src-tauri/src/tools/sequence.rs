@@ -405,6 +405,13 @@ pub fn resolve_step_target_with_frame(
         }
     }
 
+    if let Some(id) = target.node_id {
+        bail!("node_id {id} was not found in the active ScreenIndex");
+    }
+    if let Some(q) = target.text_query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        bail!("text_query \"{q}\" was not found in the active ScreenIndex");
+    }
+
     bail!("Step target must specify node_id, som_tag, text_query, image_point, rect_norm, or (x, y)")
 }
 
@@ -1788,6 +1795,7 @@ pub async fn run_ui_act_sequence(
         }
 
         drop(pointer_guard);
+        crate::os::live_capture::frame_ring().invalidate_at(Instant::now());
         let summary = completed_log.join(" -> ");
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2698,5 +2706,26 @@ mod tests {
         assert!((resolved.point.y - (100.0 + 187.0)).abs() < 1.0, "y={}", resolved.point.y);
         assert!(resolved.raw_image_point.is_some());
         assert_eq!(resolved.crop_container, Some(geom.container));
+    }
+
+    #[test]
+    fn missing_node_id_or_text_query_reports_specific_lookup_error() {
+        let missing_id = StepTarget {
+            node_id: Some(999),
+            ..StepTarget::default()
+        };
+        let err = resolve_step_target_with_frame(&missing_id, None, &[], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("node_id 999 was not found"), "{err}");
+
+        let missing_text = StepTarget {
+            text_query: Some("4".into()),
+            ..StepTarget::default()
+        };
+        let err = resolve_step_target_with_frame(&missing_text, None, &[], None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("text_query \"4\" was not found"), "{err}");
     }
 }
