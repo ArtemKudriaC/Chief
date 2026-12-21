@@ -864,10 +864,14 @@ pub fn start_frame_sampler(app: &tauri::AppHandle) {
         .spawn(move || {
             let started = Instant::now();
             let state = app.state::<crate::state::AppState>();
+            let mut first = true;
             while sampler_should_run(state.phase(), started.elapsed()) {
                 if crate::privacy::guard_frontmost().is_ok() {
                     if let Ok(frame) = capture_active_display_once() {
                         frame_ring().offer(frame, Instant::now());
+                        if std::mem::take(&mut first) {
+                            tracing::info!(first_frame_ms = started.elapsed().as_millis() as u64, "frame_ring_started");
+                        }
                     }
                 } else {
                     frame_ring().clear();

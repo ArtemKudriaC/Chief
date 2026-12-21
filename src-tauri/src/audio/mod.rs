@@ -1255,7 +1255,7 @@ fn capture_loop(
                 if let Some(samples) = &mut held {
                     samples.extend_from_slice(&aec_frame);
                     emit_level_throttled(&app, &mut rms_meter, &aec_frame, &mut level_at);
-                    if matches!(target, Some(Target::Turn(_))) {
+                    if matches!(target, Some(Target::Turn(_))) && held_streams_to_cloud(push_started_at) {
                         maybe_dispatch_partial(&mut partial_gate, &partials, samples);
                     }
                     if samples.len() >= capture::RATE as usize * 24 {
@@ -1520,7 +1520,7 @@ fn capture_loop(
                 if let Some(samples) = &mut held {
                     samples.extend_from_slice(&frame.samples);
                     emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
-                    if matches!(target, Some(Target::Turn(_))) {
+                    if matches!(target, Some(Target::Turn(_))) && held_streams_to_cloud(push_started_at) {
                         maybe_dispatch_partial(&mut partial_gate, &partials, samples);
                     }
                     if samples.len() >= capture::RATE as usize * 24 {
@@ -1905,6 +1905,8 @@ fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
             tracing::info!(reason, phase = ?state.phase(), "capture_refused cause=state_changed");
             return None;
         }
+        // Leaving Idle: take the first frame now, so it is ready before the user finishes speaking.
+        crate::os::live_capture::start_frame_sampler(app);
         crate::show_hud(app);
         if reason != "follow_up" {
             hud::emit_state(app, Phase::Listening);
@@ -1919,6 +1921,13 @@ fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
 }
 
 const TURN_RELEASE_WAIT: Duration = Duration::from_secs(3);
+
+/// A held hotkey streams to the cloud only once it outlasts a short tap: a tap hands the audio
+/// to the VAD endpoint, which streams from speech onset, so a socket opened at the key press
+/// would only be abandoned. The held buffer keeps the pre-roll, so nothing is lost.
+fn held_streams_to_cloud(push_started_at: Option<Instant>) -> bool {
+    push_started_at.is_some_and(|started| started.elapsed() >= SHORT_TAP_MAX)
+}
 
 fn lock_turn_within(
     turn: &Arc<tokio::sync::Mutex<()>>,
@@ -2462,6 +2471,13 @@ fn strip_wake_prefix(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_tap_never_opens_a_cloud_socket_for_the_held_buffer() {
+        assert!(!held_streams_to_cloud(None));
+        assert!(!held_streams_to_cloud(Some(Instant::now())), "a tap is still a tap");
+        assert!(held_streams_to_cloud(Some(Instant::now() - SHORT_TAP_MAX)), "a real hold streams with its pre-roll");
+    }
 
     #[test]
     fn a_short_tap_streams_the_phrase_once_and_finish_reuses_that_socket() {
