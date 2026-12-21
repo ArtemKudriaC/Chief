@@ -124,6 +124,10 @@ impl ax::AppAutomation for macos::MacOs {
         ax::macos_impl::window_bounds_for_pid(pid)
     }
 
+    fn window_bounds_for_window_id(&self, window_id: u32) -> Option<ax::ScreenRect> {
+        ax::macos_impl::window_bounds_for_window_id(window_id)
+    }
+
     fn focused_element_for_pid(&self, pid: i32) -> Option<ax::FocusedElementInfo> {
         ax::macos_impl::focused_element_for_pid(pid)
     }

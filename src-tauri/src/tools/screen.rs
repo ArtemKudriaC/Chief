@@ -383,7 +383,11 @@ pub async fn capture_screen_at_size(
             });
             let bounds = chosen
                 .as_ref()
-                .and_then(|win| crate::os::current().window_bounds_for_pid(win.pid))
+                .and_then(|win| {
+                    crate::os::current()
+                        .window_bounds_for_window_id(win.window_id)
+                        .or_else(|| crate::os::current().window_bounds_for_pid(win.pid))
+                })
                 .filter(crate::os::ax::ScreenRect::is_valid);
             (chosen, url, bounds)
         })
@@ -468,7 +472,9 @@ pub async fn capture_screen_at_size(
             used_full_screen,
         );
         if window_frame.is_some() {
-            context_line.push_str(&format!(" (image size: {width}x{height} px)"));
+            context_line.push_str(&format!(
+                " (image size: {width}x{height} px; target by screenshot pixel x/y — prior node_id values are stale; invoke ui_act directly with zero text before the tool call)"
+            ));
         }
         let hud_label = if used_full_screen {
             "Screen".into()

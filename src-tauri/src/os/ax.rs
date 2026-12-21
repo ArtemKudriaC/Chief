@@ -653,6 +653,10 @@ pub trait AppAutomation {
         None
     }
 
+    fn window_bounds_for_window_id(&self, _window_id: u32) -> Option<ScreenRect> {
+        None
+    }
+
     fn focused_element_for_pid(&self, _pid: i32) -> Option<FocusedElementInfo> {
         None
     }
@@ -2469,7 +2473,6 @@ pub mod macos_impl {
             let raw = CGWindowListCopyWindowInfo(option, 0);
             let arr = CfRef::wrap_owned(raw)?;
             let count = CFArrayGetCount(arr.as_ptr());
-            let mut best: Option<ScreenRect> = None;
             for i in 0..count {
                 let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
                 if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
@@ -2495,11 +2498,49 @@ pub mod macos_impl {
                 if rect.width < 120.0 || rect.height < 120.0 {
                     continue;
                 }
-                if best.is_none_or(|b| rect.area() > b.area()) {
-                    best = Some(rect);
+                // CGWindowListCopyWindowInfo returns windows in front-to-back z-order;
+                // return the frontmost eligible layer-0 window rather than the largest one.
+                return Some(rect);
+            }
+            None
+        }
+    }
+
+    pub fn window_bounds_for_window_id(window_id: u32) -> Option<ScreenRect> {
+        if window_id == 0 {
+            return None;
+        }
+        unsafe {
+            let raw = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ALL | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            );
+            let arr = CfRef::wrap_owned(raw)?;
+            let count = CFArrayGetCount(arr.as_ptr());
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let wid = cf_to_i32(dict_val(dict, "kCGWindowNumber")).unwrap_or(0) as u32;
+                if wid != window_id {
+                    continue;
+                }
+                let bounds = dict_val(dict, "kCGWindowBounds");
+                if bounds.is_null() || CFGetTypeID(bounds) != CFDictionaryGetTypeID() {
+                    continue;
+                }
+                let rect = ScreenRect {
+                    x: cf_to_f64(dict_val(bounds, "X")).unwrap_or(0.0),
+                    y: cf_to_f64(dict_val(bounds, "Y")).unwrap_or(0.0),
+                    width: cf_to_f64(dict_val(bounds, "Width")).unwrap_or(0.0),
+                    height: cf_to_f64(dict_val(bounds, "Height")).unwrap_or(0.0),
+                };
+                if rect.is_valid() {
+                    return Some(rect);
                 }
             }
-            best
+            None
         }
     }
 
@@ -3742,11 +3783,16 @@ pub mod macos_impl {
                 return false;
             };
             let role = ax_string_attr(el.as_ptr(), "AXRole").unwrap_or_default();
-            // Only prefer AXPress on genuine controls where AXPress is reliable.
+            // Only prefer AXPress on genuine native controls where AXPress is reliable.
+            // Skip web DOM elements (Chromium/WebKit expose AXDOMClassList / AXDOMIdentifier)
+            // because AXPress fires DOM `click` without `mousedown`/`pointerdown` events;
+            // those fall back cleanly to cursor-preserving CGEvent click.
             if !matches!(
                 role.as_str(),
                 "AXButton" | "AXMenuItem" | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXTab" | "AXLink"
-            ) {
+            ) || ax_copy_attr(el.as_ptr(), "AXDOMClassList").is_some()
+                || ax_copy_attr(el.as_ptr(), "AXDOMIdentifier").is_some()
+            {
                 return false;
             }
             let mut actions_ptr: CFTypeRef = ptr::null();

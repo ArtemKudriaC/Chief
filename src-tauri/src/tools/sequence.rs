@@ -298,6 +298,25 @@ impl StepTarget {
 pub struct ResolvedStepPoint {
     pub point: LogicalPoint,
     pub expected_node: Option<ScreenNode>,
+    pub raw_image_point: Option<ImagePoint>,
+    pub crop_container: Option<LogicalRect>,
+}
+
+/// Returns `true` when two consecutive single clicks inside a `ui_act` batch resolve to the same
+/// logical screen pixel (within `<= 2.0 pt`) with no mutating action in between.
+/// Explicit `double_click` steps are never deduplicated.
+pub fn is_duplicate_consecutive_click(
+    prev_click: Option<LogicalPoint>,
+    next_point: LogicalPoint,
+    is_double: bool,
+    intervening_mutating_step: bool,
+) -> bool {
+    if is_double || intervening_mutating_step {
+        return false;
+    }
+    prev_click.is_some_and(|prev| {
+        (prev.x - next_point.x).abs() <= 2.0 && (prev.y - next_point.y).abs() <= 2.0
+    })
 }
 
 pub fn resolve_step_target_with_frame(
@@ -311,6 +330,8 @@ pub fn resolve_step_target_with_frame(
             return Ok(ResolvedStepPoint {
                 point: tag.rect.center(),
                 expected_node: None,
+                raw_image_point: None,
+                crop_container: attached_frame.map(|f| f.container),
             });
         }
         bail!("Set-of-Mark tag [{tag_id}] was not found in the active snapshot");
@@ -321,6 +342,8 @@ pub fn resolve_step_target_with_frame(
             return Ok(ResolvedStepPoint {
                 point: node.rect.center(),
                 expected_node: Some(node.clone()),
+                raw_image_point: None,
+                crop_container: None,
             });
         }
     }
@@ -333,6 +356,8 @@ pub fn resolve_step_target_with_frame(
             return Ok(ResolvedStepPoint {
                 point: node.rect.center(),
                 expected_node: Some(node.clone()),
+                raw_image_point: None,
+                crop_container: None,
             });
         }
     }
@@ -344,7 +369,12 @@ pub fn resolve_step_target_with_frame(
         let frame = attached_frame.context("No screenshot frame for pixel coordinates")?;
         let point = frame.image_point_to_logical(ip)
             .context("Pixel coordinates are outside the attached screenshot")?;
-        return Ok(ResolvedStepPoint { point, expected_node: None });
+        return Ok(ResolvedStepPoint {
+            point,
+            expected_node: None,
+            raw_image_point: Some(ip),
+            crop_container: Some(frame.container),
+        });
     }
 
     if let Some(norm) = target.rect_norm {
@@ -355,7 +385,12 @@ pub fn resolve_step_target_with_frame(
         }).context("No screen context for rect_norm")?;
         let rect = norm.to_logical_in(base);
         if rect.is_valid() {
-            return Ok(ResolvedStepPoint { point: rect.center(), expected_node: None });
+            return Ok(ResolvedStepPoint {
+                point: rect.center(),
+                expected_node: None,
+                raw_image_point: None,
+                crop_container: Some(base),
+            });
         }
     }
 
@@ -364,6 +399,8 @@ pub fn resolve_step_target_with_frame(
             return Ok(ResolvedStepPoint {
                 point: LogicalPoint::new(x, y),
                 expected_node: None,
+                raw_image_point: None,
+                crop_container: None,
             });
         }
     }
@@ -747,13 +784,16 @@ fn capture_effect_probe(pid: i32, win_rect: LogicalRect, pt: LogicalPoint) -> Op
     })
 }
 
-/// Runs `3–6` fast in-memory `SCScreenshotManager` polls until consecutive frames have
-/// `< 0.8%` changed cells on a 32×32 luma grid (typically settling in `~120–180ms`).
+/// Runs fast in-memory `SCScreenshotManager` polls with short early-exit intervals until
+/// consecutive frames have `< 0.8%` changed cells on a 32×32 luma grid.
 pub async fn wait_ui_settled(win_rect: LogicalRect, timeout_ms: u64) -> (bool, u64) {
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(timeout_ms.clamp(120, 2000));
-    let mut prev_grid: Option<Vec<u8>> = None;
-    let mut polls = 0usize;
+    let deadline = started + Duration::from_millis(timeout_ms.clamp(60, 2000));
+    let mut prev_grid: Option<Vec<u8>> = live_capture::frame_ring()
+        .fresh_frame(started)
+        .filter(|(_, age_ms)| *age_ms <= 40)
+        .map(|(frame, _)| luma_grid_32x32(&frame, win_rect));
+    let mut polls = usize::from(prev_grid.is_some());
     while polls < 6 && Instant::now() < deadline {
         polls += 1;
         let frame_res = tokio::task::spawn_blocking(live_capture::capture_active_display_once).await;
@@ -767,7 +807,11 @@ pub async fn wait_ui_settled(win_rect: LogicalRect, timeout_ms: u64) -> (bool, u
             }
             prev_grid = Some(grid);
         }
-        tokio::time::sleep(Duration::from_millis(55)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
     }
     (false, started.elapsed().as_millis() as u64)
 }
@@ -1271,6 +1315,7 @@ pub async fn run_ui_act_sequence(
         let mut completed_log: Vec<String> = Vec::with_capacity(total_steps);
         let mut total_settle_ms: u64 = 0;
         let mut last_click: Option<LogicalPoint> = None;
+        let mut mutated_since_last_click = false;
         let mut typed_via: Vec<TypedVia> = Vec::new();
         let mut step_ms: Vec<u64> = Vec::with_capacity(total_steps);
 
@@ -1350,6 +1395,29 @@ pub async fn run_ui_act_sequence(
                             }
                         }
 
+                        // 1b. Deterministic dedup guard: never click the exact same logical pixel
+                        //     twice in a row without an intervening mutating step (unless double_click).
+                        if is_duplicate_consecutive_click(
+                            last_click,
+                            resolved.point,
+                            is_double,
+                            mutated_since_last_click,
+                        ) {
+                            tracing::info!(
+                                step = step_idx + 1,
+                                op = "click",
+                                target = %target.describe(),
+                                screen_x = resolved.point.x.round() as i32,
+                                screen_y = resolved.point.y.round() as i32,
+                                raw_img_x = resolved.raw_image_point.map(|p| p.x.round() as i32),
+                                raw_img_y = resolved.raw_image_point.map(|p| p.y.round() as i32),
+                                dispatch = "dedup_skipped",
+                                "ui_act step"
+                            );
+                            completed_log.push(format!("click_dedup_skipped({})", target.describe()));
+                            return Ok(());
+                        }
+
                         // 2. Non-blocking virtual agent cursor (glides asynchronously with pulse;
                         //    zero reticle dwell pause so fast_path and ui_act stay instant).
                         if let Some(app_h) = app {
@@ -1359,20 +1427,39 @@ pub async fn run_ui_act_sequence(
                         let pt = resolved.point;
                         check_ready()?;
                         attempted = true;
-                        tokio::task::spawn_blocking(move || -> Result<()> {
+                        let dispatch = tokio::task::spawn_blocking(move || -> Result<&'static str> {
                             // Priority 1: Zero physical mouse movement via Accessibility
                             // (AXPress for buttons/links/tabs; AXFocused for editable fields).
-                            if !is_double
-                                && (ax::ax_press_at_point(pt.x, pt.y)
-                                    || ax::ax_focus_editable_at_point(pt.x, pt.y))
-                            {
-                                return Ok(());
+                            if !is_double {
+                                if ax::ax_press_at_point(pt.x, pt.y) {
+                                    return Ok("ax_press");
+                                }
+                                if ax::ax_focus_editable_at_point(pt.x, pt.y) {
+                                    return Ok("ax_focus");
+                                }
                             }
                             // Priority 2: Fallback synthetic click + instant physical cursor restore.
-                            post_tagged_click(pt, is_double)
+                            post_tagged_click(pt, is_double)?;
+                            Ok(if is_double { "cg_double_click" } else { "cg_click" })
                         })
                         .await??;
+                        tracing::info!(
+                            step = step_idx + 1,
+                            op = if is_double { "double_click" } else { "click" },
+                            target = %target.describe(),
+                            screen_x = pt.x.round() as i32,
+                            screen_y = pt.y.round() as i32,
+                            raw_img_x = resolved.raw_image_point.map(|p| p.x.round() as i32),
+                            raw_img_y = resolved.raw_image_point.map(|p| p.y.round() as i32),
+                            crop_x = resolved.crop_container.map(|c| c.x.round() as i32),
+                            crop_y = resolved.crop_container.map(|c| c.y.round() as i32),
+                            crop_w = resolved.crop_container.map(|c| c.width.round() as i32),
+                            crop_h = resolved.crop_container.map(|c| c.height.round() as i32),
+                            dispatch,
+                            "ui_act step"
+                        );
                         last_click = Some(pt);
+                        mutated_since_last_click = is_double;
                         if next_is_type_text {
                             // Done once the clicked field holds the focus; the old fixed settle is the cap.
                             poll_until(CLICK_TO_TYPE_SETTLE_MS, FOCUS_POLL_MS, || {
@@ -1412,6 +1499,16 @@ pub async fn run_ui_act_sequence(
                             let _ = overlay::show_cursor(app_h, pt, false);
                         }
                         tokio::task::spawn_blocking(move || post_tagged_drag(pf, pt, dur)).await??;
+                        tracing::info!(
+                            step = step_idx + 1,
+                            op = "drag",
+                            from_x = pf.x.round() as i32,
+                            from_y = pf.y.round() as i32,
+                            screen_x = pt.x.round() as i32,
+                            screen_y = pt.y.round() as i32,
+                            "ui_act step"
+                        );
+                        mutated_since_last_click = true;
                         completed_log.push(label);
                     }
 
@@ -1427,6 +1524,16 @@ pub async fn run_ui_act_sequence(
                         if let Some(app_h) = app {
                             let _ = overlay::show_cursor(app_h, resolved.point, false);
                         }
+                        tracing::info!(
+                            step = step_idx + 1,
+                            op = "hover",
+                            target = %target.describe(),
+                            screen_x = resolved.point.x.round() as i32,
+                            screen_y = resolved.point.y.round() as i32,
+                            raw_img_x = resolved.raw_image_point.map(|p| p.x.round() as i32),
+                            raw_img_y = resolved.raw_image_point.map(|p| p.y.round() as i32),
+                            "ui_act step"
+                        );
                         completed_log.push(label);
                     }
 
@@ -1456,6 +1563,17 @@ pub async fn run_ui_act_sequence(
                             ax::macos_impl::post_tagged_scroll_preserving_cursor(target_pid, coords, dx, dy)
                         })
                         .await??;
+                        tracing::info!(
+                            step = step_idx + 1,
+                            op = "scroll_at",
+                            target = %target.describe(),
+                            screen_x = coords.0,
+                            screen_y = coords.1,
+                            delta_x = dx,
+                            delta_y = dy,
+                            "ui_act step"
+                        );
+                        mutated_since_last_click = true;
                         completed_log.push(label);
                     }
 
@@ -1517,6 +1635,7 @@ pub async fn run_ui_act_sequence(
                                 bail!("The shortcut produced no detectable focus or UI change before typing.");
                             }
                         }
+                        mutated_since_last_click = true;
                         completed_log.push(label);
                     }
 
@@ -1620,6 +1739,7 @@ pub async fn run_ui_act_sequence(
                         crate::brain::input_fast_path::note_text_typed(
                             target_pid, text, ax::focused_text_edit(target_pid),
                         );
+                        mutated_since_last_click = true;
                         completed_log.push(label);
                     }
 
@@ -1630,12 +1750,13 @@ pub async fn run_ui_act_sequence(
                         let matched =
                             tokio::task::spawn_blocking(move || ax::ax_menu_invoke(target_pid, &path_owned))
                                 .await??;
+                        mutated_since_last_click = true;
                         completed_log.push(format!("ax_menu_invoke({matched})"));
                     }
 
                     UiStep::WaitSettled { timeout_ms } => {
                         let (settled, elapsed) =
-                            wait_ui_settled(win_rect, timeout_ms.unwrap_or(650)).await;
+                            wait_ui_settled(win_rect, timeout_ms.unwrap_or(350)).await;
                         total_settle_ms += elapsed;
                         completed_log.push(format!(
                             "wait_settled({},{elapsed}ms)",
@@ -2525,5 +2646,57 @@ mod tests {
         for asked in ["напиши привет и отправь", "напечатай привет и нажми энтер", "type hi and press enter", "type hi, send it"] {
             assert!(requests_submit(asked), "{asked:?}");
         }
+    }
+
+    #[test]
+    fn deduplicates_identical_consecutive_clicks_but_preserves_double_click_and_mutated_reclicks() {
+        let p1 = LogicalPoint::new(440.0, 252.0);
+        // Exact same pixel or within <= 2pt jitter without an intervening mutating action -> deduplicated.
+        assert!(is_duplicate_consecutive_click(Some(p1), LogicalPoint::new(440.0, 252.0), false, false));
+        assert!(is_duplicate_consecutive_click(Some(p1), LogicalPoint::new(441.5, 250.5), false, false));
+        // Explicit double_click is never suppressed.
+        assert!(!is_duplicate_consecutive_click(Some(p1), p1, true, false));
+        // Different target pixel is never suppressed.
+        assert!(!is_duplicate_consecutive_click(Some(p1), LogicalPoint::new(563.0, 236.0), false, false));
+        // Same pixel after an intervening mutating step (e.g. typing/hotkey/scroll) is allowed.
+        assert!(!is_duplicate_consecutive_click(Some(p1), p1, false, true));
+        // First click in a batch has no previous click.
+        assert!(!is_duplicate_consecutive_click(None, p1, false, false));
+    }
+
+    #[test]
+    fn round_one_crop_maps_image_pixels_to_screen_coords_with_offset_and_hidpi() {
+        use crate::os::coords::DisplayGeometry;
+        use crate::os::live_capture::LiveFrame;
+        use crate::tools::screen_index::encode_logical_crop_with_som_jpeg;
+
+        // Secondary HiDPI display offset at x=1512, y=0, logical 1920x1080 @ 2.0x (3840x2160 physical).
+        // Simulate 1/4 size buffer (960x540 -> 0.5 px/pt or 1920x1080 @ 2x logical 960x540).
+        let display = DisplayGeometry::new(2, LogicalRect::new(1512.0, 40.0, 960.0, 540.0), 2.0, 982.0);
+        let frame = LiveFrame {
+            width: 1920,
+            height: 1080,
+            bgra: std::sync::Arc::new(vec![180; 1920 * 1080 * 4]),
+            display,
+            fingerprint: 0,
+        };
+        // Active window offset inside the secondary display: (1612, 100) size 720x374 -> scaled <= 960.
+        let win_rect = LogicalRect::new(1612.0, 100.0, 720.0, 374.0);
+        let (_b64, img_w, img_h, geom) =
+            encode_logical_crop_with_som_jpeg(&frame, win_rect, 960, &[]).expect("encoded crop");
+        assert_eq!(img_w, 960);
+        assert!(img_h > 490 && img_h <= 505, "expected ~499px crop height, got {img_h}");
+
+        // Center of the cropped screenshot must map back to the exact logical center of win_rect.
+        let target = StepTarget {
+            x: Some(f64::from(img_w) * 0.5),
+            y: Some(f64::from(img_h) * 0.5),
+            ..StepTarget::default()
+        };
+        let resolved = resolve_step_target_with_frame(&target, None, &[], Some(&geom)).unwrap();
+        assert!((resolved.point.x - (1612.0 + 360.0)).abs() < 1.0, "x={}", resolved.point.x);
+        assert!((resolved.point.y - (100.0 + 187.0)).abs() < 1.0, "y={}", resolved.point.y);
+        assert!(resolved.raw_image_point.is_some());
+        assert_eq!(resolved.crop_container, Some(geom.container));
     }
 }

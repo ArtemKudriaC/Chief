@@ -1042,17 +1042,9 @@ impl Brain {
                     let badge_label = idx.app_name.clone();
                     let mut context_text = idx.to_dense_prompt_text();
 
-                    // Register logical window frame upfront so `ui_act` / `overlay` can target
-                    // `rect_norm` / coordinates even before a crop is encoded.
-                    if idx.window_rect.is_valid() {
-                        tools.set_window_frame(crate::os::coords::ImageFrameGeometry {
-                            container: idx.window_rect,
-                            image_width: idx.window_rect.width.round().max(1.0) as u32,
-                            image_height: idx.window_rect.height.round().max(1.0) as u32,
-                            display: idx.display,
-                        });
-                    }
-
+                    // Do NOT register a fake `attached_image_frame` when `decision == TextOnly`:
+                    // `rect_norm` already falls back to `idx.window_rect`, while registering an
+                    // unattached frame would misinterpret raw logical `{x, y}` as crop-local pixels.
                     match decision {
                         crate::tools::screen_index::VisualAttachDecision::AttachCursorMicroCrop {
                             center,
@@ -1217,6 +1209,7 @@ impl Brain {
             effective_image,
             preattached_context.as_deref(),
         ));
+        trim_images(&mut messages);
 
         let key = self.api.key().await?;
         telemetry.tls_warm = self.api.is_tls_warm();
@@ -1224,6 +1217,7 @@ impl Brain {
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
         let pointing_has_screen = screen_index_attached || vision_attached;
+        let continuous_loop = is_continuous_loop_prompt(prompt);
         let execution_hint = join_hints(
             turn_execution_hint_with_pointing(
                 prompt,
@@ -1239,6 +1233,7 @@ impl Brain {
         let mut auto_nudges = 0usize;
         let mut acted_ui = false;
         let mut overlay_nudges = 0usize;
+        let mut last_round_needs_followup_tool = false;
 
         let (haiku_tools, haiku_max_searches) =
             self.tools.definitions_for_model(super::budget::Model::Haiku, config.brain.web_search);
@@ -1267,6 +1262,10 @@ impl Brain {
                 round_idx,
                 pointing_query && pointing_has_screen && !used_overlay_tool,
                 haiku_gui_route && model == super::budget::Model::Haiku && !escalated,
+                last_round_needs_followup_tool
+                    && model == super::budget::Model::Haiku
+                    && !escalated
+                    && round_idx + 1 < MAX_ROUNDS,
             );
             let (request, input_tokens) = loop {
                 let request = anthropic::request_body_with_options(
@@ -1650,6 +1649,8 @@ impl Brain {
                         .get("mode")
                         .and_then(Value::as_str)
                         .is_some_and(|m| m.eq_ignore_ascii_case("clear"));
+                let ui_act_done = name == "ui_act"
+                    && args.get("done").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(pre_out) = early_tool_results.remove(&id) {
                     round_tool_records.push(RoundOverlayOutcome {
                         tool_name: name.clone(),
@@ -1658,6 +1659,7 @@ impl Brain {
                         label: extract_overlay_arg_label(&name, &args),
                         blocked: false,
                         remaining_steps: 0,
+                        done: ui_act_done,
                     });
                     if let Some(card) = pre_out.card {
                         hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
@@ -1956,6 +1958,7 @@ impl Brain {
                             label: extract_overlay_arg_label(&name, &args),
                             blocked: false,
                             remaining_steps: 0,
+                            done: ui_act_done,
                         });
                         if name == "scan_scroll_ocr" && tools.last_scan_scrolled() {
                             used_scroll_tool = true;
@@ -1965,6 +1968,7 @@ impl Brain {
                         }
                         if name == "ui_act" {
                             acted_ui = true;
+                            tools.reset_vision_captures();
                         }
                         if name == "overlay" && !is_overlay_clear {
                             used_overlay_tool = true;
@@ -1997,6 +2001,7 @@ impl Brain {
                             label: None,
                             blocked,
                             remaining_steps,
+                            done: false,
                         });
                         let content = blocked_payload
                             .map(|payload| payload.to_string())
@@ -2047,40 +2052,57 @@ impl Brain {
                     turn_saved.store(true, Ordering::Release);
                     return Ok(short_reply);
                 }
-                let any_pending_confirmation =
-                    app.state::<Confirmations>().any_pending();
-                if let Some(short_reply) = try_action_short_circuit(
-                    &round_tool_records,
-                    prompt,
-                    any_pending_confirmation,
-                ) {
-                    hud::emit(
-                        app,
-                        ChiefEvent::Progress {
-                            text: if silent_action { short_reply.clone() } else { String::new() },
-                        },
-                    );
-                    hud::emit(
-                        app,
-                        ChiefEvent::Assistant {
-                            delta: short_reply.clone(),
-                            reset: true,
-                        },
-                    );
-                    if !silent_action {
-                        if let Some(speech) = speech {
-                            speech.sentence(&short_reply);
-                        }
-                    }
-                    let mut turn_messages = messages[turn_start..].to_vec();
-                    turn_messages.push(json!({"role": "user", "content": results}));
-                    turn_messages.push(json!({"role": "assistant", "content": short_reply}));
-                    push_turn_history(&mut history, TurnRecord { messages: turn_messages });
-                    *self.history.lock().await = history;
-                    turn_saved.store(true, Ordering::Release);
-                    return Ok(short_reply);
-                }
             }
+            let any_pending_confirmation = app.state::<Confirmations>().any_pending();
+            if let Some(short_reply) = try_action_short_circuit(
+                &round_tool_records,
+                prompt,
+                any_pending_confirmation,
+            ) {
+                hud::emit(
+                    app,
+                    ChiefEvent::Progress {
+                        text: if silent_action { short_reply.clone() } else { String::new() },
+                    },
+                );
+                hud::emit(
+                    app,
+                    ChiefEvent::Assistant {
+                        delta: short_reply.clone(),
+                        reset: true,
+                    },
+                );
+                if !silent_action {
+                    if let Some(speech) = speech {
+                        speech.sentence(&short_reply);
+                    }
+                }
+                let mut turn_messages = messages[turn_start..].to_vec();
+                turn_messages.push(json!({"role": "user", "content": results}));
+                turn_messages.push(json!({"role": "assistant", "content": short_reply}));
+                push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+                *self.history.lock().await = history;
+                turn_saved.store(true, Ordering::Release);
+                return Ok(short_reply);
+            }
+            // In GUI tasks on Haiku:
+            // - After `ui_act` in a continuous loop (`!done`), force the next round to call a tool
+            //   (`capture_screen` / `ui_act`) with `tool_choice: any` so Haiku keeps looping with
+            //   `pre_tool_text=false`.
+            // - After `capture_screen` in a single-shot GUI action (not yet acted), force the next
+            //   round to invoke `ui_act` directly with `tool_choice: any`.
+            let all_ui_act_continuing = !round_tool_records.is_empty()
+                && round_tool_records
+                    .iter()
+                    .all(|r| r.tool_name == "ui_act" && r.succeeded && !r.done);
+            let only_capture_before_action = !continuous_loop
+                && !acted_ui
+                && !round_tool_records.is_empty()
+                && round_tool_records
+                    .iter()
+                    .all(|r| r.tool_name == "capture_screen" && r.succeeded);
+            last_round_needs_followup_tool = haiku_gui_route
+                && ((continuous_loop && all_ui_act_continuing) || only_capture_before_action);
             let rounds_remaining_after = MAX_ROUNDS.saturating_sub(round_idx + 1);
             if user_save_requested
                 && !saved_output_file
@@ -2273,10 +2295,11 @@ pub(crate) fn select_initial_model(
 }
 
 pub(crate) const ACTION_VERBS: &[&str] = &[
-    "кликни", "нажми", "щёлкни", "щелкни", "напиши", "напечатай", "введи", "заполни", "выбери",
+    "кликни", "кликай", "нажми", "нажимай", "нажимать", "щёлкни", "щелкни", "щёлкай", "щелкай",
+    "тапни", "тапай", "напиши", "напечатай", "введи", "заполни", "выбери", "выбирай",
     "кликнуть", "нажать", "написать", "напечатать", "ввести",
     "перетащи", "открой", "найди", "скопируй", "вставь", "отправь", "закрой", "прокрути",
-    "переключись", "запусти", "удали", "сотри", "click", "press", "type", "write", "enter",
+    "переключись", "запусти", "удали", "сотри", "click", "press", "tap", "type", "write", "enter",
     "fill", "select", "drag", "open", "find", "copy", "paste", "send", "close", "scroll",
     "switch", "launch", "delete",
 ];
@@ -2324,11 +2347,41 @@ pub(crate) fn is_single_intent_frontmost_action(prompt: &str, other_apps: &[Stri
     })
 }
 
-/// Round one of a pointing turn or a Haiku GUI action goes out with `tool_choice: any`, so Haiku
-/// calls the tool at once instead of speaking a sentence first (134 to 162 output tokens on
-/// a 2-step `ui_act` in the 2026-12-21 live run). `tool_choice` only touches the messages cache.
-pub(crate) fn forces_tool_call(round_idx: usize, pointing_needs_overlay: bool, haiku_gui_action: bool) -> bool {
-    round_idx == 0 && (pointing_needs_overlay || haiku_gui_action)
+/// Round one of a pointing turn or a Haiku GUI action (and continuation rounds of a repeating
+/// GUI loop right after `ui_act`) goes out with `tool_choice: any`, so Haiku calls the tool at
+/// once with `pre_tool_text=false` instead of speaking a sentence first.
+/// `tool_choice` does not bust the static tools + system cache prefix.
+pub(crate) fn forces_tool_call(
+    round_idx: usize,
+    pointing_needs_overlay: bool,
+    haiku_gui_action: bool,
+    force_followup_tool: bool,
+) -> bool {
+    (round_idx == 0 && (pointing_needs_overlay || haiku_gui_action)) || force_followup_tool
+}
+
+/// Returns `true` when the user prompt describes an ongoing/repeating GUI task that should keep
+/// looping (`ui_act` -> `capture_screen` -> `ui_act`) until a stop condition is met rather than
+/// short-circuiting after the first `ui_act`.
+pub(crate) fn is_continuous_loop_prompt(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    const LOOP_CUES: &[&str] = &[
+        "каждый раз",
+        "пока не",
+        "до остановки",
+        "по порядку",
+        "все кнопки",
+        "повторяй",
+        "продолжай нажимать",
+        "until",
+        "every time",
+        "keep clicking",
+        "keep pressing",
+        "in order",
+        "repeatedly",
+        "as they appear",
+    ];
+    LOOP_CUES.iter().any(|cue| lower.contains(cue))
 }
 
 /// True when the reply has non-blank text before its first tool call: the spoken preface
@@ -2441,6 +2494,7 @@ struct RoundOverlayOutcome {
     label: Option<String>,
     blocked: bool,
     remaining_steps: usize,
+    done: bool,
 }
 
 fn extract_overlay_arg_label(tool_name: &str, args: &Value) -> Option<String> {
@@ -2575,9 +2629,19 @@ fn is_direct_action_prompt(prompt: &str) -> bool {
         "ввести",
         "заполни",
         "кликни",
+        "кликай",
         "нажми",
+        "нажимай",
+        "нажимать",
+        "щёлкни",
+        "щелкни",
+        "щёлкай",
+        "щелкай",
+        "тапни",
+        "тапай",
         "отправь",
         "выбери",
+        "выбирай",
         "перетащи",
         "прокрути",
         "пролистай",
@@ -2587,6 +2651,7 @@ fn is_direct_action_prompt(prompt: &str) -> bool {
         "fill",
         "click",
         "press",
+        "tap",
         "send",
         "submit",
         "drag",
@@ -2624,10 +2689,12 @@ fn action_turn_is_silent(voice_replies: bool, prompt: &str) -> bool {
     !voice_replies && is_direct_action_prompt(prompt)
 }
 
-/// Action Short-Circuit decision for clean, self-contained Round-1 `ui_act` batches.
-/// Returns `Some(reply)` only when Round 1 had exactly one `ui_act` call that completed
-/// every step without blocking, remaining work, or a pending approval card, and the user
-/// turn is a direct imperative action rather than an information-seeking question.
+/// Action Short-Circuit decision for clean, self-contained `ui_act` batches (on any round).
+/// Returns `Some(reply)` when the round had exactly one `ui_act` call that completed every step
+/// without blocking, remaining work, or a pending approval card, AND either:
+/// - the tool call explicitly signaled `done: true`, OR
+/// - the user turn is a single-shot direct imperative action (not an information-seeking question
+///   and not a repeating/until-condition loop).
 fn try_action_short_circuit(
     outcomes: &[RoundOverlayOutcome],
     user_prompt: &str,
@@ -2644,7 +2711,7 @@ fn try_action_short_circuit(
     {
         return None;
     }
-    if !is_direct_action_prompt(user_prompt) {
+    if !outcome.done && (!is_direct_action_prompt(user_prompt) || is_continuous_loop_prompt(user_prompt)) {
         return None;
     }
     Some(if is_russian_prompt(user_prompt) {
@@ -2843,7 +2910,7 @@ fn sanitize_turn_for_history(turn: &mut TurnRecord, compact_tool_results: bool) 
             for block in blocks.iter_mut() {
                 match block["type"].as_str() {
                     Some("image") => {
-                        *block = json!({"type": "text", "text": "[previous image omitted]"});
+                        *block = json!({"type": "text", "text": "[previous screenshot omitted]"});
                     }
                     Some("text") if role == "user" => {
                         if let Some(t) = block["text"].as_str() {
@@ -2859,7 +2926,7 @@ fn sanitize_turn_for_history(turn: &mut TurnRecord, compact_tool_results: bool) 
                         if let Some(parts) = block["content"].as_array_mut() {
                             for part in parts.iter_mut() {
                                 if part["type"] == "image" {
-                                    *part = json!({"type": "text", "text": "[previous image omitted]"});
+                                    *part = json!({"type": "text", "text": "[previous screenshot omitted]"});
                                 } else if compact_tool_results && part["type"] == "text" {
                                     if let Some(t) = part["text"].as_str() {
                                         if t.len() > STALE_TOOL_RESULT_BYTES {
@@ -3548,35 +3615,39 @@ fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
     Ok(calls)
 }
 
-fn trim_images(messages: &mut [Value]) {
-    let mut retained = 0;
-    let mut kept_batch = false;
+/// Keeps ONLY the single most recent screenshot (`image` block) anywhere in `messages`
+/// (covering both top-level user-message images and nested `tool_result` images) and replaces
+/// all earlier `image` blocks with `[previous screenshot omitted]` so the model never reads
+/// stale coordinates from an older frame.
+pub(crate) fn trim_images(messages: &mut [Value]) {
+    let mut kept_latest = false;
     for message in messages.iter_mut().rev() {
-        if let Some(blocks) = message["content"].as_array_mut() {
-            for block in blocks
-                .iter_mut()
-                .rev()
-                .filter(|block| block["type"] == "tool_result")
-            {
-                if let Some(parts) = block["content"].as_array_mut() {
-                    if parts.iter().filter(|part| part["type"] == "image").count() > 1 {
-                        if !kept_batch {
-                            kept_batch = true;
-                            continue;
-                        }
-                        retained = 2;
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        for block in blocks.iter_mut().rev() {
+            match block["type"].as_str() {
+                Some("image") => {
+                    if !kept_latest {
+                        kept_latest = true;
+                    } else {
+                        *block = json!({"type": "text", "text": "[previous screenshot omitted]"});
                     }
-                    for part in parts
-                        .iter_mut()
-                        .rev()
-                        .filter(|part| part["type"] == "image")
-                    {
-                        retained += 1;
-                        if retained > 2 {
-                            *part = json!({"type": "text", "text": "Older screenshot omitted"});
+                }
+                Some("tool_result") => {
+                    if let Some(parts) = block["content"].as_array_mut() {
+                        for part in parts.iter_mut().rev() {
+                            if part["type"] == "image" {
+                                if !kept_latest {
+                                    kept_latest = true;
+                                } else {
+                                    *part = json!({"type": "text", "text": "[previous screenshot omitted]"});
+                                }
+                            }
                         }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -3621,10 +3692,11 @@ mod tests {
 
     #[test]
     fn a_haiku_gui_action_forces_the_tool_call_on_round_one_only() {
-        assert!(forces_tool_call(0, false, true), "Haiku GUI action: no spoken preface");
-        assert!(forces_tool_call(0, true, false), "pointing turns keep forcing overlay");
-        assert!(!forces_tool_call(1, false, true), "round two may answer in text after the tool result");
-        assert!(!forces_tool_call(0, false, false), "chat and Sonnet turns stay on auto");
+        assert!(forces_tool_call(0, false, true, false), "Haiku GUI action: no spoken preface");
+        assert!(forces_tool_call(0, true, false, false), "pointing turns keep forcing overlay");
+        assert!(!forces_tool_call(1, false, true, false), "round two may answer in text after the tool result");
+        assert!(forces_tool_call(1, false, true, true), "continuous loop follow-up forces tool use");
+        assert!(!forces_tool_call(0, false, false, false), "chat and Sonnet turns stay on auto");
     }
 
     #[test]
@@ -3685,15 +3757,36 @@ mod tests {
     }
 
     #[test]
-    fn keeps_two_images_without_removing_tool_results() {
-        let mut messages: Vec<_> = (0..4).map(|id| json!({"role":"user","content":[{
-            "type":"tool_result","tool_use_id":id.to_string(),"content":[{"type":"image","source":{"data":"jpeg"}}]
-        }]})).collect();
+    fn keeps_only_single_freshest_image_across_user_and_tool_results() {
+        let mut messages = vec![
+            build_user_message_with_context("turn 1", Some("OLD_USER_IMG"), None),
+            json!({"role":"user","content":[{
+                "type":"tool_result","tool_use_id":"0","content":[{"type":"image","source":{"data":"OLD_TOOL_IMG_0"}}]
+            }]}),
+            json!({"role":"user","content":[{
+                "type":"tool_result","tool_use_id":"1","content":[{"type":"image","source":{"data":"OLD_TOOL_IMG_1"}}]
+            }]}),
+            json!({"role":"user","content":[{
+                "type":"tool_result","tool_use_id":"2","content":[{"type":"image","source":{"data":"FRESHEST_IMG"}}]
+            }]}),
+        ];
         trim_images(&mut messages);
-        assert_eq!(messages[0]["content"][0]["tool_use_id"], "0");
+        assert_eq!(messages[0]["content"][0]["type"], "text");
+        assert_eq!(messages[0]["content"][0]["text"], "[previous screenshot omitted]");
+        assert_eq!(messages[1]["content"][0]["tool_use_id"], "0");
         assert_eq!(messages[1]["content"][0]["content"][0]["type"], "text");
-        assert_eq!(messages[2]["content"][0]["content"][0]["type"], "image");
+        assert_eq!(messages[1]["content"][0]["content"][0]["text"], "[previous screenshot omitted]");
+        assert_eq!(messages[2]["content"][0]["content"][0]["type"], "text");
+        assert_eq!(messages[2]["content"][0]["content"][0]["text"], "[previous screenshot omitted]");
         assert_eq!(messages[3]["content"][0]["content"][0]["type"], "image");
+        assert_eq!(messages[3]["content"][0]["content"][0]["source"]["data"], "FRESHEST_IMG");
+
+        // Static cache prefix before the cache breakpoint stays byte-identical regardless of image pruning.
+        let tools = vec![json!({"name": "ui_act"})];
+        let req_before = anthropic::request_body(crate::brain::Model::Haiku, &messages[..2], tools.clone(), "", false);
+        let req_after = anthropic::request_body(crate::brain::Model::Haiku, &messages, tools, "", false);
+        assert_eq!(req_before["tools"], req_after["tools"]);
+        assert_eq!(req_before["system"][0], req_after["system"][0]);
     }
 
     #[test]
@@ -3850,7 +3943,7 @@ mod tests {
         // drops thinking blocks, and omits old base64 images.
         assert_eq!(history.len(), 1);
         let latest = &history[0];
-        assert_eq!(latest.messages[0]["content"][0]["text"], "[previous image omitted]");
+        assert_eq!(latest.messages[0]["content"][0]["text"], "[previous screenshot omitted]");
         assert_eq!(latest.messages[1]["content"].as_array().unwrap().len(), 1);
         assert_eq!(latest.messages[1]["content"][0]["type"], "tool_use");
         let t1_text = latest.messages[2]["content"][0]["content"][0]["text"]
@@ -3860,7 +3953,7 @@ mod tests {
         assert!(t1_text.len() > 2500, "most recent turn keeps full tool_result");
         assert_eq!(
             latest.messages[2]["content"][0]["content"][1]["text"],
-            "[previous image omitted]"
+            "[previous screenshot omitted]"
         );
 
         // Once a second turn completes, turn 1 becomes stale and its >1KB tool_result compacts.
@@ -4306,6 +4399,7 @@ mod tests {
             label: Some("Поиск".into()),
             blocked: false,
             remaining_steps: 0,
+            done: false,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&ok_hl, "", "Где тут поиск?"),
@@ -4334,6 +4428,7 @@ mod tests {
             label: None,
             blocked: false,
             remaining_steps: 0,
+            done: false,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&ok_clear, "", "Убери рамку"),
@@ -4348,6 +4443,7 @@ mod tests {
             label: Some("Поиск".into()),
             blocked: false,
             remaining_steps: 1,
+            done: false,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&failed, "", "Где тут поиск?"),
@@ -4362,6 +4458,7 @@ mod tests {
                 label: Some("Wishes".into()),
                 blocked: false,
                 remaining_steps: 0,
+                done: false,
             },
             RoundOverlayOutcome {
                 tool_name: "scan_scroll_ocr".into(),
@@ -4370,6 +4467,7 @@ mod tests {
                 label: None,
                 blocked: false,
                 remaining_steps: 0,
+                done: false,
             },
         ];
         assert_eq!(
@@ -4386,6 +4484,7 @@ mod tests {
             label: None,
             blocked,
             remaining_steps,
+            done: false,
         }
     }
 
@@ -4433,6 +4532,7 @@ mod tests {
                 label: None,
                 blocked: false,
                 remaining_steps: 0,
+                done: false,
             },
         ];
         assert_eq!(
@@ -4529,5 +4629,54 @@ mod tests {
         let req2 = anthropic::request_body(crate::brain::Model::Haiku, &active_messages, tools, "", false);
         assert_eq!(req1["tools"], req2["tools"]);
         assert_eq!(req1["system"][0], req2["system"][0]);
+    }
+
+    #[test]
+    fn gui_action_routing_forces_tool_use_and_skips_empty_closing_round_cleanly() {
+        let cfg = Config::default();
+        // Imperfective Russian GUI commands ("Нажимай ...") must be recognized as Haiku GUI actions,
+        // stay on Haiku (no Sonnet escalation), and force tool_choice: any on Round 0 + loop follow-ups.
+        for prompt in [
+            "Нажимай кнопку КЛИК каждый раз, когда она появляется, пока не остановится таймер",
+            "Нажимай кнопки от 1 до 6 по порядку, пока не остановится таймер",
+        ] {
+            assert!(crate::tools::screen_index::is_gui_action_prompt(prompt), "{prompt}");
+            assert!(crate::tools::screen_index::needs_visual_target(prompt), "{prompt}");
+            assert!(is_continuous_loop_prompt(prompt), "{prompt}");
+            assert_eq!(
+                select_initial_model(&cfg, prompt, false, &[]),
+                cfg.brain.primary,
+                "benchmark prompt must stay on Haiku: {prompt}"
+            );
+            assert!(forces_tool_call(0, false, true, false));
+            assert!(forces_tool_call(1, false, true, true));
+
+            // Continuous loop does NOT short-circuit after Round 1 unless done: true.
+            let mid_loop = vec![ui_act_outcome(true, false, 0)];
+            assert_eq!(try_action_short_circuit(&mid_loop, prompt, false), None);
+
+            // Explicit done: true closes the turn immediately without an empty closing round.
+            let mut finished = ui_act_outcome(true, false, 0);
+            finished.done = true;
+            assert_eq!(
+                try_action_short_circuit(&[finished], prompt, false),
+                Some("Готово.".into())
+            );
+        }
+
+        // Single-shot Notes action stays on Haiku and closes immediately after ui_act (0 extra rounds).
+        assert_eq!(
+            select_initial_model(&cfg, "Напиши привет", false, &[]),
+            cfg.brain.primary
+        );
+        assert!(!is_continuous_loop_prompt("Напиши привет"));
+        assert_eq!(
+            try_action_short_circuit(&[ui_act_outcome(true, false, 0)], "Напиши привет", false),
+            Some("Готово.".into())
+        );
+
+        // Pre-tool text detector verifies clean tool-only replies have pre_tool_text == false.
+        let tool_only = [json!({"type": "tool_use", "id": "t1", "name": "ui_act", "input": {"steps": []}})];
+        assert!(!pre_tool_text(&tool_only));
     }
 }
