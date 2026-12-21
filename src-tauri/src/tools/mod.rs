@@ -149,6 +149,7 @@ pub struct ToolSession {
     vision_captures: usize,
     live_screen_index: Option<screen_index::ScreenIndex>,
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
+    last_window_grid: Option<(crate::os::coords::LogicalRect, Vec<u8>)>,
     som_tags: Vec<screen_index::SomTag>,
     user_requested_file_save: bool,
     user_requested_text_entry: bool,
@@ -600,6 +601,14 @@ impl ToolSession {
         self.attached_image_frame = Some(frame);
     }
 
+    pub fn set_last_window_grid(&mut self, rect: crate::os::coords::LogicalRect, grid: Vec<u8>) {
+        self.last_window_grid = Some((rect, grid));
+    }
+
+    pub fn last_window_grid(&self) -> Option<(crate::os::coords::LogicalRect, Vec<u8>)> {
+        self.last_window_grid.clone()
+    }
+
     pub fn set_som_tags(&mut self, tags: Vec<screen_index::SomTag>) {
         self.untrusted_content = true;
         self.som_tags = tags;
@@ -620,6 +629,7 @@ impl ToolSession {
     pub fn clear_screen_frame(&mut self) {
         self.attached_image_frame = None;
         self.live_screen_index = None;
+        self.last_window_grid = None;
         self.som_tags.clear();
     }
 
@@ -887,7 +897,7 @@ impl Tool for Builtin {
             ),
             Self::CaptureScreen => json!({
                 "name": self.name(),
-                "description": "Capture the active window ('front_window', default), full display ('full_screen'), or a 2x Retina crop ('region' with region_norm). clip_seconds records an MP4 clip instead and copies it to the clipboard.",
+                "description": "Capture the active window ('front_window', default), full display ('full_screen'), or a 2x Retina crop ('region' with region_norm). Only needed for full display, another window, or higher resolution (continuing ui_act calls already return a fresh screenshot and [Live ScreenIndex]). clip_seconds records an MP4 clip instead and copies it to the clipboard.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
@@ -910,7 +920,7 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Run 1–6 macOS GUI steps. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round.",
+                "description": "Run 1–6 macOS GUI steps. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
                 "input_schema": {
                     "type": "object",
                     "properties": {

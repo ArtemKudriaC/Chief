@@ -165,7 +165,10 @@ impl ScreenIndexStore {
             let same_app = current_pid.is_none_or(|pid| {
                 pid == staged.index.pid || pid == std::process::id() as i32
             });
-            if same_app && staged.index.captured_at.elapsed() <= Duration::from_millis(max_age_ms) {
+            if same_app
+                && staged.frame.is_some()
+                && staged.index.captured_at.elapsed() <= Duration::from_millis(max_age_ms)
+            {
                 Some(staged.clone())
             } else {
                 None
@@ -1567,11 +1570,33 @@ pub async fn build_screen_index_from_frame(
         (cursor, selected_text, active_url, open_windows)
     });
 
-    let (ocr_res, ax_res, rich_res) = tokio::join!(ocr_task, ax_task, rich_ctx_task);
+    let ax_bounded = async move {
+        match tokio::time::timeout(Duration::from_millis(120), ax_task).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => ax::InteractiveAxQueryResult::default(),
+            Err(_) => {
+                tracing::warn!(pid = front_pid, "ScreenIndex AX enrichment hit 120ms hard cap");
+                ax::InteractiveAxQueryResult {
+                    elapsed_ms: 120,
+                    timed_out: true,
+                    ..Default::default()
+                }
+            }
+        }
+    };
+    let rich_bounded = async move {
+        match tokio::time::timeout(Duration::from_millis(120), rich_ctx_task).await {
+            Ok(Ok(res)) => res,
+            _ => {
+                tracing::warn!(pid = front_pid, "ScreenIndex rich context probe hit 120ms hard cap");
+                (None, None, None, Vec::new())
+            }
+        }
+    };
+
+    let (ocr_res, ax_out, (cursor, selected_text, active_url, open_windows)) =
+        tokio::join!(ocr_task, ax_bounded, rich_bounded);
     let (ocr_boxes, ocr_elapsed_ms) = ocr_res??;
-    let ax_out = ax_res.unwrap_or_default();
-    let (cursor, selected_text, active_url, open_windows) =
-        rich_res.unwrap_or((None, None, None, Vec::new()));
 
     let window_title = ax_out.window_title.unwrap_or_default();
     let nodes = merge_and_deduplicate_nodes(&ocr_boxes, &ax_out.elements, container, MAX_INDEX_NODES);
@@ -1641,6 +1666,78 @@ pub async fn get_or_capture_screen_context(app: &tauri::AppHandle) -> Result<Pre
         }
     }
     prestage_one_shot(app).await
+}
+
+/// Polls `capture_once` up to 2 times without a long fixed sleep so a post-`ui_act` screenshot
+/// reflects the updated compositor frame instead of pre-click pixels.
+pub(crate) async fn poll_post_action_frame_with<F, Fut, C>(
+    has_baseline: bool,
+    initial_settle_delay: Duration,
+    retry_delay: Duration,
+    mut capture_once: F,
+    mut has_changed: C,
+) -> Result<(LiveFrame, u64, usize, bool)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<LiveFrame>>,
+    C: FnMut(&LiveFrame) -> bool,
+{
+    let started = Instant::now();
+    if !initial_settle_delay.is_zero() {
+        tokio::time::sleep(initial_settle_delay).await;
+    }
+
+    let mut attempts = 1usize;
+    let mut frame = capture_once().await?;
+    let mut changed = !has_baseline || has_changed(&frame);
+
+    if !changed {
+        if !retry_delay.is_zero() {
+            tokio::time::sleep(retry_delay).await;
+        }
+        attempts += 1;
+        if let Ok(retry) = capture_once().await {
+            changed = has_changed(&retry);
+            frame = retry;
+        }
+    }
+
+    let capture_ms = started.elapsed().as_millis() as u64;
+    Ok((frame, capture_ms, attempts, changed))
+}
+
+/// Captures a strictly post-action display frame after `ui_act` finishes, invalidating any
+/// pre-action frame in `frame_ring` and verifying freshness against the pre-click frame.
+pub async fn capture_post_action_frame(
+    previous_fingerprint: Option<u64>,
+    previous_window_grid: Option<(LogicalRect, Vec<u8>)>,
+) -> Result<(LiveFrame, u64, usize, bool)> {
+    crate::privacy::guard_frontmost()?;
+    live_capture::frame_ring().invalidate_at(Instant::now());
+    let prev_fp = previous_fingerprint.filter(|&fp| fp != 0);
+    let has_baseline = prev_fp.is_some() || previous_window_grid.is_some();
+
+    let (frame, capture_ms, attempts, changed) = poll_post_action_frame_with(
+        has_baseline,
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+        || async {
+            tokio::task::spawn_blocking(live_capture::capture_active_display_once).await?
+        },
+        |candidate| {
+            if let Some((rect, ref prev_grid)) = previous_window_grid {
+                let cur_grid = crate::tools::sequence::luma_grid_32x32(candidate, rect);
+                if cur_grid != *prev_grid {
+                    return true;
+                }
+            }
+            prev_fp.is_some_and(|fp| candidate.fingerprint != fp)
+        },
+    )
+    .await?;
+
+    live_capture::frame_ring().offer(frame.clone(), Instant::now());
+    Ok((frame, capture_ms, attempts, changed))
 }
 
 /// Returns the latest cached `ScreenIndex` snapshot if available.
@@ -2147,5 +2244,91 @@ mod tests {
                 stale.id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn post_action_frame_poll_exits_on_first_changed_frame_and_retries_once_when_stale() {
+        let make_frame = |val: u8, fp: u64| LiveFrame {
+            display: sample_display(),
+            width: 32,
+            height: 32,
+            bgra: std::sync::Arc::new(vec![val; 32 * 32 * 4]),
+            fingerprint: fp,
+        };
+
+        // Case 1: First capture already shows post-click pixels -> 1 attempt, no retry.
+        let calls_fast = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c1 = calls_fast.clone();
+        let (frame, _ms, attempts, changed) = poll_post_action_frame_with(
+            true,
+            Duration::from_millis(0),
+            Duration::from_millis(0),
+            move || {
+                let n = c1.fetch_add(1, Ordering::SeqCst);
+                let f = make_frame(200, 100 + n as u64);
+                async move { Ok(f) }
+            },
+            |f| f.fingerprint != 42,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(changed);
+        assert_eq!(frame.fingerprint, 100);
+        assert_eq!(calls_fast.load(Ordering::SeqCst), 1);
+
+        // Case 2: First capture still matches pre-click fingerprint (42) -> retries once and gets fresh frame (99).
+        let calls_retry = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c2 = calls_retry.clone();
+        let (frame, _ms, attempts, changed) = poll_post_action_frame_with(
+            true,
+            Duration::from_millis(0),
+            Duration::from_millis(1),
+            move || {
+                let n = c2.fetch_add(1, Ordering::SeqCst);
+                let f = if n == 0 {
+                    make_frame(50, 42)
+                } else {
+                    make_frame(220, 99)
+                };
+                async move { Ok(f) }
+            },
+            |f| f.fingerprint != 42,
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(changed);
+        assert_eq!(frame.fingerprint, 99);
+        assert_eq!(calls_retry.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn screen_index_store_never_reuses_frameless_consumed_snapshot() {
+        let store = ScreenIndexStore::default();
+        let idx = ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Google Chrome".into(),
+            pid: std::process::id() as i32,
+            window_title: "CPM bench".into(),
+            display: sample_display(),
+            window_rect: LogicalRect::new(80.0, 60.0, 960.0, 725.0),
+            frame_fingerprint: 7,
+            nodes: Vec::new(),
+            ax_elapsed_ms: 5,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 10,
+            delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
+        };
+        store.update(idx, None);
+        assert!(
+            store.latest_fresh_staged(PRESTAGE_FRESH_MAX_AGE_MS).is_none(),
+            "frameless snapshot must not be served as a fresh pre-staged screen"
+        );
     }
 }

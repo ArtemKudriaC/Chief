@@ -1788,6 +1788,7 @@ pub async fn run_ui_act_sequence(
         }
 
         drop(pointer_guard);
+        crate::os::live_capture::frame_ring().invalidate_at(Instant::now());
         let summary = completed_log.join(" -> ");
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
