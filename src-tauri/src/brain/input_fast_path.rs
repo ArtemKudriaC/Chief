@@ -106,6 +106,18 @@ fn names_unknown_target(payload: &str) -> bool {
     })
 }
 
+/// Speech-to-text can drop the "в" ("напиши привет в Swag" heard as «Привіт, Swag»), so a
+/// Cyrillic dictation that ends in a capitalized Latin word is treated as naming an app too.
+fn ends_with_latin_name(payload: &str) -> bool {
+    let cyrillic = payload.chars().any(|ch| matches!(ch, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё' | 'і' | 'І' | 'ї' | 'Ї' | 'є' | 'Є'));
+    let last = payload
+        .split_whitespace()
+        .last()
+        .map(|word| word.trim_matches(|ch: char| !ch.is_alphanumeric()))
+        .unwrap_or("");
+    cyrillic && last.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) && last.chars().all(|ch| ch.is_ascii_alphanumeric())
+}
+
 pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<InputCommand> {
     let prompt = prompt.trim();
     let words = words_with_offsets(prompt);
@@ -151,6 +163,7 @@ pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<I
             TARGET_PREPOSITIONS.contains(&pair[0].as_str()) && names_app(&pair[1], running_app_names)
         })
         || names_unknown_target(&payload)
+        || ends_with_latin_name(&payload)
     {
         return None;
     }
@@ -314,11 +327,15 @@ mod tests {
             "Напиши привет в Swag",
             "напечатай «Привет» в Swag.",
             "напиши привет в swag",
+            "Напиши: «Привіт, Swag».",
+            "напечатай привет Swag",
         ] {
             assert_eq!(parse_input_command(prompt, &["Google Chrome", "Notes"]), None, "{prompt}");
         }
         assert_eq!(typed(&format!("напечатай {}", "а".repeat(MAX_TYPED_CHARS + 1))), None);
         assert_eq!(typed("напиши встреча в пятницу").as_deref(), Some("встреча в пятницу"), "a lowercase noun is text, not an app");
+        assert_eq!(typed("Type hello Bob").as_deref(), Some("hello Bob"), "an all-Latin dictation keeps its last word");
+        assert_eq!(typed("напиши версия 2.0 готова").as_deref(), Some("версия 2.0 готова"));
     }
 
     fn focus(app_name: &str) -> FocusState<'_> {

@@ -434,6 +434,14 @@ impl PartialGate {
     }
 
     /// Aborts any in-flight partial decode and advances the generation so stale results are dropped.
+    /// Abandons the open cloud session and starts a new partial generation, returning the
+    /// seconds the abandoned session already streamed.
+    fn restart_cloud(&mut self) -> f64 {
+        let billed = self.cloud.as_ref().map_or(0.0, |cloud| cloud.abandon());
+        self.reset_and_abort();
+        billed
+    }
+
     fn reset_and_abort(&mut self) {
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Release);
@@ -802,6 +810,13 @@ fn capture_loop(
                                 // Short tap on Option+Space: stay in hands-free VAD listening mode
                                 // (no walkie-talkie hold required) and prewarm TTS sidecar now.
                                 playback.prewarm_sidecar();
+                                // The cloud session streamed the held buffer from the key press; the VAD
+                                // recording starts later, so `finish` would never reuse it and the phrase
+                                // would go out twice. Drop it (billed) and stream again from speech onset.
+                                let billed = partial_gate.restart_cloud();
+                                if billed > 0.0 {
+                                    bill_cloud_seconds(&app, partial_gate.cloud.as_deref(), billed);
+                                }
                                 if let Some((wake, endpoint)) = &mut detectors {
                                     wake.reset();
                                     endpoint.reset_with_grace(DEFAULT_GRACE_MS);
@@ -2306,8 +2321,12 @@ fn transcribe(
 }
 
 fn bill_abandoned_cloud(app: &AppHandle, cloud: Option<&stt_cloud::CloudStt>) {
+    let billed = cloud.map_or(0.0, |c| c.abandon());
+    bill_cloud_seconds(app, cloud, billed);
+}
+
+fn bill_cloud_seconds(app: &AppHandle, cloud: Option<&stt_cloud::CloudStt>, billed: f64) {
     let Some(cloud) = cloud else { return };
-    let billed = cloud.abandon();
     if billed <= 0.0 {
         return;
     }
@@ -2443,6 +2462,45 @@ fn strip_wake_prefix(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_tap_streams_the_phrase_once_and_finish_reuses_that_socket() {
+        // Live run 17:11:07: two sockets per phrase, the held-buffer one idling out unbilled.
+        use std::sync::Mutex;
+        struct Socket(Arc<Mutex<Vec<&'static str>>>);
+        impl stt_cloud::Transport for Socket {
+            fn send(&mut self, text: String) -> Result<()> {
+                self.0.lock().unwrap().push(if text.contains("\"commit\":true") { "commit" } else { "audio" });
+                Ok(())
+            }
+            fn recv(&mut self, _: Duration) -> Result<Option<String>> {
+                Ok(Some(r#"{"message_type":"committed_transcript","text":"Запусти Notes"}"#.into()))
+            }
+            fn close(&mut self) {}
+        }
+        struct Connector(Arc<Mutex<Vec<&'static str>>>, std::sync::atomic::AtomicUsize);
+        impl stt_cloud::Connector for Connector {
+            fn connect(&self) -> Result<Box<dyn stt_cloud::Transport>> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Socket(self.0.clone())))
+            }
+        }
+        let connector = Arc::new(Connector(Arc::default(), Default::default()));
+        let cloud = Arc::new(stt_cloud::CloudStt::new("mock", connector.clone()));
+        let mut gate = PartialGate::new(Arc::default(), Arc::default());
+        gate.cloud = Some(cloud.clone());
+
+        let held = vec![0.01_f32; capture::RATE as usize];
+        cloud.feed(gate.generation.load(Ordering::Acquire), &held);
+        assert_eq!(gate.restart_cloud(), 1.0, "the held stream is billed when dropped");
+
+        let speech: Vec<f32> = (0..capture::RATE as usize).map(|i| (i % 97) as f32 / 200.0).collect();
+        cloud.feed(gate.generation.load(Ordering::Acquire), &speech);
+        let heard = cloud.finish(&speech).expect("transcript");
+        assert_eq!(heard.text, "Запусти Notes");
+        assert_eq!(connector.1.load(Ordering::SeqCst), 2, "one socket for the held stream, one for the phrase, no resend");
+        assert_eq!(cloud.abandon(), 0.0, "no second socket left streaming until it idles out");
+    }
 
     #[test]
     fn interrupted_turn_returns_the_mic_to_listening_for_the_next_phrase() {

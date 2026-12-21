@@ -890,13 +890,17 @@ pub async fn execute_fast_path(plan: FastPathPlan, app: &AppHandle) -> Result<Op
         }
         FastPathPlan::LaunchApp { app_name, path } => {
             tracing::info!(app_name = %app_name, path = %path.display(), "Rust Fast-Path launching installed app (0 tokens)");
-            let launched = tokio::process::Command::new("/usr/bin/open")
-                .arg("-a")
-                .arg(&path)
-                .status()
-                .await
-                .is_ok_and(|status| status.success());
-            Ok(launched.then(|| format!("Открыл {app_name}.")))
+            // Reply as soon as `open` starts; waiting for it to exit cost ~70 ms in the live run.
+            let mut child = match tokio::process::Command::new("/usr/bin/open").arg("-a").arg(&path).spawn() {
+                Ok(child) => child,
+                Err(_) => return Ok(None),
+            };
+            tokio::spawn(async move {
+                if !child.wait().await.is_ok_and(|status| status.success()) {
+                    tracing::warn!(path = %path.display(), "open -a failed after the fast-path reply");
+                }
+            });
+            Ok(Some(format!("Открыл {app_name}.")))
         }
         FastPathPlan::InvokeMenu {
             pid,
