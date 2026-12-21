@@ -199,7 +199,15 @@ mod macos_sc {
         age_ms: f64,
     ) {
         let arrived = Instant::now();
-        if ctx.is_null() || bgra_base.is_null() || width == 0 || height == 0 {
+        if ctx.is_null() {
+            return;
+        }
+        if bgra_base.is_null() {
+            // The bridge's signal that ScreenCaptureKit ended the stream.
+            unsafe { &*(ctx as *const PaneStreamShared) }.mark_ended();
+            return;
+        }
+        if width == 0 || height == 0 {
             return;
         }
         let stride = bytes_per_row as usize;
@@ -392,6 +400,9 @@ pub struct PaneStreamShared {
     seq: AtomicU64,
     notify: tokio::sync::Notify,
     dedupe: bool,
+    /// ScreenCaptureKit ended the stream itself (the user stopped sharing, the display went away):
+    /// `latest` is no longer the current screen.
+    ended: std::sync::atomic::AtomicBool,
 }
 
 impl PaneStreamShared {
@@ -401,7 +412,18 @@ impl PaneStreamShared {
             seq: AtomicU64::new(0),
             notify: tokio::sync::Notify::new(),
             dedupe,
+            ended: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn mark_ended(&self) {
+        tracing::warn!("ScreenCaptureKit ended the capture stream");
+        self.ended.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     fn publish(&self, mut frame: ScanPaneFrame) {
@@ -685,7 +707,7 @@ impl BurstStream {
     }
 
     pub fn covers(&self, window: LogicalRect) -> bool {
-        self.display.bounds.contains_point(window.center())
+        !self.shared.has_ended() && self.display.bounds.contains_point(window.center())
     }
 
     fn live(&self, frame: ScanPaneFrame) -> LiveFrame {
@@ -700,13 +722,17 @@ impl BurstStream {
 
     /// The screen as it is now: the stream sends a frame only when something changed.
     pub fn latest_frame(&self) -> Option<LiveFrame> {
+        if self.shared.has_ended() {
+            return None;
+        }
         self.shared.latest().map(|frame| self.live(frame))
     }
 
     /// Returns the first complete frame composed after `acted_at` whose `window` differs from
     /// `before`, waiting on stream events only. A change under the last click proves the click
     /// landed; a change elsewhere has to outlive `BURST_WEAK_CHANGE_DELAY`. With no change the
-    /// newest frame comes back at `BURST_CHANGE_CEILING` with `changed = false`.
+    /// newest frame comes back at `BURST_CHANGE_CEILING` with `changed = false`. `None` once the
+    /// stream has ended: the caller then takes a one-shot capture.
     pub async fn wait_changed(
         &self,
         before: &LiveFrame,
@@ -730,6 +756,9 @@ impl BurstStream {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            if self.shared.has_ended() {
+                return None;
+            }
             let newest = self.shared.latest()?;
             let now = Instant::now();
             if newest.seq != seen_seq {
@@ -1359,6 +1388,27 @@ mod tests {
         let seen = burst.wait_changed(&before, Instant::now(), window, clicked).await.unwrap();
         assert!(!seen.changed);
         assert!((250..400).contains(&seen.wait_ms), "ceiling, got {} ms", seen.wait_ms);
+        drop(burst);
+        wait_until_idle().await;
+    }
+
+    #[tokio::test]
+    async fn a_burst_ended_by_the_system_never_serves_its_last_frame() {
+        let _serial = BURST_TESTS.lock().await;
+        let shared = PaneStreamShared::new(false);
+        let burst = BurstStream::with_stop(shared.clone(), burst_test_display(), || {});
+        let window = burst_test_display().bounds;
+        shared.publish(screen((40, 40), 0));
+        let before = burst.latest_frame().unwrap();
+        assert!(burst.covers(window));
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            shared.mark_ended();
+        });
+        assert!(burst.wait_changed(&before, Instant::now(), window, None).await.is_none());
+        feeder.await.unwrap();
+        assert!(!burst.covers(window));
+        assert!(burst.latest_frame().is_none());
         drop(burst);
         wait_until_idle().await;
     }

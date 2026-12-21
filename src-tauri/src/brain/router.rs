@@ -2751,7 +2751,7 @@ async fn capture_post_action_observation(
     let prev_grid = tools.last_window_grid();
 
     let window = prev_index.as_ref().map(|i| i.window_rect).filter(|r| r.is_valid());
-    let last_click = burst.as_ref().and_then(|ctx| ctx.last_click);
+    let acted = burst.as_ref().and_then(|ctx| Some((ctx.last_click?, ctx.before.clone())));
     let from_burst = match burst.zip(window) {
         Some((ctx, window)) if ctx.stream.covers(window) => {
             ctx.stream.wait_changed(&ctx.before, ctx.acted_at, window, ctx.last_click).await
@@ -2760,7 +2760,8 @@ async fn capture_post_action_observation(
     };
     let burst_fps_active = from_burst.is_some();
     let click = from_burst.as_ref().and_then(|wait| {
-        Some(crate::tools::screen_index::ActedClick { point: last_click?, repainted: wait.click_repainted })
+        let (point, before) = acted?;
+        Some(crate::tools::screen_index::ActedClick { point, repainted: wait.click_repainted, before })
     });
     if let Some(wait) = &from_burst {
         // Same rules as the one-shot path. Checked after the wait, because the click itself may have
@@ -2910,21 +2911,56 @@ fn is_finish_signal(args: &Value) -> bool {
     args["done"] == true && empty("steps") && empty("click_nodes") && empty("click_labels")
 }
 
-/// What the rounds dropped by [`slide_loop_window`] did, so "each button once" still works.
+/// What the rounds dropped by [`slide_loop_window`] did, so "each button once" still works. Every
+/// distinct step is kept (a turn has at most `MAX_LOOP_ROUNDS` rounds); only repeats are folded.
 #[derive(Default)]
 struct LoopDigest {
     rounds: usize,
+    all: Vec<(String, usize)>,
     recent: VecDeque<String>,
 }
 
 impl LoopDigest {
     fn absorb(&mut self, tool_result: &Value) {
         self.rounds += 1;
-        let text = tool_result["content"][0]["text"].as_str().unwrap_or_default();
-        let Some((_, steps)) = text.split_once("ms): ") else { return };
-        for step in steps.trim_end_matches('.').split(" -> ") {
-            self.recent.push_back(step.chars().take(48).collect());
+        if let Some(text) = tool_result["content"][0]["text"].as_str() {
+            let Some((_, steps)) = text.split_once("ms): ") else { return };
+            for step in steps.trim_end_matches('.').split(" -> ") {
+                self.record(step);
+            }
+        } else if let Some(blocked) = tool_result["content"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .filter(|payload| payload["blocked"] == true)
+        {
+            // A batch that stopped halfway: its finished steps did happen.
+            for step in blocked["completed"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                self.record(step);
+            }
+            let left = blocked["unexecuted_steps"].as_array().map_or(0, Vec::len);
+            let unsure = if blocked["unconfirmed_step"].is_null() { "" } else { "one step unconfirmed, " };
+            self.push_recent(format!("[batch stopped: {unsure}{left} steps not run]"));
         }
+    }
+
+    fn record(&mut self, step: &str) {
+        // Node ids die with their index: `click(#28 "Save")` counts as `click("Save")`.
+        let key = match step.split_once("(#") {
+            Some((op, rest)) => {
+                format!("{op}({}", rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start())
+            }
+            None => step.to_owned(),
+        };
+        let key: String = key.chars().take(48).collect();
+        match self.all.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, count)) => *count += 1,
+            None => self.all.push((key, 1)),
+        }
+        self.push_recent(step.chars().take(48).collect());
+    }
+
+    fn push_recent(&mut self, entry: String) {
+        self.recent.push_back(entry);
         while self.recent.len() > 12 {
             self.recent.pop_front();
         }
@@ -2932,9 +2968,11 @@ impl LoopDigest {
 
     fn line(&self) -> String {
         let recent: Vec<&str> = self.recent.iter().map(String::as_str).collect();
+        let all: Vec<String> = self.all.iter().map(|(step, n)| format!("{step} x{n}")).collect();
         format!(
-            "{LOOP_DIGEST_PREFIX} {} finished rounds omitted. Last steps: {}. Their node ids are no longer valid.",
+            "{LOOP_DIGEST_PREFIX} {} finished rounds omitted. All their steps: {}. Last steps: {}. Their node ids are no longer valid.",
             self.rounds,
+            all.join(", "),
             recent.join(" -> ")
         )
     }
@@ -4193,7 +4231,8 @@ fn user_prompt_text(msg: &Value) -> Option<String> {
         .iter()
         .filter(|b| b["type"] == "text")
         .filter_map(|b| b["text"].as_str())
-        .filter(|t| !t.starts_with("[Screen context]"))
+        // The digest quotes on-screen labels: app UI text, not the user's words.
+        .filter(|t| !t.starts_with("[Screen context]") && !t.starts_with(LOOP_DIGEST_PREFIX))
         .collect();
     (!texts.is_empty()).then(|| texts.join(" "))
 }
@@ -5876,7 +5915,8 @@ mod tests {
             sizes.push(anthropic::estimate_input_tokens(&body));
         }
         assert_eq!(messages.len(), 3 + 2 * LOOP_WINDOW_PAIRS);
-        assert!(sizes[29] <= sizes[14] + 16, "the request must stop growing: {sizes:?}");
+        // Every round here clicks a new button: only its short label is added, never a whole round.
+        assert!(sizes[29] <= sizes[14] + 15 * 14, "the request must stop growing: {sizes:?}");
         let text = serde_json::to_string(&messages).unwrap();
         assert_eq!(text.matches("\"type\":\"image\"").count(), 1);
         assert_eq!(text.matches("[Live ScreenIndex]").count(), 1);
@@ -5884,6 +5924,51 @@ mod tests {
         assert_eq!(text.matches(LOOP_DIGEST_PREFIX).count(), 1);
         assert!(text.contains("28 finished rounds omitted"));
         assert!(text.contains("click(#28 \\\"b28\\\")"), "the digest names what was clicked: {text}");
+    }
+
+    #[test]
+    fn loop_digest_keeps_every_distinct_click_and_the_done_part_of_a_blocked_batch() {
+        let mut messages = vec![json!({"role": "user", "content": "нажми все кнопки по порядку"})];
+        let mut digest = LoopDigest::default();
+        for n in 1..=40 {
+            loop_round(&mut messages, n);
+            slide_loop_window(&mut messages, 0, LOOP_WINDOW_PAIRS, &mut digest);
+        }
+        let line = digest.line();
+        for n in 1..=38 {
+            assert!(line.contains(&format!("click(\"b{n}\") x1")), "click {n} was forgotten: {line}");
+        }
+        for _ in 0..50 {
+            digest.record("click(#99 \"b7\")");
+        }
+        assert_eq!(digest.all.len(), 38, "a repeated click only raises its count");
+        assert!(digest.line().contains("click(\"b7\") x51"));
+
+        let mut digest = LoopDigest::default();
+        let steps: Vec<_> = (1..=3)
+            .map(|id| serde_json::from_value(json!({"op": "click", "target": {"node_id": id}})).unwrap())
+            .collect();
+        let payload = crate::tools::sequence::UiActBlocked::during(&steps, 1, true, "boom".into())
+            .completed(vec!["click(#1 \"One\")".into()])
+            .payload();
+        digest.absorb(&json!({"type": "tool_result", "content": payload.to_string()}));
+        digest.absorb(&json!({"type": "tool_result", "content": "plain error"}));
+        let line = digest.line();
+        assert!(line.contains("click(\"One\") x1"), "{line}");
+        assert!(line.contains("one step unconfirmed, 1 steps not run"), "{line}");
+    }
+
+    #[test]
+    fn on_screen_labels_in_the_loop_digest_never_grant_a_file_save() {
+        let mut messages = vec![json!({"role": "user", "content": "нажимай кнопки"})];
+        let mut digest = LoopDigest::default();
+        digest.record("click(#3 \"Save as\")");
+        for n in 1..=3 {
+            loop_round(&mut messages, n);
+        }
+        slide_loop_window(&mut messages, 0, LOOP_WINDOW_PAIRS, &mut digest);
+        assert!(messages[0].to_string().contains("Save as"));
+        assert_eq!(user_prompt_text(&messages[0]).unwrap(), "нажимай кнопки");
     }
 
     #[test]

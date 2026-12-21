@@ -559,6 +559,12 @@ impl ScreenIndex {
         out
     }
 
+    /// `false` for an index built during a click loop from the AX tree alone: it lacks plain text,
+    /// so it must not stand in for a full one.
+    fn has_ocr_text(&self) -> bool {
+        has_ocr(&self.nodes)
+    }
+
     pub fn node_by_id(&self, id: usize) -> Option<&ScreenNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
@@ -1502,16 +1508,19 @@ pub struct IndexReport {
 }
 
 /// The last click of the action the new index follows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ActedClick {
     pub point: LogicalPoint,
     /// The pixels under the click changed.
     pub repainted: bool,
+    /// The screen before the click.
+    pub before: LiveFrame,
 }
 
-/// `true` when the clicked control is gone from the screen (its place is a flat background) while
-/// `el` still describes it: browsers publish their AX tree after the pixels.
-fn is_vanished_control(el: &InteractiveAxElement, frame: &LiveFrame, click: ActedClick) -> bool {
+/// `true` when the clicked control is gone from the screen while `el` still describes it: browsers
+/// publish their AX tree after the pixels. Gone means its place showed something (a label, an edge)
+/// before the click and is flat now; a plain colour tile was flat already, so it stays.
+fn is_vanished_control(el: &InteractiveAxElement, frame: &LiveFrame, click: &ActedClick) -> bool {
     const FLAT: u8 = 10;
     let rect = LogicalRect::from(el.rect);
     if !click.repainted
@@ -1520,9 +1529,16 @@ fn is_vanished_control(el: &InteractiveAxElement, frame: &LiveFrame, click: Acte
     {
         return false;
     }
-    let grid = crate::tools::sequence::luma_grid(frame, rect, 32, 16);
-    let (low, high) = grid.iter().fold((u8::MAX, 0), |(l, h), &v| (l.min(v), h.max(v)));
-    high.saturating_sub(low) <= FLAT
+    let is_flat = |frame: &LiveFrame| {
+        let grid = crate::tools::sequence::luma_grid(frame, rect, 32, 16);
+        let (low, high) = grid.iter().fold((u8::MAX, 0), |(l, h), &v| (l.min(v), h.max(v)));
+        high.saturating_sub(low) <= FLAT
+    };
+    is_flat(frame) && !is_flat(&click.before)
+}
+
+fn has_ocr(nodes: &[ScreenNode]) -> bool {
+    nodes.iter().any(|n| n.source != NodeSource::Ax)
 }
 
 /// `true` when a node or element carries a real name and not just its role ("button").
@@ -1756,10 +1772,10 @@ pub async fn build_screen_index(
             return ocr.map(|ocr| (ocr, ax_out, reason));
         }
         let judge = |ax_out: &ax::InteractiveAxQueryResult| {
-            if click.is_some_and(|c| ax_out.elements.iter().any(|el| is_vanished_control(el, &frame, c))) {
+            if click.as_ref().is_some_and(|c| ax_out.elements.iter().any(|el| is_vanished_control(el, &frame, c))) {
                 return Some("ax_unchanged");
             }
-            ax_needs_ocr(ax_out, container, previous.as_ref(), click.map(|c| c.point))
+            ax_needs_ocr(ax_out, container, previous.as_ref(), click.as_ref().map(|c| c.point))
         };
         let mut ax_out = walk_ax().await;
         let mut reason = judge(&ax_out);
@@ -1782,7 +1798,7 @@ pub async fn build_screen_index(
     let (indexed, (cursor, selected_text, active_url, open_windows)) =
         tokio::join!(ax_and_ocr, rich_bounded);
     let ((ocr_boxes, ocr_elapsed_ms), mut ax_out, ocr_reason) = indexed?;
-    if let Some(click) = click {
+    if let Some(click) = &click {
         // Still in the tree, no longer on the screen: the model would click the same spot again.
         ax_out.elements.retain(|el| !is_vanished_control(el, &frame, click));
     }
@@ -1792,8 +1808,7 @@ pub async fn build_screen_index(
     let nodes = merge_and_deduplicate_nodes(&ocr_boxes, &ax_out.elements, container, MAX_INDEX_NODES);
     let hovered_node_id = cursor.and_then(|c| find_hovered_node_id(&nodes, c));
     let mut delta = compute_delta(previous.as_ref(), &front_app, &window_title, &nodes);
-    let has_ocr = |nodes: &[ScreenNode]| nodes.iter().any(|n| n.source != NodeSource::Ax);
-    if previous.as_ref().is_some_and(|prev| has_ocr(&prev.nodes) != has_ocr(&nodes)) {
+    if previous.as_ref().is_some_and(|prev| prev.has_ocr_text() != has_ocr(&nodes)) {
         // One of the two indexes has no OCR text: the difference is the method, not the screen.
         delta.appeared.clear();
         delta.removed.clear();
@@ -1832,7 +1847,8 @@ pub async fn prestage_one_shot(app: &tauri::AppHandle) -> Result<PreStagedScreen
     let frame = tokio::task::spawn_blocking(live_capture::latest_or_capture).await??;
     let previous = store.latest();
     if let Some(mut prev) = previous.clone() {
-        if prev.frame_fingerprint == frame.fingerprint
+        if prev.has_ocr_text()
+            && prev.frame_fingerprint == frame.fingerprint
             && prev.captured_at.elapsed() <= Duration::from_millis(1200)
         {
             prev.captured_at = Instant::now();
@@ -2704,13 +2720,17 @@ mod tests {
         let scale = sample_display().bounds.width / 720.0;
         let rect = ax::ScreenRect { x: 100.0 * scale, y: 100.0 * scale, width: 60.0 * scale, height: 40.0 * scale };
         let el = |role: &str| InteractiveAxElement { role: role.into(), label: "КЛИК".into(), rect };
-        let click = |repainted| ActedClick { point: LogicalRect::from(rect).center(), repainted };
+        let click = |repainted| ActedClick {
+            point: LogicalRect::from(rect).center(), repainted, before: shot(true),
+        };
 
-        assert!(is_vanished_control(&el("AXButton"), &shot(false), click(true)));
-        assert!(!is_vanished_control(&el("AXButton"), &shot(true), click(true)), "still visible");
-        assert!(!is_vanished_control(&el("AXButton"), &shot(false), click(false)), "was flat before the click");
-        assert!(!is_vanished_control(&el("AXTextField"), &shot(false), click(true)), "an empty field is flat");
-        let elsewhere = ActedClick { point: LogicalPoint::new(5.0, 5.0), repainted: true };
-        assert!(!is_vanished_control(&el("AXButton"), &shot(false), elsewhere));
+        assert!(is_vanished_control(&el("AXButton"), &shot(false), &click(true)));
+        assert!(!is_vanished_control(&el("AXButton"), &shot(true), &click(true)), "still visible");
+        assert!(!is_vanished_control(&el("AXButton"), &shot(false), &click(false)), "nothing repainted");
+        let tile = ActedClick { before: shot(false), ..click(true) };
+        assert!(!is_vanished_control(&el("AXButton"), &shot(false), &tile), "a flat colour tile is still there");
+        assert!(!is_vanished_control(&el("AXTextField"), &shot(false), &click(true)), "an empty field is flat");
+        let elsewhere = ActedClick { point: LogicalPoint::new(5.0, 5.0), ..click(true) };
+        assert!(!is_vanished_control(&el("AXButton"), &shot(false), &elsewhere));
     }
 }

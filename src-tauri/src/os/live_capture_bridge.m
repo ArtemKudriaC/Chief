@@ -328,8 +328,15 @@ API_AVAILABLE(macos(12.3))
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream;
-    (void)error;
     self.stopped = YES;
+    NSLog(@"Chief capture stream ended: %@", error.localizedDescription);
+    // A call without pixels tells Rust the stream is over. On the sample queue, where stopping
+    // clears the callback, so the context is still alive whenever this runs.
+    dispatch_async(self.sampleQueue, ^{
+        if (self.callback) {
+            self.callback(self.callbackCtx, NULL, 0, 0, 0, 0.0);
+        }
+    });
 }
 
 @end
@@ -486,6 +493,7 @@ void *chief_sc_start_pane_stream(
             dispatch_time_t startTimeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC));
             if (dispatch_semaphore_wait(startSem, startTimeout) != 0) {
                 session.stopped = YES;
+                dispatch_sync(session.sampleQueue, ^{ session.callback = NULL; });
                 if (out_error) {
                     *out_error = strdup("Timed out starting task-scoped pane SCStream");
                 }
@@ -493,6 +501,7 @@ void *chief_sc_start_pane_stream(
             }
             if (startErr) {
                 session.stopped = YES;
+                dispatch_sync(session.sampleQueue, ^{ session.callback = NULL; });
                 if (out_error) {
                     *out_error = chief_sc_strdup_ns(startErr.localizedDescription);
                 }

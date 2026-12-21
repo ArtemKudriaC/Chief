@@ -926,6 +926,8 @@ pub struct UiActBlocked {
     reason: String,
     dropped_reason: &'static str,
     completed_steps: usize,
+    /// Labels of the steps that ran, as in the success summary.
+    completed: Vec<String>,
     unconfirmed_step: Option<serde_json::Value>,
     unexecuted_steps: Vec<serde_json::Value>,
 }
@@ -936,6 +938,7 @@ impl UiActBlocked {
             reason: reason.into(),
             dropped_reason: "precheck",
             completed_steps: 0,
+            completed: Vec::new(),
             unconfirmed_step: None,
             unexecuted_steps: [("click_labels", "text_query"), ("click_nodes", "node_id")]
                 .iter()
@@ -947,15 +950,21 @@ impl UiActBlocked {
         }
     }
 
-    fn during(steps: &[UiStep], completed_steps: usize, attempted: bool, reason: String) -> Self {
+    pub(crate) fn during(steps: &[UiStep], completed_steps: usize, attempted: bool, reason: String) -> Self {
         let remaining = &steps[completed_steps..];
         Self {
             reason,
             dropped_reason: "step_error",
             completed_steps,
+            completed: Vec::new(),
             unconfirmed_step: attempted.then(|| json!(remaining[0])),
             unexecuted_steps: remaining[usize::from(attempted)..].iter().map(|step| json!(step)).collect(),
         }
+    }
+
+    pub(crate) fn completed(mut self, labels: Vec<String>) -> Self {
+        self.completed = labels;
+        self
     }
 
     fn dropped(mut self, reason: &'static str) -> Self {
@@ -970,6 +979,7 @@ impl UiActBlocked {
             "reason": self.reason,
             "dropped_reason": self.dropped_reason,
             "completed_steps": self.completed_steps,
+            "completed": self.completed,
             "unconfirmed_step": self.unconfirmed_step,
             "unexecuted_steps": self.unexecuted_steps,
         })
@@ -1882,7 +1892,9 @@ pub async fn run_ui_act_sequence(
                 );
                 tracing::info!(step = step_idx + 1, attempted, ?step_ms, dropped_reason, %reason, "ui_act blocked");
                 return Ok(SequenceRunOutcome {
-                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason).dropped(dropped_reason)),
+                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)
+                        .completed(completed_log)
+                        .dropped(dropped_reason)),
                     paused_by_speech: speech_frozen(),
                     paused_by_pointer: pauses_turn(crate::os::pointer_guard::tripped_reason()),
                     target_pid,
