@@ -848,9 +848,11 @@ pub fn is_keyboard_only_command(prompt: &str) -> bool {
 }
 
 /// The user asked to send or press Enter, so a Return after typing is theirs, not the model's.
-/// Fails closed: quoted text is what gets typed, any negation turns it off, and the send word must
-/// end the request ("напиши привет и отправь"), not sit inside the text ("type send me the file").
+/// Fails closed: the request must end in its own clause that is exactly a submit command
+/// ("напиши привет и отправь", "type hi and press enter"). Quoted text is what gets typed, and a
+/// send word inside the text or a negated one ("no enter", "но не отправляй") does not count.
 pub fn requests_submit(prompt: &str) -> bool {
+    use crate::brain::input_fast_path::{parse_input_command, InputCommand};
     let mut unquoted = String::new();
     let mut quote: Option<char> = None;
     for ch in prompt.to_lowercase().chars() {
@@ -861,13 +863,12 @@ pub fn requests_submit(prompt: &str) -> bool {
             _ => {}
         }
     }
-    let words: Vec<&str> = unquoted.split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    if words.iter().any(|w| matches!(*w, "не" | "нельзя" | "без" | "not" | "don" | "dont" | "never" | "without")) {
-        return false;
-    }
-    words.iter().rev().take(2).any(|word| {
-        matches!(*word, "отправь" | "отправить" | "отправляй" | "энтер" | "ввод" | "enter" | "return" | "send" | "submit")
-    })
+    let tail = [" и ", " and ", " then ", " затем ", " потом ", ","]
+        .iter()
+        .filter_map(|sep| unquoted.rfind(sep).map(|at| at + sep.len()))
+        .max()
+        .map(|at| &unquoted[at..]);
+    tail.is_some_and(|clause| matches!(parse_input_command(clause, &[]), Some(InputCommand::Submit)))
 }
 
 pub fn requests_text_entry(prompt: &str) -> bool {

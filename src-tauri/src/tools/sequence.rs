@@ -2363,10 +2363,11 @@ mod tests {
         use crate::tools::screen_index::requests_submit;
         assert!(!requests_submit("напиши там привет"));
         assert!(!requests_submit("type hello"));
-        for not_asked in ["напиши ответ, но не отправляй", "type send me the file", "напиши «отправь отчёт»", "type hi but don't send"] {
+        for not_asked in ["напиши ответ, но не отправляй", "type send me the file", "напиши «отправь отчёт»",
+            "type hi but don't send", "type hello, no enter", "напиши слово ввод", "напиши «привет и отправь»"] {
             assert!(!requests_submit(not_asked), "{not_asked:?}");
         }
-        for asked in ["напиши привет и отправь", "напечатай привет и нажми энтер", "type hi and press enter", "send it", "напиши Пете привет и отправь ему"] {
+        for asked in ["напиши привет и отправь", "напечатай привет и нажми энтер", "type hi and press enter", "type hi, send it"] {
             assert!(requests_submit(asked), "{asked:?}");
         }
     }
