@@ -848,12 +848,26 @@ pub fn is_keyboard_only_command(prompt: &str) -> bool {
 }
 
 /// The user asked to send or press Enter, so a Return after typing is theirs, not the model's.
+/// Fails closed: quoted text is what gets typed, any negation turns it off, and the send word must
+/// end the request ("напиши привет и отправь"), not sit inside the text ("type send me the file").
 pub fn requests_submit(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    ["press enter", "hit enter", "press return", "нажми enter", "нажми return"].iter().any(|p| lower.contains(p))
-        || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
-            matches!(word, "отправь" | "отправить" | "отправляй" | "энтер" | "ввод" | "send" | "submit")
-        })
+    let mut unquoted = String::new();
+    let mut quote: Option<char> = None;
+    for ch in prompt.to_lowercase().chars() {
+        match (quote, ch) {
+            (None, '"' | '\'' | '«' | '“' | '`') => quote = Some(match ch { '«' => '»', '“' => '”', c => c }),
+            (Some(close), c) if c == close => quote = None,
+            (None, c) => unquoted.push(c),
+            _ => {}
+        }
+    }
+    let words: Vec<&str> = unquoted.split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| matches!(*w, "не" | "нельзя" | "без" | "not" | "don" | "dont" | "never" | "without")) {
+        return false;
+    }
+    words.iter().rev().take(2).any(|word| {
+        matches!(*word, "отправь" | "отправить" | "отправляй" | "энтер" | "ввод" | "enter" | "return" | "send" | "submit")
+    })
 }
 
 pub fn requests_text_entry(prompt: &str) -> bool {
