@@ -1742,6 +1742,16 @@ pub fn post_ansi_hotkey(combo: &str) -> Result<()> {
 pub struct PendingRestore {
     pub saved: Option<String>,
     pub change_count: isize,
+    pub pasted_at: std::time::Instant,
+}
+
+/// The target app reads the pasteboard after Cmd+V arrives. A step that fails right after the
+/// paste must not restore before that, or the user's own clipboard is what gets pasted.
+// Counted from just before Cmd+V is posted (12 ms key press), so 55 ms after the key as before.
+pub const PASTE_READ_GRACE: std::time::Duration = std::time::Duration::from_millis(67);
+
+pub fn restore_wait(since_paste: std::time::Duration) -> std::time::Duration {
+    PASTE_READ_GRACE.saturating_sub(since_paste)
 }
 
 static PENDING_RESTORE: std::sync::Mutex<Option<PendingRestore>> = std::sync::Mutex::new(None);
@@ -1767,14 +1777,15 @@ pub fn restore_if_unchanged(pending: Option<PendingRestore>, current_count: isiz
     }
 }
 
-/// Dropped once a typed paste is confirmed or its step fails: restores the clipboard on a
-/// background thread, so the step returns without waiting for it.
+/// Dropped once a typed paste is confirmed or its step fails (a failed paste included):
+/// restores the clipboard right then. The restore itself takes well under a millisecond; it runs
+/// in line, not on a thread, so it can never land after the next step's paste.
 pub struct PasteboardRestore;
 
 impl Drop for PasteboardRestore {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
-        std::thread::spawn(macos_impl::restore_pasteboard);
+        macos_impl::restore_pasteboard();
     }
 }
 
@@ -3794,7 +3805,7 @@ pub mod macos_impl {
             let ok: bool = msg_send![pb, setString: &*new_ns, forType: &*pb_type];
             let change_count: isize = msg_send![pb, changeCount];
             // Even a failed write cleared the user's text, so it is still owed back.
-            *pending = Some(super::PendingRestore { saved, change_count });
+            *pending = Some(super::PendingRestore { saved, change_count, pasted_at: std::time::Instant::now() });
             if !ok {
                 bail!("Failed to write text to NSPasteboard");
             }
@@ -3807,6 +3818,9 @@ pub mod macos_impl {
     pub fn restore_pasteboard() {
         let Some(pb) = general_pasteboard() else { return };
         let mut pending = super::PENDING_RESTORE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pasted_at) = pending.as_ref().map(|p| p.pasted_at) {
+            std::thread::sleep(super::restore_wait(pasted_at.elapsed()));
+        }
         unsafe {
             let count: isize = msg_send![pb, changeCount];
             super::restore_if_unchanged(pending.take(), count, |saved| {
@@ -4065,7 +4079,8 @@ mod tests {
 
     #[test]
     fn background_restore_puts_the_text_back_only_if_nobody_copied_since() {
-        let pending = || Some(PendingRestore { saved: Some("user copy".into()), change_count: 7 });
+        let now = std::time::Instant::now();
+        let pending = || Some(PendingRestore { saved: Some("user copy".into()), change_count: 7, pasted_at: now });
         let mut restored = None;
         assert!(restore_if_unchanged(pending(), 7, |saved| restored = saved));
         assert_eq!(restored.as_deref(), Some("user copy"));
@@ -4079,10 +4094,17 @@ mod tests {
 
     #[test]
     fn a_second_paste_before_the_restore_saves_the_users_text_not_chiefs() {
-        let pending = Some(PendingRestore { saved: Some("user copy".into()), change_count: 7 });
+        let pending = Some(PendingRestore { saved: Some("user copy".into()), change_count: 7, pasted_at: std::time::Instant::now() });
         assert_eq!(text_to_save(pending.clone(), 7, || Some("привет".into())).as_deref(), Some("user copy"));
         assert_eq!(text_to_save(pending, 9, || Some("newer copy".into())).as_deref(), Some("newer copy"), "the user copied meanwhile");
         assert_eq!(text_to_save(None, 3, || None), None);
+    }
+
+    #[test]
+    fn a_restore_right_after_the_paste_waits_for_the_app_to_read_it_and_a_late_one_does_not() {
+        use std::time::Duration;
+        assert_eq!(restore_wait(Duration::from_millis(5)), Duration::from_millis(62), "a step that failed at once");
+        assert_eq!(restore_wait(Duration::from_millis(120)), Duration::ZERO, "a confirmed paste restores at once");
     }
 
     #[test]

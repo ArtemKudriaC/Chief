@@ -1603,6 +1603,10 @@ pub async fn run_ui_act_sequence(
                         check_ready()?;
                         attempted = true;
                         let payload = text.clone();
+                        // Restores the user's clipboard when the step ends: after the paste is
+                        // confirmed, or at once if the paste or its check fails. Skipped if anyone
+                        // copied in between.
+                        let _clipboard = ax::PasteboardRestore;
                         let t_paste = Instant::now();
                         tokio::task::spawn_blocking(move || {
                             if crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
@@ -1618,9 +1622,6 @@ pub async fn run_ui_act_sequence(
                             }
                             ax::pasteboard_type_text(&payload)
                         }).await??;
-                        // Restores the user's clipboard once the paste is confirmed or the step fails,
-                        // off the step's clock; skipped if anyone copied in between.
-                        let _clipboard = ax::PasteboardRestore;
                         let paste_ms = t_paste.elapsed().as_millis() as u64;
                         let t_verify = Instant::now();
                         let (via, after) = wait_for_typed_effect(
