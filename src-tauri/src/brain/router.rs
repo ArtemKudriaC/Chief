@@ -455,13 +455,11 @@ impl Brain {
             .get()
             .audio
             .voice_followup_secs;
-        let should_followup = enable_followup
-            && !no_action
-            && followup_secs > 0
-            && state.mic_enabled()
-            && !interrupted
-            && !state.cancel.load(Ordering::SeqCst)
-            && result.is_ok();
+        let should_followup = arms_followup(
+            enable_followup && followup_secs > 0 && state.mic_enabled(),
+            interrupted || state.cancel.load(Ordering::SeqCst),
+            result.as_deref().ok(),
+        );
         let effective_followup_secs = match &result {
             Ok(reply) if expects_followup(reply, false) => followup_secs.max(7),
             _ => followup_secs,
@@ -2200,6 +2198,10 @@ pub(crate) async fn register_round_one_crop(
 ///   turn route directly to `config.brain.escalation` (`Sonnet`) on Round 1.
 /// - Pure Q&A, conversation, info queries, and fast pointing/highlight turns use `config.brain.primary`
 ///   (`Haiku`).
+pub(crate) fn arms_followup(listening_allowed: bool, stopped: bool, reply: Option<&str>) -> bool {
+    listening_allowed && !stopped && reply.is_some_and(|reply| reply != NO_ACTION)
+}
+
 pub(crate) fn is_no_action_reply(reply: &str) -> bool {
     reply.trim().trim_end_matches(['.', '!']) == NO_ACTION
 }
@@ -2241,8 +2243,8 @@ const SPATIAL_MARKERS: &[&str] = &[
     "пиксел", "right side", "left side", "corner", "pixel", "coordinates",
 ];
 const RISKY_STEMS: &[&str] = &[
-    "отправ", "удал", "сотр", "оплат", "купи", "опубликуй", "подтверди", "send", "submit",
-    "delete", "remove", "pay", "buy", "publish", "confirm",
+    "удал", "сотр", "оплат", "купи", "опубликуй", "подтверди", "delete", "remove", "pay", "buy",
+    "publish", "confirm",
 ];
 const SWITCH_VERBS: &[&str] = &[
     "открой", "переключись", "запусти", "перейди", "open", "switch", "launch",
@@ -3994,6 +3996,10 @@ mod tests {
         assert_eq!(haiku_fallback_reason(true, false, false, true), Some("haiku_no_action"));
         assert_eq!(haiku_fallback_reason(true, false, false, false), None);
         assert!(is_no_action_reply("NO_ACTION") && is_no_action_reply(" NO_ACTION.\n"));
+        assert!(arms_followup(true, false, Some("Отправил.")), "silent local action keeps the follow-up window");
+        assert!(!arms_followup(true, false, Some(NO_ACTION)), "side talk and acknowledgements close it");
+        assert!(!arms_followup(true, true, Some("Отправил.")) && !arms_followup(false, false, Some("Ок")));
+        assert!(!arms_followup(true, false, None));
         assert!(!is_no_action_reply("Готово. NO_ACTION не нужен") && !is_no_action_reply("Отправил."));
         assert_eq!(haiku_fallback_reason(true, true, true, true), None);
         assert_eq!(haiku_fallback_reason(false, false, true, true), None);
@@ -4059,6 +4065,17 @@ mod tests {
                 select_initial_model(&cfg, affirm, true, &[]),
                 super::super::budget::Model::Haiku,
                 "post-screen affirmative {affirm:?} starts on Haiku; a failed action still escalates"
+            );
+        }
+        for send in [
+            "слушай, отправь ему документ после обеда",
+            "Отправь отчёт Пете",
+            "send the report to Anna",
+        ] {
+            assert_eq!(
+                select_initial_model(&cfg, send, false, &running),
+                super::super::budget::Model::Haiku,
+                "a send verb alone never skips Haiku: {send:?}"
             );
         }
         for keyboard in ["отправь", "Отправь.", "нажми enter", "enter", "escape", "напечатай привет"] {

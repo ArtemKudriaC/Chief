@@ -831,6 +831,17 @@ pub fn is_gui_action_prompt(prompt: &str) -> bool {
         })
 }
 
+pub fn needs_visual_target(prompt: &str) -> bool {
+    requests_text_entry(prompt)
+        || prompt.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "кликни" | "нажми" | "выбери" | "перетащи" | "сюда" | "туда" | "click" | "press" | "drag"
+                    | "select"
+            )
+        })
+}
+
 pub fn is_keyboard_only_command(prompt: &str) -> bool {
     use crate::brain::input_fast_path::{parse_input_command, InputCommand};
     matches!(parse_input_command(prompt, &[]), Some(InputCommand::Submit | InputCommand::Escape))
@@ -1333,7 +1344,7 @@ pub fn decide_visual_attachment_with_history(
     //    affirmative follow-up right after a screen turn IMMEDIATELY attaches the tight <= 960px
     //    active-window JPEG alongside ScreenIndex on Round 1 so web contenteditable composers and
     //    custom controls are always visible without an extra capture_screen round!
-    if is_gui_action_prompt(prompt) {
+    if needs_visual_target(prompt) {
         return VisualAttachDecision::AttachLatestCrop {
             reason: "vision_on_action",
         };
@@ -2018,6 +2029,10 @@ mod tests {
         assert_eq!(decide_visual_attachment_with_history("Да.", &idx, true), VisualAttachDecision::TextOnly);
         assert!(!should_attach_screen_context_with_history("Да.", Some("Dia"), false));
 
+        for send in ["слушай, отправь ему документ после обеда", "Отправь отчёт Пете", "send it to Anna"] {
+            assert!(should_attach_screen_context_with_history(send, Some("Dia"), false), "{send}");
+            assert_eq!(decide_visual_attachment_with_history(send, &idx, false), VisualAttachDecision::TextOnly, "{send}");
+        }
         for keyboard_only in ["отправь", "Отправь.", "нажми enter", "enter", "escape"] {
             assert_eq!(
                 decide_visual_attachment_with_history(keyboard_only, &idx, true),
