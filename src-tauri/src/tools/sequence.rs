@@ -294,6 +294,36 @@ impl StepTarget {
     }
 }
 
+/// Steps of one `ui_act` call from either form: `steps`, or the compact `click_nodes: [id, ...]`.
+/// Repeated neighbouring ids collapse into one click. Both forms at once are refused, because the
+/// intended order would be a guess.
+pub fn steps_from_input(input: &serde_json::Value) -> Result<Vec<UiStep>> {
+    let given = |field: &str| {
+        input.get(field).filter(|v| !v.is_null() && v.as_array().is_none_or(|items| !items.is_empty()))
+    };
+    match (given("click_nodes"), given("steps")) {
+        (Some(_), Some(_)) => bail!("Pass either click_nodes or steps to ui_act, not both"),
+        (Some(ids), None) => {
+            let mut ids: Vec<usize> = serde_json::from_value(ids.clone())
+                .context("ui_act click_nodes must be an array of integer node_id values")?;
+            if ids.len() > MAX_SEQUENCE_STEPS {
+                bail!("ui_act click_nodes takes at most {MAX_SEQUENCE_STEPS} ids");
+            }
+            ids.dedup();
+            Ok(ids
+                .into_iter()
+                .map(|id| UiStep::Click {
+                    target: StepTarget { node_id: Some(id), ..StepTarget::default() },
+                })
+                .collect())
+        }
+        (None, Some(steps)) => {
+            serde_json::from_value(steps.clone()).context("Invalid ui_act steps payload")
+        }
+        (None, None) => bail!("ui_act requires click_nodes or steps"),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ResolvedStepPoint {
     pub point: LogicalPoint,
@@ -640,7 +670,7 @@ pub fn luma_grid_32x32(frame: &LiveFrame, crop_logical: LogicalRect) -> Vec<u8> 
     luma_grid(frame, crop_logical, 32, 32)
 }
 
-fn luma_grid(frame: &LiveFrame, crop_logical: LogicalRect, cols: u32, rows: u32) -> Vec<u8> {
+pub(crate) fn luma_grid(frame: &LiveFrame, crop_logical: LogicalRect, cols: u32, rows: u32) -> Vec<u8> {
     let clamped = crop_logical.clamp_to(frame.display.bounds);
     let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
     let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
@@ -679,13 +709,18 @@ pub fn grid_changed_fraction_32x32(a: &[u8], b: &[u8]) -> f64 {
     (changed_cells(a, b) as f64) / (n as f64)
 }
 
-fn changed_cells(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn changed_cells(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).filter(|(x, y)| x.abs_diff(**y) > 6).count()
+}
+
+/// The 64×64 logical-pt neighbourhood of a click.
+pub(crate) fn patch_around(pt: LogicalPoint) -> LogicalRect {
+    LogicalRect::new(pt.x - 32.0, pt.y - 32.0, 64.0, 64.0)
 }
 
 /// Fast FNV-1a hash of a 64×64 logical-pt micro-crop centered on `pt` (used by Local Effect Guard).
 pub fn patch_64x64_hash(frame: &LiveFrame, pt: LogicalPoint) -> u64 {
-    let crop = LogicalRect::new(pt.x - 32.0, pt.y - 32.0, 64.0, 64.0).clamp_to(frame.display.bounds);
+    let crop = patch_around(pt).clamp_to(frame.display.bounds);
     let grid = luma_grid_32x32(frame, crop);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in grid {
@@ -855,7 +890,13 @@ impl UiActBlocked {
             dropped_reason: "precheck",
             completed_steps: 0,
             unconfirmed_step: None,
-            unexecuted_steps: input["steps"].as_array().cloned().unwrap_or_default(),
+            unexecuted_steps: match input["click_nodes"].as_array() {
+                Some(ids) if !ids.is_empty() => ids
+                    .iter()
+                    .map(|id| json!({"op": "click", "target": {"node_id": id}}))
+                    .collect(),
+                _ => input["steps"].as_array().cloned().unwrap_or_default(),
+            },
         }
     }
 
@@ -902,6 +943,8 @@ pub struct SequenceRunOutcome {
     pub paused_by_pointer: bool,
     pub target_pid: i32,
     pub settle_ms: u64,
+    /// Where the last click landed, so the post-action wait can watch that spot repaint.
+    pub last_click: Option<LogicalPoint>,
 }
 
 pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
@@ -1474,7 +1517,14 @@ pub async fn run_ui_act_sequence(
                                     .is_some_and(|edit| LogicalRect::from(edit.rect).contains_point(pt))
                             }).await;
                         }
-                        completed_log.push(label);
+                        // The label outlives the node id, which the next index retires.
+                        completed_log.push(match &resolved.expected_node {
+                            Some(node) if !is_double && target.node_id.is_some() => {
+                                let text: String = node.text.chars().take(24).collect();
+                                format!("click({} \"{text}\")", target.describe())
+                            }
+                            _ => label,
+                        });
                     }
 
                     UiStep::Drag {
@@ -1790,6 +1840,7 @@ pub async fn run_ui_act_sequence(
                     paused_by_pointer: pauses_turn(crate::os::pointer_guard::tripped_reason()),
                     target_pid,
                     settle_ms: total_settle_ms,
+                    last_click,
                 });
             }
         }
@@ -1819,6 +1870,7 @@ pub async fn run_ui_act_sequence(
             paused_by_pointer: false,
             target_pid,
             settle_ms: total_settle_ms,
+            last_click,
         })
     }
 }
@@ -2727,5 +2779,29 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("text_query \"4\" was not found"), "{err}");
+    }
+
+    #[test]
+    fn click_nodes_is_the_same_batch_as_steps_and_collapses_repeats() {
+        let compact = steps_from_input(&json!({"click_nodes": [4, 4, 7, 4]})).unwrap();
+        let verbose = steps_from_input(&json!({"steps": [
+            {"op": "click", "target": {"node_id": 4}},
+            {"op": "click", "target": {"node_id": 7}},
+            {"op": "click", "target": {"node_id": 4}},
+        ]}))
+        .unwrap();
+        assert_eq!(json!(compact), json!(verbose));
+
+        for bad in [
+            json!({}),
+            json!({"click_nodes": []}),
+            json!({"click_nodes": ["4"]}),
+            json!({"click_nodes": [-1]}),
+            json!({"click_nodes": 4}),
+            json!({"click_nodes": [1, 2, 3, 4, 5, 6, 7]}),
+            json!({"click_nodes": [4], "steps": [{"op": "hotkey", "keys": "Return"}]}),
+        ] {
+            assert!(steps_from_input(&bad).is_err(), "{bad}");
+        }
     }
 }

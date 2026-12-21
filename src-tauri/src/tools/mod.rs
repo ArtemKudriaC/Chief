@@ -920,11 +920,12 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Run 1–6 macOS GUI steps. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
+                "description": "Run 1–6 macOS GUI steps. For plain clicks on [Live ScreenIndex] nodes pass only click_nodes:[node_id,...] in click order (1–6 ids, no steps); use steps for everything else. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. Once a repeating task has visibly finished, send only {\"done\":true}. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
                         "done": {"type": "boolean"},
+                        "click_nodes": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "integer"}},
                         "steps": {
                             "type": "array",
                             "minItems": 1,
@@ -958,7 +959,7 @@ impl Tool for Builtin {
                             }
                         }
                     },
-                    "required": ["steps"],
+                    "required": [],
                     "additionalProperties": false
                 }
             }),
@@ -1220,11 +1221,7 @@ impl Tool for Builtin {
                         bail!("ui_act done must be a boolean");
                     }
                 }
-                let raw_steps = input
-                    .get("steps")
-                    .context("ui_act requires a steps array")?;
-                let steps: Vec<sequence::UiStep> = serde_json::from_value(raw_steps.clone())
-                    .context("Invalid ui_act steps payload")?;
+                let steps = sequence::steps_from_input(input)?;
                 if steps.is_empty() || steps.len() > sequence::MAX_SEQUENCE_STEPS {
                     bail!(
                         "ui_act requires between 1 and {} steps",
@@ -1908,6 +1905,18 @@ mod tests {
             .unwrap();
         assert_eq!(del_click.action_class(), ActionClass::MutatingExternal);
 
+        // The compact form goes through the same checks before the first click.
+        let del_compact = registry.prepare("ui_act", &json!({"click_nodes": [1]}), &mut session).unwrap();
+        assert_eq!(del_compact.action_class(), ActionClass::MutatingExternal);
+        let unknown = registry
+            .prepare("ui_act", &json!({"click_nodes": [1, 999]}), &mut session)
+            .err()
+            .expect("one unknown id refuses the whole batch");
+        let payload = unknown.downcast_ref::<sequence::UiActBlocked>().unwrap().payload();
+        assert!(payload["reason"].as_str().unwrap().contains("node_id 999"), "{payload}");
+        assert_eq!(payload["completed_steps"], 0);
+        assert_eq!(payload["unexecuted_steps"].as_array().unwrap().len(), 2);
+
         // Messaging app (Telegram) STILL strictly blocks clicks in message/composer pane!
         let tg_idx = screen_index::ScreenIndex {
             captured_at: std::time::Instant::now(),
@@ -1942,5 +1951,17 @@ mod tests {
                 &mut session,
             )
             .is_err());
+
+        // A node in the message history is refused in the compact form too.
+        let mut tg = session.live_screen_index().unwrap().clone();
+        tg.nodes = vec![screen_index::ScreenNode {
+            id: 5,
+            role: "link".into(),
+            text: "some link".into(),
+            rect: crate::os::coords::LogicalRect::new(700.0, 400.0, 90.0, 30.0),
+            source: screen_index::NodeSource::Ax,
+        }];
+        session.set_live_screen_index(tg);
+        assert!(registry.prepare("ui_act", &json!({"click_nodes": [5]}), &mut session).is_err());
     }
 }

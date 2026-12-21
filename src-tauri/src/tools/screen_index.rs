@@ -28,9 +28,9 @@ use crate::os::vision_ocr::{self, RawOcrBox};
 use crate::tools::screen::PixelCropRect;
 
 /// Hard wall-clock cap (ms) for secondary AX enrichment so heavy Electron/Qt/Chrome trees never hang.
-/// Runs concurrently with Apple Vision OCR (~85–150ms), so 95ms adds 0ms wall-clock latency while
-/// preventing Chrome's depth-10 web DOM buttons from being truncated mid-BFS.
-pub const AX_ENRICHMENT_BUDGET_MS: u64 = 95;
+/// A clean walk of a Chrome page takes 25-60ms; the ceiling only matters under load, where it keeps
+/// Chrome's depth-10 web DOM buttons from being truncated mid-BFS.
+pub const AX_ENRICHMENT_BUDGET_MS: u64 = 120;
 /// Maximum BFS depth for secondary AX interactive control discovery (deep enough for Chromium/Angular/React AXWebArea buttons at depth 10–14).
 pub const AX_MAX_DEPTH: usize = 16;
 /// Maximum AX elements gathered per enrichment pass.
@@ -1251,7 +1251,24 @@ pub fn encode_logical_crop_with_som_jpeg(
     max_dim: u32,
     som_tags: &[SomTag],
 ) -> Option<(String, u32, u32, ImageFrameGeometry)> {
-    use base64::Engine;
+    let crop = render_logical_crop(frame, crop_logical, max_dim)?;
+    let geom = crop.geometry;
+    Some((crop.into_jpeg(som_tags)?, geom.image_width, geom.image_height, geom))
+}
+
+/// A cropped, downscaled screenshot before badges and JPEG. Rendering is the slow part and needs
+/// no index, so it runs while the AX walk is still finding out which badges to draw.
+pub struct RenderedCrop {
+    rgb: image::RgbImage,
+    pub geometry: ImageFrameGeometry,
+}
+
+/// Crops and downscales `frame` around `crop_logical` (max dimension `max_dim`).
+pub fn render_logical_crop(
+    frame: &LiveFrame,
+    crop_logical: LogicalRect,
+    max_dim: u32,
+) -> Option<RenderedCrop> {
     let clamped = crop_logical.clamp_to(frame.display.bounds);
     if !clamped.is_valid() {
         return None;
@@ -1293,7 +1310,7 @@ pub fn encode_logical_crop_with_som_jpeg(
     };
     let out_w = resized.width();
     let out_h = resized.height();
-    let mut rgb_out = resized.to_rgb8();
+    let rgb = resized.into_rgb8();
 
     // Derive the exact logical rectangle corresponding to the cropped pixel region [x0..x0+cw, y0..y0+ch]
     // so Retina/fractional-scale/offset window crops invert back to global logical coordinates without drift.
@@ -1303,34 +1320,39 @@ pub fn encode_logical_crop_with_som_jpeg(
         f64::from(cw) / scale_x,
         f64::from(ch) / scale_y,
     );
+    Some(RenderedCrop {
+        rgb,
+        geometry: ImageFrameGeometry {
+            container: actual_container,
+            image_width: out_w,
+            image_height: out_h,
+            display: frame.display,
+        },
+    })
+}
 
-    // Stamp compact OCR-subtracted Set-of-Mark badges on unlabeled icon controls inside this crop.
-    if !som_tags.is_empty() {
-        let sx = f64::from(out_w) / actual_container.width.max(1.0);
-        let sy = f64::from(out_h) / actual_container.height.max(1.0);
-        let buf = rgb_out.as_mut();
+impl RenderedCrop {
+    /// Stamps compact Set-of-Mark badges on the tagged controls inside this crop and encodes it as
+    /// base64 JPEG.
+    pub fn into_jpeg(mut self, som_tags: &[SomTag]) -> Option<String> {
+        use base64::Engine;
+        let ImageFrameGeometry { container, image_width, image_height, .. } = self.geometry;
+        let sx = f64::from(image_width) / container.width.max(1.0);
+        let sy = f64::from(image_height) / container.height.max(1.0);
         for tag in som_tags {
-            let center = tag.rect.center();
-            if !actual_container.contains_point(center) {
+            if !container.contains_point(tag.rect.center()) {
                 continue;
             }
-            let px = ((tag.rect.x - actual_container.x) * sx).round() as i32;
-            let py = ((tag.rect.y - actual_container.y) * sy).round() as i32;
-            draw_som_badge(buf, out_w, out_h, px, py, tag.id);
+            let px = ((tag.rect.x - container.x) * sx).round() as i32;
+            let py = ((tag.rect.y - container.y) * sy).round() as i32;
+            draw_som_badge(self.rgb.as_mut(), image_width, image_height, px, py, tag.id);
         }
+        let mut jpeg = Vec::with_capacity(64 * 1024);
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72)
+            .encode_image(&self.rgb)
+            .ok()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(&jpeg))
     }
-
-    let mut jpeg = Vec::with_capacity(32 * 1024);
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72);
-    enc.encode_image(&image::DynamicImage::ImageRgb8(rgb_out)).ok()?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
-    let geom = ImageFrameGeometry {
-        container: actual_container,
-        image_width: out_w,
-        image_height: out_h,
-        display: frame.display,
-    };
-    Some((b64, out_w, out_h, geom))
 }
 
 /// Returns `true` when the user explicitly asks about multiple windows, another display, or the
@@ -1471,27 +1493,152 @@ pub fn decide_visual_attachment_with_history(
     VisualAttachDecision::TextOnly
 }
 
-/// Builds a fresh `ScreenIndex` from a [`LiveFrame`] using parallel Vision OCR + <=40ms AX enrichment.
+/// How a post-action index was built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexReport {
+    pub ocr_skipped: bool,
+    /// Why Vision OCR ran (`"skipped"` when it did not).
+    pub ocr_reason: &'static str,
+}
+
+/// The last click of the action the new index follows.
+#[derive(Clone, Copy, Debug)]
+pub struct ActedClick {
+    pub point: LogicalPoint,
+    /// The pixels under the click changed.
+    pub repainted: bool,
+}
+
+/// `true` when the clicked control is gone from the screen (its place is a flat background) while
+/// `el` still describes it: browsers publish their AX tree after the pixels.
+fn is_vanished_control(el: &InteractiveAxElement, frame: &LiveFrame, click: ActedClick) -> bool {
+    const FLAT: u8 = 10;
+    let rect = LogicalRect::from(el.rect);
+    if !click.repainted
+        || !matches!(el.role.as_str(), "AXButton" | "AXLink" | "AXMenuItem" | "AXTab")
+        || !rect.contains_point(click.point)
+    {
+        return false;
+    }
+    let grid = crate::tools::sequence::luma_grid(frame, rect, 32, 16);
+    let (low, high) = grid.iter().fold((u8::MAX, 0), |(l, h), &v| (l.min(v), h.max(v)));
+    high.saturating_sub(low) <= FLAT
+}
+
+/// `true` when a node or element carries a real name and not just its role ("button").
+fn is_named_control(role: &str, label: &str) -> bool {
+    let label = label.trim();
+    label.chars().any(char::is_alphanumeric)
+        && !label.eq_ignore_ascii_case(role.strip_prefix("AX").unwrap_or(role))
+        && !label.eq_ignore_ascii_case(&compact_ax_role(role))
+}
+
+/// Decides whether a finished AX walk can stand alone as the post-action index. `Some(reason)`
+/// means Vision OCR must run: the walk was cut short, the app content (the page in a browser, the
+/// area under the title bar elsewhere) exposes no named control (canvas, game, plain text), or the
+/// tree still shows exactly the controls from before the action, the clicked one included, i.e. it
+/// may lag behind the pixels.
+pub fn ax_needs_ocr(
+    ax_out: &ax::InteractiveAxQueryResult,
+    container: LogicalRect,
+    previous: Option<&ScreenIndex>,
+    click: Option<LogicalPoint>,
+) -> Option<&'static str> {
+    const TITLE_BAR: f64 = 52.0;
+    if ax_out.truncated || ax_out.timed_out {
+        return Some("ax_truncated");
+    }
+    if ax_out.changed_midway {
+        return Some("ax_changed_midway");
+    }
+    let content = ax_out.web_area.map(LogicalRect::from).unwrap_or_else(|| {
+        LogicalRect::new(
+            container.x,
+            container.y + TITLE_BAR,
+            container.width,
+            (container.height - TITLE_BAR).max(0.0),
+        )
+    });
+    let mut named = ax_out
+        .elements
+        .iter()
+        .filter(|el| is_named_control(&el.role, &el.label))
+        .map(|el| (LogicalRect::from(el.rect), normalize_match_key(&el.label)))
+        .filter(|(rect, _)| content.contains_point(rect.center()))
+        .peekable();
+    if named.peek().is_none() {
+        return Some("ax_no_named_controls");
+    }
+    let clicked_control_left = click.zip(previous).is_some_and(|(point, prev)| {
+        let was_control = prev.nodes.iter().any(|n| {
+            n.source != NodeSource::Ocr && is_named_control(&n.role, &n.text) && n.rect.contains_point(point)
+        });
+        was_control && !ax_out.elements.iter().any(|el| {
+            is_named_control(&el.role, &el.label) && LogicalRect::from(el.rect).contains_point(point)
+        })
+    });
+    if clicked_control_left {
+        return None;
+    }
+    let unmoved = previous.is_some_and(|prev| {
+        named.all(|(rect, label)| {
+            let center = rect.center();
+            prev.nodes.iter().any(|node| {
+                let old = node.rect.center();
+                node.source != NodeSource::Ocr
+                    && (old.x - center.x).abs() <= 2.0
+                    && (old.y - center.y).abs() <= 2.0
+                    && normalize_match_key(&node.text) == label
+            })
+        })
+    });
+    unmoved.then_some("ax_unchanged")
+}
+
+/// The frontmost app's window inside `frame`, or `None` for the desktop and tiny windows.
+fn front_window_rect(front_pid: i32, frame: &LiveFrame) -> Option<LogicalRect> {
+    if front_pid <= 0 {
+        return None;
+    }
+    crate::os::current()
+        .window_bounds_for_pid(front_pid)
+        .filter(ax::ScreenRect::is_valid)
+        .map(LogicalRect::from)
+        .map(|r| r.clamp_to(frame.display.bounds))
+        .filter(|r| r.width >= 60.0 && r.height >= 60.0)
+}
+
+fn front_app_excluding_self() -> (i32, String) {
+    let own_pid = std::process::id() as i32;
+    crate::os::current()
+        .frontmost_app()
+        .filter(|(pid, _)| *pid != own_pid)
+        .unwrap_or((0, "Desktop".into()))
+}
+
+/// Crop for the screenshot of the frontmost window: what the index will call `window_rect`.
+pub fn front_window_crop(frame: &LiveFrame) -> LogicalRect {
+    front_window_rect(front_app_excluding_self().0, frame).unwrap_or(frame.display.bounds)
+}
+
+/// Builds a fresh `ScreenIndex` from a [`LiveFrame`] using parallel Vision OCR + AX enrichment.
 pub async fn build_screen_index_from_frame(
     frame: LiveFrame,
     previous: Option<ScreenIndex>,
 ) -> Result<ScreenIndex> {
-    let os = crate::os::current();
-    let own_pid = std::process::id() as i32;
-    let (front_pid, front_app) = os
-        .frontmost_app()
-        .filter(|(pid, _)| *pid != own_pid)
-        .unwrap_or((0, "Desktop".into()));
+    build_screen_index(frame, previous, Some("full_index"), None).await.map(|(index, _)| index)
+}
 
-    let live_window_rect: Option<LogicalRect> = if front_pid > 0 {
-        os.window_bounds_for_pid(front_pid)
-            .filter(ax::ScreenRect::is_valid)
-            .map(LogicalRect::from)
-            .map(|r| r.clamp_to(frame.display.bounds))
-            .filter(|r| r.width >= 60.0 && r.height >= 60.0)
-    } else {
-        None
-    };
+/// Builds a `ScreenIndex`. With `force_ocr = Some(reason)` Vision OCR runs in parallel with the AX
+/// walk. With `None` the AX walk goes first and OCR runs only when [`ax_needs_ocr`] asks for it.
+pub async fn build_screen_index(
+    frame: LiveFrame,
+    previous: Option<ScreenIndex>,
+    force_ocr: Option<&'static str>,
+    click: Option<ActedClick>,
+) -> Result<(ScreenIndex, IndexReport)> {
+    let (front_pid, front_app) = front_app_excluding_self();
+    let live_window_rect = front_window_rect(front_pid, &frame);
 
     let container = live_window_rect.unwrap_or(frame.display.bounds);
 
@@ -1526,26 +1673,44 @@ pub async fn build_screen_index_from_frame(
     let fw = frame.width;
     let fh = frame.height;
 
-    // Run Vision OCR (~50–90ms on ANE), <=40ms AX enrichment, and <10ms rich context probes
-    // (cursor, AXSelectedText, CGWindowList map, active browser URL) concurrently!
-    let ocr_task = tokio::task::spawn_blocking(move || {
-        let started = Instant::now();
-        let boxes = vision_ocr::ocr_bgra_boxes(&bgra, fw, fh, pixel_crop)?;
-        Ok::<_, anyhow::Error>((boxes, started.elapsed().as_millis() as u64))
-    });
-    let ax_task = tokio::task::spawn_blocking(move || {
-        if front_pid > 0 {
-            ax::query_interactive_elements_budgeted(
-                front_pid,
-                AX_ENRICHMENT_BUDGET_MS,
-                AX_MAX_DEPTH,
-                AX_MAX_ELEMENTS,
-                |_| true,
-            )
-        } else {
-            ax::InteractiveAxQueryResult::default()
+    // Vision OCR (~80-160ms), AX enrichment (~25-60ms) and the rich context probes (cursor,
+    // AXSelectedText, CGWindowList map, active browser URL) run off the async threads.
+    let ocr = move || async move {
+        tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            let boxes = vision_ocr::ocr_bgra_boxes(&bgra, fw, fh, pixel_crop)?;
+            Ok::<_, anyhow::Error>((boxes, started.elapsed().as_millis() as u64))
+        })
+        .await?
+    };
+    let walk_ax = move || async move {
+        let task = tokio::task::spawn_blocking(move || {
+            if front_pid > 0 {
+                ax::query_interactive_elements_budgeted(
+                    front_pid,
+                    AX_ENRICHMENT_BUDGET_MS,
+                    AX_MAX_DEPTH,
+                    AX_MAX_ELEMENTS,
+                    |_| true,
+                )
+            } else {
+                ax::InteractiveAxQueryResult::default()
+            }
+        });
+        match tokio::time::timeout(Duration::from_millis(160), task).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => ax::InteractiveAxQueryResult { truncated: true, ..Default::default() },
+            Err(_) => {
+                tracing::warn!(pid = front_pid, "ScreenIndex AX enrichment hit 160ms hard cap");
+                ax::InteractiveAxQueryResult {
+                    elapsed_ms: 160,
+                    timed_out: true,
+                    truncated: true,
+                    ..Default::default()
+                }
+            }
         }
-    });
+    };
     let front_app_for_ctx = front_app.clone();
     let rich_ctx_task = tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
@@ -1575,20 +1740,6 @@ pub async fn build_screen_index_from_frame(
         (cursor, selected_text, active_url, open_windows)
     });
 
-    let ax_bounded = async move {
-        match tokio::time::timeout(Duration::from_millis(160), ax_task).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => ax::InteractiveAxQueryResult::default(),
-            Err(_) => {
-                tracing::warn!(pid = front_pid, "ScreenIndex AX enrichment hit 160ms hard cap");
-                ax::InteractiveAxQueryResult {
-                    elapsed_ms: 160,
-                    timed_out: true,
-                    ..Default::default()
-                }
-            }
-        }
-    };
     let rich_bounded = async move {
         match tokio::time::timeout(Duration::from_millis(120), rich_ctx_task).await {
             Ok(Ok(res)) => res,
@@ -1599,16 +1750,56 @@ pub async fn build_screen_index_from_frame(
         }
     };
 
-    let (ocr_res, ax_out, (cursor, selected_text, active_url, open_windows)) =
-        tokio::join!(ocr_task, ax_bounded, rich_bounded);
-    let (ocr_boxes, ocr_elapsed_ms) = ocr_res??;
+    let ax_and_ocr = async {
+        if let Some(reason) = force_ocr {
+            let (ocr, ax_out) = tokio::join!(ocr(), walk_ax());
+            return ocr.map(|ocr| (ocr, ax_out, reason));
+        }
+        let judge = |ax_out: &ax::InteractiveAxQueryResult| {
+            if click.is_some_and(|c| ax_out.elements.iter().any(|el| is_vanished_control(el, &frame, c))) {
+                return Some("ax_unchanged");
+            }
+            ax_needs_ocr(ax_out, container, previous.as_ref(), click.map(|c| c.point))
+        };
+        let mut ax_out = walk_ax().await;
+        let mut reason = judge(&ax_out);
+        // Browsers publish their AX tree a moment after the pixels: another look (~35 ms) is
+        // cheaper than OCR and gives exact labels.
+        for _ in 0..2 {
+            if !matches!(reason, Some("ax_unchanged" | "ax_no_named_controls" | "ax_changed_midway")) {
+                break;
+            }
+            let earlier_ms = ax_out.elapsed_ms;
+            ax_out = walk_ax().await;
+            ax_out.elapsed_ms += earlier_ms;
+            reason = judge(&ax_out);
+        }
+        match reason {
+            Some(reason) => ocr().await.map(|ocr| (ocr, ax_out, reason)),
+            None => Ok(((Vec::new(), 0), ax_out, "skipped")),
+        }
+    };
+    let (indexed, (cursor, selected_text, active_url, open_windows)) =
+        tokio::join!(ax_and_ocr, rich_bounded);
+    let ((ocr_boxes, ocr_elapsed_ms), mut ax_out, ocr_reason) = indexed?;
+    if let Some(click) = click {
+        // Still in the tree, no longer on the screen: the model would click the same spot again.
+        ax_out.elements.retain(|el| !is_vanished_control(el, &frame, click));
+    }
+    let report = IndexReport { ocr_skipped: ocr_reason == "skipped", ocr_reason };
 
     let window_title = ax_out.window_title.unwrap_or_default();
     let nodes = merge_and_deduplicate_nodes(&ocr_boxes, &ax_out.elements, container, MAX_INDEX_NODES);
     let hovered_node_id = cursor.and_then(|c| find_hovered_node_id(&nodes, c));
-    let delta = compute_delta(previous.as_ref(), &front_app, &window_title, &nodes);
+    let mut delta = compute_delta(previous.as_ref(), &front_app, &window_title, &nodes);
+    let has_ocr = |nodes: &[ScreenNode]| nodes.iter().any(|n| n.source != NodeSource::Ax);
+    if previous.as_ref().is_some_and(|prev| has_ocr(&prev.nodes) != has_ocr(&nodes)) {
+        // One of the two indexes has no OCR text: the difference is the method, not the screen.
+        delta.appeared.clear();
+        delta.removed.clear();
+    }
 
-    Ok(ScreenIndex {
+    Ok((ScreenIndex {
         captured_at: Instant::now(),
         app_name: front_app,
         pid: front_pid,
@@ -1626,7 +1817,7 @@ pub async fn build_screen_index_from_frame(
         selected_text,
         active_url,
         open_windows,
-    })
+    }, report))
 }
 
 /// Runs a one-shot `SCScreenshotManager` capture + parallel Vision OCR & `<= 40ms` AX enrichment,
@@ -1673,12 +1864,11 @@ pub async fn get_or_capture_screen_context(app: &tauri::AppHandle) -> Result<Pre
     prestage_one_shot(app).await
 }
 
-/// Polls `capture_once` up to 2 times without a long fixed sleep so a post-`ui_act` screenshot
-/// reflects the updated compositor frame instead of pre-click pixels.
+/// Captures until a frame differs from the pre-action one, with no fixed sleep: each cold capture
+/// takes ~110ms, so `ceiling` allows two or three. Used when no burst stream is running.
 pub(crate) async fn poll_post_action_frame_with<F, Fut, C>(
     has_baseline: bool,
-    initial_settle_delay: Duration,
-    retry_delay: Duration,
+    ceiling: Duration,
     mut capture_once: F,
     mut has_changed: C,
 ) -> Result<(LiveFrame, u64, usize, bool)>
@@ -1688,23 +1878,15 @@ where
     C: FnMut(&LiveFrame) -> bool,
 {
     let started = Instant::now();
-    if !initial_settle_delay.is_zero() {
-        tokio::time::sleep(initial_settle_delay).await;
-    }
-
     let mut attempts = 1usize;
     let mut frame = capture_once().await?;
     let mut changed = !has_baseline || has_changed(&frame);
 
-    if !changed {
-        if !retry_delay.is_zero() {
-            tokio::time::sleep(retry_delay).await;
-        }
+    while !changed && started.elapsed() < ceiling {
         attempts += 1;
-        if let Ok(retry) = capture_once().await {
-            changed = has_changed(&retry);
-            frame = retry;
-        }
+        let Ok(retry) = capture_once().await else { break };
+        changed = has_changed(&retry);
+        frame = retry;
     }
 
     let capture_ms = started.elapsed().as_millis() as u64;
@@ -1724,8 +1906,7 @@ pub async fn capture_post_action_frame(
 
     let (frame, capture_ms, attempts, changed) = poll_post_action_frame_with(
         has_baseline,
-        Duration::from_millis(25),
-        Duration::from_millis(25),
+        live_capture::BURST_CHANGE_CEILING,
         || async {
             tokio::task::spawn_blocking(live_capture::capture_active_display_once).await?
         },
@@ -2252,7 +2433,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_action_frame_poll_exits_on_first_changed_frame_and_retries_once_when_stale() {
+    async fn post_action_frame_poll_exits_on_first_changed_frame_and_retries_while_stale() {
         let make_frame = |val: u8, fp: u64| LiveFrame {
             display: sample_display(),
             width: 32,
@@ -2266,8 +2447,7 @@ mod tests {
         let c1 = calls_fast.clone();
         let (frame, _ms, attempts, changed) = poll_post_action_frame_with(
             true,
-            Duration::from_millis(0),
-            Duration::from_millis(0),
+            Duration::from_millis(250),
             move || {
                 let n = c1.fetch_add(1, Ordering::SeqCst);
                 let f = make_frame(200, 100 + n as u64);
@@ -2282,13 +2462,12 @@ mod tests {
         assert_eq!(frame.fingerprint, 100);
         assert_eq!(calls_fast.load(Ordering::SeqCst), 1);
 
-        // Case 2: First capture still matches pre-click fingerprint (42) -> retries once and gets fresh frame (99).
+        // Case 2: First capture still matches pre-click fingerprint (42) -> captures again and gets fresh frame (99).
         let calls_retry = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let c2 = calls_retry.clone();
         let (frame, _ms, attempts, changed) = poll_post_action_frame_with(
             true,
-            Duration::from_millis(0),
-            Duration::from_millis(1),
+            Duration::from_millis(250),
             move || {
                 let n = c2.fetch_add(1, Ordering::SeqCst);
                 let f = if n == 0 {
@@ -2407,5 +2586,131 @@ mod tests {
         let prompt = idx.to_dense_prompt_text();
         assert!(prompt.contains("\"3\" [button] node_id=10 @(234,216 72x44)"), "{prompt}");
         assert!(prompt.contains("\"1\" [button] node_id=11 @(711,668 72x44)"), "{prompt}");
+    }
+
+    #[test]
+    fn ocr_is_skipped_only_for_a_whole_fresh_ax_tree_with_named_page_controls() {
+        let window = LogicalRect::new(0.0, 0.0, 1000.0, 800.0);
+        let el = |role: &str, label: &str, x: f64, y: f64| InteractiveAxElement {
+            role: role.into(),
+            label: label.into(),
+            rect: ax::ScreenRect { x, y, width: 72.0, height: 44.0 },
+        };
+        let page = |elements: Vec<InteractiveAxElement>| ax::InteractiveAxQueryResult {
+            elements,
+            web_area: Some(ax::ScreenRect { x: 0.0, y: 90.0, width: 1000.0, height: 710.0 }),
+            ..Default::default()
+        };
+        let reload = || el("AXButton", "Reload", 60.0, 40.0);
+
+        assert_eq!(ax_needs_ocr(&page(vec![reload(), el("AXButton", "1", 300.0, 300.0)]), window, None, None), None);
+
+        let mut cut = page(vec![el("AXButton", "1", 300.0, 300.0)]);
+        cut.truncated = true;
+        assert_eq!(ax_needs_ocr(&cut, window, None, None), Some("ax_truncated"));
+
+        assert_eq!(ax_needs_ocr(&page(vec![]), window, None, None), Some("ax_no_named_controls"), "empty tree");
+        assert_eq!(
+            ax_needs_ocr(&page(vec![reload()]), window, None, None),
+            Some("ax_no_named_controls"),
+            "a canvas page only has the browser's own toolbar"
+        );
+        assert_eq!(
+            ax_needs_ocr(&page(vec![el("AXButton", "button", 300.0, 300.0)]), window, None, None),
+            Some("ax_no_named_controls"),
+            "a role is not a name"
+        );
+        let native_game = ax::InteractiveAxQueryResult {
+            elements: vec![el("AXButton", "Close", 4.0, 0.0)],
+            ..Default::default()
+        };
+        assert_eq!(ax_needs_ocr(&native_game, window, None, None), Some("ax_no_named_controls"), "title bar only");
+
+        // The tree still shows the controls exactly where they were before the click.
+        let before = page(vec![el("AXButton", "1", 300.0, 300.0)]);
+        let previous = ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Google Chrome".into(),
+            pid: 1,
+            window_title: String::new(),
+            display: sample_display(),
+            window_rect: window,
+            frame_fingerprint: 1,
+            nodes: merge_and_deduplicate_nodes(&[], &before.elements, window, 10),
+            ax_elapsed_ms: 1,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 0,
+            delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
+        };
+        assert_eq!(ax_needs_ocr(&before, window, Some(&previous), None), Some("ax_unchanged"));
+        let on = |x, y| Some(LogicalPoint::new(x, y));
+        assert_eq!(ax_needs_ocr(&before, window, Some(&previous), on(310.0, 310.0)), Some("ax_unchanged"));
+        assert_eq!(
+            ax_needs_ocr(&before, window, Some(&previous), on(600.0, 600.0)),
+            Some("ax_unchanged"),
+            "nothing known was clicked, so nothing proves the tree is up to date"
+        );
+        let mut two = previous.clone();
+        two.nodes = merge_and_deduplicate_nodes(
+            &[],
+            &[el("AXButton", "1", 300.0, 300.0), el("AXButton", "2", 580.0, 580.0)],
+            window,
+            10,
+        );
+        assert_eq!(
+            ax_needs_ocr(&before, window, Some(&two), on(600.0, 600.0)),
+            None,
+            "the clicked control has left the tree, so the tree is up to date"
+        );
+        let mut rebuilt = page(vec![el("AXButton", "1", 500.0, 420.0)]);
+        rebuilt.changed_midway = true;
+        assert_eq!(ax_needs_ocr(&rebuilt, window, Some(&previous), None), Some("ax_changed_midway"));
+        assert_eq!(ax_needs_ocr(&page(vec![el("AXButton", "1", 500.0, 420.0)]), window, Some(&previous), None), None);
+    }
+
+    #[test]
+    fn badges_drawn_after_rendering_match_the_one_step_encoder() {
+        let frame = LiveFrame {
+            display: sample_display(),
+            width: 720,
+            height: 450,
+            bgra: std::sync::Arc::new(vec![120; 720 * 450 * 4]),
+            fingerprint: 1,
+        };
+        let crop = LogicalRect::new(100.0, 100.0, 600.0, 400.0);
+        let tags = [SomTag { id: 3, rect: LogicalRect::new(200.0, 200.0, 24.0, 24.0), label: "button".into() }];
+        let (one_step, ..) = encode_logical_crop_with_som_jpeg(&frame, crop, 256, &tags).unwrap();
+        let rendered = || render_logical_crop(&frame, crop, 256).unwrap();
+        assert_eq!(rendered().into_jpeg(&tags).unwrap(), one_step);
+        assert_ne!(rendered().into_jpeg(&[]).unwrap(), one_step, "the badge is visible");
+    }
+
+    #[test]
+    fn a_clicked_button_that_left_the_screen_is_not_offered_again() {
+        let shot = |button_visible: bool| {
+            let mut bgra = vec![250u8; 720 * 450 * 4];
+            if button_visible {
+                for y in 110..130 {
+                    bgra[(y * 720 + 110) * 4..(y * 720 + 140) * 4].fill(30);
+                }
+            }
+            LiveFrame { display: sample_display(), width: 720, height: 450, bgra: std::sync::Arc::new(bgra), fingerprint: 1 }
+        };
+        let scale = sample_display().bounds.width / 720.0;
+        let rect = ax::ScreenRect { x: 100.0 * scale, y: 100.0 * scale, width: 60.0 * scale, height: 40.0 * scale };
+        let el = |role: &str| InteractiveAxElement { role: role.into(), label: "КЛИК".into(), rect };
+        let click = |repainted| ActedClick { point: LogicalRect::from(rect).center(), repainted };
+
+        assert!(is_vanished_control(&el("AXButton"), &shot(false), click(true)));
+        assert!(!is_vanished_control(&el("AXButton"), &shot(true), click(true)), "still visible");
+        assert!(!is_vanished_control(&el("AXButton"), &shot(false), click(false)), "was flat before the click");
+        assert!(!is_vanished_control(&el("AXTextField"), &shot(false), click(true)), "an empty field is flat");
+        let elsewhere = ActedClick { point: LogicalPoint::new(5.0, 5.0), repainted: true };
+        assert!(!is_vanished_control(&el("AXButton"), &shot(false), elsewhere));
     }
 }

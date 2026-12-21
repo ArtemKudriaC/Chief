@@ -23,6 +23,7 @@ use crate::{
     audio::{sentence_stream::IncrementalSentenceSplitter, tts::SpeechTurn},
     config::Config,
     hud::{self, ChiefEvent, Confirmations},
+    os::live_capture::BurstStream,
     region::{RegionCapture, RegionStore},
     socket::MAX_PROMPT_BYTES,
     state::{AppState, Phase},
@@ -30,6 +31,11 @@ use crate::{
 };
 
 const MAX_ROUNDS: usize = 12;
+/// A "keep going until ..." turn: about 30 s of work at one round per 0.75 s, with headroom.
+const MAX_LOOP_ROUNDS: usize = 60;
+/// `tool_use -> tool_result` pairs an active loop keeps verbatim; older ones become one line.
+const LOOP_WINDOW_PAIRS: usize = 2;
+const LOOP_DIGEST_PREFIX: &str = "[Earlier rounds of this task]";
 pub(crate) const MAX_ESCALATED_SONNET_ROUNDS: usize = 4;
 const CONTEXT_CEILING: u64 = 72_000;
 const MAX_TURNS: usize = 8;
@@ -1394,7 +1400,17 @@ impl Brain {
         let (action_tools, _) =
             self.tools.definitions_for_model(super::budget::Model::Sonnet, false);
 
-        for round_idx in 0..MAX_ROUNDS {
+        let max_rounds = max_rounds_for(continuous_loop);
+        let mut loop_digest = LoopDigest::default();
+        // 60 fps capture for the length of a multi-step turn. Both slots are locals of this future,
+        // so every way out of the turn (reply, error, cancel, abort) stops the stream.
+        let mut burst: Option<BurstStream> = None;
+        let mut burst_starting = (continuous_loop && gui_action && screen_index_attached)
+            .then(start_burst);
+        let mut force_ocr: Option<&'static str> = None;
+
+        for round_idx in 0..max_rounds {
+            let round_started = std::time::Instant::now();
             if mid_turn_escalated && model == config.brain.escalation {
                 escalated_sonnet_rounds += 1;
             }
@@ -1422,8 +1438,9 @@ impl Brain {
                 last_round_needs_followup_tool
                     && model == super::budget::Model::Haiku
                     && !escalated
-                    && round_idx + 1 < MAX_ROUNDS,
+                    && round_idx + 1 < max_rounds,
             );
+            let mut count_tokens_ms = 0u64;
             let (request, input_tokens) = loop {
                 let request = anthropic::request_body_with_options(
                     model,
@@ -1434,7 +1451,15 @@ impl Brain {
                     execution_hint.as_deref(),
                     require_tool_use,
                 );
-                let tokens = self.api.count(&key, &request).await?;
+                let estimate = anthropic::estimate_input_tokens(&request);
+                let tokens = if anthropic::needs_exact_count(estimate, CONTEXT_CEILING) {
+                    let counting = std::time::Instant::now();
+                    let exact = self.api.count(&key, &request).await?;
+                    count_tokens_ms += counting.elapsed().as_millis() as u64;
+                    exact
+                } else {
+                    estimate
+                };
                 if tokens <= CONTEXT_CEILING {
                     break (request, tokens);
                 }
@@ -1456,9 +1481,8 @@ impl Brain {
             // Stream each round fresh into the HUD and pipeline completed sentences straight
             // into TTS on voice turns; execute safe read-only overlay tools immediately on SSE
             // `content_block_stop` without waiting for `message_stop`.
+            let round_prep_ms = round_started.elapsed().as_millis() as u64;
             let t_api_round = std::time::Instant::now();
-            let round_ttft_ms =
-                std::sync::atomic::AtomicU64::new(telemetry.api_ttft_ms.unwrap_or(u64::MAX));
             let mut first_text = true;
             let mut early_tool_tasks: Vec<(
                 String,
@@ -1475,12 +1499,6 @@ impl Brain {
                         let reset = first_text;
                         if first_text {
                             first_text = false;
-                            let _ = round_ttft_ms.compare_exchange(
-                                u64::MAX,
-                                t_api_round.elapsed().as_millis() as u64,
-                                Ordering::AcqRel,
-                                Ordering::Relaxed,
-                            );
                             if let Some(speech) = speech {
                                 speech.metrics().mark_llm_first_token();
                                 if !silent_action {
@@ -1506,12 +1524,6 @@ impl Brain {
                         );
                     },
                     |tool_block| {
-                        let _ = round_ttft_ms.compare_exchange(
-                            u64::MAX,
-                            t_api_round.elapsed().as_millis() as u64,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        );
                         let Some(id) = tool_block["id"].as_str().map(str::to_owned) else {
                             return;
                         };
@@ -1561,10 +1573,6 @@ impl Brain {
                     },
                 )
                 .await;
-            let ttft_val = round_ttft_ms.load(Ordering::Acquire);
-            if ttft_val != u64::MAX {
-                telemetry.api_ttft_ms = Some(ttft_val);
-            }
             for (eid, _ename, is_overlay_draw, handle) in early_tool_tasks {
                 if let Ok(Ok(out)) = handle.await {
                     if is_overlay_draw {
@@ -1576,6 +1584,7 @@ impl Brain {
             let reply = match result {
                 Ok(reply) => {
                     telemetry.usage = reply.usage;
+                    telemetry.api_ttft_ms = telemetry.api_ttft_ms.or(reply.ttft_ms);
                     tracing::info!(
                         model = %model.id(),
                         round = round_idx + 1,
@@ -1584,6 +1593,10 @@ impl Brain {
                         cache_creation_input_tokens = reply.usage.cache_write,
                         output_tokens = reply.usage.output,
                         llm_round_ms = t_api_round.elapsed().as_millis() as u64,
+                        round_ttft_ms = reply.ttft_ms.unwrap_or(0),
+                        round_prep_ms,
+                        count_tokens_ms,
+                        estimated_tokens = input_tokens,
                         pre_tool_text = pre_tool_text(&reply.content),
                         cost_usd = model.cost_usd(
                             reply.usage,
@@ -1705,7 +1718,7 @@ impl Brain {
                         turn_saved.store(true, Ordering::Release);
                         return Ok(NO_ACTION.into());
                     }
-                    let rounds_remaining = MAX_ROUNDS.saturating_sub(round_idx + 1);
+                    let rounds_remaining = max_rounds.saturating_sub(round_idx + 1);
                     let sonnet_cap_hit =
                         sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds);
                     if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, !acted_ui)
@@ -1856,8 +1869,31 @@ impl Brain {
             let mut escalate = false;
             let mut pending_steer_injection: Option<String> = None;
             let mut round_tool_records: Vec<RoundOverlayOutcome> = Vec::with_capacity(calls.len());
+            let mut acted_at = std::time::Instant::now();
+            let mut last_click = None;
+            let mut loop_finished = false;
+            let mut pre_action_frame = None;
             for (id, name, args) in calls {
                 telemetry.tools_called.push(name.clone());
+                if name == "ui_act" && acted_ui && is_finish_signal(&args) {
+                    // `tool_choice: any` leaves the model no other way to say "it is over".
+                    loop_finished = continuous_loop;
+                    round_tool_records.push(RoundOverlayOutcome {
+                        tool_name: name,
+                        is_clear: false,
+                        succeeded: true,
+                        label: None,
+                        blocked: false,
+                        remaining_steps: 0,
+                        done: true,
+                        performed_type_text: false,
+                    });
+                    results.push(json!({"type": "tool_result", "tool_use_id": id, "content": [{
+                        "type": "text",
+                        "text": "Marked as finished, nothing was clicked. Now tell the user the visible result in one sentence.",
+                    }]}));
+                    continue;
+                }
                 let is_overlay_clear = name == "overlay"
                     && args
                         .get("mode")
@@ -1896,6 +1932,12 @@ impl Brain {
                 let mut pointer_pause: Option<(i32, String)> = None;
                 let mut paused_resume_steps: Vec<crate::tools::sequence::UiStep> = Vec::new();
                 let mut paused_action_class = crate::tools::ActionClass::ReadNavigation;
+                if name == "ui_act" {
+                    if let Some(starting) = burst_starting.take() {
+                        burst = finish_burst_start(starting).await;
+                    }
+                    pre_action_frame = burst.as_ref().and_then(BurstStream::latest_frame);
+                }
                 let mut result = async {
                     if app.state::<AppState>().cancel.load(Ordering::SeqCst) {
                         bail!("Turn stopped");
@@ -2028,6 +2070,8 @@ impl Brain {
                                 Some(freeze_guard.freeze_flag()),
                             )
                             .await?;
+                        acted_at = std::time::Instant::now();
+                        last_click = outcome.last_click;
                         telemetry.settle_ms += outcome.settle_ms;
                         drop(freeze_guard);
                         if outcome.paused_by_pointer {
@@ -2072,6 +2116,11 @@ impl Brain {
                         .await);
                 }
 
+                if paused_seq_report.is_some() || pointer_pause.is_some() {
+                    // Waiting for the user, possibly for long: no 60 fps capture meanwhile.
+                    burst = None;
+                    pre_action_frame = None;
+                }
                 while let Some(report_text) = paused_seq_report.take() {
                     let steer_rx = crate::brain::steer::register_steer_waiter();
                     match tokio::time::timeout(Duration::from_secs(7), steer_rx).await {
@@ -2118,6 +2167,8 @@ impl Brain {
                             drop(freeze_guard);
                             match resumed {
                                 Ok(outcome) => {
+                                    acted_at = std::time::Instant::now();
+                                    last_click = outcome.last_click;
                                     if outcome.paused_by_speech {
                                         if let Err(blocked) = &outcome.output {
                                             paused_resume_steps = ui_steps_from_blocked(blocked);
@@ -2288,11 +2339,13 @@ impl Brain {
                 }
             }
             let any_pending_confirmation = app.state::<Confirmations>().any_pending();
-            if let Some(short_reply) = try_action_short_circuit(
-                &round_tool_records,
-                prompt,
-                any_pending_confirmation,
-            ) {
+            // A finished loop gets one more, unforced round: the user wants the visible result.
+            if let Some(short_reply) = (!loop_finished)
+                .then(|| {
+                    try_action_short_circuit(&round_tool_records, prompt, any_pending_confirmation)
+                })
+                .flatten()
+            {
                 hud::emit(
                     app,
                     ChiefEvent::Progress {
@@ -2319,13 +2372,15 @@ impl Brain {
                 turn_saved.store(true, Ordering::Release);
                 return Ok(short_reply);
             }
-            let rounds_remaining_after = MAX_ROUNDS.saturating_sub(round_idx + 1);
+            let rounds_remaining_after = max_rounds.saturating_sub(round_idx + 1);
             let sonnet_cap_hit =
                 sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds);
             // Attach a fresh post-action screenshot + monotonic [Live ScreenIndex] directly inside
             // the continuing `ui_act` tool_result so the next round can act without `capture_screen`.
             // One-shot turns (`done: true` or `try_action_short_circuit`) returned above and pay 0ms.
-            let mut post_action_attached = false;
+            if round_tool_records.iter().any(|r| r.tool_name == "ui_act" && !r.succeeded) {
+                force_ocr = Some("previous_action_failed");
+            }
             if should_attach_post_ui_act_observation(
                 &round_tool_records,
                 false,
@@ -2338,21 +2393,26 @@ impl Brain {
             {
                 let full_display =
                     crate::tools::screen_index::requests_full_display_vision(prompt);
-                if let Some(obs) = capture_post_action_observation(app, &mut tools, full_display).await {
-                    if append_post_action_observation_to_results(
-                        &mut results,
-                        &round_tool_records,
-                        obs,
-                    ) {
-                        post_action_attached = true;
-                    }
+                let burst_ctx = burst.as_ref().zip(pre_action_frame.take()).map(|(stream, before)| {
+                    BurstContext { stream, before, acted_at, last_click }
+                });
+                if let Some(obs) = capture_post_action_observation(
+                    app, &mut tools, full_display, burst_ctx, force_ocr.take(),
+                )
+                .await
+                {
+                    append_post_action_observation_to_results(&mut results, &round_tool_records, obs);
+                }
+                if burst.is_none() && burst_starting.is_none() {
+                    // More rounds follow, so the next action can be watched at 60 fps.
+                    burst_starting = Some(start_burst());
                 }
             }
             // In GUI tasks on Haiku:
-            // - After `ui_act` in a continuous loop (`!done`), if post-action observation already
-            //   attached the fresh frame + index, keep `tool_choice: auto` so Haiku can either call
-            //   `ui_act` directly or finish cleanly once the stop condition is visible. Only force
-            //   `tool_choice: any` when post-action capture was unavailable.
+            // - After `ui_act` in a continuous loop (`!done`), force `tool_choice: any`: left on
+            //   `auto`, Haiku writes 50-70 tokens of narration before every call (~250 ms a round).
+            //   It ends the loop with `ui_act {"done": true}` (`is_finish_signal`), and the round
+            //   after that is unforced.
             // - After `capture_screen` in a single-shot GUI action (not yet acted), force the next
             //   round to invoke `ui_act` directly with `tool_choice: any`.
             let all_ui_act_continuing = !round_tool_records.is_empty()
@@ -2366,8 +2426,7 @@ impl Brain {
                     .iter()
                     .all(|r| r.tool_name == "capture_screen" && r.succeeded);
             last_round_needs_followup_tool = haiku_gui_route
-                && ((continuous_loop && all_ui_act_continuing && !post_action_attached)
-                    || only_capture_before_action);
+                && ((continuous_loop && all_ui_act_continuing) || only_capture_before_action);
             if user_save_requested
                 && !saved_output_file
                 && used_scroll_tool
@@ -2383,6 +2442,9 @@ impl Brain {
             }
             messages.push(json!({"role": "user", "content": results}));
             trim_images(&mut messages);
+            if continuous_loop {
+                slide_loop_window(&mut messages, turn_start, LOOP_WINDOW_PAIRS, &mut loop_digest);
+            }
             if sonnet_cap_hit {
                 tracing::warn!(
                     sonnet_rounds = escalated_sonnet_rounds,
@@ -2592,6 +2654,7 @@ pub(crate) async fn build_post_action_observation_from_index(
     idx: crate::tools::screen_index::ScreenIndex,
     frame: crate::os::live_capture::LiveFrame,
     full_display: bool,
+    rendered: Option<crate::tools::screen_index::RenderedCrop>,
 ) -> Option<(PostActionObservation, crate::os::coords::ImageFrameGeometry, usize)> {
     let som_tags = crate::tools::screen_index::select_ocr_subtracted_som_candidates(&idx.nodes, 24);
     let crop_rect = if full_display || !idx.window_rect.is_valid() {
@@ -2600,7 +2663,16 @@ pub(crate) async fn build_post_action_observation_from_index(
         idx.window_rect
     };
     let crop_grid = crate::tools::sequence::luma_grid_32x32(&frame, crop_rect);
-    let (b64, geom) = register_round_one_crop(tools, frame, crop_rect, som_tags.clone()).await?;
+    let (b64, geom) = match rendered {
+        Some(crop) => {
+            let geom = crop.geometry;
+            let tags = som_tags.clone();
+            let b64 = tokio::task::spawn_blocking(move || crop.into_jpeg(&tags)).await.ok()??;
+            tools.set_window_frame(geom);
+            (b64, geom)
+        }
+        None => register_round_one_crop(tools, frame, crop_rect, som_tags.clone()).await?,
+    };
     tools.set_last_window_grid(crop_rect, crop_grid);
 
     let (img_w, img_h) = (geom.image_width, geom.image_height);
@@ -2641,46 +2713,123 @@ pub(crate) async fn build_post_action_observation_from_index(
     ))
 }
 
+/// Everything the 60 fps path needs to recognise the frame that shows the action's effect.
+struct BurstContext<'a> {
+    stream: &'a BurstStream,
+    before: crate::os::live_capture::LiveFrame,
+    acted_at: std::time::Instant,
+    last_click: Option<crate::os::coords::LogicalPoint>,
+}
+
+fn start_burst() -> tokio::task::JoinHandle<Result<BurstStream>> {
+    // If the turn ends first, the detached task drops the stream it just started.
+    tokio::task::spawn_blocking(BurstStream::start)
+}
+
+async fn finish_burst_start(
+    starting: tokio::task::JoinHandle<Result<BurstStream>>,
+) -> Option<BurstStream> {
+    match tokio::time::timeout(Duration::from_millis(300), starting).await {
+        Ok(Ok(Ok(stream))) => Some(stream),
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(%error, "60 fps burst capture unavailable; using one-shot captures");
+            None
+        }
+        _ => None,
+    }
+}
+
 async fn capture_post_action_observation(
     app: &AppHandle,
     tools: &mut ToolSession,
     full_display: bool,
+    burst: Option<BurstContext<'_>>,
+    force_ocr: Option<&'static str>,
 ) -> Option<PostActionObservation> {
     let prev_index = tools.live_screen_index().cloned();
     let prev_fp = prev_index.as_ref().map(|i| i.frame_fingerprint).filter(|&fp| fp != 0);
     let prev_grid = tools.last_window_grid();
 
-    let (frame, post_action_capture_ms, attempts, changed) =
-        match crate::tools::screen_index::capture_post_action_frame(prev_fp, prev_grid).await {
+    let window = prev_index.as_ref().map(|i| i.window_rect).filter(|r| r.is_valid());
+    let last_click = burst.as_ref().and_then(|ctx| ctx.last_click);
+    let from_burst = match burst.zip(window) {
+        Some((ctx, window)) if ctx.stream.covers(window) => {
+            ctx.stream.wait_changed(&ctx.before, ctx.acted_at, window, ctx.last_click).await
+        }
+        _ => None,
+    };
+    let burst_fps_active = from_burst.is_some();
+    let click = from_burst.as_ref().and_then(|wait| {
+        Some(crate::tools::screen_index::ActedClick { point: last_click?, repainted: wait.click_repainted })
+    });
+    if let Some(wait) = &from_burst {
+        // Same rules as the one-shot path. Checked after the wait, because the click itself may have
+        // brought a protected app or a password field to the front.
+        if let Err(block) = crate::privacy::guard_frontmost() {
+            tracing::warn!(?block, "Post-action frame dropped: protected app in front");
+            return None;
+        }
+        let ring = crate::os::live_capture::frame_ring();
+        ring.invalidate_at(std::time::Instant::now());
+        ring.offer(wait.frame.clone(), std::time::Instant::now());
+    }
+    let (frame, post_action_capture_ms, attempts, changed) = match from_burst {
+        Some(wait) => (wait.frame, wait.wait_ms, 1, wait.changed),
+        None => match crate::tools::screen_index::capture_post_action_frame(prev_fp, prev_grid).await {
             Ok(captured) => captured,
             Err(error) => {
                 tracing::warn!(%error, "Post-action frame capture failed");
                 return None;
             }
-        };
+        },
+    };
+    let wait_frame_change_ms = post_action_capture_ms;
 
     let t_idx = std::time::Instant::now();
-    let index_res = tokio::time::timeout(
+    let render_frame = frame.clone();
+    let render = tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let crop_rect = if full_display {
+            render_frame.display.bounds
+        } else {
+            crate::tools::screen_index::front_window_crop(&render_frame)
+        };
+        let crop = crate::tools::screen_index::render_logical_crop(
+            &render_frame, crop_rect, ROUND_ONE_CROP_EDGE,
+        );
+        (crop, started.elapsed().as_millis() as u64)
+    });
+    // The wait saw no change: AX labels cannot be told apart from stale ones, so read the pixels.
+    let force_ocr = force_ocr.or((!changed).then_some("frame_unchanged"));
+    let index = tokio::time::timeout(
         Duration::from_millis(900),
-        crate::tools::screen_index::build_screen_index_from_frame(frame.clone(), prev_index.clone()),
-    )
-    .await
-    .unwrap_or_else(|_| Err(anyhow::anyhow!("Post-action ScreenIndex timed out after 900ms")));
+        crate::tools::screen_index::build_screen_index(frame.clone(), prev_index.clone(), force_ocr, click),
+    );
+    let (index_res, rendered) = tokio::join!(index, render);
+    let index_res = index_res
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("Post-action ScreenIndex timed out after 900ms")));
+    let (rendered, jpeg_ms) = rendered.unwrap_or((None, 0));
     match index_res {
-        Ok(idx) => {
+        Ok((idx, report)) => {
             let ocr_ms = idx.ocr_elapsed_ms;
             let ax_ms = idx.ax_elapsed_ms;
             if let Some(store) = app.try_state::<crate::tools::screen_index::ScreenIndexStore>() {
                 store.update(idx.clone(), None);
             }
             let (obs, geom, node_count) =
-                build_post_action_observation_from_index(tools, idx, frame, full_display).await?;
+                build_post_action_observation_from_index(tools, idx, frame, full_display, rendered)
+                    .await?;
             let post_action_index_ms = t_idx.elapsed().as_millis() as u64;
             tracing::info!(
                 post_action_capture_ms,
+                wait_frame_change_ms,
+                burst_fps_active,
                 post_action_index_ms,
+                ocr_skipped = report.ocr_skipped,
+                ocr_reason = report.ocr_reason,
                 ocr_ms,
                 ax_ms,
+                jpeg_ms,
                 capture_attempts = attempts,
                 frame_changed = changed,
                 nodes = node_count,
@@ -2746,6 +2895,105 @@ async fn capture_post_action_observation(
                 badge_label: "Screen".into(),
             })
         }
+    }
+}
+
+/// Rounds one turn may take. Only a prompt that asks to keep going gets the long limit; the Sonnet
+/// escalation cap (`MAX_ESCALATED_SONNET_ROUNDS`) applies on top of both.
+fn max_rounds_for(continuous_loop: bool) -> usize {
+    if continuous_loop { MAX_LOOP_ROUNDS } else { MAX_ROUNDS }
+}
+
+/// `ui_act {"done": true}` with nothing to click: the model reports that the task has finished.
+fn is_finish_signal(args: &Value) -> bool {
+    let empty = |field: &str| args[field].is_null() || args[field].as_array().is_some_and(Vec::is_empty);
+    args["done"] == true && empty("steps") && empty("click_nodes")
+}
+
+/// What the rounds dropped by [`slide_loop_window`] did, so "each button once" still works.
+#[derive(Default)]
+struct LoopDigest {
+    rounds: usize,
+    recent: VecDeque<String>,
+}
+
+impl LoopDigest {
+    fn absorb(&mut self, tool_result: &Value) {
+        self.rounds += 1;
+        let text = tool_result["content"][0]["text"].as_str().unwrap_or_default();
+        let Some((_, steps)) = text.split_once("ms): ") else { return };
+        for step in steps.trim_end_matches('.').split(" -> ") {
+            self.recent.push_back(step.chars().take(48).collect());
+        }
+        while self.recent.len() > 12 {
+            self.recent.pop_front();
+        }
+    }
+
+    fn line(&self) -> String {
+        let recent: Vec<&str> = self.recent.iter().map(String::as_str).collect();
+        format!(
+            "{LOOP_DIGEST_PREFIX} {} finished rounds omitted. Last steps: {}. Their node ids are no longer valid.",
+            self.rounds,
+            recent.join(" -> ")
+        )
+    }
+}
+
+/// Keeps an active loop's request small: the user's message, then the last `keep` rounds. Only
+/// whole `ui_act` / `capture_screen` pairs go, so every `tool_result` keeps its `tool_use`; a pair
+/// that also carries user text (a steer or a nudge) stays.
+fn slide_loop_window(
+    messages: &mut Vec<Value>,
+    turn_start: usize,
+    keep: usize,
+    digest: &mut LoopDigest,
+) {
+    let is_droppable = |pair: &[Value]| {
+        let tools: Vec<&Value> = pair[0]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .collect();
+        pair[0]["role"] == "assistant"
+            && !tools.is_empty()
+            && tools.iter().all(|b| matches!(b["name"].as_str(), Some("ui_act" | "capture_screen")))
+            && pair[1]["role"] == "user"
+            && pair[1]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().all(|b| b["type"] == "tool_result"))
+    };
+    let first = turn_start + 1;
+    let mut pairs: Vec<usize> = Vec::new();
+    let mut at = first;
+    while at + 1 < messages.len() {
+        if is_droppable(&messages[at..at + 2]) {
+            pairs.push(at);
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
+    let drop_count = pairs.len().saturating_sub(keep);
+    if drop_count == 0 {
+        return;
+    }
+    for &at in &pairs[..drop_count] {
+        for block in messages[at + 1]["content"].as_array().into_iter().flatten() {
+            digest.absorb(block);
+        }
+    }
+    for &at in pairs[..drop_count].iter().rev() {
+        messages.drain(at..at + 2);
+    }
+    let Some(user) = messages.get_mut(turn_start) else { return };
+    if let Some(text) = user["content"].as_str() {
+        user["content"] = json!([{"type": "text", "text": text}]);
+    }
+    if let Some(blocks) = user["content"].as_array_mut() {
+        blocks.retain(|b| !b["text"].as_str().is_some_and(|t| t.starts_with(LOOP_DIGEST_PREFIX)));
+        blocks.push(json!({"type": "text", "text": digest.line()}));
     }
 }
 
@@ -5443,7 +5691,7 @@ mod tests {
 
         // Round 1 continuing ui_act attaches post-action observation #1.
         let (obs1, geom1, _) =
-            build_post_action_observation_from_index(&mut tools, idx1, make_frame(120, 20), false)
+            build_post_action_observation_from_index(&mut tools, idx1, make_frame(120, 20), false, None)
                 .await
                 .expect("post-action observation 1");
         assert_eq!(geom1.container, win);
@@ -5462,7 +5710,7 @@ mod tests {
 
         // Round 2 continuing ui_act attaches post-action observation #2.
         let (obs2, _geom2, _) =
-            build_post_action_observation_from_index(&mut tools, idx2, make_frame(200, 30), false)
+            build_post_action_observation_from_index(&mut tools, idx2, make_frame(200, 30), false, None)
                 .await
                 .expect("post-action observation 2");
         assert!(tools.live_screen_index().unwrap().node_by_id(id2).is_some());
@@ -5574,5 +5822,102 @@ mod tests {
         // Active turn has no unthought assistant tool_use, so next turn cleanly resumes normal mode.
         assert_eq!(req["thinking"]["type"], "adaptive");
         assert!(anthropic::count_tokens_body(&req).is_ok());
+    }
+
+    fn loop_round(messages: &mut Vec<Value>, n: usize) {
+        let id = format!("call_{n}");
+        messages.push(json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": id, "name": "ui_act", "input": {"click_nodes": [n]}}
+        ]}));
+        messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": [
+            {"type": "text", "text": format!("ui_act completed 1/1 step(s) in Google Chrome (6ms): click(#{n} \"b{n}\").")},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": format!("IMG{n}")}},
+            {"type": "text", "text": format!("[Live ScreenIndex] App: Chrome\n\"b\" [button] node_id={n} @(1,1 9x9)\n")},
+        ]}]}));
+        trim_images(messages);
+    }
+
+    /// The Messages API answers 400 unless roles alternate and each `tool_result` follows its call.
+    fn assert_valid_for_the_api(messages: &[Value]) {
+        for pair in messages.windows(2) {
+            assert_ne!(pair[0]["role"], pair[1]["role"]);
+            let ids = |msg: &Value, kind: &str, key: &str| -> Vec<String> {
+                msg["content"].as_array().into_iter().flatten()
+                    .filter(|b| b["type"] == kind)
+                    .map(|b| b[key].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            assert_eq!(ids(&pair[0], "tool_use", "id"), ids(&pair[1], "tool_result", "tool_use_id"));
+        }
+    }
+
+    #[test]
+    fn loop_window_keeps_two_valid_rounds_one_image_and_the_cached_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut messages = vec![
+            json!({"role": "user", "content": "старый вопрос"}),
+            json!({"role": "assistant", "content": "старый ответ"}),
+            build_user_message_with_context("Нажимай по порядку", Some("IMG0"), Some("[Live ScreenIndex] App: Chrome")),
+        ];
+        let mut digest = LoopDigest::default();
+        let mut prefix = None;
+        let mut sizes = Vec::new();
+        for n in 1..=30 {
+            loop_round(&mut messages, n);
+            slide_loop_window(&mut messages, 2, LOOP_WINDOW_PAIRS, &mut digest);
+            assert_valid_for_the_api(&messages);
+            let body = anthropic::request_body_with_options(
+                super::super::budget::Model::Haiku, &messages,
+                registry.definitions_for_model(super::super::budget::Model::Haiku, true).0, "memo", false, None, true,
+            );
+            let cached = (body["tools"].clone(), body["system"][0].clone(), body["system"][1].clone());
+            assert_eq!(*prefix.get_or_insert_with(|| cached.clone()), cached);
+            sizes.push(anthropic::estimate_input_tokens(&body));
+        }
+        assert_eq!(messages.len(), 3 + 2 * LOOP_WINDOW_PAIRS);
+        assert!(sizes[29] <= sizes[14] + 16, "the request must stop growing: {sizes:?}");
+        let text = serde_json::to_string(&messages).unwrap();
+        assert_eq!(text.matches("\"type\":\"image\"").count(), 1);
+        assert_eq!(text.matches("[Live ScreenIndex]").count(), 1);
+        assert!(text.contains("IMG30") && text.contains("Нажимай по порядку") && text.contains("старый вопрос"));
+        assert_eq!(text.matches(LOOP_DIGEST_PREFIX).count(), 1);
+        assert!(text.contains("28 finished rounds omitted"));
+        assert!(text.contains("click(#28 \\\"b28\\\")"), "the digest names what was clicked: {text}");
+    }
+
+    #[test]
+    fn loop_window_never_drops_a_user_steer_or_collected_data() {
+        let mut messages = vec![json!({"role": "user", "content": "Нажимай"})];
+        loop_round(&mut messages, 1);
+        messages.last_mut().unwrap()["content"].as_array_mut().unwrap()
+            .push(json!({"type": "text", "text": "<user_steer>только красные</user_steer>"}));
+        messages.push(json!({"role": "assistant", "content": [
+            {"type": "tool_use", "id": "scan", "name": "scan_scroll_ocr", "input": {}}
+        ]}));
+        messages.push(json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "scan", "content": [{"type": "text", "text": "COLLECTED"}]}
+        ]}));
+        for n in 2..=9 {
+            loop_round(&mut messages, n);
+        }
+        slide_loop_window(&mut messages, 0, 2, &mut LoopDigest::default());
+        assert_valid_for_the_api(&messages);
+        let text = serde_json::to_string(&messages).unwrap();
+        assert!(text.contains("только красные") && text.contains("COLLECTED"));
+        assert!(text.contains("call_9") && text.contains("call_8") && !text.contains("call_5"));
+    }
+
+    #[test]
+    fn long_round_limit_is_only_for_loops_and_finish_needs_an_empty_call() {
+        assert_eq!(max_rounds_for(true), 60);
+        assert_eq!(max_rounds_for(false), 12);
+        assert_eq!(MAX_ESCALATED_SONNET_ROUNDS, 4);
+
+        assert!(is_finish_signal(&json!({"done": true})));
+        assert!(is_finish_signal(&json!({"done": true, "steps": [], "click_nodes": []})));
+        assert!(!is_finish_signal(&json!({"done": true, "click_nodes": [3]})));
+        assert!(!is_finish_signal(&json!({"done": true, "steps": [{"op": "hotkey", "keys": "Return"}]})));
+        assert!(!is_finish_signal(&json!({"click_nodes": []})));
     }
 }

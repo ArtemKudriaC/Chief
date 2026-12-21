@@ -13,7 +13,8 @@ typedef void (*ChiefScPaneFrameCallback)(
     const uint8_t *bgra_base,
     uint32_t width,
     uint32_t height,
-    uint32_t bytes_per_row
+    uint32_t bytes_per_row,
+    double age_ms
 );
 
 typedef struct {
@@ -307,13 +308,18 @@ API_AVAILABLE(macos(12.3))
     size_t width = CVPixelBufferGetWidth(imageBuffer);
     size_t height = CVPixelBufferGetHeight(imageBuffer);
     size_t bytesPerRow = CVPixelBufferGetBytesPerRow(imageBuffer);
+    // Presentation time is on the host clock: how long ago the compositor produced this frame.
+    double ageMs = CMTimeGetSeconds(CMTimeSubtract(
+        CMClockGetTime(CMClockGetHostTimeClock()),
+        CMSampleBufferGetPresentationTimeStamp(sampleBuffer))) * 1000.0;
     if (base && width > 0 && height > 0 && bytesPerRow >= width * 4) {
         self.callback(
             self.callbackCtx,
             base,
             (uint32_t)width,
             (uint32_t)height,
-            (uint32_t)bytesPerRow
+            (uint32_t)bytesPerRow,
+            ageMs
         );
     }
 
@@ -339,6 +345,7 @@ void *chief_sc_start_pane_stream(
     double src_w,
     double src_h,
     double fps,
+    uint32_t max_edge_px,
     ChiefScPaneFrameCallback callback,
     void *callback_ctx,
     char **out_error
@@ -417,8 +424,9 @@ void *chief_sc_start_pane_stream(
 
             size_t pixelW = (size_t)llround(rw * scale);
             size_t pixelH = (size_t)llround(rh * scale);
-            if (pixelW > 2400 || pixelH > 2400) {
-                double ratio = fmin(2400.0 / (double)pixelW, 2400.0 / (double)pixelH);
+            double maxEdge = (double)max_edge_px;
+            if ((double)pixelW > maxEdge || (double)pixelH > maxEdge) {
+                double ratio = fmin(maxEdge / (double)pixelW, maxEdge / (double)pixelH);
                 pixelW = (size_t)llround((double)pixelW * ratio);
                 pixelH = (size_t)llround((double)pixelH * ratio);
             }
@@ -509,7 +517,11 @@ void chief_sc_stop_pane_stream(void *handle) {
         @autoreleasepool {
             ChiefScanPaneStreamSession *session = (ChiefScanPaneStreamSession *)CFBridgingRelease(handle);
             session.stopped = YES;
-            session.callback = NULL;
+            // Drain on the sample queue: a frame handler in flight must finish before the caller
+            // frees the callback context.
+            dispatch_sync(session.sampleQueue, ^{
+                session.callback = NULL;
+            });
             if (session.stream) {
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 [session.stream stopCaptureWithCompletionHandler:^(NSError *err) {

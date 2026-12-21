@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::os::coords::{
-    active_displays, display_for_rect, primary_display, DisplayGeometry, LogicalRect,
+    active_displays, display_for_rect, primary_display, DisplayGeometry, LogicalPoint, LogicalRect,
 };
 
 const PRESTAGE_COOLDOWN_MS: u64 = 1200;
@@ -173,6 +173,7 @@ mod macos_sc {
             src_w: f64,
             src_h: f64,
             fps: f64,
+            max_edge_px: u32,
             callback: ChiefScPaneFrameCallback,
             callback_ctx: *mut std::ffi::c_void,
             out_error: *mut *mut c_char,
@@ -186,13 +187,8 @@ mod macos_sc {
         width: u32,
         height: u32,
         bytes_per_row: u32,
+        age_ms: f64,
     );
-
-    pub struct PaneStreamShared {
-        pub latest: Mutex<Option<ScanPaneFrame>>,
-        pub seq: AtomicU64,
-        pub notify: tokio::sync::Notify,
-    }
 
     extern "C" fn on_pane_frame(
         ctx: *mut std::ffi::c_void,
@@ -200,7 +196,9 @@ mod macos_sc {
         width: u32,
         height: u32,
         bytes_per_row: u32,
+        age_ms: f64,
     ) {
+        let arrived = Instant::now();
         if ctx.is_null() || bgra_base.is_null() || width == 0 || height == 0 {
             return;
         }
@@ -214,7 +212,9 @@ mod macos_sc {
         let fp = bgra_luma_fingerprint(raw_slice, width, height, stride);
 
         let shared = unsafe { &*(ctx as *const PaneStreamShared) };
-        {
+        // ScreenCaptureKit already drops idle frames. The sparse fingerprint can miss a small
+        // change, so only the scroll reader (which needs "did it move at all") filters by it.
+        if shared.dedupe {
             let guard = shared.latest.lock().unwrap_or_else(|e| e.into_inner());
             if guard.as_ref().is_some_and(|f| f.fingerprint == fp) {
                 // Frame content unchanged — skip full-buffer memcpy.
@@ -231,16 +231,16 @@ mod macos_sc {
                 packed.extend_from_slice(&raw_slice[start..start + row_bytes]);
             }
         }
-        let seq = shared.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let frame = ScanPaneFrame {
+        // An implausible age means an unusable clock: fall back to the arrival time.
+        let age = if (0.0..1000.0).contains(&age_ms) { age_ms / 1000.0 } else { 0.0 };
+        shared.publish(ScanPaneFrame {
             width,
             height,
             bgra: Arc::new(packed),
             fingerprint: fp,
-            seq,
-        };
-        *shared.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
-        shared.notify.notify_waiters();
+            seq: 0,
+            at: arrived.checked_sub(Duration::from_secs_f64(age)).unwrap_or(arrived),
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -249,7 +249,7 @@ mod macos_sc {
 
     pub struct NativePaneStream {
         raw: *mut std::ffi::c_void,
-        shared_ptr: *mut PaneStreamShared,
+        shared_ptr: *const PaneStreamShared,
     }
 
     unsafe impl Send for NativePaneStream {}
@@ -260,14 +260,11 @@ mod macos_sc {
             display: DisplayGeometry,
             pane_logical: LogicalRect,
             fps: f64,
+            max_edge_px: u32,
+            shared: Arc<PaneStreamShared>,
         ) -> Result<Self> {
             let local = pane_logical.to_display_local(&display);
-            let shared = Box::new(PaneStreamShared {
-                latest: Mutex::new(None),
-                seq: AtomicU64::new(0),
-                notify: tokio::sync::Notify::new(),
-            });
-            let shared_ptr = Box::into_raw(shared);
+            let shared_ptr = Arc::into_raw(shared);
             let exclude_pid = std::process::id() as i32;
             let mut err_ptr: *mut c_char = std::ptr::null_mut();
             let raw = unsafe {
@@ -279,14 +276,15 @@ mod macos_sc {
                     local.width,
                     local.height,
                     fps,
+                    max_edge_px,
                     on_pane_frame,
-                    shared_ptr.cast::<std::ffi::c_void>(),
+                    shared_ptr.cast_mut().cast::<std::ffi::c_void>(),
                     &mut err_ptr,
                 )
             };
             if raw.is_null() {
                 unsafe {
-                    drop(Box::from_raw(shared_ptr));
+                    drop(Arc::from_raw(shared_ptr));
                 }
                 let msg = if !err_ptr.is_null() {
                     let s = unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() };
@@ -320,9 +318,9 @@ mod macos_sc {
             }
             if !self.shared_ptr.is_null() {
                 unsafe {
-                    drop(Box::from_raw(self.shared_ptr));
+                    drop(Arc::from_raw(self.shared_ptr));
                 }
-                self.shared_ptr = std::ptr::null_mut();
+                self.shared_ptr = std::ptr::null();
             }
         }
     }
@@ -384,6 +382,37 @@ pub struct ScanPaneFrame {
     pub bgra: Arc<Vec<u8>>,
     pub fingerprint: u64,
     pub seq: u64,
+    /// When the compositor produced the frame (not when it reached this process).
+    pub at: Instant,
+}
+
+/// Newest frame of one running `SCStream`, shared between its sample queue and the waiting turn.
+pub struct PaneStreamShared {
+    latest: Mutex<Option<ScanPaneFrame>>,
+    seq: AtomicU64,
+    notify: tokio::sync::Notify,
+    dedupe: bool,
+}
+
+impl PaneStreamShared {
+    fn new(dedupe: bool) -> Arc<Self> {
+        Arc::new(Self {
+            latest: Mutex::new(None),
+            seq: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+            dedupe,
+        })
+    }
+
+    fn publish(&self, mut frame: ScanPaneFrame) {
+        frame.seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        self.notify.notify_waiters();
+    }
+
+    fn latest(&self) -> Option<ScanPaneFrame> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// Computes the exact feed-body `sourceRect` (global logical points) for `scan_scroll_ocr`:
@@ -454,7 +483,9 @@ impl ScanPaneStream {
         let display = display_for_rect(&displays, pane_logical).unwrap_or_else(primary_display);
         #[cfg(target_os = "macos")]
         {
-            let inner = macos_sc::NativePaneStream::start(display, pane_logical, 30.0)?;
+            let inner = macos_sc::NativePaneStream::start(
+                display, pane_logical, 30.0, 2400, PaneStreamShared::new(true),
+            )?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "macos"))]
@@ -467,12 +498,7 @@ impl ScanPaneStream {
     pub fn latest_frame(&self) -> Option<ScanPaneFrame> {
         #[cfg(target_os = "macos")]
         {
-            self.inner
-                .shared()
-                .latest
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
+            self.inner.shared().latest()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -585,6 +611,177 @@ impl ScanPaneStream {
             let _ = (prev_fp, change_timeout_ms, stable_window_ms, max_settle_ms);
             None
         }
+    }
+}
+
+// ---------------------------------------------------------------- Burst stream (60 fps, one turn)
+
+const BURST_FPS: f64 = 60.0;
+/// Hard ceiling on waiting for a click to change the window.
+pub const BURST_CHANGE_CEILING: Duration = Duration::from_millis(250);
+/// Changed pixels elsewhere in the window (a clock, a caret) do not prove the click landed: such
+/// a frame is accepted only this long after the action.
+const BURST_WEAK_CHANGE_DELAY: Duration = Duration::from_millis(60);
+/// No newer frame for this long (just over one 60 fps interval) means the repaint is complete.
+const BURST_QUIET: Duration = Duration::from_millis(18);
+/// A page that animates forever is never quiet: take the newest frame this long after the change.
+const BURST_MAX_SETTLE: Duration = Duration::from_millis(60);
+
+static BURSTS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `true` while any 60 fps burst stream is alive (until the native stream has really stopped).
+pub fn burst_fps_active() -> bool {
+    BURSTS_RUNNING.load(Ordering::Acquire) > 0
+}
+
+/// 60 fps capture of one display for the length of one active multi-step turn. Owned by the turn's
+/// future, so success, error, cancellation and an aborted task all stop it through `Drop`.
+pub struct BurstStream {
+    shared: Arc<PaneStreamShared>,
+    display: DisplayGeometry,
+    started: Instant,
+    stop: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+/// What one post-action wait saw.
+pub struct BurstWait {
+    pub frame: LiveFrame,
+    pub wait_ms: u64,
+    pub changed: bool,
+    /// The spot under the last click looks different now.
+    pub click_repainted: bool,
+}
+
+impl BurstStream {
+    /// Blocking (~50-150 ms): run it off the async threads.
+    pub fn start() -> Result<Self> {
+        if !crate::tools::screen::has_screen_recording_permission() {
+            bail!("Screen Recording permission is not granted");
+        }
+        let display = resolve_active_display();
+        #[cfg(target_os = "macos")]
+        {
+            let shared = PaneStreamShared::new(false);
+            let native = macos_sc::NativePaneStream::start(
+                display, display.bounds, BURST_FPS, 3840, shared.clone(),
+            )?;
+            Ok(Self::with_stop(shared, display, move || drop(native)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (display, BURST_FPS);
+            bail!("Burst capture is available on macOS")
+        }
+    }
+
+    fn with_stop(
+        shared: Arc<PaneStreamShared>,
+        display: DisplayGeometry,
+        stop: impl FnOnce() + Send + Sync + 'static,
+    ) -> Self {
+        BURSTS_RUNNING.fetch_add(1, Ordering::AcqRel);
+        tracing::info!(fps = BURST_FPS, "burst_capture_started");
+        Self { shared, display, started: Instant::now(), stop: Some(Box::new(stop)) }
+    }
+
+    pub fn covers(&self, window: LogicalRect) -> bool {
+        self.display.bounds.contains_point(window.center())
+    }
+
+    fn live(&self, frame: ScanPaneFrame) -> LiveFrame {
+        LiveFrame {
+            display: self.display,
+            width: frame.width,
+            height: frame.height,
+            bgra: frame.bgra,
+            fingerprint: frame.fingerprint,
+        }
+    }
+
+    /// The screen as it is now: the stream sends a frame only when something changed.
+    pub fn latest_frame(&self) -> Option<LiveFrame> {
+        self.shared.latest().map(|frame| self.live(frame))
+    }
+
+    /// Returns the first complete frame composed after `acted_at` whose `window` differs from
+    /// `before`, waiting on stream events only. A change under the last click proves the click
+    /// landed; a change elsewhere has to outlive `BURST_WEAK_CHANGE_DELAY`. With no change the
+    /// newest frame comes back at `BURST_CHANGE_CEILING` with `changed = false`.
+    pub async fn wait_changed(
+        &self,
+        before: &LiveFrame,
+        acted_at: Instant,
+        window: LogicalRect,
+        last_click: Option<LogicalPoint>,
+    ) -> Option<BurstWait> {
+        use crate::tools::sequence::{changed_cells, luma_grid, patch_around, WAIT_SETTLED_NOISE_THRESHOLD};
+        const PATCH: u32 = 32;
+        let window_grid = |frame: &LiveFrame| luma_grid(frame, window, 64, 64);
+        let patch = last_click.map(|pt| patch_around(pt).clamp_to(self.display.bounds));
+        let before_window = window_grid(before);
+        let before_patch = patch.map(|rect| luma_grid(before, rect, PATCH, PATCH));
+        let patch_noise = (f64::from(PATCH * PATCH) * WAIT_SETTLED_NOISE_THRESHOLD) as usize;
+
+        let deadline = acted_at + BURST_CHANGE_CEILING;
+        let mut seen_seq = 0u64;
+        let mut changed_since: Option<Instant> = None;
+        let (mut strong, mut weak) = (false, false);
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let newest = self.shared.latest()?;
+            let now = Instant::now();
+            if newest.seq != seen_seq {
+                seen_seq = newest.seq;
+                let live = self.live(newest.clone());
+                weak = changed_cells(&before_window, &window_grid(&live)) > 0;
+                strong = patch.zip(before_patch.as_ref()).is_some_and(|(rect, before)| {
+                    changed_cells(before, &luma_grid(&live, rect, PATCH, PATCH)) > patch_noise
+                });
+                changed_since = if strong || weak { changed_since.or(Some(now)) } else { None };
+            }
+            let weak_ready = acted_at + BURST_WEAK_CHANGE_DELAY;
+            // Nothing newer than the action after the weak delay: the screen is still this frame.
+            let fresh = newest.at > acted_at || now >= weak_ready;
+            let quiet_at = newest.at.max(acted_at) + BURST_QUIET;
+            let settled_at = changed_since.map(|t| quiet_at.min(t + BURST_MAX_SETTLE));
+            let ready_at = settled_at.map(|t| if strong && newest.at > acted_at { t } else { t.max(weak_ready) });
+            let done = fresh && ready_at.is_some_and(|t| now >= t);
+            if done || now >= deadline {
+                return Some(BurstWait {
+                    frame: self.live(newest),
+                    wait_ms: now.saturating_duration_since(acted_at).as_millis() as u64,
+                    changed: strong || weak,
+                    click_repainted: strong,
+                });
+            }
+            let wake = ready_at.unwrap_or(deadline).min(deadline).max(now + Duration::from_millis(1));
+            let _ = tokio::time::timeout(wake - now, notified).await;
+        }
+    }
+}
+
+impl Drop for BurstStream {
+    fn drop(&mut self) {
+        let Some(stop) = self.stop.take() else { return };
+        let (frames, ran_ms) = (self.shared.seq.load(Ordering::Acquire), self.started.elapsed().as_millis() as u64);
+        // Counted down even if the thread cannot start: the closure is then dropped right here,
+        // which still stops the native stream.
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                BURSTS_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let running = Running;
+        // Stopping waits for ScreenCaptureKit, so it must not block the async thread.
+        let _ = std::thread::Builder::new().name("chief-burst-stop".into()).spawn(move || {
+            let running = running;
+            stop();
+            drop(running);
+            tracing::info!(frames, ran_ms, "burst_capture_stopped");
+        });
     }
 }
 
@@ -880,7 +1077,9 @@ pub fn start_frame_sampler(app: &tauri::AppHandle) {
             let mut first = true;
             while sampler_should_run(state.phase(), started.elapsed()) {
                 let tick = Instant::now();
-                if crate::privacy::guard_frontmost().is_ok() {
+                if burst_fps_active() {
+                    // The 60 fps burst already streams this display; a cold shot would only slow it.
+                } else if crate::privacy::guard_frontmost().is_ok() {
                     match capture_active_display_once() {
                         Ok(frame) => {
                             frame_ring().offer(frame, Instant::now());
@@ -1058,5 +1257,134 @@ mod tests {
         // A 140 ms capture plus a fixed 500 ms sleep left every frame 640 ms old at worst.
         assert!(Duration::from_millis(140) + sampler_sleep(Duration::from_millis(140)) <= RING_FRESH);
         assert_eq!(sampler_sleep(Duration::from_secs(2)), Duration::from_millis(50), "a slow capture never spins");
+    }
+
+    fn burst_test_display() -> DisplayGeometry {
+        DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 256.0, 256.0), 1.0, 256.0)
+    }
+
+    /// A 256x256 pt screen with one dark 40x40 button at `button` and an optional ticking clock.
+    fn screen(button: (usize, usize), clock: u8) -> ScanPaneFrame {
+        let mut bgra = vec![255u8; 256 * 256 * 4];
+        let mut fill = |x0: usize, y0: usize, size: usize, value: u8| {
+            for y in y0..y0 + size {
+                for x in x0..x0 + size {
+                    bgra[(y * 256 + x) * 4..][..3].fill(value);
+                }
+            }
+        };
+        fill(button.0, button.1, 40, 20);
+        fill(0, 0, 8, clock);
+        ScanPaneFrame { width: 256, height: 256, bgra: Arc::new(bgra), fingerprint: 0, seq: 0, at: Instant::now() }
+    }
+
+    /// Burst streams share one process-wide counter, so these tests take turns.
+    static BURST_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn wait_until_idle() {
+        for _ in 0..200 {
+            if !burst_fps_active() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("burst stream is still counted as running");
+    }
+
+    #[tokio::test]
+    async fn burst_stops_on_success_error_and_an_aborted_turn() {
+        let _serial = BURST_TESTS.lock().await;
+        let stops = Arc::new(AtomicU64::new(0));
+        let open = |stops: Arc<AtomicU64>| {
+            BurstStream::with_stop(PaneStreamShared::new(false), burst_test_display(), move || {
+                stops.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        let turn = |fail: bool, stops: Arc<AtomicU64>| async move {
+            let _burst = open(stops);
+            assert!(burst_fps_active());
+            if fail {
+                bail!("tool error in the middle of a turn");
+            }
+            Ok(())
+        };
+        turn(false, stops.clone()).await.unwrap();
+        wait_until_idle().await;
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+        turn(true, stops.clone()).await.unwrap_err();
+        wait_until_idle().await;
+        assert_eq!(stops.load(Ordering::SeqCst), 2, "an error must stop the stream");
+
+        let burst = open(stops.clone());
+        let hung = tokio::spawn(async move {
+            let _burst = burst;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        hung.abort();
+        let _ = hung.await;
+        wait_until_idle().await;
+        assert_eq!(stops.load(Ordering::SeqCst), 3, "an aborted turn must stop the stream");
+    }
+
+    #[tokio::test]
+    async fn burst_wait_returns_the_repaint_under_the_click_not_a_clock_tick_or_a_stale_frame() {
+        let _serial = BURST_TESTS.lock().await;
+        let shared = PaneStreamShared::new(false);
+        let burst = BurstStream::with_stop(shared.clone(), burst_test_display(), || {});
+        let window = burst_test_display().bounds;
+        let clicked = Some(LogicalPoint::new(60.0, 60.0));
+
+        shared.publish(screen((40, 40), 0));
+        let before = burst.latest_frame().unwrap();
+        let acted_at = Instant::now();
+        let feed = shared.clone();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            feed.publish(screen((40, 40), 200)); // only the page clock moved
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            feed.publish(screen((160, 160), 200)); // the click took effect
+        });
+        let seen = burst.wait_changed(&before, acted_at, window, clicked).await.unwrap();
+        feeder.await.unwrap();
+        assert!(seen.changed);
+        assert_eq!(seen.frame.bgra[(180 * 256 + 180) * 4], 20, "the new button is in the frame");
+        assert_eq!(seen.frame.bgra[(60 * 256 + 60) * 4], 255, "the old button is gone");
+        assert!((25..200).contains(&seen.wait_ms), "waited {} ms", seen.wait_ms);
+
+        // Nothing changes: the ceiling ends the wait and says so.
+        let before = burst.latest_frame().unwrap();
+        let seen = burst.wait_changed(&before, Instant::now(), window, clicked).await.unwrap();
+        assert!(!seen.changed);
+        assert!((250..400).contains(&seen.wait_ms), "ceiling, got {} ms", seen.wait_ms);
+        drop(burst);
+        wait_until_idle().await;
+    }
+
+    #[tokio::test]
+    async fn burst_wait_takes_the_last_frame_of_a_batch_repaint() {
+        let _serial = BURST_TESTS.lock().await;
+        let shared = PaneStreamShared::new(false);
+        let burst = BurstStream::with_stop(shared.clone(), burst_test_display(), || {});
+        shared.publish(screen((40, 40), 0));
+        let before = burst.latest_frame().unwrap();
+        let acted_at = Instant::now();
+        let feed = shared.clone();
+        let feeder = tokio::spawn(async move {
+            for x in [100, 130, 160] {
+                tokio::time::sleep(Duration::from_millis(6)).await;
+                feed.publish(screen((x, 160), 0));
+            }
+        });
+        let seen = burst
+            .wait_changed(&before, acted_at, burst_test_display().bounds, Some(LogicalPoint::new(60.0, 60.0)))
+            .await
+            .unwrap();
+        feeder.await.unwrap();
+        assert_eq!(seen.frame.bgra[(180 * 256 + 190) * 4], 20, "a half-finished repaint was returned");
+        drop(burst);
+        wait_until_idle().await;
     }
 }
