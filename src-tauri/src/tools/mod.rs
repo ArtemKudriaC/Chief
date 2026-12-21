@@ -237,6 +237,12 @@ impl Registry {
                 });
             }
         }
+        let by_label = match name {
+            "ui_act" => sequence::resolve_click_labels(input, session.live_screen_index.as_ref())
+                .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?,
+            _ => None,
+        };
+        let input = by_label.as_ref().unwrap_or(input);
         let mut prepared = {
             let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -920,11 +926,12 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Run 1–6 macOS GUI steps. For plain clicks on [Live ScreenIndex] nodes pass only click_nodes:[node_id,...] in click order (1–6 ids, no steps); use steps for everything else. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. Once a repeating task has visibly finished, send only {\"done\":true}. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
+                "description": "Run 1–6 macOS GUI steps. For plain clicks pass only click_labels:[text,...], the exact labels in click order (1–6, no steps), or click_nodes:[node_id,...] when a label is missing or not unique; use steps for everything else. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. Once a repeating task has visibly finished, send only {\"done\":true}. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
                         "done": {"type": "boolean"},
+                        "click_labels": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}},
                         "click_nodes": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "integer"}},
                         "steps": {
                             "type": "array",
@@ -1917,6 +1924,11 @@ mod tests {
         assert_eq!(payload["completed_steps"], 0);
         assert_eq!(payload["unexecuted_steps"].as_array().unwrap().len(), 2);
 
+        // Labels take the same path, so a risky button still needs the user's approval.
+        let label = session.live_screen_index().unwrap().node_by_id(1).unwrap().text.clone();
+        let by_label = registry.prepare("ui_act", &json!({"click_labels": [label]}), &mut session).unwrap();
+        assert_eq!(by_label.action_class(), ActionClass::MutatingExternal);
+
         // Messaging app (Telegram) STILL strictly blocks clicks in message/composer pane!
         let tg_idx = screen_index::ScreenIndex {
             captured_at: std::time::Instant::now(),
@@ -1963,5 +1975,6 @@ mod tests {
         }];
         session.set_live_screen_index(tg);
         assert!(registry.prepare("ui_act", &json!({"click_nodes": [5]}), &mut session).is_err());
+        assert!(registry.prepare("ui_act", &json!({"click_labels": ["some link"]}), &mut session).is_err());
     }
 }

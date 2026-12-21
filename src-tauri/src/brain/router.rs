@@ -2907,7 +2907,7 @@ fn max_rounds_for(continuous_loop: bool) -> usize {
 /// `ui_act {"done": true}` with nothing to click: the model reports that the task has finished.
 fn is_finish_signal(args: &Value) -> bool {
     let empty = |field: &str| args[field].is_null() || args[field].as_array().is_some_and(Vec::is_empty);
-    args["done"] == true && empty("steps") && empty("click_nodes")
+    args["done"] == true && empty("steps") && empty("click_nodes") && empty("click_labels")
 }
 
 /// What the rounds dropped by [`slide_loop_window`] did, so "each button once" still works.
@@ -5917,6 +5917,7 @@ mod tests {
         assert!(is_finish_signal(&json!({"done": true})));
         assert!(is_finish_signal(&json!({"done": true, "steps": [], "click_nodes": []})));
         assert!(!is_finish_signal(&json!({"done": true, "click_nodes": [3]})));
+        assert!(!is_finish_signal(&json!({"done": true, "click_labels": ["3"]})));
         assert!(!is_finish_signal(&json!({"done": true, "steps": [{"op": "hotkey", "keys": "Return"}]})));
         assert!(!is_finish_signal(&json!({"click_nodes": []})));
     }

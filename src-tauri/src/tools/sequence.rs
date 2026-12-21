@@ -294,6 +294,53 @@ impl StepTarget {
     }
 }
 
+/// Turns `click_labels: ["1", "2"]` into the `click_nodes` form. Copying a label off the screen is
+/// more reliable for the model than looking up its node id. Every label must match exactly one
+/// control (or, failing that, exactly one piece of text), so nothing is clicked on a guess.
+/// `None` when the call has no `click_labels`.
+pub fn resolve_click_labels(
+    input: &serde_json::Value,
+    index: Option<&ScreenIndex>,
+) -> Result<Option<serde_json::Value>> {
+    let labels = match input.get("click_labels") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(labels) if labels.as_array().is_some_and(Vec::is_empty) => return Ok(None),
+        Some(labels) => labels,
+    };
+    let has = |field: &str| input[field].as_array().is_some_and(|items| !items.is_empty());
+    if has("click_nodes") || has("steps") {
+        bail!("Pass only one of click_labels, click_nodes and steps to ui_act");
+    }
+    let labels: Vec<String> = serde_json::from_value(labels.clone())
+        .context("ui_act click_labels must be an array of strings")?;
+    let index = index.context("click_labels needs a current [Live ScreenIndex]")?;
+    let key = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let ids = labels
+        .iter()
+        .map(|label| {
+            let wanted = key(label);
+            let same: Vec<&ScreenNode> =
+                index.nodes.iter().filter(|n| !wanted.is_empty() && key(&n.text) == wanted).collect();
+            let controls: Vec<&ScreenNode> = same
+                .iter()
+                .copied()
+                .filter(|n| n.source != crate::tools::screen_index::NodeSource::Ocr)
+                .collect();
+            match if controls.is_empty() { &same[..] } else { &controls[..] } {
+                [only] => Ok(only.id),
+                [] => bail!("click_labels \"{label}\" was not found in the active ScreenIndex"),
+                many => bail!("click_labels \"{label}\" matches {} controls; use click_nodes", many.len()),
+            }
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let mut resolved = input.clone();
+    if let Some(fields) = resolved.as_object_mut() {
+        fields.remove("click_labels");
+        fields.insert("click_nodes".into(), json!(ids));
+    }
+    Ok(Some(resolved))
+}
+
 /// Steps of one `ui_act` call from either form: `steps`, or the compact `click_nodes: [id, ...]`.
 /// Repeated neighbouring ids collapse into one click. Both forms at once are refused, because the
 /// intended order would be a guess.
@@ -890,13 +937,13 @@ impl UiActBlocked {
             dropped_reason: "precheck",
             completed_steps: 0,
             unconfirmed_step: None,
-            unexecuted_steps: match input["click_nodes"].as_array() {
-                Some(ids) if !ids.is_empty() => ids
-                    .iter()
-                    .map(|id| json!({"op": "click", "target": {"node_id": id}}))
-                    .collect(),
-                _ => input["steps"].as_array().cloned().unwrap_or_default(),
-            },
+            unexecuted_steps: [("click_labels", "text_query"), ("click_nodes", "node_id")]
+                .iter()
+                .find_map(|(field, target)| {
+                    let items = input[*field].as_array().filter(|items| !items.is_empty())?;
+                    Some(items.iter().map(|v| json!({"op": "click", "target": {*target: v}})).collect())
+                })
+                .unwrap_or_else(|| input["steps"].as_array().cloned().unwrap_or_default()),
         }
     }
 
@@ -2803,5 +2850,37 @@ mod tests {
         ] {
             assert!(steps_from_input(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn click_labels_resolve_to_exactly_one_control_or_refuse_the_batch() {
+        let node = |id: usize, role: &str, text: &str, source| ScreenNode {
+            id,
+            role: role.into(),
+            text: text.into(),
+            rect: LogicalRect::new(100.0 + id as f64 * 60.0, 300.0, 50.0, 30.0),
+            source,
+        };
+        let index = make_index("Google Chrome", vec![
+            node(11, "button", "5", NodeSource::Ax),
+            node(12, "text", "t 5.9 s", NodeSource::Ocr),
+            node(13, "button", "1", NodeSource::Ax),
+            node(14, "text", "5", NodeSource::Ocr),
+            node(15, "button", "Open", NodeSource::Ax),
+            node(16, "button", "open", NodeSource::Ax),
+            node(17, "text", "Only  Text", NodeSource::Ocr),
+        ]);
+        let ids = |labels: serde_json::Value| {
+            resolve_click_labels(&json!({"click_labels": labels, "done": false}), Some(&index))
+                .map(|v| v.unwrap()["click_nodes"].clone())
+        };
+        assert_eq!(ids(json!(["1", "5"])).unwrap(), json!([13, 11]), "the order of the call, not of the list");
+        assert_eq!(ids(json!(["only text"])).unwrap(), json!([17]));
+        for bad in [json!(["1", "7"]), json!(["Open"]), json!([""]), json!([1]), json!("1"), json!(["5."])] {
+            assert!(ids(bad.clone()).is_err(), "{bad}");
+        }
+        assert!(resolve_click_labels(&json!({"click_labels": ["1"]}), None).is_err(), "no index, no click");
+        assert!(resolve_click_labels(&json!({"click_labels": ["1"], "click_nodes": [13]}), Some(&index)).is_err());
+        assert!(resolve_click_labels(&json!({"click_nodes": [13]}), Some(&index)).unwrap().is_none());
     }
 }
