@@ -831,6 +831,11 @@ pub fn is_gui_action_prompt(prompt: &str) -> bool {
         })
 }
 
+pub fn is_keyboard_only_command(prompt: &str) -> bool {
+    use crate::brain::input_fast_path::{parse_input_command, InputCommand};
+    matches!(parse_input_command(prompt, &[]), Some(InputCommand::Submit | InputCommand::Escape))
+}
+
 pub fn requests_text_entry(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
     if lower.contains("спроси здесь") || lower.contains("спроси сюда")
@@ -1318,13 +1323,17 @@ pub fn decide_visual_attachment_with_history(
 ) -> VisualAttachDecision {
     let lower = prompt.to_lowercase();
 
+    if is_keyboard_only_command(prompt)
+        || (prev_turn_used_screen && is_short_affirmative_followup(prompt))
+    {
+        return VisualAttachDecision::TextOnly;
+    }
+
     // 0. Vision-on-Action: ANY GUI interaction (typing, clicking, filling, submitting) or short
     //    affirmative follow-up right after a screen turn IMMEDIATELY attaches the tight <= 960px
     //    active-window JPEG alongside ScreenIndex on Round 1 so web contenteditable composers and
     //    custom controls are always visible without an extra capture_screen round!
-    if is_gui_action_prompt(prompt)
-        || (prev_turn_used_screen && is_short_affirmative_followup(prompt))
-    {
+    if is_gui_action_prompt(prompt) {
         return VisualAttachDecision::AttachLatestCrop {
             reason: "vision_on_action",
         };
@@ -2005,13 +2014,19 @@ mod tests {
             );
         }
 
-        // Post-screen affirmative ("Да.") inherits screen context + Vision crop on Round 1,
-        // whereas standalone "Да." without prior screen context does NOT.
         assert!(should_attach_screen_context_with_history("Да.", Some("Dia"), true));
-        assert!(matches!(
-            decide_visual_attachment_with_history("Да.", &idx, true),
-            VisualAttachDecision::AttachLatestCrop { .. }
-        ));
+        assert_eq!(decide_visual_attachment_with_history("Да.", &idx, true), VisualAttachDecision::TextOnly);
         assert!(!should_attach_screen_context_with_history("Да.", Some("Dia"), false));
+
+        for keyboard_only in ["отправь", "Отправь.", "нажми enter", "enter", "escape"] {
+            assert_eq!(
+                decide_visual_attachment_with_history(keyboard_only, &idx, true),
+                VisualAttachDecision::TextOnly,
+                "{keyboard_only}"
+            );
+            let mut sparse = idx.clone();
+            sparse.nodes.truncate(2);
+            assert_eq!(decide_visual_attachment_with_history(keyboard_only, &sparse, false), VisualAttachDecision::TextOnly);
+        }
     }
 }

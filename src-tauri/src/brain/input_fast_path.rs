@@ -7,6 +7,7 @@ use crate::os::ax::FocusedTextEdit;
 pub enum InputCommand {
     Type(String),
     Submit,
+    Escape,
 }
 
 impl InputCommand {
@@ -14,12 +15,18 @@ impl InputCommand {
         match self {
             Self::Type(_) => "type",
             Self::Submit => "submit",
+            Self::Escape => "escape",
         }
     }
 }
 
 const LEAD_FILLERS: &[&str] = &["просто", "пожалуйста", "ну", "please", "just"];
-const TYPE_VERBS: &[&str] = &["напечатай", "введи", "type"];
+const TYPE_VERBS: &[&str] = &["напечатай", "напиши", "введи", "type"];
+const COMPOSE_VERB: &str = "напиши";
+const COMPOSE_BLOCKERS: &[&str] = &[
+    "письмо", "сообщение", "ответ", "пост", "отчёт", "отчет", "комментарий", "email", "имейл", "мне",
+    "нам", "ему", "ей", "им", "него", "неё", "нее",
+];
 const AFTER_VERB_FILLERS: &[&str] = &["пожалуйста", "please", "сюда"];
 const SUBMIT_PHRASES: &[&str] = &[
     "отправь",
@@ -29,12 +36,17 @@ const SUBMIT_PHRASES: &[&str] = &[
     "нажми энтер",
     "нажми ввод",
     "нажми return",
+    "enter",
+    "энтер",
     "send",
     "send it",
     "submit",
     "press enter",
     "press return",
     "hit enter",
+];
+const ESCAPE_PHRASES: &[&str] = &[
+    "escape", "esc", "эскейп", "нажми escape", "нажми esc", "нажми эскейп", "press escape", "press esc", "hit escape",
 ];
 const EXTRA_PAYLOAD_BLOCKERS: &[&str] = &[
     "отправить", "перейди", "сохрани", "потом", "затем", "пароль", "save", "then", "password",
@@ -98,9 +110,13 @@ pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<I
     if SUBMIT_PHRASES.contains(&phrase.as_str()) {
         return Some(InputCommand::Submit);
     }
+    if ESCAPE_PHRASES.contains(&phrase.as_str()) {
+        return Some(InputCommand::Escape);
+    }
 
     let (_, verb) = words.get(index)?;
-    if !TYPE_VERBS.contains(&norm_word(verb).as_str()) {
+    let verb = norm_word(verb);
+    if !TYPE_VERBS.contains(&verb.as_str()) {
         return None;
     }
     index += 1;
@@ -110,6 +126,9 @@ pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<I
     let (start, _) = words.get(index)?;
     let payload = clean_payload(&prompt[*start..])?;
     let payload_words: Vec<String> = payload.split_whitespace().map(norm_word).collect();
+    if verb == COMPOSE_VERB && payload_words.first().is_some_and(|word| COMPOSE_BLOCKERS.contains(&word.as_str())) {
+        return None;
+    }
     if payload_words.iter().any(|word| {
         crate::brain::router::ACTION_VERBS.contains(&word.as_str())
             || EXTRA_PAYLOAD_BLOCKERS.contains(&word.as_str())
@@ -139,11 +158,22 @@ pub struct FocusState<'a> {
     pub confirmation_pending: bool,
 }
 
+#[cfg(test)]
 pub fn fallback_reason(focus: &FocusState) -> Option<&'static str> {
+    fallback_reason_for(&InputCommand::Submit, focus, true)
+}
+
+pub fn fallback_reason_for(command: &InputCommand, focus: &FocusState, context_active: bool) -> Option<&'static str> {
     if focus.own_app {
         Some("chief_frontmost")
     } else if !focus.privacy_ok {
         Some("privacy_shield")
+    } else if focus.confirmation_pending && *command == InputCommand::Escape {
+        Some("confirmation_pending")
+    } else if *command == InputCommand::Escape {
+        None
+    } else if *command == InputCommand::Submit && !context_active {
+        Some("no_active_context")
     } else if crate::os::ax::is_messaging_app(focus.app_name) {
         Some("messaging_app")
     } else if focus.confirmation_pending {
@@ -155,6 +185,14 @@ pub fn fallback_reason(focus: &FocusState) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+pub fn draft_is_fresh() -> bool {
+    LAST_DRAFT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|draft| draft.at.elapsed() <= DRAFT_FRESH_FOR)
 }
 
 pub fn submit_needs_confirmation(prev_turn_text_entry: bool, own_draft_still_focused: bool) -> bool {
@@ -212,15 +250,24 @@ mod tests {
         assert_eq!(typed("введи 42").as_deref(), Some("42"));
         assert_eq!(typed("напечатай сюда «добрый день»").as_deref(), Some("добрый день"));
         assert_eq!(typed("Type hello world.").as_deref(), Some("hello world"));
+        assert_eq!(typed("напиши добрый вечер").as_deref(), Some("добрый вечер"));
         assert_eq!(typed("please type see you...").as_deref(), Some("see you..."));
     }
 
     #[test]
     fn submit_variants_match_only_as_whole_phrases() {
-        for prompt in ["отправь", "Отправь.", "просто отправь", "нажми Enter", "нажми энтер", "Send it!", "press enter", "submit"] {
+        for prompt in ["отправь", "Отправь.", "просто отправь", "нажми Enter", "нажми энтер", "Enter", "Send it!", "press enter", "submit"] {
             assert_eq!(parse_input_command(prompt, &[]), Some(InputCommand::Submit), "{prompt}");
         }
-        for prompt in ["enter", "отправь письмо Пете", "отправь в телеграм", "send the report to Anna", "нажми кнопку"] {
+        for prompt in ["Escape", "нажми эскейп", "press esc"] {
+            assert_eq!(parse_input_command(prompt, &[]), Some(InputCommand::Escape), "{prompt}");
+        }
+        for prompt in [
+            "слушай, отправь ему документ после обеда",
+            "отправь ему инвойс завтра",
+            "enter the password",
+            "escape from the loop",
+            "отправь письмо Пете", "отправь в телеграм", "send the report to Anna", "нажми кнопку"] {
             assert_eq!(parse_input_command(prompt, &[]), None, "{prompt}");
         }
     }
@@ -240,6 +287,8 @@ mod tests {
             "напечатай",
             "напечатай .",
             "напиши письмо Пете",
+            "напиши ему что опоздаю",
+            "напиши сообщение маме",
             "открой chrome и напечатай привет",
             "напечатай привет и закрой окно",
             "напечатай привет и сохрани",
@@ -267,6 +316,19 @@ mod tests {
         assert_eq!(fallback_reason(&FocusState { secure: true, ..focus("Safari") }), Some("secure_field"));
         assert_eq!(fallback_reason(&FocusState { editable: false, ..focus("Finder") }), Some("no_editable_focus"));
         assert!(is_editable_role("AXTextArea") && !is_editable_role("AXButton") && !is_editable_role("AXStaticText"));
+    }
+
+    #[test]
+    fn isolated_submit_runs_locally_only_in_an_active_context() {
+        let submit = InputCommand::Submit;
+        assert_eq!(fallback_reason_for(&submit, &focus("Claude"), true), None);
+        assert_eq!(fallback_reason_for(&submit, &focus("Claude"), false), Some("no_active_context"));
+        let typed = InputCommand::Type("привет".into());
+        assert_eq!(fallback_reason_for(&typed, &focus("Claude"), false), None, "dictation needs no prior turn");
+        let escape = InputCommand::Escape;
+        assert_eq!(fallback_reason_for(&escape, &FocusState { editable: false, ..focus("Telegram") }, false), None);
+        assert_eq!(fallback_reason_for(&escape, &FocusState { own_app: true, ..focus("Chief") }, true), Some("chief_frontmost"));
+        assert_eq!(fallback_reason_for(&escape, &FocusState { confirmation_pending: true, ..focus("Notes") }, true), Some("confirmation_pending"));
     }
 
     fn editor(x: f64, value: &str) -> FocusedTextEdit {

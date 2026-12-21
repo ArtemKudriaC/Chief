@@ -22,7 +22,9 @@ const SYSTEM: &str = "You are Chief, a fast macOS desktop assistant.
 
 4. Messaging Safety & Long Feeds: In messaging apps (Telegram, Slack, WhatsApp, Discord, etc.), NEVER click or type inside message history or composer panes — navigate strictly via left sidebar or `open_url` (`tg://resolve?domain=...`). For reading/collecting multi-page feeds or channel history, call `scan_scroll_ocr` once (pass `reset_to_bottom: true` for latest posts, `stop_before_date` like `'2026-09-01'` when given a cutoff) — it returns strictly chronological `oldest_to_newest` text. Never stop mid-task to ask 'Продолжить?'; if saving to a file was requested, always call `save_text_file` with everything collected.
 
-5. Overlays, Cards & Memory: When asked to locate, show, or highlight anything on screen ('покажи', 'где', 'подсвети', 'where is', 'highlight'), ALWAYS invoke `overlay(mode='highlight'|'callout')` first (prefer `node_id`, `text_query`, or `image_point:{x,y}`) and NEVER recite raw pixel coordinates aloud; use `overlay(mode='clear')` to clear. Use `get_weather` for weather (omit location if unnamed) and `show_card` for structured lists/digests without narrating the card. Use `propose_memory` to offer saving useful user facts and `escalate` if a complex task needs Sonnet.";
+5. Overlays, Cards & Memory: When asked to locate, show, or highlight anything on screen ('покажи', 'где', 'подсвети', 'where is', 'highlight'), ALWAYS invoke `overlay(mode='highlight'|'callout')` first (prefer `node_id`, `text_query`, or `image_point:{x,y}`) and NEVER recite raw pixel coordinates aloud; use `overlay(mode='clear')` to clear. Use `get_weather` for weather (omit location if unnamed) and `show_card` for structured lists/digests without narrating the card. Use `propose_memory` to offer saving useful user facts and `escalate` if a complex task needs Sonnet.
+
+6. Silence: If the utterance is not for you (people talking, thinking aloud, a fragment) or a bare acknowledgement ('ок', 'понял'), call no tools and reply exactly NO_ACTION. Use [rolling_context] and [last_action] for short references.";
 
 pub struct Anthropic {
     client: Client,
@@ -635,8 +637,8 @@ mod tests {
     fn system_prompt_is_compact_and_preserves_core_rules_and_cache_boundary() {
         assert_eq!(
             SYSTEM.chars().count(),
-            2603,
-            "SYSTEM prompt is pinned at 2,603 chars; a change moves the cached prefix"
+            2841,
+            "SYSTEM prompt is pinned at 2,841 chars; a change moves the cached prefix"
         );
         assert!(
             VOICE_STYLE_DIRECTIVE.chars().count() <= 120,
@@ -666,6 +668,39 @@ mod tests {
         let dynamic = blocks[2]["text"].as_str().unwrap();
         assert!(dynamic.contains("Voice mode:"));
         assert!(dynamic.contains(hint));
+    }
+
+    #[test]
+    fn rolling_context_rides_after_the_cache_breakpoints_and_leaves_the_prefix_identical() {
+        use crate::brain::turn_gate::{join_hints, turn_context_hint, Classification, RollingContext};
+        let now = std::time::Instant::now();
+        let mut early = RollingContext::default();
+        early.push_utterance("напечатай привет", "mic", Classification::Action, now);
+        let mut later = RollingContext::default();
+        later.push_utterance("слушай, отправь ему документ после обеда", "mic", Classification::SideTalk, now);
+        later.note_action("submit", "Notes", false, now);
+        let tools = vec![json!({"name": "ui_act"}), json!({"name": "overlay"})];
+        let memory = "## Preferences\n- City: Wroclaw";
+        let messages = [json!({"role": "user", "content": "попробуй ещё раз"})];
+        let body = |context: &RollingContext| {
+            let hint = join_hints(Some("Hint".into()), turn_context_hint("попробуй ещё раз", context, now));
+            request_body_with_options(Model::Haiku, &messages, tools.clone(), memory, true, hint.as_deref(), false)
+        };
+        let (a, b) = (body(&early), body(&later));
+        for cached in ["/tools", "/system/0", "/system/1"] {
+            assert_eq!(
+                serde_json::to_string(a.pointer(cached).unwrap()).unwrap(),
+                serde_json::to_string(b.pointer(cached).unwrap()).unwrap(),
+                "{cached} must stay byte-identical"
+            );
+        }
+        assert_eq!(a["system"][0]["text"], SYSTEM);
+        assert_eq!(b["system"][1]["cache_control"]["type"], "ephemeral");
+        let dynamic = b["system"][2]["text"].as_str().unwrap();
+        assert!(b["system"][2].get("cache_control").is_none());
+        assert!(dynamic.contains("[rolling_context]") && dynamic.contains("[last_action] submit in Notes"), "{dynamic}");
+        assert!(!serde_json::to_string(&b["system"][0]).unwrap().contains("отправь ему документ"));
+        assert!(!serde_json::to_string(&b["tools"]).unwrap().contains("rolling_context"));
     }
 
     #[test]
