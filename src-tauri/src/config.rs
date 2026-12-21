@@ -81,7 +81,10 @@ pub struct AudioConfig {
     pub preferred_input: String,
     pub initial_prompt: String,
     pub language: String,
-    pub live_partials: bool,
+    /// Local Whisper partials during speech (feed the reversible-command precheck). Unset: on
+    /// whenever a cloud STT provider is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_partials: Option<bool>,
     pub tts_provider: TtsProvider,
     pub qwen_voice: String,
     pub tts_idle_unload_secs: u64,
@@ -105,6 +108,9 @@ pub struct AudioConfig {
     pub inactive_models: Vec<String>,
     pub stt_provider: String,
     pub stt_silence_ms: u32,
+    /// Words ElevenLabs should recognize (names, apps). Empty costs nothing extra; a non-empty
+    /// list is billed at `[budget] stt_keyterms_usd_per_hour` on top of audio time.
+    pub stt_keyterms: Vec<String>,
     #[serde(skip)]
     pub tts_voice_replies: bool,
     #[serde(skip)]
@@ -162,6 +168,8 @@ pub struct BudgetConfig {
     pub monthly_cap_usd: f64,
     pub soft_monthly_usd: f64,
     pub stt_usd_per_hour: f64,
+    /// Keyterms surcharge per hour of audio. Set it to the provider's current price.
+    pub stt_keyterms_usd_per_hour: f64,
     pub prices: LlmPrices,
 }
 
@@ -295,6 +303,12 @@ impl Default for ShortcutConfig {
 pub const DEFAULT_INITIAL_PROMPT: &str = "Голосовые команды для macOS на русском языке с названиями программ: Google Meet, Gemini, Dia, Telegram, Cursor, Safari, Finder, Terminal, Google Chrome, Gmail, Slack, Notion, Linear, GitHub, IntelliJ IDEA, VS Code.";
 const LEGACY_INITIAL_PROMPT: &str = "Русский и English. Google Chat, Gmail, Slack, Telegram, Calendar, Notion, Linear, GitHub, Dia, Google Chrome, Terminal, IntelliJ IDEA, VS Code. Чат, канал, AI Lab Sync, standup, git status, pull request, Cargo, Rust, Tauri, API, JSON, clipboard.";
 
+impl AudioConfig {
+    pub fn live_partials_on(&self) -> bool {
+        self.live_partials.unwrap_or(self.stt_provider != "local")
+    }
+}
+
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
@@ -302,7 +316,7 @@ impl Default for AudioConfig {
             preferred_input: "MacBook Pro Microphone".into(),
             initial_prompt: DEFAULT_INITIAL_PROMPT.into(),
             language: "ru".into(),
-            live_partials: false,
+            live_partials: None,
             tts_provider: TtsProvider::Qwen,
             qwen_voice: crate::audio::qwen_tts::DEFAULT_QWEN_VOICE.into(),
             tts_idle_unload_secs: crate::audio::qwen_tts::DEFAULT_IDLE_UNLOAD_SECS,
@@ -321,6 +335,7 @@ impl Default for AudioConfig {
             inactive_models: Vec::new(),
             stt_provider: "elevenlabs".into(),
             stt_silence_ms: 350,
+            stt_keyterms: Vec::new(),
             tts_voice_replies: false,
             tts_temperature: crate::audio::qwen_tts::DEFAULT_TEMPERATURE,
             tts_top_p: crate::audio::qwen_tts::DEFAULT_TOP_P,
@@ -339,6 +354,7 @@ impl Default for BudgetConfig {
             monthly_cap_usd: 100.0,
             soft_monthly_usd: 15.0,
             stt_usd_per_hour: 0.22,
+            stt_keyterms_usd_per_hour: 0.0,
             prices: LlmPrices::default(),
         }
     }
@@ -380,6 +396,9 @@ impl Config {
             _ => "local".into(),
         };
         cfg.budget.prices.fill_unset_from(&LlmPrices::default());
+        if !(cfg.budget.stt_keyterms_usd_per_hour.is_finite() && cfg.budget.stt_keyterms_usd_per_hour >= 0.0) {
+            cfg.budget.stt_keyterms_usd_per_hour = 0.0;
+        }
         cfg.audio.tts_rate = if cfg.audio.tts_rate.is_finite() {
             cfg.audio.tts_rate.clamp(0.5, 2.0)
         } else {
@@ -663,7 +682,15 @@ mod tests {
         assert_eq!(auto.audio.language, "auto");
         assert_eq!(auto.audio.initial_prompt, "Свой словарь.");
         assert_eq!(Config::default().audio.language, "ru");
-        assert!(!Config::default().audio.live_partials);
+        assert!(Config::default().audio.live_partials_on(), "cloud STT is the default, so partials are on");
+        let local = Config::parse("[audio]\nstt_provider = \"local\"\n").unwrap();
+        assert!(!local.audio.live_partials_on());
+        let off = Config::parse("[audio]\nlive_partials = false\n").unwrap();
+        assert!(!off.audio.live_partials_on(), "an explicit choice wins");
+        let terms = Config::parse("[audio]\nstt_keyterms = [\"Chief\"]\n[budget]\nstt_keyterms_usd_per_hour = 0.05\n").unwrap();
+        assert_eq!(terms.audio.stt_keyterms, vec!["Chief".to_string()]);
+        assert_eq!(terms.budget.stt_keyterms_usd_per_hour, 0.05);
+        assert!(Config::default().audio.stt_keyterms.is_empty(), "no keyterms, no surcharge");
         let legacy = Config::parse("[audio]\nwhisper_model = \"/tmp/legacy.bin\"\nasr_backend = \"sherpa-onnx\"\n").unwrap();
         assert_eq!(legacy.audio.whisper_model_path.as_deref(), Some("/tmp/legacy.bin"));
         assert_eq!(legacy.audio.asr_backend, "sherpa-onnx");

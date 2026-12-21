@@ -1588,7 +1588,7 @@ pub async fn prestage_one_shot(app: &tauri::AppHandle) -> Result<PreStagedScreen
         .try_state::<ScreenIndexStore>()
         .ok_or_else(|| anyhow::anyhow!("ScreenIndexStore not initialized"))?;
 
-    let frame = tokio::task::spawn_blocking(live_capture::capture_active_display_once).await??;
+    let frame = tokio::task::spawn_blocking(live_capture::latest_or_capture).await??;
     let previous = store.latest();
     if let Some(mut prev) = previous.clone() {
         if prev.frame_fingerprint == frame.fingerprint

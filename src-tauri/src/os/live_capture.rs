@@ -8,9 +8,7 @@
 //!   screen-recording indicator, zero idle battery/DRM impact).
 
 use anyhow::{bail, Result};
-#[cfg(test)]
 use base64::{engine::general_purpose::STANDARD, Engine};
-#[cfg(test)]
 use image::{
     codecs::jpeg::JpegEncoder,
     imageops::{self, FilterType},
@@ -83,7 +81,6 @@ pub fn bgra_luma_fingerprint(
 
 /// Encodes a [`LiveFrame`] (optionally cropped to a global [`LogicalRect`]) directly from RAM into
 /// a compressed base64 JPEG for on-demand multimodal inspection.
-#[cfg(test)]
 pub fn encode_frame_jpeg(
     frame: &LiveFrame,
     crop_logical: Option<LogicalRect>,
@@ -680,6 +677,9 @@ pub fn trigger_speech_onset_prestage(app: &tauri::AppHandle) {
         *last = Some(now);
     }
 
+    start_frame_sampler(app);
+    speculative_prep();
+
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let res = crate::tools::screen_index::prestage_one_shot(&handle).await;
@@ -690,9 +690,305 @@ pub fn trigger_speech_onset_prestage(app: &tauri::AppHandle) {
     });
 }
 
+// ---------------------------------------------------------------- Frame ring (1 slot, 2 fps)
+
+/// A frame is served from the ring only while younger than this and newer than Chief's last
+/// synthetic input; anything older takes a cold capture.
+pub const RING_FRESH: Duration = Duration::from_millis(500);
+const RING_INTERVAL: Duration = Duration::from_millis(500);
+/// The sampler stops by itself after this long even if a turn never returns to Idle.
+const RING_MAX_RUN: Duration = Duration::from_secs(120);
+/// Share of 32×32 luma cells that must change before a frame counts as new (cursor blink and
+/// clock ticks stay below it), so an unchanged screen reuses its JPEG.
+pub const RING_DIFF_THRESHOLD: f64 = 0.005;
+
+/// Vision image size: MEDIUM first (faster, fewer image tokens), HIGH for a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionResolution {
+    Medium,
+    High,
+}
+
+impl VisionResolution {
+    pub fn for_attempt(previous_captures_this_turn: usize) -> Self {
+        if previous_captures_this_turn == 0 { Self::Medium } else { Self::High }
+    }
+
+    pub fn max_edge(self) -> u32 {
+        match self {
+            Self::Medium => 1024,
+            Self::High => crate::tools::screen::MAX_SCREEN_VISION_EDGE,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct EncodedFrame {
+    pub base64: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameServe {
+    pub frame_age_ms: u64,
+    pub frame_encode_skipped: bool,
+}
+
+type EncodeKey = (VisionResolution, [i64; 4]);
+
+struct RingSlot {
+    frame: LiveFrame,
+    grid: Vec<u8>,
+    at: Instant,
+    encoded: Vec<(EncodeKey, Arc<EncodedFrame>)>,
+}
+
+#[derive(Default)]
+pub struct FrameRing {
+    slot: Mutex<Option<RingSlot>>,
+    input_at: Mutex<Option<Instant>>,
+}
+
+fn encode_key(res: VisionResolution, crop: LogicalRect) -> EncodeKey {
+    (res, [crop.x, crop.y, crop.width, crop.height].map(|v| v.round() as i64))
+}
+
+impl FrameRing {
+    /// Stores a new frame. A frame whose pixels match the held one (below the diff threshold)
+    /// only refreshes its timestamp and keeps the JPEGs already encoded from it.
+    pub fn offer(&self, frame: LiveFrame, at: Instant) -> bool {
+        let grid = crate::tools::sequence::luma_grid_32x32(&frame, frame.display.bounds);
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = slot.as_mut() {
+            let same_shape = held.frame.width == frame.width
+                && held.frame.height == frame.height
+                && held.frame.display.display_id == frame.display.display_id;
+            if same_shape && crate::tools::sequence::grid_changed_fraction_32x32(&held.grid, &grid) <= RING_DIFF_THRESHOLD {
+                held.at = at;
+                return false;
+            }
+        }
+        *slot = Some(RingSlot { frame, grid, at, encoded: Vec::new() });
+        true
+    }
+
+    /// Chief is about to change the screen: nothing captured before `at` may be served.
+    pub fn invalidate_at(&self, at: Instant) {
+        *self.input_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    pub fn clear(&self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn fresh_frame(&self, now: Instant) -> Option<(LiveFrame, u64)> {
+        let input_at = *self.input_at.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let held = slot.as_ref()?;
+        let age = now.saturating_duration_since(held.at);
+        let after_input = input_at.is_none_or(|input| held.at > input);
+        (age <= RING_FRESH && after_input).then(|| (held.frame.clone(), age.as_millis() as u64))
+    }
+
+    /// The JPEG of the fresh frame cropped to `crop`, encoding only when this frame has not been
+    /// encoded at this size before. `None` means no fresh frame: take a cold capture.
+    pub fn encoded(
+        &self,
+        crop: LogicalRect,
+        res: VisionResolution,
+        now: Instant,
+        encode: impl FnOnce(&LiveFrame) -> Result<EncodedFrame>,
+    ) -> Option<Result<(Arc<EncodedFrame>, FrameServe)>> {
+        let (frame, frame_age_ms) = self.fresh_frame(now)?;
+        let key = encode_key(res, crop);
+        {
+            let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = slot
+                .as_ref()
+                .filter(|held| held.frame.fingerprint == frame.fingerprint)
+                .and_then(|held| held.encoded.iter().find(|(k, _)| *k == key))
+            {
+                return Some(Ok((hit.1.clone(), FrameServe { frame_age_ms, frame_encode_skipped: true })));
+            }
+        }
+        let encoded = match encode(&frame) {
+            Ok(encoded) => Arc::new(encoded),
+            Err(error) => return Some(Err(error)),
+        };
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = slot.as_mut().filter(|held| Arc::ptr_eq(&held.frame.bgra, &frame.bgra)) {
+            held.encoded.push((key, encoded.clone()));
+        }
+        Some(Ok((encoded, FrameServe { frame_age_ms, frame_encode_skipped: false })))
+    }
+}
+
+pub fn frame_ring() -> &'static FrameRing {
+    static RING: OnceLock<FrameRing> = OnceLock::new();
+    RING.get_or_init(FrameRing::default)
+}
+
+/// A fresh ring frame, or a cold one-shot capture when the ring has none.
+pub fn latest_or_capture() -> Result<LiveFrame> {
+    match frame_ring().fresh_frame(Instant::now()) {
+        Some((frame, _)) => Ok(frame),
+        None => capture_active_display_once(),
+    }
+}
+
+fn sampler_should_run(phase: crate::state::Phase, ran: Duration) -> bool {
+    phase != crate::state::Phase::Idle && ran < RING_MAX_RUN
+}
+
+static SAMPLER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Samples the active display at 2 fps on its own thread while a voice session is active, and
+/// stops (dropping the held frame) as soon as Chief returns to Idle. Nothing runs while idle.
+pub fn start_frame_sampler(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if SAMPLER_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("chief-frame-ring".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let state = app.state::<crate::state::AppState>();
+            while sampler_should_run(state.phase(), started.elapsed()) {
+                if crate::privacy::guard_frontmost().is_ok() {
+                    if let Ok(frame) = capture_active_display_once() {
+                        frame_ring().offer(frame, Instant::now());
+                    }
+                } else {
+                    frame_ring().clear();
+                }
+                std::thread::sleep(RING_INTERVAL);
+            }
+            frame_ring().clear();
+            SAMPLER_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        SAMPLER_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// What was in front while the user spoke, captured locally (no model call) on speech onset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpeculativeContext {
+    pub pid: i32,
+    pub app_name: String,
+    pub window_title: String,
+    pub focused_role: String,
+}
+
+static SPECULATIVE: Mutex<Option<SpeculativeContext>> = Mutex::new(None);
+
+pub fn speculative_context() -> Option<SpeculativeContext> {
+    SPECULATIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn speculative_prep() {
+    let _ = std::thread::Builder::new()
+        .name("chief-speculative-prep".into())
+        .spawn(|| {
+            use crate::os::ax::AppAutomation;
+            let started = Instant::now();
+            let os = crate::os::current();
+            let Some((pid, app_name)) = os.frontmost_app() else { return };
+            let window_title = os
+                .on_screen_windows_ordered()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|w| w.pid == pid)
+                .map(|w| w.title)
+                .unwrap_or_default();
+            let focused_role = os.focused_element_for_pid(pid).map(|f| f.role).unwrap_or_default();
+            let frame_ready = frame_ring().fresh_frame(Instant::now()).is_some();
+            *SPECULATIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(SpeculativeContext {
+                pid,
+                app_name: app_name.clone(),
+                window_title,
+                focused_role: focused_role.clone(),
+            });
+            tracing::info!(
+                speculative_prep_ms = started.elapsed().as_millis() as u64,
+                app = %app_name,
+                focused_role = %focused_role,
+                frame_ready,
+                "speculative_prep"
+            );
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn solid(value: u8) -> LiveFrame {
+        let display = crate::os::coords::primary_display();
+        LiveFrame {
+            display,
+            width: 64,
+            height: 64,
+            bgra: Arc::new(vec![value; 64 * 64 * 4]),
+            fingerprint: u64::from(value),
+        }
+    }
+
+    #[test]
+    fn ring_reuses_the_jpeg_of_an_unchanged_screen_and_serves_fresh_frames_without_capture() {
+        let ring = FrameRing::default();
+        let t0 = Instant::now();
+        let crop = crate::os::coords::primary_display().bounds;
+        assert!(ring.encoded(crop, VisionResolution::Medium, t0, |_| unreachable!()).is_none(), "empty ring: cold capture");
+
+        assert!(ring.offer(solid(40), t0));
+        let encodes = std::cell::Cell::new(0);
+        let encode = |_: &LiveFrame| {
+            encodes.set(encodes.get() + 1);
+            Ok(EncodedFrame { base64: "jpeg".into(), width: 64, height: 64, bytes: 4 })
+        };
+        let (_, first) = ring.encoded(crop, VisionResolution::Medium, t0, encode).unwrap().unwrap();
+        assert!(!first.frame_encode_skipped);
+
+        let t1 = t0 + Duration::from_millis(300);
+        assert!(!ring.offer(solid(40), t1), "identical pixels are not a new frame");
+        let (_, second) = ring.encoded(crop, VisionResolution::Medium, t1 + Duration::from_millis(100), encode).unwrap().unwrap();
+        assert!(second.frame_encode_skipped, "frame_encode_skipped=true");
+        assert_eq!(second.frame_age_ms, 100, "served from RAM, no cold capture");
+        assert_eq!(encodes.get(), 1);
+
+        let (_, high) = ring.encoded(crop, VisionResolution::High, t1, encode).unwrap().unwrap();
+        assert!(!high.frame_encode_skipped, "another size is a new encode");
+
+        assert!(ring.offer(solid(200), t1 + Duration::from_millis(50)), "changed pixels replace the frame");
+        assert!(ring.fresh_frame(t1 + Duration::from_millis(50) + RING_FRESH + Duration::from_millis(1)).is_none(), "older than 500 ms");
+
+        let t2 = t1 + Duration::from_millis(60);
+        ring.invalidate_at(t2);
+        assert!(ring.fresh_frame(t2).is_none(), "never a frame from before Chief's own input");
+    }
+
+    #[test]
+    fn sampler_runs_only_during_a_session_and_resolution_steps_up_on_retry() {
+        use crate::state::Phase;
+        assert!(!sampler_should_run(Phase::Idle, Duration::ZERO));
+        assert!(sampler_should_run(Phase::Listening, Duration::from_secs(1)));
+        assert!(!sampler_should_run(Phase::Acting, RING_MAX_RUN));
+        assert_eq!(VisionResolution::for_attempt(0), VisionResolution::Medium);
+        assert_eq!(VisionResolution::for_attempt(1), VisionResolution::High);
+        assert!(VisionResolution::Medium.max_edge() < VisionResolution::High.max_edge());
+    }
 
     #[test]
     fn bgra_fingerprint_distinguishes_distinct_frames_and_encodes_jpeg_crop() {

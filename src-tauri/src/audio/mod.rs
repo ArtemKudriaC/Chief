@@ -11,7 +11,7 @@ pub mod qwen_tts;
 pub mod sentence_stream;
 mod stt;
 mod stt_cloud;
-pub use stt_cloud::stt_cost_usd;
+pub use stt_cloud::stt_cost_with_keyterms_usd;
 pub mod text_norm;
 pub mod tts;
 mod vpio;
@@ -62,6 +62,9 @@ enum Control {
         metrics: Option<Arc<VoiceTurnMetrics>>,
     },
     BargeInListen,
+    /// A HUD mic click while Chief is already listening: send what was said, or close the
+    /// empty window. Never mutes the microphone.
+    EndCapture,
     CancelFollowUp,
     EndVoiceSession,
     ConfirmListen {
@@ -140,6 +143,7 @@ impl RuntimeAudio {
         self.toggle_with(
             || {
                 let enabled = app.state::<AppState>().toggle_mic();
+                tracing::info!(enabled, phase = ?app.state::<AppState>().phase(), "mic_toggled");
                 publish_mic(app, enabled);
                 enabled
             },
@@ -199,6 +203,13 @@ impl RuntimeAudio {
     pub fn barge_in_listen(&self) {
         if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = audio.mic.send(Control::BargeInListen);
+        }
+    }
+
+    /// Ends the open listening window: submits speech already heard, otherwise returns to Idle.
+    pub fn end_capture(&self) {
+        if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = audio.mic.send(Control::EndCapture);
         }
     }
 
@@ -266,16 +277,18 @@ impl Audio {
         let worker_models = models.clone();
         let prompt = config.initial_prompt.clone();
         let worker_language = config.language.clone();
-        let worker_live_partials = config.live_partials;
+        let worker_live_partials = config.live_partials_on();
         let worker_whisper_model = config.whisper_model_path.clone();
         let worker_asr_backend = config.asr_backend.clone();
         let worker_in_flight = partial_in_flight.clone();
         let worker_generation = partial_generation.clone();
         let worker_mic = mic.clone();
         let capture_playback = playback.clone();
-        let cloud = stt_cloud::CloudStt::from_config(&config.stt_provider).map(Arc::new);
+        let cloud = stt_cloud::CloudStt::from_config(&config.stt_provider, &config.stt_keyterms).map(Arc::new);
         tracing::info!(
             stt_provider = cloud.as_ref().map_or("local", |c| c.provider()),
+            keyterms = cloud.as_ref().is_some_and(|c| c.keyterms_active()),
+            live_partials = config.live_partials_on(),
             configured = %config.stt_provider,
             "stt_provider_selected"
         );
@@ -954,12 +967,37 @@ fn capture_loop(
                         last_sequence = None;
                         target = begin_capture(&app, "hud_mic_barge_in");
                         if target.is_some() {
+                            let grace_ms = hud_barge_in_grace_ms(config.voice_followup_secs);
+                            tracing::info!(grace_ms, "capture_window_opened reason=hud_mic_barge_in");
                             rms_meter.reset();
                             level_at = Instant::now() - LEVEL_INTERVAL;
                             if let Some((wake, endpoint)) = &mut detectors {
                                 wake.reset();
-                                endpoint.reset_with_grace(DEFAULT_GRACE_MS);
+                                endpoint.reset_with_grace(grace_ms);
                             }
+                        }
+                    }
+                    Ok(Control::EndCapture) => {
+                        let speech_started = detectors.as_ref().is_some_and(|(_, endpoint)| endpoint.speech_started());
+                        match end_capture_action(target.as_ref().map(target_kind), speech_started) {
+                            EndCaptureAction::Submit => reflex_finish.store(true, Ordering::Release),
+                            EndCaptureAction::Close => {
+                                tracing::info!(reason = "mic_click", "capture_window_closed");
+                                if in_followup {
+                                    in_followup = false;
+                                    if let Some(m) = followup_metrics.take() {
+                                        m.log_followup_end("cancelled");
+                                    }
+                                    hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                                }
+                                partial_gate.reset_and_abort();
+                                finish_capture(&app, target.take(), &mut rms_meter);
+                                if let Some((wake, endpoint)) = &mut detectors {
+                                    wake.reset();
+                                    endpoint.reset();
+                                }
+                            }
+                            EndCaptureAction::Ignore => {}
                         }
                     }
                     Ok(Control::CancelFollowUp) if in_followup => {
@@ -1268,6 +1306,7 @@ fn capture_loop(
                     match outcome {
                         Utterance::Waiting => {}
                         Utterance::Empty => {
+                            tracing::info!(reason = "no_speech", "capture_window_expired");
                             let was_confirm = matches!(target, Some(Target::Confirmation(_)));
                             let was_barge_in = matches!(target, Some(Target::BargeIn));
                             if was_barge_in {
@@ -1637,6 +1676,7 @@ fn capture_loop(
                 match event {
                     Utterance::Waiting => {}
                     Utterance::Empty => {
+                        tracing::info!(reason = "no_speech", "capture_window_expired");
                         let was_barge_in = matches!(target, Some(Target::BargeIn));
                         if was_barge_in {
                             barge_in_busy.store(false, Ordering::Release);
@@ -1836,10 +1876,18 @@ fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
             Ok(guard) => (guard, generation),
             Err(_) => {
                 let generation = crate::interrupt_turn(app, reason);
-                (state.turn.clone().blocking_lock_owned(), generation)
+                // Bounded: an interrupted turn that never lets go must not freeze the mic loop.
+                match lock_turn_within(&state.turn, TURN_RELEASE_WAIT) {
+                    Some(guard) => (guard, generation),
+                    None => {
+                        tracing::warn!(reason, wait_ms = TURN_RELEASE_WAIT.as_millis() as u64, "capture_refused cause=turn_still_running");
+                        return None;
+                    }
+                }
             }
         };
         if !state.begin_capture(generation) {
+            tracing::info!(reason, phase = ?state.phase(), "capture_refused cause=state_changed");
             return None;
         }
         crate::show_hud(app);
@@ -1853,6 +1901,60 @@ fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
         crate::os::cue(false);
     }
     Some(target)
+}
+
+const TURN_RELEASE_WAIT: Duration = Duration::from_secs(3);
+
+fn lock_turn_within(
+    turn: &Arc<tokio::sync::Mutex<()>>,
+    wait: Duration,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Ok(guard) = turn.clone().try_lock_owned() {
+            return Some(guard);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A HUD mic click opens a window the user asked for on purpose, so it gets the follow-up
+/// window's length rather than the 2.5 s wake-word grace.
+fn hud_barge_in_grace_ms(followup_secs: u64) -> u32 {
+    (followup_secs.clamp(5, 30) * 1000) as u32
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Turn,
+    Confirmation,
+    BargeIn,
+}
+
+fn target_kind(target: &Target) -> TargetKind {
+    match target {
+        Target::Turn(_) => TargetKind::Turn,
+        Target::Confirmation(_) => TargetKind::Confirmation,
+        Target::BargeIn => TargetKind::BargeIn,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndCaptureAction {
+    Submit,
+    Close,
+    Ignore,
+}
+
+fn end_capture_action(target: Option<TargetKind>, speech_started: bool) -> EndCaptureAction {
+    match (target, speech_started) {
+        (Some(TargetKind::Turn), true) => EndCaptureAction::Submit,
+        (Some(TargetKind::Turn | TargetKind::Confirmation), false) => EndCaptureAction::Close,
+        _ => EndCaptureAction::Ignore,
+    }
 }
 
 fn finish_capture(app: &AppHandle, target: Option<Target>, rms_meter: &mut RmsMeter) {
@@ -2109,7 +2211,7 @@ fn transcribe(
                 let stt_final_ms = stt_started.elapsed().as_millis() as u64;
                 let cost_usd = match (&brain, &cloud) {
                     (Some(brain), Some(cloud)) if billed_sec > 0.0 => {
-                        match brain.record_stt_blocking(cloud.provider(), billed_sec) {
+                        match brain.record_stt_blocking(cloud.provider(), billed_sec, cloud.keyterms_active()) {
                             Ok(charge) => {
                                 cloud.set_over_soft_cap(charge.over_soft_cap);
                                 charge.cost_usd
@@ -2210,7 +2312,7 @@ fn bill_abandoned_cloud(app: &AppHandle, cloud: Option<&stt_cloud::CloudStt>) {
         return;
     }
     if let Some(brain) = app.try_state::<Brain>() {
-        match brain.record_stt_blocking(cloud.provider(), billed) {
+        match brain.record_stt_blocking(cloud.provider(), billed, cloud.keyterms_active()) {
             Ok(charge) => cloud.set_over_soft_cap(charge.over_soft_cap),
             Err(error) => tracing::warn!(%error, "Could not record STT spend"),
         }
@@ -2341,6 +2443,29 @@ fn strip_wake_prefix(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_turn_returns_the_mic_to_listening_for_the_next_phrase() {
+        // 16:33:48: the HUD mic barge-in opened a 2.5 s window; a click inside it muted Chief.
+        assert!(hud_barge_in_grace_ms(5) >= 5000, "the window outlasts the wake-word grace");
+        assert_eq!(hud_barge_in_grace_ms(60), 30_000);
+        assert_eq!(end_capture_action(Some(TargetKind::Turn), true), EndCaptureAction::Submit);
+        assert_eq!(end_capture_action(Some(TargetKind::Turn), false), EndCaptureAction::Close);
+        assert_eq!(end_capture_action(None, false), EndCaptureAction::Ignore);
+        assert_eq!(end_capture_action(Some(TargetKind::BargeIn), true), EndCaptureAction::Ignore);
+
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        let held = turn.clone().try_lock_owned().unwrap();
+        let started = Instant::now();
+        assert!(lock_turn_within(&turn, Duration::from_millis(40)).is_none(), "a stuck turn cannot freeze the loop");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+        });
+        assert!(lock_turn_within(&turn, Duration::from_secs(2)).is_some(), "an interrupted turn hands over the lock");
+        releaser.join().unwrap();
+    }
 
     fn min_silence_ms(configured: u32) -> u32 {
         std::env::var("CHIEF_MIN_SILENCE_MS")

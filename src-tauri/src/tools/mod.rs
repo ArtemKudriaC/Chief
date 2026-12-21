@@ -143,6 +143,7 @@ impl Operation {
 
 #[derive(Default)]
 pub struct ToolSession {
+    vision_captures: usize,
     live_screen_index: Option<screen_index::ScreenIndex>,
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
     som_tags: Vec<screen_index::SomTag>,
@@ -354,7 +355,7 @@ impl Registry {
                             _ => screen::ScreenTarget::FrontWindow,
                         };
                         let (out, _, window_frame) =
-                            screen::run_capture_screen_tool(target, None).await?;
+                            screen::run_capture_screen_tool(target, None, crate::os::live_capture::VisionResolution::Medium).await?;
                         if let Some(frame) = window_frame {
                             session.set_captured_window(frame);
                         } else {
@@ -499,6 +500,13 @@ impl Registry {
 }
 
 impl ToolSession {
+    /// MEDIUM for the first `capture_screen` of a turn, HIGH for every retry after it.
+    pub fn next_vision_resolution(&mut self) -> crate::os::live_capture::VisionResolution {
+        let res = crate::os::live_capture::VisionResolution::for_attempt(self.vision_captures);
+        self.vision_captures += 1;
+        res
+    }
+
     pub fn mark_untrusted_content(&mut self) {
         self.untrusted_content = true;
     }

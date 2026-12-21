@@ -94,6 +94,18 @@ fn names_app(word: &str, running_app_names: &[&str]) -> bool {
         })
 }
 
+/// "напиши привет в Swag": a preposition before a capitalized or Latin word names a target app.
+/// Chief cannot tell an app it does not know from text, so it never types such a request into
+/// whatever window happens to be in front; the router resolves (or refuses) the target instead.
+fn names_unknown_target(payload: &str) -> bool {
+    let words: Vec<&str> = payload.split_whitespace().collect();
+    words.windows(2).any(|pair| {
+        let target = pair[1].trim_matches(|ch: char| !ch.is_alphanumeric());
+        TARGET_PREPOSITIONS.contains(&norm_word(pair[0]).as_str())
+            && target.chars().next().is_some_and(|ch| ch.is_uppercase() || ch.is_ascii_alphabetic())
+    })
+}
+
 pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<InputCommand> {
     let prompt = prompt.trim();
     let words = words_with_offsets(prompt);
@@ -138,6 +150,7 @@ pub fn parse_input_command(prompt: &str, running_app_names: &[&str]) -> Option<I
         || payload_words.windows(2).any(|pair| {
             TARGET_PREPOSITIONS.contains(&pair[0].as_str()) && names_app(&pair[1], running_app_names)
         })
+        || names_unknown_target(&payload)
     {
         return None;
     }
@@ -298,10 +311,14 @@ mod tests {
             "напечатай отчёт и удали черновик",
             "type of document is this?",
             "что такое напечатай",
+            "Напиши привет в Swag",
+            "напечатай «Привет» в Swag.",
+            "напиши привет в swag",
         ] {
             assert_eq!(parse_input_command(prompt, &["Google Chrome", "Notes"]), None, "{prompt}");
         }
         assert_eq!(typed(&format!("напечатай {}", "а".repeat(MAX_TYPED_CHARS + 1))), None);
+        assert_eq!(typed("напиши встреча в пятницу").as_deref(), Some("встреча в пятницу"), "a lowercase noun is text, not an app");
     }
 
     fn focus(app_name: &str) -> FocusState<'_> {
