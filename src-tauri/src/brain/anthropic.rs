@@ -124,18 +124,12 @@ impl Anthropic {
     }
 
     pub async fn count(&self, key: &str, request: &Value) -> Result<u64> {
-        let mut body = request.clone();
-        let fields = body
-            .as_object_mut()
-            .context("Expected a Messages request")?;
-        for field in ["stream", "max_tokens"] {
-            fields.remove(field);
-        }
+        let body = count_tokens_body(request)?;
         let response = self
             .request("/v1/messages/count_tokens", key, &body)?
             .send()
             .await?;
-        let response = check_status(response)?;
+        let response = check_status(response).await?;
         let result: Value = response
             .json()
             .await
@@ -174,12 +168,26 @@ impl Anthropic {
     }
 }
 
-fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
-    if !response.status().is_success() {
-        bail!(
-            "Anthropic token count failed with HTTP {}",
-            response.status()
-        );
+pub(crate) fn count_tokens_body(request: &Value) -> Result<Value> {
+    let mut body = request.clone();
+    let fields = body
+        .as_object_mut()
+        .context("Expected a Messages request")?;
+    for field in ["stream", "max_tokens"] {
+        fields.remove(field);
+    }
+    Ok(body)
+}
+
+async fn check_status(response: reqwest::Response) -> Result<reqwest::Response> {
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        if !snippet.is_empty() {
+            tracing::warn!(%status, body = %snippet, "Anthropic token count rejected");
+        }
+        bail!("Anthropic token count failed with HTTP {status}");
     }
     Ok(response)
 }
@@ -272,29 +280,85 @@ pub fn request_body_with_options(
         "type": "text",
         "text": dynamic_ctx,
     }));
-    // Anthropic only permits `tool_choice: any` when extended/adaptive thinking is disabled (Haiku).
-    let tool_choice_type = if require_tool_use && model == Model::Haiku && !tools.is_empty() {
-        "any"
+    // Anthropic rejects `thinking: adaptive` when the active turn already contains assistant
+    // `tool_use` messages without leading `thinking` blocks (mid-turn Haiku -> Sonnet escalation),
+    // and rejects `thinking: disabled` on Sonnet 5.5 (requiring `thinking: between_tools` instead).
+    // `tool_choice: any` is only allowed on Haiku (non-thinking).
+    let mid_turn_from_non_thinking = has_unthought_assistant_tool_use(messages);
+    let thinking_type = if model == Model::Haiku {
+        "disabled"
+    } else if mid_turn_from_non_thinking {
+        "between_tools"
     } else {
-        "auto"
+        "adaptive"
     };
+    let use_adaptive_thinking = thinking_type == "adaptive";
+    let tool_choice_type =
+        if require_tool_use && model == Model::Haiku && !tools.is_empty() {
+            "any"
+        } else {
+            "auto"
+        };
+    let mut sanitized_messages = messages.to_vec();
+    if !use_adaptive_thinking {
+        strip_thinking_blocks(&mut sanitized_messages);
+    }
     let mut body = json!({
         "model": model.id(),
         "max_tokens": MAX_OUTPUT,
         "stream": true,
-        "thinking": {"type": if model == Model::Haiku { "disabled" } else { "adaptive" }},
+        "thinking": {"type": thinking_type},
         "system": system,
-        "messages": messages,
+        "messages": sanitized_messages,
         "tools": tools,
         "tool_choice": {"type": tool_choice_type, "disable_parallel_tool_use": true}
     });
-    if model != Model::Haiku {
+    if use_adaptive_thinking {
         body["output_config"] = json!({"effort": "low"});
     }
     if let Some(messages) = body["messages"].as_array_mut() {
         crate::redact::redact_message_text(messages);
     }
     body
+}
+
+/// Returns `true` when the active turn (messages after the latest non-`tool_result` user message)
+/// contains an assistant `tool_use` message that does not start with a `thinking` /
+/// `redacted_thinking` block — e.g. mid-turn escalation from Haiku to Sonnet.
+pub(crate) fn has_unthought_assistant_tool_use(messages: &[Value]) -> bool {
+    let active_start = messages
+        .iter()
+        .rposition(|msg| {
+            msg["role"] == "user"
+                && !msg["content"].as_array().is_some_and(|blocks| {
+                    !blocks.is_empty() && blocks.iter().all(|b| b["type"] == "tool_result")
+                })
+        })
+        .unwrap_or(0);
+    messages[active_start..].iter().any(|msg| {
+        if msg["role"] != "assistant" {
+            return false;
+        }
+        let Some(blocks) = msg["content"].as_array() else {
+            return false;
+        };
+        let has_tool_use = blocks.iter().any(|b| b["type"] == "tool_use");
+        let starts_with_thinking = blocks.first().is_some_and(|b| {
+            matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+        });
+        has_tool_use && !starts_with_thinking
+    })
+}
+
+fn strip_thinking_blocks(messages: &mut [Value]) {
+    for msg in messages {
+        if msg["role"] != "assistant" {
+            continue;
+        }
+        if let Some(blocks) = msg["content"].as_array_mut() {
+            blocks.retain(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -765,5 +829,70 @@ mod tests {
         assert_eq!(auto["system"][0], any["system"][0], "static system block");
         assert_eq!(auto["system"][1], any["system"][1], "memory block");
         assert_eq!(serde_json::to_string(&any["tools"]).unwrap().len(), 7496, "Haiku tools pin unchanged");
+    }
+
+    #[test]
+    fn mid_turn_haiku_to_sonnet_escalation_builds_valid_messages_and_count_tokens_payloads() {
+        let tools = vec![json!({"name": "ui_act"}), json!({"name": "capture_screen"})];
+        // Round 1 on Haiku with tool_choice: any
+        let round1_msgs = vec![json!({"role": "user", "content": "Нажимай кнопки от 1 до 6"})];
+        let haiku_req = request_body_with_options(
+            Model::Haiku,
+            &round1_msgs,
+            tools.clone(),
+            "",
+            false,
+            None,
+            true,
+        );
+        assert_eq!(haiku_req["tool_choice"]["type"], "any");
+        assert_eq!(haiku_req["thinking"]["type"], "disabled");
+
+        // Fresh Sonnet Round 1 (no unthought assistant tool_use) keeps adaptive thinking + output_config.
+        let fresh_sonnet = request_body_with_options(
+            Model::Sonnet,
+            &round1_msgs,
+            tools.clone(),
+            "",
+            false,
+            None,
+            true,
+        );
+        assert_eq!(fresh_sonnet["tool_choice"]["type"], "auto");
+        assert_eq!(fresh_sonnet["thinking"]["type"], "adaptive");
+        assert_eq!(fresh_sonnet["output_config"]["effort"], "low");
+
+        // Mid-turn escalation: Haiku emitted assistant tool_use without thinking blocks, then tool_result.
+        let escalated_msgs = vec![
+            json!({"role": "user", "content": "Нажимай кнопки от 1 до 6"}),
+            json!({"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "ui_act", "input": {"steps": []}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "is_error": true, "content": "error"}
+            ]}),
+        ];
+        assert!(has_unthought_assistant_tool_use(&escalated_msgs));
+        let sonnet_req = request_body_with_options(
+            Model::Sonnet,
+            &escalated_msgs,
+            tools,
+            "",
+            false,
+            None,
+            true, // even if caller passed true, Sonnet must stay auto
+        );
+        assert_eq!(sonnet_req["tool_choice"]["type"], "auto");
+        assert_eq!(sonnet_req["thinking"]["type"], "between_tools");
+        assert!(sonnet_req.get("output_config").is_none());
+
+        // `count_tokens_body` strips stream/max_tokens and keeps the exact valid continuation payload.
+        let count_req = count_tokens_body(&sonnet_req).expect("valid count_tokens body");
+        assert!(count_req.get("stream").is_none());
+        assert!(count_req.get("max_tokens").is_none());
+        assert_eq!(count_req["tool_choice"]["type"], "auto");
+        assert_eq!(count_req["thinking"]["type"], "between_tools");
+        assert!(count_req.get("output_config").is_none());
+        assert_eq!(count_req["messages"].as_array().unwrap().len(), 3);
     }
 }

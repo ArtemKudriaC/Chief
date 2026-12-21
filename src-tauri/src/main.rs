@@ -101,6 +101,11 @@ fn card_action(app: AppHandle, card_id: String, action_id: String) {
     match action_id.as_str() {
         CONFIRM_YES | CONFIRM_NO => {
             let approved = action_id == CONFIRM_YES;
+            if approved {
+                // Immediately reset pointer_guard deltas/tripped state and arm the post-approval
+                // grace window so clicking Approve on Chief's card never trips `user_pointer`.
+                os::pointer_guard::note_user_approval();
+            }
             if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
                 audio.stop_confirm_listen(card_id.clone());
             }

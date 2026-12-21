@@ -472,9 +472,7 @@ pub async fn capture_screen_at_size(
             used_full_screen,
         );
         if window_frame.is_some() {
-            context_line.push_str(&format!(
-                " (image size: {width}x{height} px; target by screenshot pixel x/y — prior node_id values are stale; invoke ui_act directly with zero text before the tool call)"
-            ));
+            context_line.push_str(&format!(" (image size: {width}x{height} px)"));
         }
         let hud_label = if used_full_screen {
             "Screen".into()
