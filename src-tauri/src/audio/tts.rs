@@ -63,6 +63,9 @@ pub(crate) enum VoiceRoute {
 }
 
 pub(crate) fn select_voice_route(config: &AudioConfig, text: &str) -> VoiceRoute {
+    if !config.tts_active() {
+        return VoiceRoute::Off;
+    }
     let lang = language(text);
     let piper_id = match lang {
         Language::Russian => config.russian_voice.clone(),
@@ -519,6 +522,7 @@ pub struct Playback {
     halted: Arc<AtomicBool>,
     qwen: Arc<QwenTtsProvider>,
     provider_kind: TtsProviderKind,
+    tts_enabled: bool,
     aec: Option<Arc<Processor>>,
 }
 
@@ -540,6 +544,7 @@ impl Playback {
             halted: Arc::new(AtomicBool::new(false)),
             qwen: Arc::new(QwenTtsProvider::from_config(&AudioConfig::default())),
             provider_kind: TtsProviderKind::Qwen,
+            tts_enabled: false,
             aec: None,
         };
         (playback, receiver)
@@ -558,6 +563,7 @@ impl Playback {
         let halted = Arc::new(AtomicBool::new(false));
         let qwen = Arc::new(QwenTtsProvider::from_config(&config));
         let provider_kind = config.tts_provider;
+        let tts_enabled = config.tts_active();
         let gain_bg = target_gain.clone();
         let bus_bg = duplex_bus.clone();
         let speaking_bg = speaking.clone();
@@ -587,6 +593,7 @@ impl Playback {
             halted,
             qwen,
             provider_kind,
+            tts_enabled,
             aec: Some(aec),
         })
     }
@@ -595,7 +602,7 @@ impl Playback {
     /// enters `Listening` so model load (~310ms) overlaps with speech + Whisper + Claude.
     /// Dispatches to the Tokio playback actor so it is safe to call from OS audio threads.
     pub fn prewarm_sidecar(&self) {
-        if self.provider_kind == TtsProviderKind::Qwen {
+        if self.tts_enabled && self.provider_kind == TtsProviderKind::Qwen {
             let _ = self.sender.send(Job::PrewarmSidecar);
         }
     }
@@ -1550,11 +1557,11 @@ async fn playback_actor(
                 output_rms.store(0, Ordering::Relaxed);
             }
             Job::PrewarmSidecar => {
-                if config.tts_provider == TtsProviderKind::Qwen {
+                if config.tts_active() && config.tts_provider == TtsProviderKind::Qwen {
                     qwen_provider.prewarm();
                 }
             }
-            Job::Prewarm(ticket) if !ticket.cancelled() => match config.tts_provider {
+            Job::Prewarm(ticket) if !ticket.cancelled() && config.tts_active() => match config.tts_provider {
                 TtsProviderKind::Qwen => {
                     qwen_provider.prewarm();
                 }
@@ -2682,6 +2689,9 @@ mod tests {
     #[test]
     fn routes_tts_provider_and_language_voices_cleanly() {
         let mut cfg = AudioConfig::default();
+        assert!(!cfg.tts_enabled, "silent by default");
+        assert_eq!(select_voice_route(&cfg, "Привет."), VoiceRoute::Off);
+        cfg.tts_enabled = true;
         assert_eq!(cfg.tts_provider, TtsProviderKind::Qwen);
         assert_eq!(cfg.qwen_voice, qwen_tts::DEFAULT_QWEN_VOICE);
         assert_eq!(cfg.tts_idle_unload_secs, qwen_tts::DEFAULT_IDLE_UNLOAD_SECS);

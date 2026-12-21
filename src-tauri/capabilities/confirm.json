@@ -1,0 +1,6 @@
+{
+  "identifier": "confirm",
+  "description": "Compact near-cursor confirmation popover window.",
+  "windows": ["confirm"],
+  "permissions": ["core:default"]
+}

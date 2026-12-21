@@ -869,6 +869,7 @@ pub fn requests_submit(prompt: &str) -> bool {
         .max()
         .map(|at| &unquoted[at..]);
     tail.is_some_and(|clause| matches!(parse_input_command(clause, &[]), Some(InputCommand::Submit)))
+        || matches!(parse_input_command(&unquoted, &[]), Some(InputCommand::Submit))
 }
 
 pub fn requests_text_entry(prompt: &str) -> bool {

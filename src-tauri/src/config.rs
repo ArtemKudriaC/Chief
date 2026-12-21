@@ -85,6 +85,9 @@ pub struct AudioConfig {
     /// whenever a cloud STT provider is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_partials: Option<bool>,
+    /// Opt-in voice synthesis (TTS). Off by default (silent visual mode): Chief never opens
+    /// TTS WebSockets, spawns speech workers, or plays spoken audio unless explicitly enabled.
+    pub tts_enabled: bool,
     pub tts_provider: TtsProvider,
     pub qwen_voice: String,
     pub tts_idle_unload_secs: u64,
@@ -130,6 +133,9 @@ pub struct AudioConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TtsConfig {
+    /// Explicit override for enabling/disabling TTS (`[tts] tts_enabled = true` or `enabled = true`).
+    #[serde(default, alias = "enabled", skip_serializing_if = "Option::is_none")]
+    pub tts_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<TtsProvider>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,6 +154,7 @@ pub struct TtsConfig {
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
+            tts_enabled: None,
             provider: None,
             voice: None,
             voice_replies: false,
@@ -307,6 +314,11 @@ impl AudioConfig {
     pub fn live_partials_on(&self) -> bool {
         self.live_partials.unwrap_or(self.stt_provider != "local")
     }
+
+    /// True only when the user explicitly enabled TTS and selected a non-`Off` provider.
+    pub fn tts_active(&self) -> bool {
+        self.tts_enabled && self.tts_provider != TtsProvider::Off
+    }
 }
 
 impl Default for AudioConfig {
@@ -317,6 +329,7 @@ impl Default for AudioConfig {
             initial_prompt: DEFAULT_INITIAL_PROMPT.into(),
             language: "ru".into(),
             live_partials: None,
+            tts_enabled: false,
             tts_provider: TtsProvider::Qwen,
             qwen_voice: crate::audio::qwen_tts::DEFAULT_QWEN_VOICE.into(),
             tts_idle_unload_secs: crate::audio::qwen_tts::DEFAULT_IDLE_UNLOAD_SECS,
@@ -437,6 +450,9 @@ impl Config {
                     path
                 }
             });
+        if let Some(enabled) = cfg.tts.tts_enabled {
+            cfg.audio.tts_enabled = enabled;
+        }
         if let Some(provider) = cfg.tts.provider {
             cfg.audio.tts_provider = provider;
         }
@@ -487,6 +503,9 @@ impl Config {
 
     /// Keeps the derived `AudioConfig` TTS mirrors in step with `[tts]` after settings edits.
     pub fn sync_tts_mirrors(&mut self) {
+        if let Some(enabled) = self.tts.tts_enabled {
+            self.audio.tts_enabled = enabled;
+        }
         self.audio.tts_voice_replies = self.tts.voice_replies;
         self.audio.tts_temperature = self.tts.temperature;
         self.audio.tts_top_p = self.tts.top_p;
@@ -494,6 +513,10 @@ impl Config {
         self.audio.tts_instruct = self.tts.instruct.clone();
         self.audio.tts_fallback_provider = self.tts.fallback_provider.clone();
         self.audio.tts_fallback_voice = self.tts.fallback_voice.clone();
+    }
+
+    pub fn tts_enabled(&self) -> bool {
+        self.audio.tts_active()
     }
 
     /// Resolves the configured Whisper model path (or the default location).
@@ -597,6 +620,8 @@ mod tests {
     fn empty_file_is_all_defaults() {
         let cfg = Config::parse("").unwrap();
         assert_eq!(cfg, Config::default());
+        assert!(!cfg.audio.tts_enabled, "TTS must be off by default (silent visual mode)");
+        assert!(!cfg.tts_enabled(), "Config::tts_enabled() must default to false");
         assert_eq!(cfg.audio.tts_provider, TtsProvider::Qwen);
         assert_eq!(cfg.audio.qwen_voice, crate::audio::qwen_tts::DEFAULT_QWEN_VOICE);
         assert_eq!(cfg.audio.tts_idle_unload_secs, 180);

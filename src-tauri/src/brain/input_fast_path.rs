@@ -220,7 +220,7 @@ pub fn fallback_reason_for(command: &InputCommand, focus: &FocusState, context_a
         None
     } else if *command == InputCommand::Submit && !context_active {
         Some("no_active_context")
-    } else if crate::os::ax::is_messaging_app(focus.app_name) {
+    } else if *command == InputCommand::Submit && crate::os::ax::is_messaging_app(focus.app_name) {
         Some("messaging_app")
     } else if focus.confirmation_pending {
         Some("confirmation_pending")
@@ -371,6 +371,21 @@ mod tests {
         assert_eq!(fallback_reason(&FocusState { own_app: true, ..focus("Chief") }), Some("chief_frontmost"));
         assert_eq!(fallback_reason(&focus("Telegram")), Some("messaging_app"));
         assert_eq!(fallback_reason(&focus("Slack")), Some("messaging_app"));
+        assert_eq!(
+            fallback_reason_for(&InputCommand::Type("привет".into()), &focus("Telegram"), false),
+            None,
+            "typing draft text into a focused Telegram composer must run without pressing Return"
+        );
+        assert_eq!(
+            fallback_reason_for(&InputCommand::Type("привет".into()), &FocusState { editable: false, ..focus("Telegram") }, false),
+            Some("no_editable_focus"),
+            "typing in Telegram without editable focus still falls back to router"
+        );
+        assert_eq!(
+            fallback_reason_for(&InputCommand::Submit, &focus("Telegram"), true),
+            Some("messaging_app"),
+            "Submit/Return in Telegram stays fail-closed and never bypasses confirmation"
+        );
         assert_eq!(fallback_reason(&FocusState { confirmation_pending: true, ..focus("Claude") }), Some("confirmation_pending"));
         assert_eq!(fallback_reason(&FocusState { secure: true, ..focus("Safari") }), Some("secure_field"));
         assert_eq!(fallback_reason(&FocusState { editable: false, ..focus("Finder") }), Some("no_editable_focus"));

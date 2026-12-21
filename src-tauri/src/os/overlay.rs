@@ -33,8 +33,19 @@ pub struct ActiveHighlightTarget {
 #[derive(Default)]
 struct OverlayRuntimeState {
     ready: AtomicBool,
+    reply_visible: AtomicBool,
+    cursor_visible: AtomicBool,
     pending: Mutex<Vec<OverlayCommand>>,
     active_highlights: Mutex<Vec<ActiveHighlightTarget>>,
+}
+
+pub fn reply_visible() -> bool {
+    overlay_state().reply_visible.load(Ordering::Acquire)
+}
+
+pub fn reply_fade_ms(text: &str) -> u64 {
+    let chars = text.trim().chars().count() as u64;
+    (4_500 + chars * 35).clamp(4_500, 12_000)
 }
 
 pub fn single_active_highlight() -> Option<ActiveHighlightTarget> {
@@ -112,6 +123,25 @@ pub enum OverlayCommand {
         color: String,
         ttl_ms: u64,
     },
+    /// Moves Chief's virtual agent cursor to `point` (display-local logical pts).
+    /// When `pulse` is true, plays a short click pulse (`scale 0.88 -> 1.0` + thin ring).
+    CursorMove {
+        point: DisplayLocalPoint,
+        pulse: bool,
+    },
+    /// Smoothly fades out Chief's virtual cursor (called on Idle).
+    CursorHide,
+    /// Streams floating Skydive reply typography directly over the screen (click-through).
+    ReplyText {
+        delta: String,
+        reset: bool,
+    },
+    /// Arms smooth auto-fadeout for the floating reply text after the reply finishes.
+    ReplyFinish {
+        auto_fade_ms: u64,
+    },
+    /// Immediately clears the floating reply text (on new turn or Esc).
+    ReplyClear,
     Clear,
 }
 
@@ -301,7 +331,7 @@ pub fn show_highlight<R: Runtime>(
 /// - `kind = "ripple"`: instant non-blocking click ripple for safe read-nav clicks (0ms delay).
 /// - `kind = "reticle"`: clear targeting reticle shown ~200ms prior to a mutating click.
 /// - `kind = "drag"`: `from -> to` trajectory line + reticle shown ~200ms prior to a drag.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn show_action_preview<R: Runtime>(
     app: &AppHandle<R>,
     display: DisplayGeometry,
@@ -356,14 +386,96 @@ pub fn show_callout<R: Runtime>(
     Ok(id)
 }
 
-/// Immediately clears all active overlay annotations and hides the overlay window.
+/// Moves Chief's click-through virtual agent cursor to global logical `point` with zero blocking
+/// delay. When `pulse` is true, renders a brief click feedback pulse at the hotspot tip.
+pub fn show_cursor<R: Runtime>(
+    app: &AppHandle<R>,
+    point: LogicalPoint,
+    pulse: bool,
+) -> Result<()> {
+    let displays = crate::os::coords::active_displays();
+    let display = crate::os::coords::display_for_point(&displays, point)
+        .unwrap_or_else(crate::os::coords::primary_display);
+    let local = DisplayLocalPoint {
+        x: point.x - display.bounds.x,
+        y: point.y - display.bounds.y,
+    };
+    overlay_state().cursor_visible.store(true, Ordering::Release);
+    dispatch_to_overlay_nonblocking(
+        app,
+        display,
+        OverlayCommand::CursorMove {
+            point: local,
+            pulse,
+        },
+    )
+}
+
+/// Smoothly fades out Chief's virtual agent cursor without disturbing floating reply text.
+pub fn hide_cursor<R: Runtime>(app: &AppHandle<R>) {
+    let state = overlay_state();
+    if !state.cursor_visible.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::CursorHide);
+}
+
+/// Streams a floating Skydive-style reply delta directly onto the active display (click-through).
+pub fn stream_reply<R: Runtime>(app: &AppHandle<R>, delta: String, reset: bool) {
+    if reset && delta.is_empty() {
+        clear_reply(app);
+        return;
+    }
+    let displays = crate::os::coords::active_displays();
+    #[cfg(target_os = "macos")]
+    let display = crate::os::ax::macos_impl::current_cg_cursor_location()
+        .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)))
+        .and_then(|pt| crate::os::coords::display_for_point(&displays, pt))
+        .unwrap_or_else(crate::os::coords::primary_display);
+    #[cfg(not(target_os = "macos"))]
+    let display = displays
+        .into_iter()
+        .next()
+        .unwrap_or_else(crate::os::coords::primary_display);
+    overlay_state().reply_visible.store(true, Ordering::Release);
+    let _ = dispatch_to_overlay_nonblocking(
+        app,
+        display,
+        OverlayCommand::ReplyText { delta, reset },
+    );
+}
+
+/// Arms smooth auto-fadeout for the currently displayed floating reply overlay.
+pub fn finish_reply<R: Runtime>(app: &AppHandle<R>, auto_fade_ms: u64) {
+    if !overlay_state().reply_visible.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = app.emit_to(
+        OVERLAY_LABEL,
+        OVERLAY_EVENT,
+        &OverlayCommand::ReplyFinish {
+            auto_fade_ms: auto_fade_ms.clamp(2500, 20_000),
+        },
+    );
+}
+
+/// Immediately hides the floating reply overlay (e.g. on Esc or start of a new turn).
+pub fn clear_reply<R: Runtime>(app: &AppHandle<R>) {
+    overlay_state().reply_visible.store(false, Ordering::Release);
+    let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::ReplyClear);
+}
+
+/// Immediately clears all active overlay annotations, cursor, and reply text and hides the overlay window.
 pub fn clear_overlay<R: Runtime>(app: &AppHandle<R>) {
-    overlay_state()
+    let state = overlay_state();
+    state.reply_visible.store(false, Ordering::Release);
+    state.cursor_visible.store(false, Ordering::Release);
+    state
         .pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    overlay_state()
+    state
         .active_highlights
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -378,6 +490,46 @@ pub fn clear_overlay<R: Runtime>(app: &AppHandle<R>) {
             let _ = w.hide();
         }
     });
+}
+
+/// Non-blocking overlay dispatch for high-frequency streaming tokens and virtual cursor moves
+/// so neither LLM token streaming nor `fast_path`/`ui_act` clicks ever block on main-thread UI IPC.
+fn dispatch_to_overlay_nonblocking<R: Runtime>(
+    app: &AppHandle<R>,
+    target_display: DisplayGeometry,
+    cmd: OverlayCommand,
+) -> Result<()> {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if handle.get_webview_window(OVERLAY_LABEL).is_none() {
+            if let Err(err) = create_overlay_window(&handle) {
+                tracing::warn!(%err, "Failed to lazily create overlay window");
+                return;
+            }
+        }
+        if let Some(w) = handle.get_webview_window(OVERLAY_LABEL) {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = macos_panel::align_and_show(&w, &target_display);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = target_display;
+                let _ = w.show();
+            }
+        }
+    });
+    let state = overlay_state();
+    if !state.ready.load(Ordering::Acquire) {
+        let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(cmd.clone());
+        if pending.len() > 24 {
+            let overflow = pending.len() - 24;
+            pending.drain(..overflow);
+        }
+    }
+    app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &cmd)?;
+    Ok(())
 }
 
 fn dispatch_to_overlay<R: Runtime>(
@@ -496,7 +648,12 @@ fn dispatch_to_overlay<R: Runtime>(
                 "Dispatched overlay ActionPreview"
             );
         }
-        OverlayCommand::Clear => {}
+        OverlayCommand::CursorMove { .. }
+        | OverlayCommand::CursorHide
+        | OverlayCommand::ReplyText { .. }
+        | OverlayCommand::ReplyFinish { .. }
+        | OverlayCommand::ReplyClear
+        | OverlayCommand::Clear => {}
     }
 
     app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &cmd)?;

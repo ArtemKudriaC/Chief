@@ -22,10 +22,7 @@ use super::{
 use crate::{
     audio::{sentence_stream::IncrementalSentenceSplitter, tts::SpeechTurn},
     config::Config,
-    hud::{
-        self, Action, ActionStyle, Card, CardBody, ChiefEvent, Confirmations, CONFIRM_NO,
-        CONFIRM_YES,
-    },
+    hud::{self, ChiefEvent, Confirmations},
     region::{RegionCapture, RegionStore},
     socket::MAX_PROMPT_BYTES,
     state::{AppState, Phase},
@@ -292,6 +289,7 @@ impl Brain {
                     if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
                         audio.stop_confirm_listen(id.clone());
                     }
+                    crate::os::confirm_panel::hide_confirm(app);
                     hud::emit(app, ChiefEvent::DismissCard { id });
                     return Ok(if approved { "Approved" } else { "Declined" }.into());
                 }
@@ -300,13 +298,11 @@ impl Brain {
 
         let state = app.state::<AppState>();
         let voice = guard.is_some();
-        let voice_replies = app
-            .state::<crate::config::LiveConfig>()
-            .get()
-            .tts
-            .voice_replies;
-        let silent_action = action_turn_is_silent(voice_replies, prompt);
-        let (enable_tts, enable_followup) = turn_audio_policy_for(voice, whisper_mode);
+        let live_cfg = app.state::<crate::config::LiveConfig>().get();
+        let tts_enabled = live_cfg.tts_enabled();
+        let voice_replies = live_cfg.tts.voice_replies;
+        let silent_action = !tts_enabled || action_turn_is_silent(voice_replies, prompt);
+        let (enable_tts, enable_followup) = turn_audio_policy_for(voice, whisper_mode, tts_enabled);
         let speech = if enable_tts { speech } else { None };
         hud::emit(
             app,
@@ -332,6 +328,7 @@ impl Brain {
         let previous_prompt = super::reflect::swap_previous_prompt(prompt);
         let memory_saves_before = crate::memory::auto_saves();
         for id in confirmations.reject_all() {
+            crate::os::confirm_panel::hide_confirm(app);
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
         let entered = if voice {
@@ -429,6 +426,7 @@ impl Brain {
         }
         drop(speech);
         for id in confirmations.reject_all() {
+            crate::os::confirm_panel::hide_confirm(app);
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
         if let Err(error) = &result {
@@ -445,6 +443,7 @@ impl Brain {
         let no_action = matches!(&result, Ok(reply) if reply == NO_ACTION);
         if let Some(reply) = result.as_ref().ok().filter(|_| !no_action && !interrupted) {
             self.rolling_context().note_reply(reply, std::time::Instant::now());
+            crate::os::overlay::finish_reply(app, crate::os::overlay::reply_fade_ms(reply));
         }
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
@@ -486,9 +485,11 @@ impl Brain {
             let gen = state.stop_generation();
             let grace_ms = (effective_followup_secs.clamp(1, 30) * 1000) as u32;
             tauri::async_runtime::spawn(async move {
-                // Brief pad strictly AFTER `speech.finish().await` drained speakers;
-                // capture_loop tears down VpioUnit and hands FollowUpListening to clean cpal.
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                // Only pause briefly after speaker drain when TTS actually played; in silent mode
+                // arm follow-up immediately with zero artificial delay.
+                if enable_tts {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
                 let state = app_handle.state::<AppState>();
                 if state.stop_generation() != gen
                     || state.phase() != Phase::Idle
@@ -603,12 +604,22 @@ impl Brain {
         telemetry.vision_attached = false;
         if needs_card {
             let t_approval = std::time::Instant::now();
+            let anchor = focused_editor
+                .as_ref()
+                .map(|ed| crate::os::coords::LogicalRect::from(ed.rect).center())
+                .or_else(|| {
+                    crate::os::current()
+                        .window_bounds_for_pid(pid)
+                        .filter(crate::os::ax::ScreenRect::is_valid)
+                        .map(|r| crate::os::coords::LogicalRect::from(r).center())
+                });
             let approval = Approval {
                 summary: format!("Press Return in {app_name}"),
                 detail: None,
                 section: None,
+                anchor,
             };
-            let approved = confirm(app, approval, speech).await;
+            let approved = confirm(app, approval, speech, speech.is_some() || app.state::<AppState>().voice_turn_active()).await;
             telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
             let not_sent = if approved.is_err() {
                 Some(if russian { "Не отправляю." } else { "Not sent." })
@@ -1316,8 +1327,10 @@ impl Brain {
                             );
                             if let Some(speech) = speech {
                                 speech.metrics().mark_llm_first_token();
+                                if !silent_action {
+                                    set_phase(app, Phase::Speaking);
+                                }
                             }
-                            set_phase(app, Phase::Speaking);
                         }
                         round_text.push_str(delta);
                         if !silent_action {
@@ -1682,7 +1695,7 @@ impl Brain {
                     let prepared_class = prepared.action_class();
                     if let Some(approval) = prepared.approval {
                         let t_approval = std::time::Instant::now();
-                        let approved = confirm(app, approval, speech).await;
+                        let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
                         approved.map_err(anyhow::Error::from)?;
                         tokio::time::sleep(Duration::from_millis(
@@ -2732,16 +2745,17 @@ fn replace_last_assistant_in_history(history: &mut VecDeque<TurnRecord>, replace
 }
 
 /// Returns `(enable_tts, enable_followup)` for a turn.
-/// Typed HUD turns and `chief send` are silent; normal voice turns speak and auto-listen on follow-up;
-/// hold-to-talk whisper turns reply silently in the HUD without TTS playback.
+/// Typed HUD turns and `chief send` are silent; normal voice turns enable follow-up listening
+/// immediately and speak via TTS only when `tts_enabled` is explicitly turned on.
+/// Hold-to-talk whisper turns stay completely silent without follow-up.
 #[cfg(test)]
 pub fn turn_audio_policy(is_voice: bool) -> (bool, bool) {
-    turn_audio_policy_for(is_voice, false)
+    turn_audio_policy_for(is_voice, false, false)
 }
 
-pub fn turn_audio_policy_for(is_voice: bool, whisper_mode: bool) -> (bool, bool) {
+pub fn turn_audio_policy_for(is_voice: bool, whisper_mode: bool, tts_enabled: bool) -> (bool, bool) {
     if is_voice && !whisper_mode {
-        (true, true)
+        (tts_enabled, true)
     } else {
         (false, false)
     }
@@ -2936,10 +2950,31 @@ impl std::fmt::Display for ConfirmationEnded {
 
 impl std::error::Error for ConfirmationEnded {}
 
+fn default_confirm_anchor(front_pid: Option<i32>) -> crate::os::coords::LogicalPoint {
+    use crate::os::ax::AppAutomation;
+    use crate::os::coords::{primary_display, LogicalRect};
+    if let Some(pid) = front_pid {
+        if let Some(edit) = crate::os::ax::focused_text_edit(pid) {
+            let rect = LogicalRect::from(edit.rect);
+            if rect.is_valid() {
+                return rect.center();
+            }
+        }
+        if let Some(win) = crate::os::current()
+            .window_bounds_for_pid(pid)
+            .filter(crate::os::ax::ScreenRect::is_valid)
+        {
+            return LogicalRect::from(win).center();
+        }
+    }
+    primary_display().bounds.center()
+}
+
 async fn confirm(
     app: &AppHandle,
     approval: Approval,
     speech: Option<&SpeechTurn>,
+    voice_confirm: bool,
 ) -> Result<(), ConfirmationEnded> {
     let id = hud::new_card_id("confirm");
     // The app in front when the card appeared; if that was Chief, the one the user spoke over.
@@ -2952,6 +2987,9 @@ async fn confirm(
             .filter(|&pid| pid != own)
             .or_else(|| crate::os::live_capture::speculative_context().map(|c| c.pid))
     };
+    let anchor = approval
+        .anchor
+        .unwrap_or_else(|| default_confirm_anchor(front_before_card));
     let (sender, mut receiver) = oneshot::channel();
     let pending = app.state::<Confirmations>();
     pending.register(id.clone(), sender);
@@ -2961,29 +2999,34 @@ async fn confirm(
         return Err(ConfirmationEnded::Stopped);
     }
     let spoken_summary = approval.summary.clone();
-    hud::emit(
+    let immediate_voice = speech.is_none()
+        && voice_confirm
+        && !app.state::<AppState>().cancel.load(Ordering::SeqCst)
+        && app.state::<AppState>().mic_enabled();
+    let detail_preview = approval
+        .detail
+        .clone()
+        .or_else(|| approval.section.as_ref().map(|s| s.body.chars().take(240).collect()));
+
+    // Immediately park Chief's virtual cursor on the action target and pop the compact approval
+    // card right beside it with zero delay (no TTS wait, no long animation).
+    crate::os::confirm_panel::show_confirm(
         app,
-        ChiefEvent::Card {
-            card: Box::new(Card {
-                id: id.clone(),
-                collapsed: false,
-                source: None,
-                refresh_prompt: None,
-                body: CardBody::Confirm {
-                    title: "Confirm action".into(),
-                    summary: approval.summary,
-                    detail: approval.detail,
-                    section: approval.section.map(Box::new),
-                    primary: Action::new(CONFIRM_YES, "Approve action", ActionStyle::Primary),
-                    secondary: Action::new(CONFIRM_NO, "Cancel", ActionStyle::Secondary),
-                },
-            }),
+        crate::os::confirm_panel::ConfirmPanelEvent::Show {
+            id: id.clone(),
+            title: "Confirm action".into(),
+            summary: approval.summary,
+            detail: detail_preview,
+            primary_label: "Approve".into(),
+            primary_style: "primary".into(),
+            secondary_label: "Cancel".into(),
+            voice_listening: immediate_voice,
         },
+        anchor,
     );
 
-    // For voice-initiated turns: speak the short confirmation summary, wait a brief echo
-    // cooldown, then open a single bounded 8s VAD listening window. For silent/typed turns,
-    // skip TTS and auto-listening so the user chooses buttons, PTT, HUD mic, or CLI.
+    // Zero-delay voice confirm when TTS is off (no speaker echo); if TTS is explicitly enabled,
+    // speak the short summary, wait drain + echo cooldown, then arm voice confirm.
     let mut early_answer = None;
     if let Some(speech) = speech {
         speech.sentence(&spoken_summary);
@@ -3006,6 +3049,10 @@ async fn confirm(
                 audio.listen_confirm(id.clone(), CONFIRM_LISTEN_GRACE_MS);
             }
         }
+    } else if immediate_voice {
+        if let Some(audio) = app.try_state::<crate::audio::RuntimeAudio>() {
+            audio.listen_confirm(id.clone(), CONFIRM_LISTEN_GRACE_MS);
+        }
     }
 
     let answer = match early_answer {
@@ -3016,14 +3063,21 @@ async fn confirm(
         audio.stop_confirm_listen(id.clone());
     }
     pending.resolve(&id, false);
+    crate::os::confirm_panel::hide_confirm(app);
     hud::emit(app, ChiefEvent::DismissCard { id });
     match answer {
         Ok(Ok(true)) => {
             restore_focus_after_card(front_before_card).await;
             Ok(())
         }
-        Ok(_) => Err(ConfirmationEnded::Declined),
-        Err(_) => Err(ConfirmationEnded::TimedOut),
+        Ok(_) => {
+            crate::os::overlay::hide_cursor(app);
+            Err(ConfirmationEnded::Declined)
+        }
+        Err(_) => {
+            crate::os::overlay::hide_cursor(app);
+            Err(ConfirmationEnded::TimedOut)
+        }
     }
 }
 
@@ -3643,9 +3697,12 @@ mod tests {
     }
 
     #[test]
-    fn silent_mode_suppresses_tts_and_followup_while_voice_enables_them() {
+    fn silent_mode_suppresses_tts_and_keeps_voice_followup_enabled() {
         assert_eq!(turn_audio_policy(false), (false, false));
-        assert_eq!(turn_audio_policy(true), (true, true));
+        assert_eq!(turn_audio_policy(true), (false, true));
+        assert_eq!(turn_audio_policy_for(true, false, false), (false, true));
+        assert_eq!(turn_audio_policy_for(true, false, true), (true, true));
+        assert_eq!(turn_audio_policy_for(true, true, true), (false, false));
     }
 
     #[tokio::test]

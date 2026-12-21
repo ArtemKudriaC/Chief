@@ -4,15 +4,12 @@
   const STOP_LABEL = "Остановлено.";
   const STOP_MS = 1200;
   const NOTICE_MS = 2000;
-  const ACTION_ECHO_MAX_CHARS = 80;
-  const WORK_LABELS = { thinking: "Thinking…", acting: "Working…", speaking: "Speaking…" };
 
   function initial() {
     return {
       phase: "idle",
       mode: "idle",
       label: "",
-      transcript: "",
       progress: "",
       stoppedAt: 0,
       notice: "",
@@ -23,11 +20,6 @@
     };
   }
 
-  function isActionEcho(state) {
-    const text = state.reply.trim();
-    return state.actionTurn && text.length > 0 && text.length <= ACTION_ECHO_MAX_CHARS && !text.includes("\n");
-  }
-
   function modeFor(phase) {
     if (phase === "listening") return "listening";
     if (phase === "thinking" || phase === "acting") return "working";
@@ -35,20 +27,12 @@
     return "idle";
   }
 
-  function idleLabel(state) {
-    if (isActionEcho(state)) return state.reply.trim();
-    if (state.reply.trim()) return "";
-    return state.progress || state.transcript || "";
-  }
-
+  // Skydive minimal top indicator: never renders live partial/final transcripts in the top pill.
+  // Replies stream directly in the click-through floating text overlay instead of a framed caption card.
   function labelFor(state) {
     if (state.mode === "stopped") return STOP_LABEL;
     if (state.mode === "notice") return state.notice;
-    if (state.mode === "listening") return state.transcript || "Listening…";
-    if (state.mode === "working" || state.mode === "speaking") {
-      return state.progress || WORK_LABELS[state.phase] || "Working…";
-    }
-    return idleLabel(state);
+    return "";
   }
 
   function reduce(prev, event, now = 0) {
@@ -57,7 +41,6 @@
       case "state": {
         const next = event.phase;
         if (next === "listening" && s.phase !== "listening") {
-          s.transcript = "";
           s.reply = "";
           s.actionTurn = false;
           s.captionOpen = false;
@@ -73,7 +56,7 @@
         break;
       }
       case "transcript":
-        s.transcript = typeof event.text === "string" ? event.text.trim() : "";
+        // Live partial/final transcripts are intentionally omitted from the minimal top orb.
         break;
       case "progress": {
         const text = typeof event.text === "string" ? event.text.trim() : "";
@@ -88,7 +71,7 @@
       }
       case "assistant":
         s.reply = event.reset ? event.delta || "" : s.reply + (event.delta || "");
-        s.captionOpen = s.reply.trim().length > 0 && !isActionEcho(s);
+        s.captionOpen = false;
         break;
       case "notice": {
         const text = typeof event.text === "string" ? event.text.trim() : "";

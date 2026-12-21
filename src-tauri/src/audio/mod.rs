@@ -808,8 +808,10 @@ fn capture_loop(
                                 && state.mic_enabled()
                             {
                                 // Short tap on Option+Space: stay in hands-free VAD listening mode
-                                // (no walkie-talkie hold required) and prewarm TTS sidecar now.
-                                playback.prewarm_sidecar();
+                                // (no walkie-talkie hold required) and prewarm TTS sidecar if enabled.
+                                if config.tts_active() {
+                                    playback.prewarm_sidecar();
+                                }
                                 // The cloud session streamed the held buffer from the key press; the VAD
                                 // recording starts later, so `finish` would never reuse it and the phrase
                                 // would go out twice. Drop it (billed) and stream again from speech onset.
@@ -838,7 +840,7 @@ fn capture_loop(
                                 {
                                     let is_turn = matches!(target, Some(Target::Turn(_)));
                                     let meta = capture_meta(duplex.as_ref());
-                                    if is_turn && !whisper_mode {
+                                    if is_turn && !whisper_mode && config.tts_active() {
                                         playback.prewarm_sidecar();
                                     }
                                     submit_recording(
@@ -856,7 +858,7 @@ fn capture_loop(
                                         wake.reset();
                                         endpoint.reset();
                                     }
-                                    if is_turn && !whisper_mode {
+                                    if is_turn && !whisper_mode && config.tts_active() {
                                         ensure_duplex(
                                             &mut duplex,
                                             &mut cpal_stream,
@@ -1267,7 +1269,7 @@ fn capture_loop(
                             true,
                             config.whisper_mode_rms_threshold,
                         );
-                        if !whisper_mode {
+                        if !whisper_mode && config.tts_active() {
                             playback.prewarm_sidecar();
                         }
                         submit_recording(
@@ -1355,7 +1357,9 @@ fn capture_loop(
                             partial_gate.reset_and_abort();
                             let meta = capture_meta(duplex.as_ref());
                             let active_rms = ptt_active_rms(&samples);
-                            playback.prewarm_sidecar();
+                            if config.tts_active() {
+                                playback.prewarm_sidecar();
+                            }
                             submit_recording(
                                 &app,
                                 &utterances,
@@ -1532,7 +1536,7 @@ fn capture_loop(
                             true,
                             config.whisper_mode_rms_threshold,
                         );
-                        if !whisper_mode {
+                        if !whisper_mode && config.tts_active() {
                             playback.prewarm_sidecar();
                         }
                         submit_recording(
@@ -1722,7 +1726,7 @@ fn capture_loop(
                         partial_gate.reset_and_abort();
                         let meta = capture_meta(None);
                         let active_rms = ptt_active_rms(&samples);
-                        if is_turn {
+                        if is_turn && config.tts_active() {
                             playback.prewarm_sidecar();
                         }
                         submit_recording(
@@ -1738,7 +1742,7 @@ fn capture_loop(
                         barge_in_gate.reset();
                         wake.reset();
                         endpoint.reset();
-                        if is_turn {
+                        if is_turn && config.tts_active() {
                             // Open session-scoped VoiceProcessingIO NOW while Whisper + Anthropic
                             // run (~700-900ms overlap) so Speaking and FollowUp have 0ms open lag!
                             ensure_duplex(
@@ -2304,7 +2308,11 @@ fn transcribe(
                     }
                     Target::Turn(guard) => {
                         let whisper_mode = recording.whisper_mode;
-                        let voice = if whisper_mode {
+                        let tts_enabled = app
+                            .state::<crate::config::LiveConfig>()
+                            .get()
+                            .tts_enabled();
+                        let voice = if whisper_mode || !tts_enabled {
                             None
                         } else {
                             crate::os::cue(true);
@@ -2412,8 +2420,16 @@ fn start_voice_turn_from_text(app: &AppHandle, text: String, playback: Playback)
         if !state.begin_capture(generation) {
             return;
         }
-        let metrics = Arc::new(VoiceTurnMetrics::start());
-        let voice = Some(playback.turn(app.clone(), state.cancel.clone(), metrics));
+        let tts_enabled = app
+            .state::<crate::config::LiveConfig>()
+            .get()
+            .tts_enabled();
+        let voice = if tts_enabled {
+            let metrics = Arc::new(VoiceTurnMetrics::start());
+            Some(playback.turn(app.clone(), state.cancel.clone(), metrics))
+        } else {
+            None
+        };
         if let Err(error) = app
             .state::<Brain>()
             .submit_voice(&app, text, guard, voice, false)
@@ -2797,17 +2813,22 @@ mod tests {
             detect_ptt_whisper_mode(&whisper_buf, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
         assert!(is_w, "PTT whisper must activate whisper_mode (rms={rms_w})");
         assert_eq!(
-            crate::brain::turn_audio_policy_for(true, is_w),
+            crate::brain::turn_audio_policy_for(true, is_w, true),
             (false, false)
         );
 
-        // Next normal-volume PTT turn automatically returns to normal spoken TTS
+        // Next normal-volume PTT turn automatically returns to normal spoken TTS when enabled
         let (is_n, rms_n) =
             detect_ptt_whisper_mode(&normal_buf, true, DEFAULT_WHISPER_MODE_RMS_THRESHOLD);
         assert!(!is_n, "Normal PTT must stay spoken (rms={rms_n})");
         assert_eq!(
-            crate::brain::turn_audio_policy_for(true, is_n),
+            crate::brain::turn_audio_policy_for(true, is_n, true),
             (true, true)
+        );
+        // Silent default (tts_enabled = false): no TTS, but follow-up still works!
+        assert_eq!(
+            crate::brain::turn_audio_policy_for(true, is_n, false),
+            (false, true)
         );
 
         // Non-PTT (short-tap / Hey Chief / follow-up) NEVER triggers whisper_mode

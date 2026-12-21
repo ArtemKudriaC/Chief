@@ -9,10 +9,8 @@ const hud = $("#hud");
 const hudContent = $("#hud-content");
 const caption = $("#caption");
 const content = $("#content");
-const stateEl = $("#state");
-const whisperBadge = $("#whisper-badge");
-const visionBadge = $("#vision-badge");
-const visionBadgeLabel = $("#vision-badge-label");
+const orbButton = $("#btn-orb");
+const orbEl = $("#orb");
 const turn = $("#turn");
 const userEl = $("#user");
 const assistantEl = $("#assistant");
@@ -20,7 +18,6 @@ const summaryToggle = $("#btn-summary-toggle");
 const sourcesEl = $("#sources");
 const cardsEl = $("#cards");
 const stopButton = $("#btn-stop");
-const micButton = $("#btn-mic");
 const copyButton = $("#btn-copy");
 const composer = $("#composer");
 const textInput = $("#text-input");
@@ -28,7 +25,6 @@ const regionPreview = $("#region-preview");
 const regionThumb = $("#region-thumb");
 const regionMeta = $("#region-meta");
 const tpl = $("#tpl-card");
-const bars = [...document.querySelectorAll(".wave i")];
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const MAX_CARDS = 4;
 
@@ -105,30 +101,25 @@ let summaryExpanded = false;
 let sourceUrls = [];
 let levelAt = -Infinity;
 let raf = 0;
-const levelHistory = bars.map(() => 0);
-const amplitudes = bars.map(() => 0);
+let orbTarget = 0;
+let orbLevel = 0;
 
 function pushAudioLevel(raw) {
   const value = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0;
-  levelHistory.shift();
-  levelHistory.push(value);
+  orbTarget = value;
   levelAt = performance.now();
-  if (reducedMotion.matches) {
-    bars.forEach((bar, index) => {
-      bar.style.setProperty("--l", levelHistory[index].toFixed(3));
-    });
+  if (reducedMotion.matches && orbEl) {
+    hud.style.setProperty("--orb-level", value.toFixed(3));
   }
 }
 
 function waveTick(time) {
   const stale = time - levelAt > 160;
-  bars.forEach((bar, index) => {
-    const target = stale ? 0 : levelHistory[index];
-    const rate = target > amplitudes[index] ? 0.55 : 0.25;
-    amplitudes[index] += (target - amplitudes[index]) * rate;
-    if (target === 0 && amplitudes[index] < 0.01) amplitudes[index] = 0;
-    bar.style.setProperty("--l", amplitudes[index].toFixed(3));
-  });
+  const target = stale ? 0 : orbTarget;
+  const rate = target > orbLevel ? 0.5 : 0.22;
+  orbLevel += (target - orbLevel) * rate;
+  if (target === 0 && orbLevel < 0.01) orbLevel = 0;
+  hud.style.setProperty("--orb-level", orbLevel.toFixed(3));
   raf = requestAnimationFrame(waveTick);
 }
 
@@ -141,11 +132,9 @@ function syncWave() {
 
   cancelAnimationFrame(raf);
   raf = 0;
-  bars.forEach((bar, index) => {
-    levelHistory[index] = 0;
-    amplitudes[index] = 0;
-    bar.style.removeProperty("--l");
-  });
+  orbTarget = 0;
+  orbLevel = 0;
+  hud.style.removeProperty("--orb-level");
 }
 
 reducedMotion.addEventListener("change", syncWave);
@@ -153,8 +142,11 @@ reducedMotion.addEventListener("change", syncWave);
 function applyPill(event) {
   pill = window.ChiefPill.reduce(pill, event, performance.now());
   hud.dataset.mode = pill.mode;
-  stateEl.textContent = followUpActive && pill.mode === "idle" ? "Listening…" : pill.label;
-  stateEl.title = stateEl.textContent;
+  const titleText = pill.label || (followUpActive && pill.mode === "idle" ? "Listening…" : `Chief (${phase})`);
+  if (orbButton) {
+    orbButton.title = titleText;
+    orbButton.setAttribute("aria-label", titleText);
+  }
   if (pill.mode === "stopped" && !stopTimer) {
     stopTimer = setTimeout(() => {
       stopTimer = 0;
@@ -167,9 +159,7 @@ function applyPill(event) {
 function setPhase(next, label) {
   if (next !== phase && next === "listening") {
     whisperMode = false;
-    whisperBadge.hidden = true;
     hud.removeAttribute("data-whisper");
-    visionBadge.hidden = true;
     hud.removeAttribute("data-vision");
     userEl.textContent = "";
     userEl.classList.remove("partial");
@@ -214,25 +204,18 @@ function dismissCaption() {
 }
 
 function syncContent() {
-  const showTurn = pill.captionOpen && Boolean(assistantRaw.trim() || sourceUrls.length);
-  turn.hidden = !showTurn;
-  content.hidden = turn.hidden && !cardsEl.childElementCount;
+  // Skydive HUD: text replies stream in the floating click-through overlay; the top HUD expands
+  // only for inline text composer or explicit structured cards.
+  turn.hidden = true;
+  content.hidden = !cardsEl.childElementCount;
   caption.hidden = content.hidden && composer.hidden;
   if (caption.hidden !== !captionShown) {
     captionShown = !caption.hidden;
     invoke("hud_caption", { visible: captionShown }).catch(console.error);
     queueResize();
   }
-  const working = pill.mode === "working" || pill.mode === "speaking";
-  stopButton.hidden = !working && !hasConfirmCard() && !followUpActive;
-  const activeTurn = phase === "thinking" || phase === "acting" || phase === "speaking";
-  micButton.title = hasConfirmCard()
-    ? "Speak to confirm (“Yes” / “Да”)"
-    : activeTurn
-    ? "Interrupt and speak (⌥Space)"
-    : followUpActive
-    ? "Listening for follow-up…"
-    : (micEnabled ? "Mute mic" : "Unmute mic");
+  const active = pill.mode === "listening" || pill.mode === "working" || pill.mode === "speaking" || voiceCapture || followUpActive;
+  stopButton.hidden = !active && !hasConfirmCard();
   syncDismissTimer();
   syncScrollEdges();
 }
@@ -566,8 +549,7 @@ function removeCard(id, notify) {
 const handlers = {
   state: (event) => setPhase(event.phase, event.label),
   transcript(event) {
-    userEl.textContent = event.text;
-    userEl.classList.toggle("partial", !event.is_final);
+    // Live partial/final transcripts are intentionally suppressed in the Skydive top orb.
     applyPill({ type: "transcript", text: event.text });
   },
   assistant(event) {
@@ -631,18 +613,11 @@ const handlers = {
   },
   whisper_mode(event) {
     whisperMode = Boolean(event.active);
-    whisperBadge.hidden = !whisperMode;
     hud.toggleAttribute("data-whisper", whisperMode);
-    queueResize();
   },
   screen_captured(event) {
     const active = Boolean(event.active);
-    const label = (typeof event.label === "string" && event.label.trim()) ? event.label.trim() : "Screen";
-    visionBadgeLabel.textContent = label;
-    visionBadge.title = `Chief saw ${label} for this turn`;
-    visionBadge.hidden = !active;
     hud.toggleAttribute("data-vision", active);
-    queueResize();
   },
   level(event) {
     pushAudioLevel(event.rms);
@@ -650,7 +625,6 @@ const handlers = {
   mic(event) {
     micEnabled = event.enabled;
     hud.classList.toggle("muted", !micEnabled);
-    micButton.setAttribute("aria-pressed", String(micEnabled));
     syncWave();
     syncContent();
   },
@@ -697,13 +671,8 @@ Promise.all([
   listen("chief:audio-level", ({ payload }) => {
     if (payload && typeof payload.level === "number") pushAudioLevel(payload.level);
   }),
-  listen("chief:transcript-partial", ({ payload }) => {
-    if (phase !== "listening" || !payload || typeof payload.text !== "string") return;
-    const text = payload.text.trim();
-    if (!text) return;
-    userEl.textContent = text;
-    userEl.classList.add("partial");
-    applyPill({ type: "transcript", text });
+  listen("chief:transcript-partial", () => {
+    // Live partial transcripts are intentionally hidden in the minimal Skydive top orb.
   }),
   listen("chief:text-input", ({ payload }) => {
     if (payload && typeof payload.open === "boolean") setComposerOpen(payload.open);
@@ -714,8 +683,11 @@ Promise.all([
 ]).then(() => invoke("hud_ready")).catch(console.error);
 
 stopButton.addEventListener("click", () => invoke("stop").catch(console.error));
-micButton.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
-$("#btn-menu").addEventListener("click", () => invoke("hud_menu").catch(console.error));
+orbButton?.addEventListener("click", () => invoke("mic_toggle").catch(console.error));
+orbButton?.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  invoke("hud_menu").catch(console.error);
+});
 $("#btn-close").addEventListener("click", dismissCaption);
 copyButton.addEventListener("click", () => {
   const text = assistantEl.innerText.trim() || assistantRaw.trim();

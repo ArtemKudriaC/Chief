@@ -15,7 +15,9 @@ mod windows;
 pub const NS_WINDOW_SHARING_NONE: usize = 0;
 
 pub fn excluded_from_capture(label: &str) -> bool {
-    label == crate::hud::HUD_LABEL || label == overlay::OVERLAY_LABEL
+    label == crate::hud::HUD_LABEL
+        || label == overlay::OVERLAY_LABEL
+        || label == confirm_panel::CONFIRM_LABEL
 }
 
 #[cfg(test)]
@@ -25,6 +27,7 @@ mod capture_tests {
         assert_eq!(super::NS_WINDOW_SHARING_NONE, 0, "AppKit NSWindowSharingNone");
         assert!(super::excluded_from_capture(crate::hud::HUD_LABEL));
         assert!(super::excluded_from_capture(super::overlay::OVERLAY_LABEL));
+        assert!(super::excluded_from_capture(super::confirm_panel::CONFIRM_LABEL));
         assert!(!super::excluded_from_capture("settings"));
         assert!(!super::excluded_from_capture("onboarding"));
     }
@@ -75,6 +78,7 @@ pub use macos::{cue, microphone_transport};
 pub fn cue(_accept: bool) {}
 
 pub mod ax;
+pub mod confirm_panel;
 pub mod context;
 pub mod coords;
 pub mod live_capture;

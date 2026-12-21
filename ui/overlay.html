@@ -10,6 +10,26 @@
   <div id="overlay-root" class="overlay-root" aria-hidden="true">
     <svg id="overlay-svg" class="overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
     <div id="overlay-labels" class="overlay-labels"></div>
+
+    <!-- Floating Skydive-style reply typography (borderless, click-through) -->
+    <div id="reply-overlay" class="reply-overlay" hidden>
+      <div id="reply-text" class="reply-text" dir="auto"></div>
+    </div>
+
+    <!-- Chief's virtual second cursor (hotspot ≈ 5.5, 5.0 in 28×28 viewBox) -->
+    <div id="chief-cursor" class="chief-cursor" aria-hidden="true">
+      <span id="chief-cursor-pulse" class="chief-cursor-pulse"></span>
+      <svg class="chief-cursor-svg" viewBox="0 0 28 28" width="24" height="24" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <path
+          d="M 8.2 5.4 L 19.0 9.6 Q 22.5 11.0 19.4 12.6 L 17.6 13.6 Q 15.0 15.0 13.5 17.6 L 12.2 19.9 Q 10.5 23.0 9.4 19.4 L 5.7 7.8 Q 4.5 4.0 8.2 5.4 Z"
+          fill="#0A0A0A"
+          stroke="#FFFFFF"
+          stroke-width="2.4"
+          stroke-linejoin="round"
+          paint-order="stroke fill"
+        />
+      </svg>
+    </div>
   </div>
   <script src="overlay.js"></script>
 </body>

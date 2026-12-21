@@ -84,6 +84,7 @@ impl PreparedScript {
                 body: request.code.clone(),
                 format: SectionFormat::Log,
             }),
+            anchor: None,
         };
         Ok((
             Self {
@@ -190,6 +191,7 @@ impl Tool for ManagedTool {
                     body: code.clone(),
                     format: SectionFormat::Log,
                 }),
+                anchor: None,
             }
         });
         Ok(Prepared {
