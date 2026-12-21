@@ -2651,7 +2651,7 @@ pub mod macos_impl {
         use std::time::{Duration, Instant};
 
         let started = Instant::now();
-        let budget = Duration::from_millis(budget_ms.clamp(5, 120));
+        let budget = Duration::from_millis(budget_ms.clamp(5, 300));
         let deadline = started + budget;
         /// Branches re-read because the app replaced them during the walk (a page clock needs one
         /// or two). Past this the tree is changing too fast to trust.

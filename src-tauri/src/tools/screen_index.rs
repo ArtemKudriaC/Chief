@@ -301,7 +301,10 @@ pub fn merge_and_deduplicate_nodes(
                     || target.text.to_lowercase().contains(&ax_label.to_lowercase()));
             if tight_geo || text_related {
                 target.role = ax_role;
-                target.source = NodeSource::Merged;
+                // `Merged` vouches for text read from the pixels: two overlapping controls have none.
+                if target.source != NodeSource::Ax {
+                    target.source = NodeSource::Merged;
+                }
                 if !ax_label.is_empty()
                     && (target.text.len() < 2
                         || (ax_label.len() > target.text.len() + 4 && (tight_geo || text_related)))
@@ -565,11 +568,11 @@ impl ScreenIndex {
         has_ocr(&self.nodes)
     }
 
-    /// This index with only the controls of a newer AX walk: the text read earlier belongs to an
+    /// This index with only the controls and the window of a newer AX walk: the text read earlier belongs to an
     /// older screen, so the caller reads the pixels again before a click.
-    pub(crate) fn with_controls(&self, elements: &[InteractiveAxElement]) -> Self {
-        let nodes = merge_and_deduplicate_nodes(&[], elements, self.window_rect, MAX_INDEX_NODES);
-        Self { nodes, ..self.clone() }
+    pub(crate) fn with_controls(&self, elements: &[InteractiveAxElement], window_rect: LogicalRect) -> Self {
+        let nodes = merge_and_deduplicate_nodes(&[], elements, window_rect, MAX_INDEX_NODES);
+        Self { nodes, window_rect, ..self.clone() }
     }
 
     /// Every text the user can read at `point`: the nodes under it and whatever is written on the
@@ -1655,8 +1658,8 @@ pub fn ax_needs_ocr(
     unmoved.then_some("ax_unchanged")
 }
 
-/// The frontmost app's window inside `frame`, or `None` for the desktop and tiny windows.
-fn front_window_rect(front_pid: i32, frame: &LiveFrame) -> Option<LogicalRect> {
+/// The frontmost app's window inside `display`, or `None` for the desktop and tiny windows.
+fn front_window_rect(front_pid: i32, display: LogicalRect) -> Option<LogicalRect> {
     if front_pid <= 0 {
         return None;
     }
@@ -1664,7 +1667,7 @@ fn front_window_rect(front_pid: i32, frame: &LiveFrame) -> Option<LogicalRect> {
         .window_bounds_for_pid(front_pid)
         .filter(ax::ScreenRect::is_valid)
         .map(LogicalRect::from)
-        .map(|r| r.clamp_to(frame.display.bounds))
+        .map(|r| r.clamp_to(display))
         .filter(|r| r.width >= 60.0 && r.height >= 60.0)
 }
 
@@ -1678,7 +1681,7 @@ fn front_app_excluding_self() -> (i32, String) {
 
 /// Crop for the screenshot of the frontmost window: what the index will call `window_rect`.
 pub fn front_window_crop(frame: &LiveFrame) -> LogicalRect {
-    front_window_rect(front_app_excluding_self().0, frame).unwrap_or(frame.display.bounds)
+    front_window_rect(front_app_excluding_self().0, frame.display.bounds).unwrap_or(frame.display.bounds)
 }
 
 /// Builds a fresh `ScreenIndex` from a [`LiveFrame`] using parallel Vision OCR + AX enrichment.
@@ -1704,12 +1707,15 @@ fn pixel_crop_of(container: LogicalRect, frame: &LiveFrame) -> PixelCropRect {
     }
 }
 
-/// Blocking AX walk of the clickable controls of one app. `None` when it did not see the whole
-/// tree: a label that looks unique in a part of the window may exist twice.
-pub fn read_controls(pid: i32) -> Option<Vec<InteractiveAxElement>> {
-    complete_controls(ax::query_interactive_elements_budgeted(
-        pid, 2 * AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS, |_| true,
-    ))
+/// Blocking AX walk of the clickable controls of one app, with the window they are in. `None` when
+/// the window moved meanwhile or the walk did not see the whole tree: a label that looks unique in
+/// a part of the window may exist twice.
+pub fn read_controls(pid: i32, display: LogicalRect) -> Option<(Vec<InteractiveAxElement>, LogicalRect)> {
+    let window = front_window_rect(pid, display)?;
+    let controls = complete_controls(ax::query_interactive_elements_budgeted(
+        pid, 2 * AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, 120, |_| true,
+    ))?;
+    (front_window_rect(pid, display) == Some(window)).then_some((controls, window))
 }
 
 fn complete_controls(walk: ax::InteractiveAxQueryResult) -> Option<Vec<InteractiveAxElement>> {
@@ -1736,7 +1742,7 @@ pub async fn build_screen_index(
     click: Option<ActedClick>,
 ) -> Result<(ScreenIndex, IndexReport)> {
     let (front_pid, front_app) = front_app_excluding_self();
-    let live_window_rect = front_window_rect(front_pid, &frame);
+    let live_window_rect = front_window_rect(front_pid, frame.display.bounds);
 
     let container = live_window_rect.unwrap_or(frame.display.bounds);
 
@@ -2047,6 +2053,19 @@ mod tests {
 
     fn sample_display() -> DisplayGeometry {
         DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1512.0, 982.0), 2.0, 982.0)
+    }
+
+    #[test]
+    fn overlapping_controls_do_not_vouch_for_the_text_on_the_screen() {
+        let element = |role: &str, width: f64, height: f64| InteractiveAxElement {
+            role: role.into(), label: "Confirm".into(),
+            rect: ax::ScreenRect { x: 100.0, y: 100.0, width, height },
+        };
+        let pair = [element("AXLink", 200.0, 60.0), element("AXButton", 180.0, 44.0)];
+        let window = LogicalRect::new(0.0, 0.0, 800.0, 600.0);
+        let nodes = merge_and_deduplicate_nodes(&[], &pair, window, MAX_INDEX_NODES);
+        assert_eq!(nodes.len(), 1, "the pair merges");
+        assert!(!has_ocr(&nodes), "a click still has to read the text first");
     }
 
     #[test]

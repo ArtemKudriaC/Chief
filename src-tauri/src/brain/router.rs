@@ -1981,24 +1981,22 @@ impl Brain {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                             crate::privacy::guard_frontmost()?;
-                            let pid = stale.pid;
+                            let (pid, display) = (stale.pid, stale.display.bounds);
                             let walk = tokio::task::spawn_blocking(move || {
-                                crate::tools::screen_index::read_controls(pid)
+                                crate::tools::screen_index::read_controls(pid, display)
                             });
                             let walked = tokio::time::timeout(Duration::from_millis(400), walk).await;
                             let controls = walked.ok().and_then(Result::ok).flatten();
                             tracing::info!(
-                                controls = controls.as_ref().map(Vec::len),
+                                controls = controls.as_ref().map(|(found, _)| found.len()),
                                 "controls read again for click_labels"
                             );
-                            let Some(controls) = controls else { continue };
-                            let mut fresh = stale.with_controls(&controls);
+                            let Some((controls, window)) = controls else { continue };
+                            let mut fresh = stale.with_controls(&controls, window);
                             if crate::tools::sequence::resolve_click_labels(&args, Some(&fresh)).is_err() {
                                 continue;
                             }
                             // New controls are judged by the text on the screen now.
-                            let window =
-                                if fresh.window_rect.is_valid() { fresh.window_rect } else { fresh.display.bounds };
                             let task = spawn_screen_text(window, None);
                             fresh.nodes.extend(finish_screen_text(task, &args).await?);
                             tools.set_live_screen_index(fresh);

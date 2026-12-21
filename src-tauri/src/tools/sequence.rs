@@ -3064,7 +3064,7 @@ mod tests {
             role: "AXButton".into(), label: label.into(),
             rect: ax::ScreenRect { x, y: 300.0, width: 72.0, height: 44.0 },
         };
-        let mut index = old.with_controls(&[element("3", 100.0), element("Confirm", 300.0)]);
+        let mut index = old.with_controls(&[element("3", 100.0), element("Confirm", 300.0)], old.window_rect);
         assert!(!index.has_ocr_text(), "text of the older screen must not vouch for new controls");
         index.nodes.push(node(9001, "Удалить", 300.0, NodeSource::Ocr));
         let class = |input: serde_json::Value| {
