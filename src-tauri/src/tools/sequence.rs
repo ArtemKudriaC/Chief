@@ -630,9 +630,8 @@ pub fn classify_sequence_safety_with_frame(
                 let risky_label = resolved.expected_node.as_ref()
                     .is_some_and(|node| is_destructive_ui_label(&node.text) || (is_messaging && is_messaging_send_label(&node.text)))
                     || target.text_query.as_deref().is_some_and(|q| is_destructive_ui_label(q) || (is_messaging && is_messaging_send_label(q)))
-                    || index.is_some_and(|idx| idx.nodes.iter().any(|node| {
-                        node.rect.contains_point(resolved.point)
-                            && (is_destructive_ui_label(&node.text) || (is_messaging && is_messaging_send_label(&node.text)))
+                    || index.is_some_and(|idx| idx.texts_at(resolved.point).any(|text| {
+                        is_destructive_ui_label(text) || (is_messaging && is_messaging_send_label(text))
                     }));
                 if is_messaging && !user_requested_submit && risky_label && target.text_query.as_deref().is_some_and(is_messaging_send_label) {
                     bail!("Blocked clicking Send in messaging app without an explicit send command");
@@ -1048,7 +1047,7 @@ fn clip_label(text: &str) -> String {
 }
 
 /// A step by what was on the screen: the label outlives the node id, which the next index retires.
-fn step_label(step: &UiStep, index: Option<&ScreenIndex>) -> String {
+pub(crate) fn step_label(step: &UiStep, index: Option<&ScreenIndex>) -> String {
     let name = |target: &StepTarget| match target.node_id.and_then(|id| index?.node_by_id(id)) {
         Some(node) => format!("{} \"{}\"", target.describe(), clip_label(&node.text)),
         None => target.describe(),
@@ -1062,25 +1061,15 @@ fn step_label(step: &UiStep, index: Option<&ScreenIndex>) -> String {
     }
 }
 
-/// `true` when a click in this `ui_act` call cannot be judged from an index built without OCR: its
-/// target is not a control with a name of its own, so a visible "Delete" there is not in the index.
-pub fn needs_screen_text(
-    input: &serde_json::Value,
-    index: &ScreenIndex,
-    som_tags: &[SomTag],
-    attached_frame: Option<&ImageFrameGeometry>,
-) -> bool {
+/// `true` when this `ui_act` call clicks something but the index has no visible text yet. An AX name
+/// is no proof of what a control shows: `<button aria-label="Confirm">Delete</button>`.
+pub fn needs_screen_text(input: &serde_json::Value, index: &ScreenIndex) -> bool {
     if index.has_ocr_text() {
         return false;
     }
     let Ok(by_label) = resolve_click_labels(input, Some(index)) else { return true };
-    let Ok(steps) = steps_from_input(by_label.as_ref().unwrap_or(input)) else { return false };
-    steps.iter().any(|step| match step {
-        UiStep::Click { target } | UiStep::DoubleClick { target } => {
-            resolve_step_target_with_frame(target, Some(index), som_tags, attached_frame)
-                .map_or(true, |resolved| !index.is_on_named_control(resolved.point))
-        }
-        _ => false,
+    steps_from_input(by_label.as_ref().unwrap_or(input)).is_ok_and(|steps| {
+        steps.iter().any(|step| matches!(step, UiStep::Click { .. } | UiStep::DoubleClick { .. }))
     })
 }
 
@@ -2939,34 +2928,51 @@ mod tests {
     }
 
     #[test]
-    fn a_click_off_a_named_control_needs_the_screen_text_first() {
-        let node = |id: usize, role: &str, text: &str, x: f64, w: f64, source| ScreenNode {
-            id, role: role.into(), text: text.into(), rect: LogicalRect::new(x, 300.0, w, 30.0), source,
+    fn a_loop_click_is_judged_by_the_visible_text_not_by_the_ax_name() {
+        let node = |id: usize, role: &str, text: &str, rect: (f64, f64, f64, f64), source| ScreenNode {
+            id, role: role.into(), text: text.into(), rect: LogicalRect::new(rect.0, rect.1, rect.2, rect.3), source,
         };
         let mut index = make_index("Google Chrome", vec![
-            node(1, "button", "Next", 100.0, 50.0, NodeSource::Ax),
-            node(2, "button", "button", 200.0, 50.0, NodeSource::Ax),
-            node(3, "row", "Order 12", 300.0, 200.0, NodeSource::Ax),
+            node(1, "button", "Next", (100.0, 300.0, 80.0, 28.0), NodeSource::Ax),
+            node(2, "button", "button", (200.0, 300.0, 80.0, 28.0), NodeSource::Ax),
+            node(3, "button", "Confirm", (300.0, 300.0, 80.0, 28.0), NodeSource::Ax),
         ]);
-        let needs = |index: &ScreenIndex, input: serde_json::Value| needs_screen_text(&input, index, &[], None);
-        let at = |x: f64| json!({"steps": [{"op": "click", "target": {"x": x, "y": 310.0}}]});
-        assert!(!needs(&index, json!({"click_nodes": [1]})));
-        assert!(!needs(&index, json!({"click_labels": ["Next"]})));
-        assert!(needs(&index, json!({"click_nodes": [1, 2]})), "a button without a name");
-        assert!(needs(&index, json!({"click_labels": ["Delete"]})), "not in the tree, maybe on the screen");
-        assert!(!needs(&index, at(110.0)));
-        assert!(needs(&index, at(320.0)), "a row can hold an unnamed button");
-        assert!(needs(&index, at(700.0)), "nothing known there");
+        for click in [
+            json!({"click_nodes": [1]}),
+            json!({"click_labels": ["Next"]}),
+            json!({"click_labels": ["Not in the tree"]}),
+            json!({"steps": [{"op": "double_click", "target": {"x": 700.0, "y": 310.0}}]}),
+        ] {
+            assert!(needs_screen_text(&click, &index), "{click}");
+        }
+        assert!(!needs_screen_text(&json!({"steps": [{"op": "hotkey", "keys": "pagedown"}]}), &index));
 
-        // With the text added, the check that asks for approval sees it.
-        let class = |index: &ScreenIndex| {
-            let steps = steps_from_input(&at(320.0)).unwrap();
-            classify_sequence_safety_with_frame(&steps, Some(index), &[], None, false, false).unwrap()
+        // What the background OCR adds: "Delete" on the unnamed button and on "Confirm".
+        index.nodes.extend([
+            node(4, "text", "Next", (120.0, 306.0, 40.0, 16.0), NodeSource::Ocr),
+            node(5, "text", "Delete", (218.0, 306.0, 45.0, 16.0), NodeSource::Ocr),
+            node(6, "text", "Удалить", (318.0, 306.0, 45.0, 16.0), NodeSource::Ocr),
+        ]);
+        assert!(!needs_screen_text(&json!({"click_nodes": [1]}), &index));
+        let class = |input: serde_json::Value| {
+            let input = resolve_click_labels(&input, Some(&index)).unwrap().unwrap_or(input);
+            let steps = steps_from_input(&input).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(&index), &[], None, false, false).unwrap()
         };
-        assert_eq!(class(&index), ActionClass::ReadNavigation);
-        index.nodes.push(node(4, "text", "Delete", 310.0, 40.0, NodeSource::Ocr));
-        assert!(!needs(&index, at(320.0)));
-        assert_eq!(class(&index), ActionClass::MutatingExternal);
+        let at = |x: f64, y: f64| json!({"steps": [{"op": "click", "target": {"x": x, "y": y}}]});
+        assert_eq!(class(json!({"click_labels": ["Next"]})), ActionClass::ReadNavigation);
+        for risky in [
+            json!({"click_nodes": [2]}),
+            json!({"click_nodes": [3]}),
+            json!({"click_nodes": [1, 3]}),
+            json!({"click_labels": ["Confirm"]}),
+            json!({"steps": [{"op": "double_click", "target": {"node_id": 3}}]}),
+            at(205.0, 303.0), // the padding of the button, outside the text
+            at(305.0, 325.0),
+        ] {
+            assert_eq!(class(risky.clone()), ActionClass::MutatingExternal, "{risky}");
+        }
+        assert_eq!(class(at(290.0, 310.0)), ActionClass::ReadNavigation, "between the buttons");
     }
 
     #[test]

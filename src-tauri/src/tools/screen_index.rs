@@ -565,19 +565,36 @@ impl ScreenIndex {
         has_ocr(&self.nodes)
     }
 
-    /// `true` when the innermost AX element at `point` is a control with a name of its own.
-    pub(crate) fn is_on_named_control(&self, point: LogicalPoint) -> bool {
+    /// Every text the user can read at `point`: the nodes under it and whatever is written on the
+    /// innermost clickable control there, because a button reacts to its padding as well.
+    pub(crate) fn texts_at(&self, point: LogicalPoint) -> impl Iterator<Item = &str> {
         let area = |n: &ScreenNode| n.rect.width * n.rect.height;
+        let control = self
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.source != NodeSource::Ocr
+                    && n.rect.contains_point(point)
+                    && matches!(
+                        n.role.as_str(),
+                        "button" | "link" | "tab" | "menu" | "checkbox" | "radio" | "dropdown"
+                    )
+            })
+            .min_by(|a, b| area(a).total_cmp(&area(b)))
+            .map(|n| n.rect);
+        // One OCR line can run across two neighbouring buttons, so any real overlap counts.
+        let written_on = |control: LogicalRect, text: LogicalRect| {
+            let across = control.right().min(text.right()) - control.x.max(text.x);
+            let down = (control.y + control.height).min(text.y + text.height) - control.y.max(text.y);
+            across >= 8.0 && down >= text.height / 2.0
+        };
         self.nodes
             .iter()
-            .filter(|n| n.source != NodeSource::Ocr && n.rect.contains_point(point))
-            .min_by(|a, b| area(a).total_cmp(&area(b)))
-            .is_some_and(|n| {
-                matches!(
-                    n.role.as_str(),
-                    "button" | "link" | "tab" | "menu" | "checkbox" | "radio" | "dropdown" | "input"
-                ) && is_named_control(&n.role, &n.text)
+            .filter(move |n| {
+                n.rect.contains_point(point)
+                    || (n.source == NodeSource::Ocr && control.is_some_and(|c| written_on(c, n.rect)))
             })
+            .map(|n| n.text.as_str())
     }
 
     pub fn node_by_id(&self, id: usize) -> Option<&ScreenNode> {
@@ -1675,19 +1692,15 @@ fn pixel_crop_of(container: LogicalRect, frame: &LiveFrame) -> PixelCropRect {
     }
 }
 
-/// Adds the visible text to an index built without OCR. Existing node ids stay valid. Returns the
-/// OCR time in ms.
-pub async fn add_screen_text(index: &mut ScreenIndex, frame: LiveFrame) -> Result<u64> {
-    let container =
-        if index.window_rect.is_valid() { index.window_rect } else { frame.display.bounds };
-    let crop = pixel_crop_of(container, &frame);
-    let started = Instant::now();
-    let boxes = tokio::task::spawn_blocking(move || {
-        vision_ocr::ocr_bgra_boxes(&frame.bgra, frame.width, frame.height, Some(crop))
-    })
-    .await??;
-    index.nodes.extend(merge_and_deduplicate_nodes(&boxes, &[], container, MAX_INDEX_NODES));
-    Ok(started.elapsed().as_millis() as u64)
+/// Blocking OCR of `container` for an index built without it. The result is added to that index as
+/// separate nodes, so the ids the model has seen stay valid.
+pub fn read_screen_text(container: LogicalRect, frame: &LiveFrame) -> Result<Vec<ScreenNode>> {
+    if !frame.display.bounds.contains_point(container.center()) {
+        anyhow::bail!("the captured display does not show this window");
+    }
+    let crop = pixel_crop_of(container, frame);
+    let boxes = vision_ocr::ocr_bgra_boxes(&frame.bgra, frame.width, frame.height, Some(crop))?;
+    Ok(merge_and_deduplicate_nodes(&boxes, &[], container, MAX_INDEX_NODES))
 }
 
 /// Builds a `ScreenIndex`. With `force_ocr = Some(reason)` Vision OCR runs in parallel with the AX
@@ -1828,6 +1841,13 @@ pub async fn build_screen_index(
     let window_title = ax_out.window_title.unwrap_or_default();
     let nodes = merge_and_deduplicate_nodes(&ocr_boxes, &ax_out.elements, container, MAX_INDEX_NODES);
     let hovered_node_id = cursor.and_then(|c| find_hovered_node_id(&nodes, c));
+    // Text read only for the safety check never reached the model: compare controls with controls.
+    let previous = previous.map(|mut prev| {
+        if !has_ocr(&nodes) && prev.nodes.iter().all(|n| n.source != NodeSource::Merged) {
+            prev.nodes.retain(|n| n.source == NodeSource::Ax);
+        }
+        prev
+    });
     let mut delta = compute_delta(previous.as_ref(), &front_app, &window_title, &nodes);
     if previous.as_ref().is_some_and(|prev| prev.has_ocr_text() != has_ocr(&nodes)) {
         // One of the two indexes has no OCR text: the difference is the method, not the screen.
@@ -2725,6 +2745,16 @@ mod tests {
         let rendered = || render_logical_crop(&frame, crop, 256).unwrap();
         assert_eq!(rendered().into_jpeg(&tags).unwrap(), one_step);
         assert_ne!(rendered().into_jpeg(&[]).unwrap(), one_step, "the badge is visible");
+    }
+
+    #[test]
+    fn text_for_a_click_is_never_read_from_another_display() {
+        let frame = LiveFrame {
+            display: sample_display(), width: 72, height: 45,
+            bgra: std::sync::Arc::new(vec![0; 72 * 45 * 4]), fingerprint: 1,
+        };
+        let elsewhere = LogicalRect::new(sample_display().bounds.x - 900.0, 100.0, 800.0, 600.0);
+        assert!(read_screen_text(elsewhere, &frame).is_err());
     }
 
     #[test]

@@ -1943,23 +1943,40 @@ impl Brain {
                         bail!("Turn stopped");
                     }
                     if name == "ui_act" && tools.ui_act_needs_screen_text(&args) {
-                        // Read the text before judging the click: a "Delete" that is not a named
-                        // AX control must still ask the user. No text, no click.
+                        // Judge the click by what the screen shows: a "Delete" the AX tree names
+                        // differently must still ask the user. Text unreadable, no click.
                         crate::privacy::guard_frontmost()?;
-                        let frame = match pre_action_frame.clone() {
-                            Some(frame) => frame,
-                            None => tokio::task::spawn_blocking(
-                                crate::os::live_capture::capture_active_display_once,
-                            ).await??,
-                        };
+                        let started = std::time::Instant::now();
                         let mut index = tools.live_screen_index().cloned().context("No screen index")?;
-                        let ocr_ms = crate::tools::screen_index::add_screen_text(&mut index, frame)
-                            .await
-                            .map_err(|error| crate::tools::sequence::UiActBlocked::before(
-                                &args, format!("Could not read the text on the screen: {error:#}"),
-                            ))?;
-                        tracing::info!(ocr_ms, "screen text read before a click");
+                        let window =
+                            if index.window_rect.is_valid() { index.window_rect } else { index.display.bounds };
+                        let task = match tools.take_pending_screen_text() {
+                            Some(task) => task,
+                            None => {
+                                let covered = burst.as_ref().is_some_and(|stream| stream.covers(window));
+                                let ready = pre_action_frame.clone().filter(|_| covered);
+                                tokio::task::spawn_blocking(move || {
+                                    let frame = match ready {
+                                        Some(frame) => frame,
+                                        None => crate::os::live_capture::capture_active_display_once()?,
+                                    };
+                                    crate::tools::screen_index::read_screen_text(window, &frame)
+                                })
+                            }
+                        };
+                        let text = match tokio::time::timeout(Duration::from_secs(3), task).await {
+                            Ok(Ok(read)) => read,
+                            Ok(Err(error)) => Err(error.into()),
+                            Err(_) => Err(anyhow::anyhow!("text recognition timed out")),
+                        };
+                        index.nodes.extend(text.map_err(|error| crate::tools::sequence::UiActBlocked::before(
+                            &args, format!("Could not read the text on the screen: {error:#}"),
+                        ))?);
                         tools.set_live_screen_index(index);
+                        tracing::info!(
+                            screen_text_wait_ms = started.elapsed().as_millis() as u64,
+                            "screen text checked before a click"
+                        );
                     }
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
@@ -1979,6 +1996,10 @@ impl Brain {
                     }
                     let prepared_class = prepared.action_class();
                     if let Some(approval) = prepared.approval {
+                        // The card can wait for a minute: no 60 fps capture meanwhile, and no
+                        // comparison with a screen from before it.
+                        burst = None;
+                        pre_action_frame = None;
                         let t_approval = std::time::Instant::now();
                         let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
@@ -2844,9 +2865,20 @@ async fn capture_post_action_observation(
             if let Some(store) = app.try_state::<crate::tools::screen_index::ScreenIndexStore>() {
                 store.update(idx.clone(), None);
             }
+            // OCR was skipped to answer sooner. It runs while the model thinks, so the next click is
+            // still judged by the visible text of this very frame.
+            let screen_text = report.ocr_skipped.then(|| {
+                let (frame, window) = (frame.clone(), idx.window_rect);
+                tokio::task::spawn_blocking(move || {
+                    crate::tools::screen_index::read_screen_text(window, &frame)
+                })
+            });
             let (obs, geom, node_count) =
                 build_post_action_observation_from_index(tools, idx, frame, full_display, rendered)
                     .await?;
+            if let Some(task) = screen_text {
+                tools.set_pending_screen_text(task);
+            }
             let post_action_index_ms = t_idx.elapsed().as_millis() as u64;
             tracing::info!(
                 post_action_capture_ms,

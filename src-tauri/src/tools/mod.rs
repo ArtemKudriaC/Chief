@@ -144,9 +144,12 @@ impl Operation {
     }
 }
 
+pub type PendingScreenText = tokio::task::JoinHandle<Result<Vec<screen_index::ScreenNode>>>;
+
 #[derive(Default)]
 pub struct ToolSession {
     vision_captures: usize,
+    pending_screen_text: Option<PendingScreenText>,
     live_screen_index: Option<screen_index::ScreenIndex>,
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
     last_window_grid: Option<(crate::os::coords::LogicalRect, Vec<u8>)>,
@@ -301,7 +304,7 @@ impl Registry {
             } else {
                 let summary_steps = steps
                     .iter()
-                    .map(sequence::UiStep::short_label)
+                    .map(|step| sequence::step_label(step, session.live_screen_index.as_ref()))
                     .collect::<Vec<_>>()
                     .join(" → ");
                 let anchor = steps
@@ -594,14 +597,22 @@ impl ToolSession {
 
     pub fn set_live_screen_index(&mut self, index: screen_index::ScreenIndex) {
         self.untrusted_content = true;
+        self.pending_screen_text = None;
         self.live_screen_index = Some(index);
     }
 
     /// See [`sequence::needs_screen_text`].
     pub fn ui_act_needs_screen_text(&self, input: &Value) -> bool {
-        self.live_screen_index.as_ref().is_some_and(|index| {
-            sequence::needs_screen_text(input, index, &self.som_tags, self.attached_image_frame.as_ref())
-        })
+        self.live_screen_index.as_ref().is_some_and(|index| sequence::needs_screen_text(input, index))
+    }
+
+    /// OCR of the live index's own frame, running while the model answers.
+    pub fn set_pending_screen_text(&mut self, task: PendingScreenText) {
+        self.pending_screen_text = Some(task);
+    }
+
+    pub fn take_pending_screen_text(&mut self) -> Option<PendingScreenText> {
+        self.pending_screen_text.take()
     }
 
     pub fn live_screen_index(&self) -> Option<&screen_index::ScreenIndex> {
@@ -1933,8 +1944,10 @@ mod tests {
 
         // Labels take the same path, so a risky button still needs the user's approval.
         let label = session.live_screen_index().unwrap().node_by_id(1).unwrap().text.clone();
-        let by_label = registry.prepare("ui_act", &json!({"click_labels": [label]}), &mut session).unwrap();
+        let by_label = registry.prepare("ui_act", &json!({"click_labels": [&label]}), &mut session).unwrap();
         assert_eq!(by_label.action_class(), ActionClass::MutatingExternal);
+        let card = by_label.approval.unwrap().summary;
+        assert!(card.contains(&label), "the card must say what will be clicked: {card}");
 
         // Messaging app (Telegram) STILL strictly blocks clicks in message/composer pane!
         let tg_idx = screen_index::ScreenIndex {
