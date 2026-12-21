@@ -1730,7 +1730,8 @@ pub fn read_screen_text(container: LogicalRect, frame: &LiveFrame) -> Result<Vec
     }
     let crop = pixel_crop_of(container, frame);
     let boxes = vision_ocr::ocr_bgra_boxes(&frame.bgra, frame.width, frame.height, Some(crop))?;
-    Ok(merge_and_deduplicate_nodes(&boxes, &[], container, MAX_INDEX_NODES))
+    // No cap: a "Delete" at the bottom of a dense page counts too, and the model never sees this list.
+    Ok(merge_and_deduplicate_nodes(&boxes, &[], container, usize::MAX))
 }
 
 /// Builds a `ScreenIndex`. With `force_ocr = Some(reason)` Vision OCR runs in parallel with the AX
