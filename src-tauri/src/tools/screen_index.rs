@@ -565,6 +565,17 @@ impl ScreenIndex {
         has_ocr(&self.nodes)
     }
 
+    /// Swaps in the controls of a newer AX walk. What was read from the pixels stays, as plain text,
+    /// so the approval check still sees it.
+    pub(crate) fn replace_controls(&mut self, elements: &[InteractiveAxElement]) {
+        self.nodes.retain(|n| n.source != NodeSource::Ax);
+        for node in &mut self.nodes {
+            node.source = NodeSource::Ocr;
+        }
+        let container = self.window_rect;
+        self.nodes.extend(merge_and_deduplicate_nodes(&[], elements, container, MAX_INDEX_NODES));
+    }
+
     /// Every text the user can read at `point`: the nodes under it and whatever is written on the
     /// innermost clickable control there, because a button reacts to its padding as well. A big
     /// control (a chat row, a card) counts only when the text fills it or belongs to its name: a
@@ -1695,6 +1706,14 @@ fn pixel_crop_of(container: LogicalRect, frame: &LiveFrame) -> PixelCropRect {
         width: ((local.width * scale_x).ceil() as u32).min(frame.width.saturating_sub(x)).max(1),
         height: ((local.height * scale_y).ceil() as u32).min(frame.height.saturating_sub(y)).max(1),
     }
+}
+
+/// Blocking AX walk of the clickable controls of one app.
+pub fn read_controls(pid: i32) -> Vec<InteractiveAxElement> {
+    ax::query_interactive_elements_budgeted(
+        pid, AX_ENRICHMENT_BUDGET_MS, AX_MAX_DEPTH, AX_MAX_ELEMENTS, |_| true,
+    )
+    .elements
 }
 
 /// Blocking OCR of `container` for an index built without it. The result is added to that index as

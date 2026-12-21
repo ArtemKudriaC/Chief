@@ -1984,6 +1984,25 @@ impl Brain {
                             "screen text checked before a click"
                         );
                     }
+                    // A browser publishes its controls a moment after Chief first asks, so the index
+                    // of the first command after a launch can lack them. Look again before refusing.
+                    for _ in 0..3 {
+                        if name != "ui_act" || !tools.has_unresolved_labels(&args) {
+                            break;
+                        }
+                        crate::privacy::guard_frontmost()?;
+                        let Some(mut index) = tools.live_screen_index().cloned() else { break };
+                        let pid = index.pid;
+                        let walk = tokio::task::spawn_blocking(move || {
+                            crate::tools::screen_index::read_controls(pid)
+                        });
+                        let Ok(Ok(controls)) = tokio::time::timeout(Duration::from_millis(300), walk).await else {
+                            break;
+                        };
+                        tracing::info!(controls = controls.len(), "controls read again for click_labels");
+                        index.replace_controls(&controls);
+                        tools.set_live_screen_index(index);
+                    }
                     let prepared = self.tools.prepare(&name, &args, &mut tools)?;
                     tracing::debug!(
                         tool = %name,
@@ -2754,7 +2773,7 @@ pub(crate) async fn build_post_action_observation_from_index(
         context_text.push_str(&format!("[OCR-Subtracted Set-of-Mark Tags]: {legend}\n"));
     }
     context_text.push_str(&format!(
-        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: call `ui_act` next with click_labels in task order (index rows are ordered top-to-bottom, NOT by task order); for a target without a unique label use steps with its node_id or screenshot pixel x/y. Do not call `capture_screen`.\n",
+        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: call `ui_act` next with click_labels in task order (index rows are ordered top-to-bottom, NOT by task order); for a target without a unique label use steps with its node_id or screenshot pixel x/y. Do not call `capture_screen` unless you need another window, the full display or a 2x zoom.\n",
         geom.container.x,
         geom.container.y,
         geom.container.width,

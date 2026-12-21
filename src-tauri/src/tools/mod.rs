@@ -621,6 +621,13 @@ impl ToolSession {
         self.live_screen_index.as_ref().is_some_and(|index| sequence::needs_screen_text(input, index))
     }
 
+    /// `true` when `click_labels` name something the live index does not have (exactly once).
+    pub fn has_unresolved_labels(&self, input: &Value) -> bool {
+        self.live_screen_index
+            .as_ref()
+            .is_some_and(|index| sequence::resolve_click_labels(input, Some(index)).is_err())
+    }
+
     /// OCR of the live index's own frame, running while the model answers.
     pub fn set_pending_screen_text(&mut self, task: PendingScreenText) {
         self.pending_screen_text = Some(task);

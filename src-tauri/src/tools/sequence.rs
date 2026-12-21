@@ -318,8 +318,13 @@ pub fn resolve_click_labels(
         .iter()
         .map(|label| {
             let wanted = key(label);
-            let same: Vec<&ScreenNode> =
-                index.nodes.iter().filter(|n| !wanted.is_empty() && key(&n.text) == wanted).collect();
+            // The index shows long labels cut, with an ellipsis at the end.
+            let cut = wanted.strip_suffix('…').map(str::trim_end).filter(|start| start.chars().count() >= 20);
+            let matches = |text: &str| {
+                let text = key(text);
+                !wanted.is_empty() && (text == wanted || cut.is_some_and(|start| text.starts_with(start)))
+            };
+            let same: Vec<&ScreenNode> = index.nodes.iter().filter(|n| matches(&n.text)).collect();
             let controls: Vec<&ScreenNode> = same
                 .iter()
                 .copied()
@@ -327,7 +332,7 @@ pub fn resolve_click_labels(
                 .collect();
             match if controls.is_empty() { &same[..] } else { &controls[..] } {
                 [only] => Ok(only.id),
-                [] => bail!("click_labels \"{label}\" was not found in the active ScreenIndex"),
+                [] => bail!("click_labels \"{label}\" was not found in the active ScreenIndex; use steps with node_id or x/y"),
                 many => bail!("click_labels \"{label}\" matches {} controls; use steps with node_id", many.len()),
             }
         })
@@ -3024,6 +3029,32 @@ mod tests {
     }
 
     #[test]
+    fn controls_that_appeared_after_the_index_make_a_label_clickable_and_keep_the_visible_text() {
+        let node = |id: usize, text: &str, x: f64, source| ScreenNode {
+            id, role: "button".into(), text: text.into(), rect: LogicalRect::new(x, 300.0, 72.0, 44.0), source,
+        };
+        // First command after launch: Chrome had no tree yet and OCR read "3" as a Cyrillic letter.
+        let mut index = make_index("Google Chrome", vec![
+            node(1, "З", 100.0, NodeSource::Merged),
+            node(2, "Удалить", 300.0, NodeSource::Merged),
+        ]);
+        let call = json!({"click_labels": ["3"]});
+        assert!(resolve_click_labels(&call, Some(&index)).is_err());
+        let element = |label: &str, x: f64| ax::InteractiveAxElement {
+            role: "AXButton".into(), label: label.into(),
+            rect: ax::ScreenRect { x, y: 300.0, width: 72.0, height: 44.0 },
+        };
+        index.replace_controls(&[element("3", 100.0), element("Confirm", 300.0)]);
+        let class = |input: serde_json::Value| {
+            let input = resolve_click_labels(&input, Some(&index)).unwrap().unwrap();
+            let steps = steps_from_input(&input).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(&index), &[], None, false, false).unwrap()
+        };
+        assert_eq!(class(call), ActionClass::ReadNavigation);
+        assert_eq!(class(json!({"click_labels": ["Confirm"]})), ActionClass::MutatingExternal);
+    }
+
+    #[test]
     fn step_labels_name_every_target_and_keep_lookalikes_apart() {
         let index = make_index("Finder", vec![
             ScreenNode { id: 7, role: "row".into(), text: "a -> b.txt".into(), rect: LogicalRect::new(1.0, 1.0, 9.0, 9.0), source: NodeSource::Ax },
@@ -3069,6 +3100,11 @@ mod tests {
         for bad in [json!(["1", "7"]), json!(["Open"]), json!([""]), json!([1]), json!("1"), json!(["5."])] {
             assert!(ids(bad.clone()).is_err(), "{bad}");
         }
+        let long = "Quarterly report for the northern region, final version".to_owned();
+        let mails = make_index("Mail", vec![node(21, "button", &long, NodeSource::Ax)]);
+        let cut = json!({"click_labels": ["Quarterly report for the north…"]});
+        assert_eq!(resolve_click_labels(&cut, Some(&mails)).unwrap().unwrap()["click_nodes"], json!([21]));
+        assert!(resolve_click_labels(&json!({"click_labels": ["Q…"]}), Some(&mails)).is_err());
         assert!(resolve_click_labels(&json!({"click_labels": ["1"]}), None).is_err(), "no index, no click");
         assert!(resolve_click_labels(&json!({"click_labels": ["1"], "click_nodes": [13]}), Some(&index)).is_err());
         assert!(resolve_click_labels(&json!({"click_nodes": [13]}), Some(&index)).unwrap().is_none());
