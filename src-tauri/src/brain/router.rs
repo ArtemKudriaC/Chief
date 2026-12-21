@@ -59,6 +59,10 @@ struct TurnTelemetry<'a> {
     escalation: Option<&'static str>,
     classification: &'static str,
     dropped_reason: Option<&'static str>,
+    input_source: crate::audio::always_on::InputSource,
+    conversation_mode: bool,
+    side_talk_layer: &'static str,
+    ambient_ctx_turns: usize,
 }
 
 impl TurnTelemetry<'_> {
@@ -85,11 +89,22 @@ impl Drop for TurnTelemetry<'_> {
             active_scan_pane_streams = crate::os::live_capture::active_scan_pane_streams(),
             "Debug eval state"
         );
+        let ao_state = crate::audio::always_on::shared_runtime()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state;
         tracing::info!(
             final_transcript = %self.transcript,
             model = self.model,
             route = self.route(),
             classification = self.classification,
+            input_source = self.input_source.as_str(),
+            always_on_state = ao_state.as_str(),
+            always_on_paused_reason = ao_state.paused_reason(),
+            vad_proximity_dropped = false,
+            conversation_mode = self.conversation_mode,
+            side_talk_layer = self.side_talk_layer,
+            ambient_ctx_turns = self.ambient_ctx_turns,
             fast_path = self.model == "fast_path",
             vision_attached = self.vision_attached,
             tools_called = %self.tools_called.join(","),
@@ -184,6 +199,10 @@ impl Brain {
         self.route(app, input, None, None, image_b64, false).await
     }
 
+    pub fn awaiting_answer_now(&self) -> bool {
+        self.rolling_context().awaiting_answer(std::time::Instant::now())
+    }
+
     pub async fn submit_voice(
         &self,
         app: &AppHandle,
@@ -191,6 +210,33 @@ impl Brain {
         guard: OwnedMutexGuard<()>,
         speech: Option<SpeechTurn>,
         whisper_mode: bool,
+    ) -> Result<String> {
+        self.submit_voice_with_source(
+            app,
+            input,
+            guard,
+            speech,
+            whisper_mode,
+            crate::audio::always_on::InputSource::Hotkey,
+            false,
+            false,
+            0.0,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_voice_with_source(
+        &self,
+        app: &AppHandle,
+        input: String,
+        guard: OwnedMutexGuard<()>,
+        speech: Option<SpeechTurn>,
+        whisper_mode: bool,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+        conversation_mode: bool,
+        stt_audio_sec: f64,
     ) -> Result<String> {
         if matches!(
             normalized_command(&input).as_str(),
@@ -217,7 +263,18 @@ impl Brain {
         let state = app.state::<AppState>();
         state.set_voice_turn_active(true);
         let result = self
-            .route(app, input, Some(guard), speech, image_b64, whisper_mode)
+            .route_with_source(
+                app,
+                input,
+                Some(guard),
+                speech,
+                image_b64,
+                whisper_mode,
+                input_source,
+                explicit_wake_word,
+                conversation_mode,
+                stt_audio_sec,
+            )
             .await;
         state.set_voice_turn_active(false);
         result
@@ -261,6 +318,29 @@ impl Brain {
         speech: Option<SpeechTurn>,
         image_base64: Option<String>,
         whisper_mode: bool,
+    ) -> Result<String> {
+        let source = if guard.is_some() {
+            crate::audio::always_on::InputSource::Hotkey
+        } else {
+            crate::audio::always_on::InputSource::Typed
+        };
+        self.route_with_source(app, input, guard, speech, image_base64, whisper_mode, source, false, false, 0.0)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn route_with_source(
+        &self,
+        app: &AppHandle,
+        input: String,
+        guard: Option<OwnedMutexGuard<()>>,
+        speech: Option<SpeechTurn>,
+        image_base64: Option<String>,
+        whisper_mode: bool,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+        conversation_mode: bool,
+        stt_audio_sec: f64,
     ) -> Result<String> {
         let prompt = input.trim();
         if prompt.is_empty() || prompt.len() > MAX_PROMPT_BYTES {
@@ -390,6 +470,10 @@ impl Brain {
                         image_base64.as_deref(),
                         &turn_saved,
                         silent_action,
+                        input_source,
+                        explicit_wake_word,
+                        conversation_mode,
+                        stt_audio_sec,
                     )
                     .await?;
                 if let Some(speech) = &speech {
@@ -429,20 +513,36 @@ impl Brain {
             crate::os::confirm_panel::hide_confirm(app);
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
+        let cancelled = interrupted || state.cancel.load(Ordering::SeqCst);
         if let Err(error) = &result {
-            if !interrupted && !state.cancel.load(Ordering::SeqCst) {
+            if !cancelled {
+                let err_text = format!("{error:#}");
                 hud::emit(
                     app,
                     ChiefEvent::Assistant {
-                        delta: format!("\n{error:#}"),
+                        delta: format!("\n{err_text}"),
                         reset: false,
                     },
+                );
+                crate::os::overlay::finish_reply(
+                    app,
+                    crate::os::overlay::reply_fade_ms(&err_text),
                 );
             }
         }
         let no_action = matches!(&result, Ok(reply) if reply == NO_ACTION);
-        if let Some(reply) = result.as_ref().ok().filter(|_| !no_action && !interrupted) {
+        if cancelled || no_action {
+            crate::os::overlay::clear_reply(app);
+        } else if let Ok(reply) = result.as_ref() {
             self.rolling_context().note_reply(reply, std::time::Instant::now());
+            if input_source == crate::audio::always_on::InputSource::AlwaysOn {
+                let now = std::time::Instant::now();
+                let mut rt = crate::audio::always_on::shared_runtime()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                rt.ambient_ctx.push(prompt, false, now);
+                rt.budget_guard.record(stt_audio_sec, false, now);
+            }
             crate::os::overlay::finish_reply(app, crate::os::overlay::reply_fade_ms(reply));
         }
         let _ = state.transition(Phase::Idle);
@@ -544,6 +644,8 @@ impl Brain {
         silent_action: bool,
         context_active: bool,
         command_focus: Option<&CommandFocus>,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
         telemetry: &mut TurnTelemetry<'_>,
     ) -> Option<String> {
         use crate::brain::input_fast_path::{self as input, InputCommand};
@@ -570,6 +672,20 @@ impl Brain {
             confirmation_pending: app.state::<Confirmations>().any_pending(),
         };
         let context_active = context_active || input::draft_is_fresh();
+        if crate::audio::always_on::always_on_requires_confirmation(
+            input_source,
+            explicit_wake_word,
+            Some(&app_name),
+            !matches!(command, InputCommand::Escape),
+        ) {
+            tracing::info!(
+                kind = command.kind(),
+                reason = "always_on_confirm_required",
+                app = %app_name,
+                "Input fast path declined; Always-On requires confirmation"
+            );
+            return None;
+        }
         if let Some(reason) = input::fallback_reason_for(&command, &focus, context_active) {
             tracing::info!(kind = command.kind(), reason, app = %app_name, "Input fast path declined; normal routing");
             return None;
@@ -736,6 +852,10 @@ impl Brain {
         image_base64: Option<&str>,
         turn_saved: &AtomicBool,
         silent_action: bool,
+        input_source: crate::audio::always_on::InputSource,
+        explicit_wake_word: bool,
+        conversation_mode: bool,
+        stt_audio_sec: f64,
     ) -> Result<String> {
         let voice_mode = speech.is_some();
         let mut telemetry = TurnTelemetry {
@@ -758,6 +878,10 @@ impl Brain {
             escalation: None,
             classification: Classification::Action.as_str(),
             dropped_reason: None,
+            input_source,
+            conversation_mode,
+            side_talk_layer: "none",
+            ambient_ctx_turns: 0,
         };
 
         let command_focus = {
@@ -820,6 +944,8 @@ impl Brain {
                     silent_action,
                     followup_active,
                     command_focus.as_ref(),
+                    input_source,
+                    explicit_wake_word,
                     &mut telemetry,
                 )
                 .await
@@ -920,6 +1046,7 @@ impl Brain {
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
         let mut tools = ToolSession::default();
+        tools.set_input_source(input_source, explicit_wake_word);
         if history_has_outside_content(&messages) {
             tools.mark_untrusted_content();
         }
@@ -1204,10 +1331,26 @@ impl Brain {
         let effective_image = image_base64.or(preattached_image.as_deref());
         let vision_attached = effective_image.is_some();
         telemetry.vision_attached = vision_attached;
+        let (ambient_block, ambient_turns) = if input_source == crate::audio::always_on::InputSource::AlwaysOn {
+            crate::audio::always_on::shared_runtime()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ambient_ctx
+                .dynamic_context_block(std::time::Instant::now())
+        } else {
+            (None, 0)
+        };
+        telemetry.ambient_ctx_turns = ambient_turns;
+        let combined_context = match (preattached_context.take(), ambient_block) {
+            (Some(scr), Some(amb)) => Some(format!("{scr}\n{amb}")),
+            (Some(scr), None) => Some(scr),
+            (None, Some(amb)) => Some(amb),
+            (None, None) => None,
+        };
         messages.push(build_user_message_with_context(
             prompt,
             effective_image,
-            preattached_context.as_deref(),
+            combined_context.as_deref(),
         ));
         trim_images(&mut messages);
 
@@ -1218,12 +1361,17 @@ impl Brain {
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
         let pointing_has_screen = screen_index_attached || vision_attached;
         let continuous_loop = is_continuous_loop_prompt(prompt);
+        let always_on_hint = (input_source == crate::audio::always_on::InputSource::AlwaysOn)
+            .then(|| crate::audio::always_on::ALWAYS_ON_EXECUTION_HINT.to_owned());
         let execution_hint = join_hints(
-            turn_execution_hint_with_pointing(
-                prompt,
-                !history.is_empty(),
-                user_save_requested,
-                pointing_query && pointing_has_screen,
+            join_hints(
+                turn_execution_hint_with_pointing(
+                    prompt,
+                    !history.is_empty(),
+                    user_save_requested,
+                    pointing_query && pointing_has_screen,
+                ),
+                always_on_hint,
             ),
             context_hint,
         );
@@ -1492,6 +1640,30 @@ impl Brain {
                         hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
                         hud::emit(app, ChiefEvent::Progress { text: String::new() });
                         telemetry.classification = Classification::SideTalk.as_str();
+                        telemetry.side_talk_layer = "layer2_haiku";
+                        if input_source == crate::audio::always_on::InputSource::AlwaysOn {
+                            let now = std::time::Instant::now();
+                            let (conv_mode, tripped, ao_state) = {
+                                let mut rt = crate::audio::always_on::shared_runtime()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                rt.ambient_ctx.push(prompt, true, now);
+                                let conv = rt.filter.record_model_side_talk(now);
+                                let tripped = rt.budget_guard.record(stt_audio_sec, true, now)
+                                    && rt.pause_for_budget();
+                                (conv, tripped, rt.state)
+                            };
+                            telemetry.conversation_mode = conv_mode;
+                            if tripped {
+                                crate::audio::publish_always_on(app, ao_state);
+                                hud::emit(
+                                    app,
+                                    ChiefEvent::Notice {
+                                        text: "Always-On на паузе: много фоновой речи.".into(),
+                                    },
+                                );
+                            }
+                        }
                         turn_saved.store(true, Ordering::Release);
                         return Ok(NO_ACTION.into());
                     }
@@ -1651,6 +1823,13 @@ impl Brain {
                         .is_some_and(|m| m.eq_ignore_ascii_case("clear"));
                 let ui_act_done = name == "ui_act"
                     && args.get("done").and_then(Value::as_bool).unwrap_or(false);
+                let ui_act_typed = name == "ui_act"
+                    && args
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .is_some_and(|steps| {
+                            steps.iter().any(|s| s["op"].as_str() == Some("type_text"))
+                        });
                 if let Some(pre_out) = early_tool_results.remove(&id) {
                     round_tool_records.push(RoundOverlayOutcome {
                         tool_name: name.clone(),
@@ -1660,6 +1839,7 @@ impl Brain {
                         blocked: false,
                         remaining_steps: 0,
                         done: ui_act_done,
+                        performed_type_text: ui_act_typed,
                     });
                     if let Some(card) = pre_out.card {
                         hud::emit(app, ChiefEvent::Card { card: Box::new(card) });
@@ -1700,10 +1880,6 @@ impl Brain {
                         let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
                         approved.map_err(anyhow::Error::from)?;
-                        tokio::time::sleep(Duration::from_millis(
-                            crate::os::pointer_guard::POST_APPROVAL_GRACE_MS,
-                        ))
-                        .await;
                         crate::os::pointer_guard::note_user_approval();
                     }
                     let state = app.state::<AppState>();
@@ -1959,6 +2135,7 @@ impl Brain {
                             blocked: false,
                             remaining_steps: 0,
                             done: ui_act_done,
+                            performed_type_text: ui_act_typed,
                         });
                         if name == "scan_scroll_ocr" && tools.last_scan_scrolled() {
                             used_scroll_tool = true;
@@ -2002,6 +2179,7 @@ impl Brain {
                             blocked,
                             remaining_steps,
                             done: false,
+                            performed_type_text: false,
                         });
                         let content = blocked_payload
                             .map(|payload| payload.to_string())
@@ -2495,6 +2673,7 @@ struct RoundOverlayOutcome {
     blocked: bool,
     remaining_steps: usize,
     done: bool,
+    performed_type_text: bool,
 }
 
 fn extract_overlay_arg_label(tool_name: &str, args: &Value) -> Option<String> {
@@ -2711,7 +2890,12 @@ fn try_action_short_circuit(
     {
         return None;
     }
-    if !outcome.done && (!is_direct_action_prompt(user_prompt) || is_continuous_loop_prompt(user_prompt)) {
+    if !outcome.done
+        && (!is_direct_action_prompt(user_prompt)
+            || is_continuous_loop_prompt(user_prompt)
+            || (crate::tools::screen_index::requests_text_entry(user_prompt)
+                && !outcome.performed_type_text))
+    {
         return None;
     }
     Some(if is_russian_prompt(user_prompt) {
@@ -3134,7 +3318,9 @@ async fn confirm(
     hud::emit(app, ChiefEvent::DismissCard { id });
     match answer {
         Ok(Ok(true)) => {
+            crate::os::pointer_guard::note_user_approval();
             restore_focus_after_card(front_before_card).await;
+            crate::os::pointer_guard::note_user_approval();
             Ok(())
         }
         Ok(_) => {
@@ -3616,39 +3802,72 @@ fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
 }
 
 /// Keeps ONLY the single most recent screenshot (`image` block) anywhere in `messages`
-/// (covering both top-level user-message images and nested `tool_result` images) and replaces
-/// all earlier `image` blocks with `[previous screenshot omitted]` so the model never reads
-/// stale coordinates from an older frame.
+/// (covering both top-level user-message images and nested `tool_result` images) and strips
+/// stale `[Live ScreenIndex]` / `[Screen context]` node tables from any message older than the
+/// latest screen snapshot so the model never reads stale coordinates or stale `#node_id`s.
 pub(crate) fn trim_images(messages: &mut [Value]) {
-    let mut kept_latest = false;
+    let mut kept_latest_image = false;
+    let mut seen_newer_snapshot = false;
     for message in messages.iter_mut().rev() {
         let Some(blocks) = message["content"].as_array_mut() else {
             continue;
         };
+        let mut msg_has_snapshot = false;
         for block in blocks.iter_mut().rev() {
             match block["type"].as_str() {
                 Some("image") => {
-                    if !kept_latest {
-                        kept_latest = true;
+                    msg_has_snapshot = true;
+                    if !kept_latest_image {
+                        kept_latest_image = true;
                     } else {
                         *block = json!({"type": "text", "text": "[previous screenshot omitted]"});
+                    }
+                }
+                Some("text") => {
+                    if let Some(t) = block["text"].as_str() {
+                        if is_stale_screen_context_block(t) {
+                            msg_has_snapshot = true;
+                            if seen_newer_snapshot {
+                                *block = json!({"type": "text", "text": "[prior screen index omitted]"});
+                            }
+                        }
                     }
                 }
                 Some("tool_result") => {
                     if let Some(parts) = block["content"].as_array_mut() {
                         for part in parts.iter_mut().rev() {
                             if part["type"] == "image" {
-                                if !kept_latest {
-                                    kept_latest = true;
+                                msg_has_snapshot = true;
+                                if !kept_latest_image {
+                                    kept_latest_image = true;
                                 } else {
                                     *part = json!({"type": "text", "text": "[previous screenshot omitted]"});
                                 }
+                            } else if part["type"] == "text" {
+                                if let Some(t) = part["text"].as_str() {
+                                    if is_stale_screen_context_block(t) {
+                                        msg_has_snapshot = true;
+                                        if seen_newer_snapshot {
+                                            *part = json!({"type": "text", "text": "[prior screen index omitted]"});
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(t) = block["content"].as_str() {
+                        if is_stale_screen_context_block(t) {
+                            msg_has_snapshot = true;
+                            if seen_newer_snapshot {
+                                block["content"] = json!("[prior screen index omitted]");
                             }
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        if msg_has_snapshot {
+            seen_newer_snapshot = true;
         }
     }
 }
@@ -4400,6 +4619,7 @@ mod tests {
             blocked: false,
             remaining_steps: 0,
             done: false,
+            performed_type_text: false,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&ok_hl, "", "Где тут поиск?"),
@@ -4429,6 +4649,7 @@ mod tests {
             blocked: false,
             remaining_steps: 0,
             done: false,
+            performed_type_text: false,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&ok_clear, "", "Убери рамку"),
@@ -4444,6 +4665,7 @@ mod tests {
             blocked: false,
             remaining_steps: 1,
             done: false,
+            performed_type_text: false,
         }];
         assert_eq!(
             try_pure_overlay_short_circuit(&failed, "", "Где тут поиск?"),
@@ -4459,6 +4681,7 @@ mod tests {
                 blocked: false,
                 remaining_steps: 0,
                 done: false,
+                performed_type_text: false,
             },
             RoundOverlayOutcome {
                 tool_name: "scan_scroll_ocr".into(),
@@ -4468,6 +4691,7 @@ mod tests {
                 blocked: false,
                 remaining_steps: 0,
                 done: false,
+                performed_type_text: false,
             },
         ];
         assert_eq!(
@@ -4485,6 +4709,7 @@ mod tests {
             blocked,
             remaining_steps,
             done: false,
+            performed_type_text: true,
         }
     }
 
@@ -4533,6 +4758,7 @@ mod tests {
                 blocked: false,
                 remaining_steps: 0,
                 done: false,
+                performed_type_text: false,
             },
         ];
         assert_eq!(
@@ -4664,12 +4890,19 @@ mod tests {
             );
         }
 
-        // Single-shot Notes action stays on Haiku and closes immediately after ui_act (0 extra rounds).
+        // Single-shot Notes action stays on Haiku and closes immediately after ui_act with type_text,
+        // but MUST NOT short-circuit if Round 1 only clicked to focus without typing yet.
         assert_eq!(
             select_initial_model(&cfg, "Напиши привет", false, &[]),
             cfg.brain.primary
         );
         assert!(!is_continuous_loop_prompt("Напиши привет"));
+        let mut click_only = ui_act_outcome(true, false, 0);
+        click_only.performed_type_text = false;
+        assert_eq!(
+            try_action_short_circuit(&[click_only], "Напиши привет", false),
+            None
+        );
         assert_eq!(
             try_action_short_circuit(&[ui_act_outcome(true, false, 0)], "Напиши привет", false),
             Some("Готово.".into())
@@ -4678,5 +4911,49 @@ mod tests {
         // Pre-tool text detector verifies clean tool-only replies have pre_tool_text == false.
         let tool_only = [json!({"type": "tool_use", "id": "t1", "name": "ui_act", "input": {"steps": []}})];
         assert!(!pre_tool_text(&tool_only));
+    }
+
+    #[test]
+    fn prunes_stale_screen_index_tables_from_earlier_messages_and_tool_results() {
+        let old_idx = "[Live ScreenIndex] App: Chrome | Nodes: 2\n#1 [button] \"1\" @(100,100 72x44)\n#2 [button] \"2\" @(200,100 72x44)";
+        let newer_idx = "[Live ScreenIndex] App: Chrome | Nodes: 2\n#3 [button] \"1\" @(300,200 72x44)\n#4 [button] \"2\" @(400,200 72x44)";
+
+        // Case 1: Round 1 only — keeps both image and its matching ScreenIndex table.
+        let mut r1 = vec![build_user_message_with_context("Нажимай", Some("IMG1"), Some(old_idx))];
+        trim_images(&mut r1);
+        assert_eq!(r1[0]["content"][0]["type"], "image");
+        assert!(r1[0]["content"][1]["text"].as_str().unwrap().contains("#1 [button]"));
+
+        // Case 2: After a newer tool_result screenshot arrives, earlier ScreenIndex tables
+        // (both in the Round-1 user message and in an earlier tool_result) and earlier images are stripped.
+        let mut messages = vec![
+            build_user_message_with_context("Нажимай", Some("IMG1"), Some(old_idx)),
+            json!({"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [
+                    {"type": "text", "text": newer_idx},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "IMG2"}}
+                ]
+            }]}),
+            json!({"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t2",
+                "content": [
+                    {"type": "text", "text": "Active window screenshot (image size: 1024x773 px)"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "IMG3"}}
+                ]
+            }]}),
+        ];
+        trim_images(&mut messages);
+        let serialized = serde_json::to_string(&messages).unwrap();
+        assert!(!serialized.contains("#1 [button]"), "stale Round-1 #node_id must be removed");
+        assert!(!serialized.contains("#3 [button]"), "stale tool_result #node_id must be removed");
+        assert!(!serialized.contains("IMG1"));
+        assert!(!serialized.contains("IMG2"));
+        assert!(serialized.contains("IMG3"), "freshest screenshot must stay");
+        assert_eq!(messages[0]["content"][1]["text"], "[prior screen index omitted]");
+        assert_eq!(messages[1]["content"][0]["content"][0]["text"], "[prior screen index omitted]");
+        assert_eq!(messages[2]["content"][0]["content"][1]["type"], "image");
     }
 }

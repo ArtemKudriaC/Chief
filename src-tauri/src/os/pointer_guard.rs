@@ -1046,6 +1046,44 @@ mod tests {
     }
 
     #[test]
+    fn confirm_click_approval_clears_prior_movement_and_protects_immediate_action() {
+        let mut state = PointerSafetyState::new();
+        let t0 = Instant::now();
+        // Moving the mouse to click `confirm.yes` on the approval popover accumulates >28px deltas.
+        let _ = state.on_event(
+            TapEvent {
+                kind: TapEventKind::MouseMoved {
+                    delta_x: 80.0,
+                    delta_y: -40.0,
+                },
+                user_data: 0,
+            },
+            t0,
+        );
+        assert_eq!(state.tripped(), Some(AbortReason::UserPointerTakeover));
+
+        // Clicking `confirm.yes` calls `note_user_approval`, clearing prior deltas & tripped state
+        // and ignoring residual mouse drift for ~200ms while the approved action runs.
+        let t_click = t0 + Duration::from_millis(20);
+        state.note_user_approval(t_click);
+        assert_eq!(state.tripped(), None);
+        assert_eq!(
+            state.on_event(
+                TapEvent {
+                    kind: TapEventKind::MouseMoved {
+                        delta_x: 30.0,
+                        delta_y: 15.0,
+                    },
+                    user_data: 0,
+                },
+                t_click + Duration::from_millis(180),
+            ),
+            None
+        );
+        assert_eq!(state.tripped(), None);
+    }
+
+    #[test]
     fn cursor_roundtrip_filters_own_warp_and_restore_echoes_but_trips_on_real_user_motion() {
         let mut state = PointerSafetyState::new();
         let t0 = Instant::now();

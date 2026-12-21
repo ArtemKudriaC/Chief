@@ -101,6 +101,11 @@ fn card_action(app: AppHandle, card_id: String, action_id: String) {
     match action_id.as_str() {
         CONFIRM_YES | CONFIRM_NO => {
             let approved = action_id == CONFIRM_YES;
+            if approved {
+                // Immediately reset pointer_guard deltas/tripped state and arm the post-approval
+                // grace window so clicking Approve on Chief's card never trips `user_pointer`.
+                os::pointer_guard::note_user_approval();
+            }
             if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
                 audio.stop_confirm_listen(card_id.clone());
             }
@@ -181,6 +186,31 @@ fn mic_click_action(phase: Phase) -> MicClick {
         Phase::Thinking | Phase::Acting | Phase::Speaking => MicClick::BargeIn,
         Phase::Listening => MicClick::EndCapture,
         Phase::Idle => MicClick::ToggleMute,
+    }
+}
+
+#[tauri::command]
+fn hud_toggle_always_on(app: AppHandle) {
+    let phase = app.state::<AppState>().phase();
+    match mic_click_action(phase) {
+        MicClick::BargeIn => {
+            if !app.state::<AppState>().mic_enabled() {
+                toggle_mic(&app);
+            }
+            if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                audio.barge_in_listen();
+            }
+        }
+        MicClick::EndCapture => {
+            if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                audio.end_capture();
+            }
+        }
+        MicClick::ToggleMute => {
+            if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
+                audio.toggle_always_on(&app);
+            }
+        }
     }
 }
 
@@ -338,7 +368,18 @@ fn confirm_resize(app: AppHandle, height: f64) {
 fn hud_ready(app: AppHandle) {
     let st = app.state::<AppState>();
     hud::emit_state(&app, st.phase());
-    hud::emit(&app, ChiefEvent::Mic { enabled: st.mic_enabled() });
+            hud::emit(&app, ChiefEvent::Mic { enabled: st.mic_enabled() });
+    let always_on_state = audio::always_on::shared_runtime()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .state;
+    hud::emit(
+        &app,
+        ChiefEvent::AlwaysOn {
+            state: always_on_state.ui_state(),
+            reason: (always_on_state.paused_reason() != "none").then(|| always_on_state.paused_reason()),
+        },
+    );
     hud::emit(&app, ChiefEvent::Spend { today_cents: st.spend_today_cents() });
 }
 
@@ -853,6 +894,7 @@ fn main() {
             stop,
             hud_interrupt,
             mic_toggle,
+            hud_toggle_always_on,
             overlay_ready,
             confirm_ready,
             confirm_resize,

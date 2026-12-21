@@ -10,8 +10,13 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Monotonic node ID counter across every `ScreenIndex` snapshot so a `#node_id` from an earlier
+/// screen capture can never collide with a node in a newer snapshot.
+static NEXT_NODE_ID: AtomicUsize = AtomicUsize::new(1);
 
 use crate::os::ax::{self, AppAutomation, InteractiveAxElement};
 use crate::os::coords::{
@@ -352,8 +357,9 @@ pub fn merge_and_deduplicate_nodes(
     });
 
     nodes.truncate(max_nodes.max(1));
+    let start_id = NEXT_NODE_ID.fetch_add(nodes.len(), Ordering::Relaxed);
     for (idx, node) in nodes.iter_mut().enumerate() {
-        node.id = idx + 1;
+        node.id = start_id + idx;
     }
     nodes
 }
@@ -525,7 +531,7 @@ impl ScreenIndex {
             return out;
         }
 
-        for node in &self.nodes {
+        for (idx, node) in self.nodes.iter().enumerate() {
             let text = truncate_chars(&node.text, 88);
             out.push_str(&format!(
                 "#{} [{}] \"{}\" @({:.0},{:.0} {:.0}x{:.0})\n",
@@ -540,7 +546,7 @@ impl ScreenIndex {
             if out.len() >= 3400 {
                 out.push_str(&format!(
                     "... ({} more nodes omitted)\n",
-                    self.nodes.len().saturating_sub(node.id)
+                    self.nodes.len().saturating_sub(idx + 1)
                 ));
                 break;
             }
@@ -1725,7 +1731,9 @@ mod tests {
         let nodes = merge_and_deduplicate_nodes(&ocr, &ax_elems, container, 160);
         // Should deduplicate "Save Changes" into 1 Merged node + keep "Settings" AX icon + error OCR line = 3 nodes.
         assert_eq!(nodes.len(), 3);
-        assert_eq!(nodes[0].id, 1);
+        assert!(nodes[0].id >= 1);
+        assert_eq!(nodes[1].id, nodes[0].id + 1);
+        assert_eq!(nodes[2].id, nodes[0].id + 2);
         assert_eq!(nodes[0].text, "Settings");
         assert_eq!(nodes[0].source, NodeSource::Ax);
         assert_eq!(nodes[0].role, "button");
@@ -2080,6 +2088,64 @@ mod tests {
             let mut sparse = idx.clone();
             sparse.nodes.truncate(2);
             assert_eq!(decide_visual_attachment_with_history(keyboard_only, &sparse, false), VisualAttachDecision::TextOnly);
+        }
+    }
+
+    #[test]
+    fn monotonic_node_ids_never_collide_across_snapshots() {
+        let container = LogicalRect::new(0.0, 0.0, 800.0, 600.0);
+        let ocr = vec![
+            RawOcrBox {
+                text: "Button 1".into(),
+                x_left: 0.1,
+                y_top: 0.1,
+                width: 0.1,
+                height: 0.06,
+            },
+            RawOcrBox {
+                text: "Button 2".into(),
+                x_left: 0.3,
+                y_top: 0.1,
+                width: 0.1,
+                height: 0.06,
+            },
+        ];
+        let snap1 = merge_and_deduplicate_nodes(&ocr, &[], container, 50);
+        let snap2 = merge_and_deduplicate_nodes(&ocr, &[], container, 50);
+        assert_eq!(snap1.len(), 2);
+        assert_eq!(snap2.len(), 2);
+        let max_id_1 = snap1.iter().map(|n| n.id).max().unwrap();
+        let min_id_2 = snap2.iter().map(|n| n.id).min().unwrap();
+        assert!(
+            min_id_2 > max_id_1,
+            "second snapshot node IDs ({min_id_2}) must strictly follow first ({max_id_1})"
+        );
+
+        let idx2 = ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Chrome".into(),
+            pid: 1,
+            window_title: "CPM bench".into(),
+            display: sample_display(),
+            window_rect: container,
+            frame_fingerprint: 2,
+            nodes: snap2,
+            ax_elapsed_ms: 5,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 10,
+            delta: ScreenDelta::default(),
+            cursor: None,
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: None,
+            open_windows: Vec::new(),
+        };
+        for stale in &snap1 {
+            assert!(
+                idx2.node_by_id(stale.id).is_none(),
+                "stale node_id {} must not exist in newer snapshot",
+                stale.id
+            );
         }
     }
 }

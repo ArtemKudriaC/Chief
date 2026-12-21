@@ -85,6 +85,12 @@ pub struct AudioConfig {
     /// whenever a cloud STT provider is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_partials: Option<bool>,
+    /// Continuous Always-On listening mode (toggled by clicking the top HUD orb).
+    /// Off by default; in silence keeps ElevenLabs WebSocket closed ($0) and `live_capture` off.
+    pub always_on: bool,
+    /// Minimum local VAD RMS level (dBFS) required in Always-On mode before opening cloud STT.
+    /// Distant / quiet room voices below this threshold are dropped locally (`vad_proximity_dropped`).
+    pub always_on_min_rms_db: f32,
     /// Opt-in voice synthesis (TTS). Off by default (silent visual mode): Chief never opens
     /// TTS WebSockets, spawns speech workers, or plays spoken audio unless explicitly enabled.
     pub tts_enabled: bool,
@@ -329,6 +335,8 @@ impl Default for AudioConfig {
             initial_prompt: DEFAULT_INITIAL_PROMPT.into(),
             language: "ru".into(),
             live_partials: None,
+            always_on: false,
+            always_on_min_rms_db: crate::audio::always_on::DEFAULT_ALWAYS_ON_MIN_RMS_DB,
             tts_enabled: false,
             tts_provider: TtsProvider::Qwen,
             qwen_voice: crate::audio::qwen_tts::DEFAULT_QWEN_VOICE.into(),
@@ -423,6 +431,11 @@ impl Config {
             cfg.audio.whisper_mode_rms_threshold.clamp(0.0, 0.1)
         } else {
             crate::audio::DEFAULT_WHISPER_MODE_RMS_THRESHOLD
+        };
+        cfg.audio.always_on_min_rms_db = if cfg.audio.always_on_min_rms_db.is_finite() {
+            cfg.audio.always_on_min_rms_db.clamp(-65.0, -5.0)
+        } else {
+            crate::audio::always_on::DEFAULT_ALWAYS_ON_MIN_RMS_DB
         };
         if cfg.audio.initial_prompt.trim() == LEGACY_INITIAL_PROMPT {
             cfg.audio.initial_prompt = DEFAULT_INITIAL_PROMPT.into();
