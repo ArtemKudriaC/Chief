@@ -840,9 +840,22 @@ pub fn frame_ring() -> &'static FrameRing {
 /// A fresh ring frame, or a cold one-shot capture when the ring has none.
 pub fn latest_or_capture() -> Result<LiveFrame> {
     match frame_ring().fresh_frame(Instant::now()) {
-        Some((frame, _)) => Ok(frame),
-        None => capture_active_display_once(),
+        Some((frame, frame_age_ms)) => {
+            tracing::info!(frame_age_ms, source = "ring", "screen_frame_served");
+            Ok(frame)
+        }
+        None => {
+            let started = Instant::now();
+            let frame = capture_active_display_once()?;
+            let capture_ms = started.elapsed().as_millis() as u64;
+            tracing::info!(frame_age_ms = 0u64, capture_ms, source = "cold", "screen_frame_served");
+            Ok(frame)
+        }
     }
+}
+
+fn sampler_sleep(capture_took: Duration) -> Duration {
+    RING_INTERVAL.saturating_sub(capture_took).max(Duration::from_millis(50))
 }
 
 fn sampler_should_run(phase: crate::state::Phase, ran: Duration) -> bool {
@@ -866,17 +879,23 @@ pub fn start_frame_sampler(app: &tauri::AppHandle) {
             let state = app.state::<crate::state::AppState>();
             let mut first = true;
             while sampler_should_run(state.phase(), started.elapsed()) {
+                let tick = Instant::now();
                 if crate::privacy::guard_frontmost().is_ok() {
-                    if let Ok(frame) = capture_active_display_once() {
-                        frame_ring().offer(frame, Instant::now());
-                        if std::mem::take(&mut first) {
-                            tracing::info!(first_frame_ms = started.elapsed().as_millis() as u64, "frame_ring_started");
+                    match capture_active_display_once() {
+                        Ok(frame) => {
+                            frame_ring().offer(frame, Instant::now());
+                            if std::mem::take(&mut first) {
+                                tracing::info!(first_frame_ms = started.elapsed().as_millis() as u64, "frame_ring_started");
+                            }
                         }
+                        Err(error) => tracing::debug!(%error, "frame_ring capture failed"),
                     }
                 } else {
                     frame_ring().clear();
                 }
-                std::thread::sleep(RING_INTERVAL);
+                // Count the interval from the start of the capture (~140 ms), or every frame is
+                // older than RING_FRESH before the next one lands (live run 17:55:58).
+                std::thread::sleep(sampler_sleep(tick.elapsed()));
             }
             frame_ring().clear();
             SAMPLER_RUNNING.store(false, Ordering::Release);
@@ -917,7 +936,13 @@ fn speculative_prep() {
                 .map(|w| w.title)
                 .unwrap_or_default();
             let focused_role = os.focused_element_for_pid(pid).map(|f| f.role).unwrap_or_default();
-            let frame_ready = frame_ring().fresh_frame(Instant::now()).is_some();
+            let mut frame_ready = frame_ring().fresh_frame(Instant::now()).is_some();
+            if !frame_ready && crate::privacy::guard_frontmost().is_ok() {
+                if let Ok(frame) = capture_active_display_once() {
+                    frame_ring().offer(frame, Instant::now());
+                    frame_ready = true;
+                }
+            }
             *SPECULATIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(SpeculativeContext {
                 pid,
                 app_name: app_name.clone(),
@@ -1026,5 +1051,12 @@ mod tests {
         .unwrap();
         assert!(!b64.is_empty());
         assert_eq!((out_w, out_h), (32, 32));
+    }
+
+    #[test]
+    fn the_sampler_keeps_a_frame_younger_than_the_fresh_window() {
+        // A 140 ms capture plus a fixed 500 ms sleep left every frame 640 ms old at worst.
+        assert!(Duration::from_millis(140) + sampler_sleep(Duration::from_millis(140)) <= RING_FRESH);
+        assert_eq!(sampler_sleep(Duration::from_secs(2)), Duration::from_millis(50), "a slow capture never spins");
     }
 }

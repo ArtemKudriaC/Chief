@@ -1090,6 +1090,7 @@ impl Brain {
                                     &mut tools, frame, crop_rect, som_tags.clone(),
                                 ).await {
                                     let (img_w, img_h) = (geom.image_width, geom.image_height);
+                                    tracing::info!(vision_resolution = "round_one_crop", image_w = img_w, image_h = img_h, "vision_image_attached");
                                     if !som_tags.is_empty() {
                                         let legend = som_tags
                                             .iter()

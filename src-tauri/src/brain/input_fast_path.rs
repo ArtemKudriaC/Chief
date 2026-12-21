@@ -66,8 +66,28 @@ fn words_with_offsets(text: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// Trailing "don't send" clauses are an instruction to Chief, not text to type
+/// ("напиши тест, но не отправляй" types only "тест").
+const NO_SEND_SUFFIXES: &[&str] = &[
+    "но не отправляй", "и не отправляй", "не отправляй", "пока не отправляй",
+    "but don't send it", "but don't send", "and don't send it", "and don't send", "don't send it", "don't send",
+];
+
+fn strip_no_send(raw: &str) -> &str {
+    let lower = raw.trim_end().trim_end_matches(['.', '!']).to_lowercase();
+    for suffix in NO_SEND_SUFFIXES {
+        if lower.ends_with(suffix) {
+            let cut = lower.len() - suffix.len();
+            if raw.is_char_boundary(cut) {
+                return raw[..cut].trim_end().trim_end_matches([',', ';', ' ']);
+            }
+        }
+    }
+    raw
+}
+
 fn clean_payload(raw: &str) -> Option<String> {
-    let mut text = raw.trim();
+    let mut text = strip_no_send(raw).trim();
     for (open, close) in [('«', '»'), ('"', '"'), ('“', '”'), ('\'', '\'')] {
         if text.chars().count() > 1 && text.starts_with(open) && text.ends_with(close) {
             text = text[open.len_utf8()..text.len() - close.len_utf8()].trim();
@@ -335,6 +355,8 @@ mod tests {
         assert_eq!(typed(&format!("напечатай {}", "а".repeat(MAX_TYPED_CHARS + 1))), None);
         assert_eq!(typed("напиши встреча в пятницу").as_deref(), Some("встреча в пятницу"), "a lowercase noun is text, not an app");
         assert_eq!(typed("Type hello Bob").as_deref(), Some("hello Bob"), "an all-Latin dictation keeps its last word");
+        assert_eq!(typed("Напиши «тест», но не отправляй.").as_deref(), Some("тест"), "live run 17:55:07 typed the instruction too");
+        assert_eq!(typed("type hello, but don't send it").as_deref(), Some("hello"));
         assert_eq!(typed("напиши версия 2.0 готова").as_deref(), Some("версия 2.0 готова"));
     }
 
