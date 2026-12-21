@@ -669,6 +669,17 @@ pub struct LocalEffectProbe {
     pub focused_sig: Option<String>,
 }
 
+/// Arrow, Home/End and Page keys, with any modifiers: they move the caret and never edit text.
+fn is_caret_navigation(keys: &str) -> bool {
+    keys.split('+').next_back().is_some_and(|key| {
+        matches!(
+            key.trim().to_ascii_lowercase().as_str(),
+            "up" | "down" | "left" | "right" | "uparrow" | "downarrow" | "leftarrow" | "rightarrow"
+                | "home" | "end" | "pageup" | "pagedown"
+        )
+    })
+}
+
 /// Returns `true` if the click/hotkey produced ANY measurable local effect (64×64 patch changed,
 /// >= 0.8% window grid changed, or `AXFocusedUIElement` changed).
 pub fn detect_local_effect(before: &LocalEffectProbe, after: &LocalEffectProbe) -> bool {
@@ -1438,7 +1449,11 @@ pub async fn run_ui_act_sequence(
                     }
 
                     UiStep::Hotkey { keys } => {
-                        let before_probe = if next_is_type_text {
+                        // A caret move inside a focused text field is often a visual no-op (already
+                        // at the end), so it cannot be judged by a screen diff (live run 18:05:14).
+                        let caret_move = is_caret_navigation(keys)
+                            && ax::focused_text_edit(target_pid).is_some();
+                        let before_probe = if next_is_type_text && !caret_move {
                             let center = win_rect.center();
                             tokio::task::spawn_blocking(move || {
                                 capture_effect_probe(target_pid, win_rect, center)
@@ -1992,6 +2007,8 @@ mod tests {
         assert_eq!(ax::parse_ansi_hotkey("cmd+End").unwrap(), ax::parse_ansi_hotkey("cmd+down").unwrap(), "Cmd+End moves the caret on macOS");
         assert_eq!(ax::parse_ansi_hotkey("cmd+Home").unwrap(), ax::parse_ansi_hotkey("cmd+up").unwrap());
         assert_ne!(ax::parse_ansi_hotkey("End").unwrap(), ax::parse_ansi_hotkey("down").unwrap(), "plain End is left alone");
+        assert!(is_caret_navigation("cmd+End") && is_caret_navigation("Down") && is_caret_navigation("shift+cmd+left"));
+        assert!(!is_caret_navigation("cmd+v") && !is_caret_navigation("return") && !is_caret_navigation("cmd+k"));
     }
 
     #[test]
