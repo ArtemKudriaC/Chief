@@ -27,7 +27,7 @@ const COMPOSE_BLOCKERS: &[&str] = &[
     "письмо", "сообщение", "ответ", "пост", "отчёт", "отчет", "комментарий", "email", "имейл", "мне",
     "нам", "ему", "ей", "им", "него", "неё", "нее",
 ];
-const AFTER_VERB_FILLERS: &[&str] = &["пожалуйста", "please", "сюда"];
+const AFTER_VERB_FILLERS: &[&str] = &["пожалуйста", "please", "сюда", "туда", "там", "тут", "здесь", "here", "there"];
 const SUBMIT_PHRASES: &[&str] = &[
     "отправь",
     "отправляй",
@@ -251,6 +251,9 @@ mod tests {
         assert_eq!(typed("напечатай сюда «добрый день»").as_deref(), Some("добрый день"));
         assert_eq!(typed("Type hello world.").as_deref(), Some("hello world"));
         assert_eq!(typed("напиши добрый вечер").as_deref(), Some("добрый вечер"));
+        assert_eq!(typed("напиши там привет").as_deref(), Some("привет"));
+        assert_eq!(typed("напечатай здесь 42").as_deref(), Some("42"));
+        assert_eq!(typed("type here hello").as_deref(), Some("hello"));
         assert_eq!(typed("please type see you...").as_deref(), Some("see you..."));
     }
 
