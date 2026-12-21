@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{Datelike, Local, NaiveDate};
 use std::{collections::BTreeMap, fs, io::Write, path::PathBuf};
 
-use crate::config::BudgetConfig;
+use crate::config::{BudgetConfig, LlmPrices};
 
 const NANOS_PER_DOLLAR: u64 = 1_000_000_000;
 
@@ -25,21 +25,23 @@ impl Model {
         }
     }
 
-    fn price(self, usage: Usage) -> u64 {
-        // Nanodollars per token, including the default five-minute cache lifetime.
-        let (input, write, read, output) = match self {
-            Self::Haiku if usage.total_input() > 100_000 => (500, 625, 50, 2500),
-            Self::Haiku => (100, 125, 10, 500),
-            Self::Sonnet => (2000, 2500, 200, 10_000),
-            Self::Opus => (4000, 5000, 400, 20_000),
+    pub fn price(self, usage: Usage, prices: &LlmPrices) -> u64 {
+        let rates = match self {
+            Self::Haiku if usage.total_input() > prices.long_context_tokens => prices.haiku_long_context,
+            Self::Haiku => prices.haiku,
+            Self::Sonnet => prices.sonnet,
+            Self::Opus => prices.opus,
         };
-        usage
-            .input
-            .saturating_mul(input)
-            .saturating_add(usage.cache_write.saturating_mul(write))
-            .saturating_add(usage.cache_read.saturating_mul(read))
-            .saturating_add(usage.output.saturating_mul(output))
-            .saturating_add(usage.web_searches.saturating_mul(10_000_000))
+        let nanos = |tokens: u64, usd_per_mtok: f64| (tokens as f64 * usd_per_mtok * 1000.0).round() as u64;
+        nanos(usage.input, rates.input)
+            .saturating_add(nanos(usage.cache_write, rates.cache_write))
+            .saturating_add(nanos(usage.cache_read, rates.cache_read))
+            .saturating_add(nanos(usage.output, rates.output))
+            .saturating_add((usage.web_searches as f64 * prices.web_search_usd * NANOS_PER_DOLLAR as f64).round() as u64)
+    }
+
+    pub fn cost_usd(self, usage: Usage, prices: &LlmPrices) -> f64 {
+        self.price(usage, prices) as f64 / NANOS_PER_DOLLAR as f64
     }
 }
 
@@ -58,6 +60,13 @@ impl Usage {
             .saturating_add(self.cache_write)
             .saturating_add(self.cache_read)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SttCharge {
+    pub cost_usd: f64,
+    pub month_usd: f64,
+    pub over_soft_cap: bool,
 }
 
 pub struct Reservation {
@@ -100,18 +109,17 @@ impl Budget {
         web_searches: u64,
     ) -> Result<Reservation> {
         let day = Local::now().date_naive();
-        let amount = model.price(Usage {
-            cache_write: input_tokens,
-            output: max_output,
-            web_searches,
-            ..Usage::default()
-        });
-        let month = day.with_day(1).context("Invalid local date")?;
+        let amount = model.price(
+            Usage {
+                cache_write: input_tokens,
+                output: max_output,
+                web_searches,
+                ..Usage::default()
+            },
+            &self.limits.prices,
+        );
         let daily = self.days.get(&day).copied().unwrap_or(0);
-        let monthly = self
-            .days
-            .range(month..=day)
-            .fold(0u64, |sum, (_, value)| sum.saturating_add(*value));
+        let monthly = self.month_nanos(day)?;
         if daily.saturating_add(amount) > limit(self.limits.daily_cap_usd) {
             bail!("This request would exceed Chief’s daily spending cap");
         }
@@ -126,8 +134,38 @@ impl Budget {
         let previous = self.days.get(&reservation.day).copied().unwrap_or(0);
         let amount = previous
             .saturating_sub(reservation.amount)
-            .saturating_add(model.price(usage));
+            .saturating_add(model.price(usage, &self.limits.prices));
         self.update(reservation.day, amount)
+    }
+
+    pub fn record_stt(&mut self, provider: &str, audio_sec: f64) -> Result<SttCharge> {
+        let day = Local::now().date_naive();
+        let cost_usd = crate::audio::stt_cost_usd(provider, self.limits.stt_usd_per_hour, audio_sec);
+        let amount = (cost_usd * NANOS_PER_DOLLAR as f64).round() as u64;
+        let daily = self.days.get(&day).copied().unwrap_or(0);
+        if amount > 0 {
+            self.update(day, daily.saturating_add(amount))?;
+        }
+        let month_usd = self.month_nanos(day)? as f64 / NANOS_PER_DOLLAR as f64;
+        Ok(SttCharge {
+            cost_usd,
+            month_usd,
+            over_soft_cap: month_usd >= self.limits.soft_monthly_usd,
+        })
+    }
+
+    pub fn over_soft_cap(&self) -> bool {
+        let day = Local::now().date_naive();
+        self.month_nanos(day)
+            .is_ok_and(|nanos| nanos >= limit(self.limits.soft_monthly_usd))
+    }
+
+    fn month_nanos(&self, day: NaiveDate) -> Result<u64> {
+        let month = day.with_day(1).context("Invalid local date")?;
+        Ok(self
+            .days
+            .range(month..=day)
+            .fold(0u64, |sum, (_, value)| sum.saturating_add(*value)))
     }
 
     fn update(&mut self, day: NaiveDate, amount: u64) -> Result<()> {
@@ -148,6 +186,12 @@ impl Budget {
     }
 }
 
+pub fn ledger_over_soft_cap() -> bool {
+    let config = crate::config::Config::load();
+    Budget::load(crate::config::Config::chief_dir().join("spending.json"), config.budget)
+        .is_ok_and(|budget| budget.over_soft_cap())
+}
+
 fn limit(dollars: f64) -> u64 {
     (dollars * NANOS_PER_DOLLAR as f64) as u64
 }
@@ -164,14 +208,28 @@ mod tests {
             output: 1,
             ..Usage::default()
         };
-        assert_eq!(Model::Haiku.price(usage), 10_000_410);
+        let prices = LlmPrices::default();
+        assert_eq!(Model::Haiku.price(usage, &prices), 10_000_410);
         assert_eq!(
-            Model::Haiku.price(Usage {
-                cache_read: 2,
-                ..usage
-            }),
+            Model::Haiku.price(
+                Usage {
+                    cache_read: 2,
+                    ..usage
+                },
+                &prices
+            ),
             50_002_100
         );
+    }
+
+    #[test]
+    fn web_searches_cost_their_configured_price_each() {
+        let prices = LlmPrices::default();
+        let searches = Usage {
+            web_searches: 5,
+            ..Usage::default()
+        };
+        assert_eq!(Model::Sonnet.price(searches, &prices), 50_000_000, "5 x $0.01");
     }
 
     #[test]
@@ -181,6 +239,7 @@ mod tests {
         let caps = BudgetConfig {
             daily_cap_usd: 0.0007,
             monthly_cap_usd: 0.0007,
+            ..BudgetConfig::default()
         };
         let mut budget = Budget::load(path.clone(), caps.clone()).unwrap();
         let reservation = budget.reserve(Model::Haiku, 1000, 1000, 0).unwrap();
@@ -199,5 +258,41 @@ mod tests {
             .unwrap();
         let mut reopened = Budget::load(path, caps).unwrap();
         assert!(reopened.reserve(Model::Haiku, 1000, 1000, 0).is_ok());
+    }
+
+    #[test]
+    fn sums_stt_seconds_and_llm_tokens_and_trips_the_soft_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let caps = BudgetConfig {
+            soft_monthly_usd: 0.01,
+            stt_usd_per_hour: 0.36,
+            ..BudgetConfig::default()
+        };
+        let mut budget = Budget::load(dir.path().join("ledger.json"), caps.clone()).unwrap();
+        let llm = Usage {
+            input: 1000,
+            cache_write: 2000,
+            cache_read: 10_000,
+            output: 500,
+            ..Usage::default()
+        };
+        let reservation = budget.reserve(Model::Haiku, 3000, 500, 0).unwrap();
+        budget.settle(reservation, Model::Haiku, llm).unwrap();
+        let llm_usd = Model::Haiku.cost_usd(llm, &caps.prices);
+        assert!((llm_usd - 0.0007).abs() < 1e-12, "1000*0.1 + 2000*0.125 + 10000*0.01 + 500*0.5 per MTok");
+
+        let local = budget.record_stt("local", 60.0).unwrap();
+        assert_eq!(local.cost_usd, 0.0);
+        assert!(!local.over_soft_cap);
+
+        let first = budget.record_stt("elevenlabs", 50.0).unwrap();
+        assert!((first.cost_usd - 0.005).abs() < 1e-12);
+        assert!((first.month_usd - (llm_usd + 0.005)).abs() < 1e-9);
+        assert!(!first.over_soft_cap && !budget.over_soft_cap());
+
+        let second = budget.record_stt("elevenlabs", 50.0).unwrap();
+        assert!((second.month_usd - (llm_usd + 0.01)).abs() < 1e-9);
+        assert!(second.over_soft_cap);
+        assert!(Budget::load(dir.path().join("ledger.json"), caps).unwrap().over_soft_cap());
     }
 }

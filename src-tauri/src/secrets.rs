@@ -93,3 +93,15 @@ fn clean(value: String) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }
+
+pub fn elevenlabs_key() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Ok(key) = keyring::Entry::new("dev.chief.app", "ELEVENLABS_API_KEY")
+        .and_then(|entry| entry.get_password())
+    {
+        if let Some(key) = clean(key) {
+            return Some(key);
+        }
+    }
+    clean(std::env::var("ELEVENLABS_API_KEY").ok()?)
+}

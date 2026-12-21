@@ -12,7 +12,7 @@ pub use router::Brain;
 #[cfg(test)]
 pub use router::turn_audio_policy_for;
 
-pub use budget::Model;
+pub use budget::{ledger_over_soft_cap, Model};
 
 #[cfg(test)]
 pub(crate) use anthropic::request_body_with_options;

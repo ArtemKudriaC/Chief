@@ -985,6 +985,37 @@ mod tests {
     }
 
     #[test]
+    fn code_switched_ru_en_transcripts_route_cleanly() {
+        let running = vec![
+            RunningAppRecord {
+                app_name: "Notes".into(),
+                bundle_id: "com.apple.Notes".into(),
+                pid: 501,
+                hidden: false,
+            },
+            RunningAppRecord {
+                app_name: "Slack".into(),
+                bundle_id: "com.tinyspeck.slackmacgap".into(),
+                pid: 502,
+                hidden: true,
+            },
+        ];
+        let notes = Some(FastPathPlan::SwitchApp {
+            pid: 501,
+            app_name: "Notes".into(),
+            from_background_apps: true,
+        });
+        for prompt in ["Открой Notes", "Открой Notes.", "открой notes"] {
+            assert_eq!(match_fast_path_with_running(prompt, None, &[], &running), notes, "{prompt}");
+            assert_eq!(match_partial_fast_path_safe(prompt, None, &[], &running), notes, "{prompt}");
+        }
+        for multi_step in ["Напиши привет в Slack", "Push в Git"] {
+            assert_eq!(match_fast_path_with_running(multi_step, None, &[], &running), None, "{multi_step}");
+            assert_eq!(match_partial_fast_path_safe(multi_step, None, &[], &running), None, "{multi_step}");
+        }
+    }
+
+    #[test]
     fn fast_path_switches_to_hidden_or_minimized_running_app_absent_from_on_screen_windows() {
         let running = vec![
             RunningAppRecord {
