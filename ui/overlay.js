@@ -6,7 +6,21 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const svg = document.getElementById("overlay-svg");
 const labelsRoot = document.getElementById("overlay-labels");
+const replyOverlay = document.getElementById("reply-overlay");
+const replyTextEl = document.getElementById("reply-text");
+const cursorEl = document.getElementById("chief-cursor");
+const cursorSvg = cursorEl?.querySelector(".chief-cursor-svg");
+const cursorPulse = document.getElementById("chief-cursor-pulse");
 const active = new Map();
+
+// Hotspot (5.5, 5.0) in viewBox="0 0 28 28" scaled to 24×24 pt rendered SVG.
+const CURSOR_HOTSPOT_X = (5.5 * 24) / 28;
+const CURSOR_HOTSPOT_Y = (5.0 * 24) / 28;
+let cursorVisible = false;
+let cursorPulseTimer = 0;
+let replyRaw = "";
+let replyFadeTimer = 0;
+let replyHideTimer = 0;
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
@@ -46,6 +60,111 @@ function clearAll() {
   }
   svg.replaceChildren();
   labelsRoot.replaceChildren();
+  hideCursor(false);
+  clearReply();
+}
+
+function moveCursor({ point, pulse }) {
+  if (!cursorEl || !point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return;
+  const tx = point.x - CURSOR_HOTSPOT_X;
+  const ty = point.y - CURSOR_HOTSPOT_Y;
+  if (!cursorVisible) {
+    // First appearance: snap to target without flying in from (0, 0).
+    cursorEl.classList.add("is-instant");
+    cursorEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
+    // Force layout flush so the fade-in and subsequent glides animate smoothly.
+    void cursorEl.offsetWidth;
+    cursorEl.classList.remove("is-instant");
+    cursorEl.classList.add("is-visible");
+    cursorVisible = true;
+  } else {
+    cursorEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
+  }
+
+  if (pulse && cursorSvg && cursorPulse) {
+    clearTimeout(cursorPulseTimer);
+    cursorSvg.classList.remove("is-clicking");
+    cursorPulse.classList.remove("is-pulsing");
+    void cursorSvg.offsetWidth;
+    cursorSvg.classList.add("is-clicking");
+    cursorPulse.classList.add("is-pulsing");
+    cursorPulseTimer = setTimeout(() => {
+      cursorSvg.classList.remove("is-clicking");
+      cursorPulse.classList.remove("is-pulsing");
+    }, 340);
+  }
+}
+
+function hideCursor(animate = true) {
+  if (!cursorEl) return;
+  clearTimeout(cursorPulseTimer);
+  cursorVisible = false;
+  if (!animate) {
+    cursorEl.classList.add("is-instant");
+  }
+  cursorEl.classList.remove("is-visible");
+  cursorSvg?.classList.remove("is-clicking");
+  cursorPulse?.classList.remove("is-pulsing");
+  if (!animate) {
+    void cursorEl.offsetWidth;
+    cursorEl.classList.remove("is-instant");
+  }
+}
+
+function renderReplyText({ delta, reset }) {
+  if (!replyOverlay || !replyTextEl) return;
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  replyFadeTimer = 0;
+  replyHideTimer = 0;
+  replyOverlay.classList.remove("is-fading");
+
+  if (reset) {
+    replyRaw = typeof delta === "string" ? delta : "";
+  } else if (typeof delta === "string") {
+    replyRaw += delta;
+  }
+  const trimmed = replyRaw.trim();
+  if (!trimmed) {
+    replyOverlay.hidden = true;
+    replyTextEl.textContent = "";
+    return;
+  }
+  replyTextEl.textContent = trimmed;
+  replyTextEl.classList.toggle("is-long", trimmed.length > 180);
+  replyOverlay.hidden = false;
+}
+
+function finishReply({ auto_fade_ms }) {
+  if (!replyOverlay || replyOverlay.hidden || !replyRaw.trim()) return;
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  const delay = Number.isFinite(auto_fade_ms) ? Math.max(2000, auto_fade_ms) : 6000;
+  replyFadeTimer = setTimeout(() => {
+    replyOverlay.classList.add("is-fading");
+    replyHideTimer = setTimeout(() => {
+      replyOverlay.hidden = true;
+      replyOverlay.classList.remove("is-fading");
+      replyTextEl.textContent = "";
+      replyRaw = "";
+    }, 620);
+  }, delay);
+}
+
+function clearReply() {
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  replyFadeTimer = 0;
+  replyHideTimer = 0;
+  replyRaw = "";
+  if (replyOverlay) {
+    replyOverlay.classList.remove("is-fading");
+    replyOverlay.hidden = true;
+  }
+  if (replyTextEl) {
+    replyTextEl.textContent = "";
+    replyTextEl.classList.remove("is-long");
+  }
 }
 
 function placeEdgeClampedBadge(el, rect, preferAbove = true) {
@@ -365,6 +484,21 @@ listen("chief:overlay", ({ payload }) => {
       break;
     case "steps":
       renderSteps(payload);
+      break;
+    case "cursor_move":
+      moveCursor(payload);
+      break;
+    case "cursor_hide":
+      hideCursor(true);
+      break;
+    case "reply_text":
+      renderReplyText(payload);
+      break;
+    case "reply_finish":
+      finishReply(payload);
+      break;
+    case "reply_clear":
+      clearReply();
       break;
     case "clear":
       clearAll();

@@ -1653,6 +1653,20 @@ pub fn ax_press_at_point(x: f64, y: f64) -> bool {
     }
 }
 
+/// Attempts native `AXFocused = true` on an editable Accessibility field at global logical `(x, y)`
+/// with zero physical mouse cursor movement.
+pub fn ax_focus_editable_at_point(x: f64, y: f64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::ax_focus_editable_at_point(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FocusedTextEdit {
     pub role: String,
@@ -1969,6 +1983,7 @@ pub mod macos_impl {
     extern "C" {
         fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
         fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
         fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
         fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
         fn CGEventCreateMouseEvent(
@@ -3229,6 +3244,7 @@ pub mod macos_impl {
         Ok(final_pos)
     }
 
+    #[allow(dead_code)]
     pub fn post_tagged_mouse_move(x: f64, y: f64) {
         let loc = CGPoint { x, y };
         unsafe {
@@ -3247,6 +3263,158 @@ pub mod macos_impl {
                 CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr());
             }
         }
+    }
+
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+
+    /// Performs a tagged CoreGraphics left click at `(x, y)` and immediately restores the user's
+    /// physical mouse cursor to its prior position while re-associating pointer input so the user
+    /// experiences zero cursor theft or post-warp freeze.
+    pub fn post_tagged_click_preserving_cursor(x: f64, y: f64, double_click: bool) -> Result<()> {
+        let saved = current_cg_cursor_location()
+            .map(|(sx, sy)| (f64::from(sx), f64::from(sy)))
+            .unwrap_or((x, y));
+        let target = CGPoint { x, y };
+        let saved_pt = CGPoint {
+            x: saved.0,
+            y: saved.1,
+        };
+        crate::os::pointer_guard::begin_cursor_roundtrip(saved, (x, y));
+        let res = (|| -> Result<()> {
+            unsafe {
+                let _ = CGWarpMouseCursorPosition(target);
+                let post_button = |ev_type: u32, click_state: i64| -> Result<()> {
+                    let ev = CfRef::wrap_owned(CGEventCreateMouseEvent(
+                        ptr::null(),
+                        ev_type,
+                        target,
+                        0,
+                    ))
+                    .ok_or_else(|| anyhow::anyhow!("Failed to create synthetic click event"))?;
+                    CGEventSetIntegerValueField(
+                        ev.as_ptr(),
+                        K_CG_EVENT_SOURCE_USER_DATA,
+                        CHIEF_SYNTHETIC_EVENT_USER_DATA,
+                    );
+                    CGEventSetIntegerValueField(
+                        ev.as_ptr(),
+                        K_CG_MOUSE_EVENT_CLICK_STATE,
+                        click_state,
+                    );
+                    CGEventSetLocation(ev.as_ptr(), target);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr());
+                    Ok(())
+                };
+                post_button(K_CG_EVENT_LEFT_MOUSE_DOWN, 1)?;
+                post_button(K_CG_EVENT_LEFT_MOUSE_UP, 1)?;
+                if double_click {
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    post_button(K_CG_EVENT_LEFT_MOUSE_DOWN, 2)?;
+                    post_button(K_CG_EVENT_LEFT_MOUSE_UP, 2)?;
+                }
+            }
+            Ok(())
+        })();
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(saved_pt);
+            let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        }
+        crate::os::pointer_guard::finish_cursor_roundtrip(saved, (x, y));
+        res
+    }
+
+    /// Performs a tagged CoreGraphics drag from `from` to `to` and immediately restores the user's
+    /// physical mouse cursor to its saved position.
+    pub fn post_tagged_drag_preserving_cursor(
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: u64,
+    ) -> Result<()> {
+        let saved = current_cg_cursor_location()
+            .map(|(sx, sy)| (f64::from(sx), f64::from(sy)))
+            .unwrap_or(from);
+        let steps = (duration_ms.clamp(80, 900) / 20).clamp(4, 30);
+        let step_delay = std::time::Duration::from_millis(duration_ms.clamp(80, 900) / steps);
+        let start_pt = CGPoint { x: from.0, y: from.1 };
+        let end_pt = CGPoint { x: to.0, y: to.1 };
+        let saved_pt = CGPoint {
+            x: saved.0,
+            y: saved.1,
+        };
+        crate::os::pointer_guard::begin_cursor_roundtrip(saved, to);
+        unsafe {
+            let post = |ev_type: u32, pt: CGPoint| {
+                if let Some(ev) = CfRef::wrap_owned(CGEventCreateMouseEvent(
+                    ptr::null(),
+                    ev_type,
+                    pt,
+                    0,
+                )) {
+                    CGEventSetIntegerValueField(
+                        ev.as_ptr(),
+                        K_CG_EVENT_SOURCE_USER_DATA,
+                        CHIEF_SYNTHETIC_EVENT_USER_DATA,
+                    );
+                    CGEventSetLocation(ev.as_ptr(), pt);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr());
+                }
+            };
+            let _ = CGWarpMouseCursorPosition(start_pt);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            post(K_CG_EVENT_LEFT_MOUSE_DOWN, start_pt);
+            for s in 1..=steps {
+                let t = (s as f64) / (steps as f64);
+                let pt = CGPoint {
+                    x: from.0 + (to.0 - from.0) * t,
+                    y: from.1 + (to.1 - from.1) * t,
+                };
+                let _ = CGWarpMouseCursorPosition(pt);
+                post(K_CG_EVENT_LEFT_MOUSE_DRAGGED, pt);
+                std::thread::sleep(step_delay);
+            }
+            post(K_CG_EVENT_LEFT_MOUSE_UP, end_pt);
+            let _ = CGWarpMouseCursorPosition(saved_pt);
+            let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        }
+        crate::os::pointer_guard::finish_cursor_roundtrip(saved, to);
+        Ok(())
+    }
+
+    /// Scrolls at `point` and immediately restores the user's physical cursor position.
+    pub fn post_tagged_scroll_preserving_cursor(
+        target_pid: i32,
+        point: (i32, i32),
+        dx: i32,
+        dy: i32,
+    ) -> Result<()> {
+        let saved = current_cg_cursor_location()
+            .map(|(sx, sy)| (f64::from(sx), f64::from(sy)))
+            .unwrap_or((f64::from(point.0), f64::from(point.1)));
+        let target = (f64::from(point.0), f64::from(point.1));
+        crate::os::pointer_guard::begin_cursor_roundtrip(saved, target);
+        if frontmost_app().map(|(pid, _)| pid) != Some(target_pid) {
+            let _ = activate_pid(target_pid);
+            std::thread::sleep(std::time::Duration::from_millis(45));
+        }
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(CGPoint {
+                x: target.0,
+                y: target.1,
+            });
+        }
+        let res = post_pixel_scroll_wheel_xy(point, dx, dy);
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(CGPoint {
+                x: saved.0,
+                y: saved.1,
+            });
+            let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        }
+        crate::os::pointer_guard::finish_cursor_roundtrip(saved, target);
+        res
     }
 
         /// Posts smooth pixel-unit CoreGraphics 2D scroll-wheel events (`kCGScrollEventUnitPixel`)
@@ -3602,6 +3770,65 @@ pub mod macos_impl {
             }
             let action = cf_str("AXPress");
             AXUIElementPerformAction(el.as_ptr(), action.as_ptr()) == K_AX_ERROR_SUCCESS
+        }
+    }
+
+    /// Focuses an editable Accessibility input element (`AXTextArea`/`AXTextField`/`AXSearchField`/
+    /// `AXComboBox`) at global logical `(x, y)` via `AXFocused = true` without moving the physical
+    /// mouse cursor at all. Returns `true` only when Accessibility confirms focus was acquired.
+    pub fn ax_focus_editable_at_point(x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() || !unsafe { AXIsProcessTrusted() } {
+            return false;
+        }
+        unsafe {
+            let Some(sys) = CfRef::wrap_owned(AXUIElementCreateSystemWide()) else {
+                return false;
+            };
+            AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.08);
+            let mut hit: CFTypeRef = ptr::null();
+            if AXUIElementCopyElementAtPosition(sys.as_ptr(), x as f32, y as f32, &mut hit)
+                != K_AX_ERROR_SUCCESS
+                || hit.is_null()
+            {
+                return false;
+            }
+            let Some(mut cur) = CfRef::wrap_owned(hit) else {
+                return false;
+            };
+            let focused_attr = cf_str("AXFocused");
+            for _ in 0..3 {
+                let role = ax_string_attr(cur.as_ptr(), "AXRole").unwrap_or_default();
+                if crate::brain::input_fast_path::is_editable_role(&role) {
+                    if AXUIElementSetAttributeValue(
+                        cur.as_ptr(),
+                        focused_attr.as_ptr(),
+                        kCFBooleanTrue,
+                    ) == K_AX_ERROR_SUCCESS
+                    {
+                        let mut verify: CFTypeRef = ptr::null();
+                        let confirmed = AXUIElementCopyAttributeValue(
+                            cur.as_ptr(),
+                            focused_attr.as_ptr(),
+                            &mut verify,
+                        ) == K_AX_ERROR_SUCCESS
+                            && !verify.is_null()
+                            && {
+                                let verified = verify == kCFBooleanTrue;
+                                CFRelease(verify);
+                                verified
+                            };
+                        if confirmed {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                let Some(parent) = ax_copy_attr(cur.as_ptr(), "AXParent") else {
+                    break;
+                };
+                cur = parent;
+            }
+            false
         }
     }
 

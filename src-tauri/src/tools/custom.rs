@@ -242,6 +242,7 @@ impl Tool for CustomTool {
             summary: format!("Run {}", self.name),
             detail: Some(line.preview()),
             section: None,
+            anchor: None,
         });
         Ok(Prepared {
             operation: Operation::Command(line),

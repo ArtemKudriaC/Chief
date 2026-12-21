@@ -596,6 +596,98 @@ pub fn primary_display() -> DisplayGeometry {
         .unwrap_or_else(|| DisplayGeometry::new(0, LogicalRect::new(0.0, 0.0, 1440.0, 900.0), 1.0, 900.0))
 }
 
+/// Gap (logical pts) between Chief's virtual cursor tip and the confirmation popover edge.
+pub const CONFIRM_CURSOR_GAP: f64 = 14.0;
+/// Minimum margin (logical pts) kept between the confirmation popover and `visibleFrame` edges.
+pub const CONFIRM_EDGE_PAD: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HorizontalSide {
+    Right,
+    Left,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerticalSide {
+    Below,
+    Above,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfirmPlacement {
+    pub rect: LogicalRect,
+    pub horizontal: HorizontalSide,
+    pub vertical: VerticalSide,
+}
+
+/// Places a compact confirmation popover `(card_w, card_h)` directly next to the agent's virtual
+/// cursor `anchor`, flipping right -> left and below -> above near display edges and clamping
+/// strictly inside `visible_frame` (including negative and positive multi-monitor offsets).
+pub fn place_confirm_near_cursor(
+    anchor: LogicalPoint,
+    card_w: f64,
+    card_h: f64,
+    visible_frame: LogicalRect,
+) -> ConfirmPlacement {
+    let w = card_w.max(1.0);
+    let h = card_h.max(1.0);
+    let vf = if visible_frame.is_valid() {
+        visible_frame
+    } else {
+        LogicalRect::new(0.0, 0.0, 1440.0, 900.0)
+    };
+    let pad_x = CONFIRM_EDGE_PAD.min((vf.width - w).max(0.0) * 0.5);
+    let pad_y = CONFIRM_EDGE_PAD.min((vf.height - h).max(0.0) * 0.5);
+    let min_x = vf.x + pad_x;
+    let max_x = (vf.right() - pad_x - w).max(min_x);
+    let min_y = vf.y + pad_y;
+    let max_y = (vf.bottom() - pad_y - h).max(min_y);
+
+    let right_x = anchor.x + CONFIRM_CURSOR_GAP;
+    let left_x = anchor.x - CONFIRM_CURSOR_GAP - w;
+    let (raw_x, horizontal) = if right_x + w <= vf.right() - pad_x {
+        (right_x, HorizontalSide::Right)
+    } else if left_x >= min_x {
+        (left_x, HorizontalSide::Left)
+    } else if (vf.right() - anchor.x) >= (anchor.x - vf.x) {
+        (right_x, HorizontalSide::Right)
+    } else {
+        (left_x, HorizontalSide::Left)
+    };
+
+    let below_y = anchor.y + CONFIRM_CURSOR_GAP;
+    let above_y = anchor.y - CONFIRM_CURSOR_GAP - h;
+    let (raw_y, vertical) = if below_y + h <= vf.bottom() - pad_y {
+        (below_y, VerticalSide::Below)
+    } else if above_y >= min_y {
+        (above_y, VerticalSide::Above)
+    } else if (vf.bottom() - anchor.y) >= (anchor.y - vf.y) {
+        (below_y, VerticalSide::Below)
+    } else {
+        (above_y, VerticalSide::Above)
+    };
+
+    ConfirmPlacement {
+        rect: LogicalRect::new(raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y), w, h),
+        horizontal,
+        vertical,
+    }
+}
+
+/// Returns the `(DisplayGeometry, visible_frame)` (excluding menu bar & Dock) for the monitor
+/// containing `pt` in CoreGraphics logical space.
+pub fn visible_frame_for_point(pt: LogicalPoint) -> (DisplayGeometry, LogicalRect) {
+    let displays = active_displays();
+    let display = display_for_point(&displays, pt).unwrap_or_else(primary_display);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(vf) = macos_impl::visible_frame_for_display(display) {
+            return (display, vf);
+        }
+    }
+    (display, display.bounds)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::*;
@@ -693,6 +785,48 @@ mod macos_impl {
             }
         }
         out
+    }
+
+    /// Queries AppKit `NSScreen.screens` for the `visibleFrame` (excluding menu bar & Dock)
+    /// matching `display.display_id`, converted into CoreGraphics logical coordinates.
+    pub fn visible_frame_for_display(display: DisplayGeometry) -> Option<LogicalRect> {
+        use objc2::rc::autoreleasepool;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        use objc2_foundation::{NSRect, NSString};
+
+        autoreleasepool(|_| unsafe {
+            let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+            if screens.is_null() {
+                return None;
+            }
+            let count: usize = msg_send![screens, count];
+            let key = NSString::from_str("NSScreenNumber");
+            for idx in 0..count {
+                let screen: *mut AnyObject = msg_send![screens, objectAtIndex: idx];
+                if screen.is_null() {
+                    continue;
+                }
+                let desc: *mut AnyObject = msg_send![screen, deviceDescription];
+                if desc.is_null() {
+                    continue;
+                }
+                let num: *mut AnyObject = msg_send![desc, objectForKey: &*key];
+                if num.is_null() {
+                    continue;
+                }
+                let screen_id: u32 = msg_send![num, unsignedIntValue];
+                if screen_id == display.display_id {
+                    let vf: NSRect = msg_send![screen, visibleFrame];
+                    let rect = NsRect::new(vf.origin.x, vf.origin.y, vf.size.width, vf.size.height)
+                        .to_logical(display.primary_height);
+                    if rect.is_valid() {
+                        return Some(rect);
+                    }
+                }
+            }
+            None
+        })
     }
 }
 
@@ -851,5 +985,88 @@ mod tests {
             .unwrap();
         assert!((pt_box.x - 314.0).abs() < 1e-6);
         assert!((pt_box.y - 122.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn confirm_card_clamps_and_flips_cleanly_at_all_four_edges_and_multimonitor_offsets() {
+        let card_w = 312.0;
+        let card_h = 124.0;
+        // Primary display visibleFrame (menu bar 25pt at top, Dock 52pt at bottom).
+        let primary_vf = LogicalRect::new(0.0, 25.0, 1512.0, 905.0);
+
+        let assert_inside = |placed: ConfirmPlacement, vf: LogicalRect, label: &str| {
+            assert!(
+                placed.rect.x >= vf.x + CONFIRM_EDGE_PAD - 1e-6,
+                "{label}: left clipped ({} < {})",
+                placed.rect.x,
+                vf.x + CONFIRM_EDGE_PAD
+            );
+            assert!(
+                placed.rect.right() <= vf.right() - CONFIRM_EDGE_PAD + 1e-6,
+                "{label}: right clipped ({} > {})",
+                placed.rect.right(),
+                vf.right() - CONFIRM_EDGE_PAD
+            );
+            assert!(
+                placed.rect.y >= vf.y + CONFIRM_EDGE_PAD - 1e-6,
+                "{label}: top clipped ({} < {})",
+                placed.rect.y,
+                vf.y + CONFIRM_EDGE_PAD
+            );
+            assert!(
+                placed.rect.bottom() <= vf.bottom() - CONFIRM_EDGE_PAD + 1e-6,
+                "{label}: bottom clipped ({} > {})",
+                placed.rect.bottom(),
+                vf.bottom() - CONFIRM_EDGE_PAD
+            );
+        };
+
+        // Center of screen: defaults to Right & Below cursor tip.
+        let center = place_confirm_near_cursor(LogicalPoint::new(600.0, 400.0), card_w, card_h, primary_vf);
+        assert_eq!(center.horizontal, HorizontalSide::Right);
+        assert_eq!(center.vertical, VerticalSide::Below);
+        assert_inside(center, primary_vf, "center");
+
+        // Right edge: flips Left.
+        let right = place_confirm_near_cursor(LogicalPoint::new(1495.0, 400.0), card_w, card_h, primary_vf);
+        assert_eq!(right.horizontal, HorizontalSide::Left);
+        assert_eq!(right.vertical, VerticalSide::Below);
+        assert_inside(right, primary_vf, "right edge");
+
+        // Left edge: stays Right and clamped inside left pad.
+        let left = place_confirm_near_cursor(LogicalPoint::new(4.0, 400.0), card_w, card_h, primary_vf);
+        assert_eq!(left.horizontal, HorizontalSide::Right);
+        assert_inside(left, primary_vf, "left edge");
+
+        // Bottom edge (near Dock): flips Above.
+        let bottom = place_confirm_near_cursor(LogicalPoint::new(600.0, 915.0), card_w, card_h, primary_vf);
+        assert_eq!(bottom.vertical, VerticalSide::Above);
+        assert_inside(bottom, primary_vf, "bottom edge");
+
+        // Top edge (near menu bar): stays Below and never overlaps menu bar.
+        let top = place_confirm_near_cursor(LogicalPoint::new(600.0, 26.0), card_w, card_h, primary_vf);
+        assert_eq!(top.vertical, VerticalSide::Below);
+        assert_inside(top, primary_vf, "top edge");
+
+        // Secondary left monitor with negative X & Y offsets: bottom-right corner flips Left + Above!
+        let left_monitor_vf = LogicalRect::new(-1920.0, -100.0, 1920.0, 1055.0);
+        for (label, pt, exp_h, exp_v) in [
+            ("neg-mon top-left", LogicalPoint::new(-1915.0, -96.0), HorizontalSide::Right, VerticalSide::Below),
+            ("neg-mon top-right", LogicalPoint::new(-8.0, -96.0), HorizontalSide::Left, VerticalSide::Below),
+            ("neg-mon bottom-left", LogicalPoint::new(-1915.0, 945.0), HorizontalSide::Right, VerticalSide::Above),
+            ("neg-mon bottom-right", LogicalPoint::new(-8.0, 945.0), HorizontalSide::Left, VerticalSide::Above),
+        ] {
+            let placed = place_confirm_near_cursor(pt, card_w, card_h, left_monitor_vf);
+            assert_eq!(placed.horizontal, exp_h, "{label}");
+            assert_eq!(placed.vertical, exp_v, "{label}");
+            assert_inside(placed, left_monitor_vf, label);
+        }
+
+        // Secondary right monitor with positive X offset.
+        let right_monitor_vf = LogicalRect::new(1512.0, 25.0, 2560.0, 1415.0);
+        let br_right = place_confirm_near_cursor(LogicalPoint::new(4060.0, 1430.0), card_w, card_h, right_monitor_vf);
+        assert_eq!(br_right.horizontal, HorizontalSide::Left);
+        assert_eq!(br_right.vertical, VerticalSide::Above);
+        assert_inside(br_right, right_monitor_vf, "pos-mon bottom-right");
     }
 }

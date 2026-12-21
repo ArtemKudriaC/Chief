@@ -18,7 +18,7 @@ pub const REGION_EVENT: &str = "chief:region";
 pub const HUD_LABEL: &str = "hud";
 pub const SHADOW_PAD: f64 = 8.0;
 pub const COMPACT_HEIGHT: f64 = 36.0 + SHADOW_PAD * 2.0;
-pub const PILL_WIDTH: f64 = 300.0;
+pub const PILL_WIDTH: f64 = 92.0;
 /// Comfortable uncollapsed assistant text height threshold (logical px, ~15–18 rendered lines)
 /// below which `Show more` is NEVER shown after streaming finishes.
 pub const ASSISTANT_COLLAPSE_THRESHOLD_PX: f64 = 440.0;
@@ -365,6 +365,25 @@ pub fn caption_visible() -> bool {
 }
 
 pub fn emit<R: Runtime>(app: &AppHandle<R>, ev: ChiefEvent) {
+    match &ev {
+        ChiefEvent::Assistant { delta, reset } => {
+            crate::os::overlay::stream_reply(app, delta.clone(), *reset);
+        }
+        ChiefEvent::DismissCaption => {
+            crate::os::overlay::clear_reply(app);
+        }
+        ChiefEvent::State { phase, .. } => {
+            if *phase == Phase::Listening {
+                crate::os::overlay::clear_reply(app);
+            } else if *phase == Phase::Idle {
+                crate::os::overlay::hide_cursor(app);
+            }
+        }
+        ChiefEvent::ConfirmStatus { id, listening, hint } => {
+            crate::os::confirm_panel::update_status(app, id, *listening, hint.clone());
+        }
+        _ => {}
+    }
     if let Err(e) = app.emit_to(HUD_LABEL, EVENT, &ev) {
         tracing::warn!("emit failed: {e}");
     }
@@ -860,8 +879,9 @@ mod tests {
         assert_eq!(window_width(false, 400.0), PILL_WIDTH + 16.0);
         assert_eq!(window_width(true, 400.0), 416.0);
         let (x, y) = pill_origin(0, 48, 3024, window_width(false, 400.0), 10.0, 2.0);
-        assert_eq!(x, (3024 - 632) / 2);
-        assert_eq!(x + 632 / 2, 3024 / 2, "window center sits on the display center");
+        let compact_px = ((PILL_WIDTH + 16.0) * 2.0).round() as i32;
+        assert_eq!(x, (3024 - compact_px) / 2);
+        assert_eq!(x + compact_px / 2, 3024 / 2, "window center sits on the display center");
         assert_eq!(y, 48 + 4, "10pt gap minus the 8pt shadow margin");
         let (x2, y2) = pill_origin(-1920, 25, 1920, 416.0, 0.0, 1.0);
         assert_eq!((x2, y2), (-1920 + 752, 25));

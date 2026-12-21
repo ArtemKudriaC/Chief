@@ -36,6 +36,9 @@ pub struct Approval {
     pub summary: String,
     pub detail: Option<String>,
     pub section: Option<Section>,
+    /// Target logical screen coordinates `(x, y)` where Chief's virtual cursor parks and the
+    /// compact approval popover appears beside it. Falls back to focused field / window center.
+    pub anchor: Option<crate::os::coords::LogicalPoint>,
 }
 
 pub struct Prepared {
@@ -271,10 +274,46 @@ impl Registry {
                     .map(sequence::UiStep::short_label)
                     .collect::<Vec<_>>()
                     .join(" → ");
+                let anchor = steps
+                    .iter()
+                    .find_map(|step| match step {
+                        sequence::UiStep::Click { target }
+                        | sequence::UiStep::DoubleClick { target }
+                        | sequence::UiStep::Hover { target }
+                        | sequence::UiStep::ScrollAt { target, .. } => {
+                            sequence::resolve_step_target_with_frame(
+                                target,
+                                session.live_screen_index.as_ref(),
+                                &session.som_tags,
+                                session.attached_image_frame.as_ref(),
+                            )
+                            .ok()
+                            .map(|r| r.point)
+                        }
+                        sequence::UiStep::Drag { from, .. } => {
+                            sequence::resolve_step_target_with_frame(
+                                from,
+                                session.live_screen_index.as_ref(),
+                                &session.som_tags,
+                                session.attached_image_frame.as_ref(),
+                            )
+                            .ok()
+                            .map(|r| r.point)
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        session
+                            .live_screen_index
+                            .as_ref()
+                            .filter(|i| i.window_rect.is_valid())
+                            .map(|i| i.window_rect.center())
+                    });
                 prepared.approval = Some(Approval {
                     summary: format!("Run GUI action ({} steps): {summary_steps}", steps.len()),
                     detail: None,
                     section: None,
+                    anchor,
                 });
             }
         }
@@ -1017,6 +1056,7 @@ impl Tool for Builtin {
                 summary,
                 detail: None,
                 section: None,
+                anchor: None,
             }),
         };
 
@@ -1250,6 +1290,7 @@ impl Tool for Builtin {
                             body: preview,
                             format: SectionFormat::Text,
                         }),
+                        anchor: None,
                     }),
                 }
             }
@@ -1284,6 +1325,7 @@ impl Tool for Builtin {
                         summary,
                         detail: Some(preview),
                         section: None,
+                        anchor: None,
                     }),
                 }
             }

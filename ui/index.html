@@ -46,31 +46,13 @@
   <main id="hud" class="hud" data-phase="idle" data-mode="idle">
     <div id="hud-content" class="hud-content">
       <header class="pill" id="pill">
-        <span class="pill-lead" aria-hidden="true">
-          <span class="dot"></span>
-          <span class="spinner"></span>
-          <span class="wave"><i></i><i></i><i></i><i></i><i></i></span>
-        </span>
-        <span class="ticker" id="state" role="status" dir="auto"></span>
-        <span class="whisper-badge" id="whisper-badge" title="Whisper detected: silent reply" hidden>
-          <svg aria-hidden="true" fill="currentColor"><use href="#glyph-speaker-off" /></svg>
-        </span>
-        <span class="vision-badge" id="vision-badge" title="Screen captured for this turn" hidden>
-          <svg aria-hidden="true" fill="currentColor"><use href="#glyph-eye" /></svg>
-          <span id="vision-badge-label" hidden>Screen</span>
-        </span>
-        <div class="bar-controls">
-          <button type="button" class="icon stop" id="btn-stop" title="Stop (Esc / ⌘⇧I)" aria-label="Stop" hidden>
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-close" /></svg>
-          </button>
-          <button type="button" class="icon mic" id="btn-mic" title="Mute mic" aria-label="Microphone" aria-pressed="true">
-            <svg class="on" aria-hidden="true" fill="currentColor"><use href="#glyph-mic" /></svg>
-            <svg class="off" aria-hidden="true" fill="currentColor"><use href="#glyph-mic-off" /></svg>
-          </button>
-          <button type="button" class="icon more" id="btn-menu" title="Chief menu" aria-label="Chief menu" aria-haspopup="menu">
-            <svg aria-hidden="true" fill="currentColor"><use href="#glyph-more" /></svg>
-          </button>
-        </div>
+        <button type="button" class="orb-btn" id="btn-orb" title="Chief" aria-label="Chief status">
+          <span class="orb-halo" aria-hidden="true"></span>
+          <span class="orb" id="orb" aria-hidden="true"></span>
+        </button>
+        <button type="button" class="icon stop" id="btn-stop" title="Stop (Esc)" aria-label="Stop" hidden>
+          <svg aria-hidden="true" fill="currentColor"><use href="#glyph-stop" /></svg>
+        </button>
       </header>
 
       <section class="caption" id="caption" aria-label="Chief reply" hidden>

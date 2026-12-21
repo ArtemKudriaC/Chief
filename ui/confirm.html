@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chief Confirm</title>
+  <link rel="stylesheet" href="confirm.css" />
+</head>
+<body>
+  <main id="confirm-card" class="confirm-card" role="dialog" aria-modal="true" hidden>
+    <p id="confirm-summary" class="confirm-summary" dir="auto"></p>
+    <pre id="confirm-detail" class="confirm-detail" hidden></pre>
+    <div class="confirm-foot">
+      <button type="button" id="confirm-voice" class="confirm-voice" title="Confirm by voice">
+        <span class="voice-dot"></span>
+        <span id="confirm-voice-text">Да / Нет</span>
+      </button>
+      <div class="confirm-btns">
+        <button type="button" id="btn-cancel" class="btn secondary">
+          <span id="btn-cancel-label">Cancel</span>
+          <kbd>Esc</kbd>
+        </button>
+        <button type="button" id="btn-approve" class="btn primary">
+          <span id="btn-approve-label">Approve</span>
+          <kbd>↵</kbd>
+        </button>
+      </div>
+    </div>
+  </main>
+  <script src="confirm.js"></script>
+</body>
+</html>

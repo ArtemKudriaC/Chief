@@ -25,23 +25,24 @@ pub const MAX_SEQUENCE_STEPS: usize = 6;
 /// Noise threshold for `wait_settled`: `< 0.8%` of cells changing on a 32×32 luma grid counts as settled
 /// so blinking cursors or tiny animated badges never cause false timeouts.
 pub const WAIT_SETTLED_NOISE_THRESHOLD: f64 = 0.008;
-/// Preview dwell (ms) before executing a drag or state-mutating click so the user can intercept.
-const MUTATING_PREVIEW_MS: u64 = 200;
-const TARGET_PULSE_MS: u64 = 220;
+#[cfg(test)]
 const GLIDE_FRAME_MS: u64 = 16;
 
 tokio::task_local! {
     pub static HEADLESS_TURN: bool;
 }
 
+#[cfg(test)]
 pub fn effective_glide_ms(configured_ms: u64, headless: bool) -> u64 {
     if headless { 0 } else { configured_ms }
 }
 
+#[cfg(test)]
 fn ease_out_cubic(t: f64) -> f64 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+#[cfg(test)]
 pub fn glide_path(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> Vec<LogicalPoint> {
     let distance = (to.x - from.x).hypot(to.y - from.y);
     if duration_ms == 0 || distance < 1.0 {
@@ -56,6 +57,7 @@ pub fn glide_path(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> Vec
         .collect()
 }
 
+#[cfg(test)]
 async fn glide_cursor(
     path: &[LogicalPoint],
     frame: Duration,
@@ -68,17 +70,6 @@ async fn glide_cursor(
         tokio::time::sleep(frame).await;
     }
     ready()
-}
-
-#[cfg(target_os = "macos")]
-async fn glide_to(target: LogicalPoint, glide_ms: u64, ready: impl Fn() -> Result<()>) -> Result<()> {
-    let path = ax::macos_impl::current_cg_cursor_location()
-        .map(|(x, y)| glide_path(LogicalPoint::new(f64::from(x), f64::from(y)), target, glide_ms))
-        .unwrap_or_default();
-    glide_cursor(&path, Duration::from_millis(GLIDE_FRAME_MS), ready, |p| {
-        ax::macos_impl::post_tagged_mouse_move(p.x, p.y)
-    })
-    .await
 }
 
 // ---------------------------------------------------------------- LastActionJournal
@@ -429,6 +420,26 @@ fn is_destructive_ui_label(text: &str) -> bool {
     matches!(low.as_str(), "pay" | "buy") || RISKY_KEYWORDS.iter().any(|k| low.contains(k))
 }
 
+fn is_messaging_send_label(text: &str) -> bool {
+    let low = text.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    low == "send"
+        || low == "отправить"
+        || low == "отправь"
+        || low.contains("send message")
+        || low.contains("отправить сообщение")
+}
+
+fn is_editable_screen_role(role: &str) -> bool {
+    let low = role.trim().to_lowercase();
+    matches!(
+        low.as_str(),
+        "input" | "textarea" | "textfield" | "axtextarea" | "axtextfield" | "axsearchfield" | "axcombobox"
+    )
+}
+
 pub fn classify_sequence_safety_with_frame(
     steps: &[UiStep],
     index: Option<&ScreenIndex>,
@@ -445,8 +456,9 @@ pub fn classify_sequence_safety_with_frame(
     let win_rect = index.map(|i| i.window_rect).filter(|r| r.is_valid());
     let mut class = ActionClass::ReadNavigation;
     let direct_text_entry = user_requested_text_entry && index.is_some() && !is_messaging;
+    let direct_messaging_draft = user_requested_text_entry && index.is_some() && is_messaging;
 
-    let check_messaging_point = |pt: LogicalPoint, is_scroll: bool| -> Result<bool> {
+    let check_messaging_point = |pt: LogicalPoint, is_scroll: bool, allow_composer_focus: bool, expected_node: Option<&ScreenNode>| -> Result<bool> {
         if !is_messaging {
             return Ok(false);
         }
@@ -458,6 +470,7 @@ pub fn classify_sequence_safety_with_frame(
         }
         let rel_x = (pt.x - win.x) / win.width.max(1.0);
         let rel_y = pt.y - win.y;
+        let rel_y_frac = rel_y / win.height.max(1.0);
         if is_scroll {
             if rel_x < 0.55 {
                 bail!("Blocked scroll_at in messaging app: scroll target must stay in right message pane (x >= 55% of window width)");
@@ -465,6 +478,11 @@ pub fn classify_sequence_safety_with_frame(
             return Ok(true);
         }
         if rel_x >= 0.45 {
+            let is_editable_target = expected_node.is_some_and(|n| is_editable_screen_role(&n.role));
+            let in_composer_band = rel_y_frac >= 0.72 && rel_x < 0.90;
+            if allow_composer_focus && (is_editable_target || in_composer_band) {
+                return Ok(true);
+            }
             bail!("Blocked click/drag in messaging app message history / composer pane (rel_x={:.0}% >= 45%): zero clicks inside message history or composer are allowed", rel_x * 100.0);
         }
         if rel_x < 0.45 && rel_y < 90.0 {
@@ -473,7 +491,8 @@ pub fn classify_sequence_safety_with_frame(
         Ok(rel_x < 0.40) // safe left-sidebar chat navigation
     };
 
-    for step in steps {
+    for (step_idx, step) in steps.iter().enumerate() {
+        let followed_by_type_text = matches!(steps.get(step_idx + 1), Some(UiStep::TypeText { .. }));
         match step {
             UiStep::WaitSettled { .. } => {}
             UiStep::Hover { target } => {
@@ -482,19 +501,33 @@ pub fn classify_sequence_safety_with_frame(
             UiStep::ScrollAt { target, .. } => {
                 let resolved =
                     resolve_step_target_with_frame(target, index, som_tags, attached_frame)?;
-                let _ = check_messaging_point(resolved.point, true)?;
+                let _ = check_messaging_point(resolved.point, true, false, resolved.expected_node.as_ref())?;
             }
             UiStep::Click { target } | UiStep::DoubleClick { target } => {
+                let is_single_click = matches!(step, UiStep::Click { .. });
                 let resolved =
                     resolve_step_target_with_frame(target, index, som_tags, attached_frame)?;
-                let is_safe_sidebar = check_messaging_point(resolved.point, false)?;
                 let risky_label = resolved.expected_node.as_ref()
-                    .is_some_and(|node| is_destructive_ui_label(&node.text))
-                    || target.text_query.as_deref().is_some_and(is_destructive_ui_label)
+                    .is_some_and(|node| is_destructive_ui_label(&node.text) || (is_messaging && is_messaging_send_label(&node.text)))
+                    || target.text_query.as_deref().is_some_and(|q| is_destructive_ui_label(q) || (is_messaging && is_messaging_send_label(q)))
                     || index.is_some_and(|idx| idx.nodes.iter().any(|node| {
-                        node.rect.contains_point(resolved.point) && is_destructive_ui_label(&node.text)
+                        node.rect.contains_point(resolved.point)
+                            && (is_destructive_ui_label(&node.text) || (is_messaging && is_messaging_send_label(&node.text)))
                     }));
-                if risky_label || (is_messaging && !is_safe_sidebar) || index.is_none() {
+                if is_messaging && !user_requested_submit && risky_label && target.text_query.as_deref().is_some_and(is_messaging_send_label) {
+                    bail!("Blocked clicking Send in messaging app without an explicit send command");
+                }
+                let allow_composer_focus = is_single_click
+                    && direct_messaging_draft
+                    && followed_by_type_text
+                    && !risky_label;
+                let is_safe_sidebar_or_composer = check_messaging_point(
+                    resolved.point,
+                    false,
+                    allow_composer_focus,
+                    resolved.expected_node.as_ref(),
+                )?;
+                if risky_label || (is_messaging && !is_safe_sidebar_or_composer) || index.is_none() {
                     class = ActionClass::MutatingExternal;
                 }
             }
@@ -502,8 +535,8 @@ pub fn classify_sequence_safety_with_frame(
                 let r_from =
                     resolve_step_target_with_frame(from, index, som_tags, attached_frame)?;
                 let r_to = resolve_step_target_with_frame(to, index, som_tags, attached_frame)?;
-                let _ = check_messaging_point(r_from.point, false)?;
-                let _ = check_messaging_point(r_to.point, false)?;
+                let _ = check_messaging_point(r_from.point, false, false, r_from.expected_node.as_ref())?;
+                let _ = check_messaging_point(r_to.point, false, false, r_to.expected_node.as_ref())?;
                 class = ActionClass::MutatingExternal;
             }
             UiStep::Hotkey { keys } => {
@@ -512,16 +545,20 @@ pub fn classify_sequence_safety_with_frame(
                 if is_messaging && norm == "cmd+k" {
                     bail!("Blocked Cmd+K in messaging app (hyperlink shortcut in Telegram)");
                 }
+                let is_submit_key = matches!(norm.as_str(), "return" | "enter" | "cmd+return" | "cmd+enter");
+                if is_messaging && is_submit_key && !user_requested_submit {
+                    bail!("Blocked Return/Enter in messaging app without an explicit send command");
+                }
                 let safe_read_hotkey = matches!(
                     norm.as_str(),
                     "escape" | "esc" | "cmd+f" | "cmd+c" | "pageup" | "pagedown" | "home" | "end" | "tab"
                 );
                 let safe_browser_navigation = !is_messaging && matches!(norm.as_str(), "cmd+t" | "cmd+l");
-                // Return sends in most apps: only a user who said so (send, enter) skips the card.
+                // Return sends in most apps: only a user who said so (send, enter) skips the card,
+                // and messaging apps NEVER skip confirmation for Return/Enter.
                 let safe_non_messaging_submit = direct_text_entry
                     && (matches!(norm.as_str(), "cmd+a" | "cmd+v")
-                        || (user_requested_submit
-                            && matches!(norm.as_str(), "return" | "enter" | "cmd+return" | "cmd+enter")));
+                        || (user_requested_submit && is_submit_key));
                 if !safe_read_hotkey && !safe_browser_navigation && !safe_non_messaging_submit {
                     class = ActionClass::MutatingExternal;
                 }
@@ -530,7 +567,7 @@ pub fn classify_sequence_safety_with_frame(
                 if text.trim().is_empty() {
                     bail!("type_text step cannot be empty");
                 }
-                if !direct_text_entry {
+                if !direct_text_entry && !direct_messaging_draft {
                     class = ActionClass::MutatingExternal;
                 }
             }
@@ -735,55 +772,18 @@ pub async fn wait_ui_settled(win_rect: LogicalRect, timeout_ms: u64) -> (bool, u
     (false, started.elapsed().as_millis() as u64)
 }
 
+/// Runs a cursor-preserving synthetic click at `(pt.x, pt.y)` (saves the user's real pointer,
+/// posts tagged CoreGraphics mouse events, and immediately restores the user's cursor).
 #[cfg(target_os = "macos")]
 fn post_tagged_click(pt: LogicalPoint, double_click: bool) -> Result<()> {
-    use crate::os::desktop::with_input;
-    use enigo::{Button, Coordinate, Direction, Mouse};
-    let coords = (pt.x.round() as i32, pt.y.round() as i32);
-    crate::tools::gui::record_programmatic_move_start(coords);
-    let res = with_input(move |input| {
-        input.0.move_mouse(coords.0, coords.1, Coordinate::Abs)?;
-        input.0.button(Button::Left, Direction::Click)?;
-        if double_click {
-            std::thread::sleep(Duration::from_millis(45));
-            input.0.button(Button::Left, Direction::Click)?;
-        }
-        Ok(())
-    });
-    crate::tools::gui::record_programmatic_move_finish(coords);
-    res
+    crate::os::live_capture::frame_ring().invalidate_at(Instant::now());
+    ax::macos_impl::post_tagged_click_preserving_cursor(pt.x, pt.y, double_click)
 }
 
 #[cfg(target_os = "macos")]
 fn post_tagged_drag(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> Result<()> {
-    use crate::os::desktop::with_input;
-    use enigo::{Button, Coordinate, Direction, Mouse};
-    let steps = (duration_ms.clamp(80, 900) / 20).clamp(4, 30);
-    let step_delay = Duration::from_millis((duration_ms.clamp(80, 900)) / steps);
-    let start_i = (from.x.round() as i32, from.y.round() as i32);
-    let end_i = (to.x.round() as i32, to.y.round() as i32);
-    crate::tools::gui::record_programmatic_move_start(start_i);
-    let res = with_input(move |input| {
-        input.0.move_mouse(start_i.0, start_i.1, Coordinate::Abs)?;
-        std::thread::sleep(Duration::from_millis(18));
-        input.0.button(Button::Left, Direction::Press)?;
-        let moved = (1..=steps).try_for_each(|s| {
-            let t = (s as f64) / (steps as f64);
-            let cx = (from.x + (to.x - from.x) * t).round() as i32;
-            let cy = (from.y + (to.y - from.y) * t).round() as i32;
-            crate::tools::gui::record_programmatic_move_start((cx, cy));
-            input.0.move_mouse(cx, cy, Coordinate::Abs)?;
-            std::thread::sleep(step_delay);
-            Ok::<(), enigo::InputError>(())
-        });
-        // Release even when a move failed, so the button never stays pressed.
-        let released = input.0.button(Button::Left, Direction::Release);
-        moved?;
-        released?;
-        Ok(())
-    });
-    crate::tools::gui::record_programmatic_move_finish(end_i);
-    res
+    crate::os::live_capture::frame_ring().invalidate_at(Instant::now());
+    ax::macos_impl::post_tagged_drag_preserving_cursor((from.x, from.y), (to.x, to.y), duration_ms)
 }
 
 // ---------------------------------------------------------------- Execution Engine
@@ -1240,7 +1240,16 @@ pub async fn run_ui_act_sequence(
             .unwrap_or(display.bounds);
         let frontmost = crate::os::current().frontmost_app();
         let prev_pid = frontmost.as_ref().map(|(pid, _)| *pid);
-        if index.is_none() && frontmost.as_ref().is_some_and(|(_, app)| ax::is_messaging_app(app)) {
+        let direct_focused_draft_only = !steps.is_empty()
+            && steps.iter().all(|step| match step {
+                UiStep::TypeText { .. } => true,
+                UiStep::Hotkey { keys } => matches!(keys.trim().to_ascii_lowercase().as_str(), "escape" | "esc"),
+                _ => false,
+            });
+        if index.is_none()
+            && !direct_focused_draft_only
+            && frontmost.as_ref().is_some_and(|(_, app)| ax::is_messaging_app(app))
+        {
             return Err(UiActBlocked::during(
                 &steps, 0, false, "Capture the messaging window before using ui_act.".into(),
             ).into());
@@ -1281,13 +1290,7 @@ pub async fn run_ui_act_sequence(
             Ok(())
         };
 
-        let glide_ms = effective_glide_ms(
-            app.map_or(0, |a| {
-                use tauri::Manager;
-                a.state::<crate::config::LiveConfig>().get().ui.cursor_glide_ms
-            }),
-            HEADLESS_TURN.try_with(|h| *h).unwrap_or(false),
-        );
+        let _ = action_class;
         for (step_idx, step) in steps.iter().enumerate() {
             let mut attempted = false;
             let step_started = Instant::now();
@@ -1347,44 +1350,25 @@ pub async fn run_ui_act_sequence(
                             }
                         }
 
-                        // 2. Risk-Differentiated Action Preview + visible cursor glide:
-                        //    - ReadNavigation: ripple, click as soon as the glide lands
-                        //    - MutatingExternal: reticle, at least 200ms between preview and click
+                        // 2. Non-blocking virtual agent cursor (glides asynchronously with pulse;
+                        //    zero reticle dwell pause so fast_path and ui_act stay instant).
                         if let Some(app_h) = app {
-                            let show_reticle_preview =
-                                action_class != ActionClass::ReadNavigation || next_is_type_text;
-                            let (kind, color, ttl) = if !show_reticle_preview {
-                                ("ripple", "#38BDF8", 450)
-                            } else {
-                                ("reticle", "#F59E0B", 520)
-                            };
-                            let _ = overlay::show_action_preview(
-                                app_h,
-                                display,
-                                kind,
-                                resolved.point,
-                                None,
-                                Some(label.clone()),
-                                Some(color),
-                                ttl.max(glide_ms + TARGET_PULSE_MS),
-                            );
-                            glide_to(resolved.point, glide_ms, &check_ready).await?;
-                            if show_reticle_preview {
-                                let dwell = MUTATING_PREVIEW_MS.saturating_sub(glide_ms);
-                                if dwell > 0 {
-                                    tokio::time::sleep(Duration::from_millis(dwell)).await;
-                                }
-                                check_ready()?;
-                            }
+                            let _ = overlay::show_cursor(app_h, resolved.point, true);
                         }
 
                         let pt = resolved.point;
                         check_ready()?;
                         attempted = true;
                         tokio::task::spawn_blocking(move || -> Result<()> {
-                            if !is_double && ax::ax_press_at_point(pt.x, pt.y) {
+                            // Priority 1: Zero physical mouse movement via Accessibility
+                            // (AXPress for buttons/links/tabs; AXFocused for editable fields).
+                            if !is_double
+                                && (ax::ax_press_at_point(pt.x, pt.y)
+                                    || ax::ax_focus_editable_at_point(pt.x, pt.y))
+                            {
                                 return Ok(());
                             }
+                            // Priority 2: Fallback synthetic click + instant physical cursor restore.
                             post_tagged_click(pt, is_double)
                         })
                         .await??;
@@ -1417,28 +1401,16 @@ pub async fn run_ui_act_sequence(
                             attached_frame.as_ref(),
                         )?;
                         if let Some(app_h) = app {
-                            let _ = overlay::show_action_preview(
-                                app_h,
-                                display,
-                                "drag",
-                                r_from.point,
-                                Some(r_to.point),
-                                Some(label.clone()),
-                                Some("#F59E0B"),
-                                700u64.max(glide_ms + TARGET_PULSE_MS),
-                            );
-                            glide_to(r_from.point, glide_ms, &check_ready).await?;
-                            let dwell = MUTATING_PREVIEW_MS.saturating_sub(glide_ms);
-                            if dwell > 0 {
-                                tokio::time::sleep(Duration::from_millis(dwell)).await;
-                            }
-                            check_ready()?;
+                            let _ = overlay::show_cursor(app_h, r_from.point, true);
                         }
                         let dur = duration_ms.unwrap_or(280);
                         let pf = r_from.point;
                         let pt = r_to.point;
                         check_ready()?;
                         attempted = true;
+                        if let Some(app_h) = app {
+                            let _ = overlay::show_cursor(app_h, pt, false);
+                        }
                         tokio::task::spawn_blocking(move || post_tagged_drag(pf, pt, dur)).await??;
                         completed_log.push(label);
                     }
@@ -1450,16 +1422,11 @@ pub async fn run_ui_act_sequence(
                             &som_tags,
                             attached_frame.as_ref(),
                         )?;
-                        let coords = (
-                            resolved.point.x.round() as i32,
-                            resolved.point.y.round() as i32,
-                        );
                         check_ready()?;
                         attempted = true;
-                        tokio::task::spawn_blocking(move || {
-                            ax::macos_impl::position_cursor_for_scroll(target_pid, coords)
-                        })
-                        .await??;
+                        if let Some(app_h) = app {
+                            let _ = overlay::show_cursor(app_h, resolved.point, false);
+                        }
                         completed_log.push(label);
                     }
 
@@ -1474,6 +1441,9 @@ pub async fn run_ui_act_sequence(
                             &som_tags,
                             attached_frame.as_ref(),
                         )?;
+                        if let Some(app_h) = app {
+                            let _ = overlay::show_cursor(app_h, resolved.point, false);
+                        }
                         let coords = (
                             resolved.point.x.round() as i32,
                             resolved.point.y.round() as i32,
@@ -1483,8 +1453,7 @@ pub async fn run_ui_act_sequence(
                         check_ready()?;
                         attempted = true;
                         tokio::task::spawn_blocking(move || -> Result<()> {
-                            let _ = ax::macos_impl::position_cursor_for_scroll(target_pid, coords)?;
-                            ax::macos_impl::post_pixel_scroll_wheel_xy(coords, dx, dy)
+                            ax::macos_impl::post_tagged_scroll_preserving_cursor(target_pid, coords, dx, dy)
                         })
                         .await??;
                         completed_log.push(label);
@@ -1552,19 +1521,6 @@ pub async fn run_ui_act_sequence(
                     }
 
                     UiStep::TypeText { text } => {
-                        if let Some(app_h) = app.filter(|_| step_idx == 0 || !matches!(
-                            steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
-                        )) {
-                            let point = ax::macos_impl::current_cg_cursor_location()
-                                .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y)))
-                                .unwrap_or_else(|| win_rect.center());
-                            // The reticle shows while the text goes in; the 200 ms dwell before it was
-                            // the largest fixed cost of a fast-path type step.
-                            let _ = overlay::show_action_preview(
-                                app_h, display, "reticle", point, None,
-                                Some("Type text".into()), Some("#F59E0B"), 520,
-                            );
-                        }
                         let t_focus = Instant::now();
                         let after_click = step_idx > 0 && matches!(
                             steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
@@ -1585,6 +1541,13 @@ pub async fn run_ui_act_sequence(
                                 .and_then(|field| field.rect)
                                 .map(LogicalRect::from)
                         });
+                        if let Some(app_h) = app {
+                            let cursor_pt = last_click
+                                .filter(|_| after_click)
+                                .or_else(|| focused_rect.map(LogicalRect::center))
+                                .unwrap_or_else(|| win_rect.center());
+                            let _ = overlay::show_cursor(app_h, cursor_pt, false);
+                        }
                         let anchor = last_click
                             .filter(|_| after_click)
                             .or_else(|| ax::macos_impl::current_cg_cursor_location()
@@ -1613,11 +1576,16 @@ pub async fn run_ui_act_sequence(
                                 bail!("The active app changed before typing");
                             }
                             if messaging {
-                                let focused = crate::os::current().focused_element_for_pid(target_pid);
-                                if !focused.as_ref().is_some_and(|field| {
-                                    ax::is_verified_search_input(field, win_rect.into(), true)
-                                }) {
-                                    bail!("The messaging app's sidebar search field is not focused");
+                                let has_editable_focus = ax::focused_text_edit(target_pid).is_some()
+                                    || crate::os::current()
+                                        .focused_element_for_pid(target_pid)
+                                        .as_ref()
+                                        .is_some_and(|field| {
+                                            crate::brain::input_fast_path::is_editable_role(&field.role)
+                                                || ax::is_verified_search_input(field, win_rect.into(), true)
+                                        });
+                                if !has_editable_focus {
+                                    bail!("No editable input field is focused in the messaging app");
                                 }
                             }
                             ax::pasteboard_type_text(&payload)
@@ -2281,13 +2249,71 @@ mod tests {
                 ActionClass::MutatingExternal
             );
         }
-        for in_telegram in [vec![hotkey("Cmd+V")], vec![hotkey("Cmd+T")], vec![typed]] {
+        for in_telegram in [vec![hotkey("Cmd+V")], vec![hotkey("Cmd+T")], vec![hotkey("Return")]] {
             assert_eq!(
                 classify_sequence_safety_with_frame(&in_telegram, Some(&tg), &[], None, true, true).unwrap(),
                 ActionClass::MutatingExternal,
                 "Telegram keeps its card for {in_telegram:?}"
             );
         }
+        // User-requested draft typing in Telegram runs smoothly without pressing Return.
+        assert_eq!(
+            classify_sequence_safety_with_frame(std::slice::from_ref(&typed), Some(&tg), &[], None, true, false).unwrap(),
+            ActionClass::ReadNavigation,
+            "requested draft typing in Telegram runs without card"
+        );
+        // Unrequested typing in Telegram still asks.
+        assert_eq!(
+            classify_sequence_safety_with_frame(std::slice::from_ref(&typed), Some(&tg), &[], None, false, false).unwrap(),
+            ActionClass::MutatingExternal,
+            "unrequested typing in Telegram still requires confirmation"
+        );
+        // Return/Enter in Telegram WITHOUT explicit send command is strictly blocked (fail-closed)!
+        for submit_key in ["Return", "Enter", "Cmd+Return"] {
+            assert!(
+                classify_sequence_safety_with_frame(
+                    &[typed.clone(), hotkey(submit_key)],
+                    Some(&tg),
+                    &[],
+                    None,
+                    true,
+                    false,
+                )
+                .is_err(),
+                "Telegram must hard-block {submit_key} when user did not ask to send"
+            );
+        }
+        // Clicking Telegram composer (bottom band) + typing works when user asked to type.
+        let composer_click_type = vec![
+            UiStep::Click {
+                target: StepTarget {
+                    x: Some(700.0),
+                    y: Some(740.0), // win is (100, 40, 1200, 800) -> rel_x = 0.50, rel_y = 0.875
+                    ..Default::default()
+                },
+            },
+            UiStep::TypeText { text: "привет".into() },
+        ];
+        assert_eq!(
+            classify_sequence_safety_with_frame(&composer_click_type, Some(&tg), &[], None, true, false).unwrap(),
+            ActionClass::ReadNavigation,
+            "focusing Telegram composer + typing draft runs cleanly"
+        );
+        // Clicking Telegram message history (upper/middle right pane) + typing is STILL blocked!
+        let history_click_type = vec![
+            UiStep::Click {
+                target: StepTarget {
+                    x: Some(700.0),
+                    y: Some(400.0), // rel_y = 0.45 (message bubbles)
+                    ..Default::default()
+                },
+            },
+            UiStep::TypeText { text: "привет".into() },
+        ];
+        assert!(
+            classify_sequence_safety_with_frame(&history_click_type, Some(&tg), &[], None, true, false).is_err(),
+            "clicking message history in Telegram remains blocked even before type_text"
+        );
     }
 
     #[test]

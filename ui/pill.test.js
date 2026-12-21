@@ -8,22 +8,21 @@ function run(events, start = pill.initial()) {
   return events.reduce((s, [event, now]) => pill.reduce(s, event, now ?? 0), start);
 }
 
-test("listening shows the live transcript ticker, then working shows the action label", () => {
+test("minimal Skydive indicator never renders partial or final transcripts in the top pill", () => {
   let s = run([[{ type: "state", phase: "listening" }]]);
   assert.equal(s.mode, "listening");
-  assert.equal(s.label, "Listening…");
+  assert.equal(s.label, "");
   s = run([[{ type: "transcript", text: "открой телег" }]], s);
-  assert.equal(s.label, "открой телег");
+  assert.equal(s.label, "", "partial/final transcripts stay hidden from top orb");
   s = run([[{ type: "state", phase: "thinking" }]], s);
   assert.equal(s.mode, "working");
-  assert.equal(s.label, "Thinking…");
+  assert.equal(s.label, "");
   s = run([[{ type: "state", phase: "acting" }], [{ type: "progress", text: "Clicking Search" }]], s);
   assert.equal(s.mode, "working");
-  assert.equal(s.label, "Clicking Search");
   assert.equal(s.captionOpen, false);
 });
 
-test("interrupt shows Остановлено. for 1.2 s, then fades back to idle", () => {
+test("interrupt shows stopped mode for 1.2 s, then returns to idle", () => {
   let s = run([[{ type: "state", phase: "acting" }]]);
   s = run([[{ type: "state", phase: "idle" }, 1000], [{ type: "progress", text: "Остановлено." }, 1000]], s);
   assert.equal(s.mode, "stopped");
@@ -41,7 +40,7 @@ test("a new turn during the stop notice leaves stopped at once", () => {
   assert.equal(s.mode, "listening");
 });
 
-test("a text reply opens the caption card; dismiss closes it", () => {
+test("text replies stream to the floating overlay and do not open a framed caption card", () => {
   let s = run([
     [{ type: "state", phase: "listening" }],
     [{ type: "state", phase: "thinking" }],
@@ -49,37 +48,16 @@ test("a text reply opens the caption card; dismiss closes it", () => {
     [{ type: "assistant", delta: "first at 10:00.", reset: false }],
     [{ type: "state", phase: "idle" }],
   ]);
-  assert.equal(s.captionOpen, true);
+  assert.equal(s.captionOpen, false);
   assert.equal(s.reply, "Tomorrow: 3 meetings, first at 10:00.");
-  assert.equal(s.label, "", "the pill drops the old command once the caption answers it");
+  assert.equal(s.label, "");
   s = pill.reduce(s, { type: "dismiss" });
   assert.equal(s.captionOpen, false);
 });
 
-test("an action turn's short status stays in the pill and opens no caption", () => {
-  const s = run([
-    [{ type: "state", phase: "listening" }],
-    [{ type: "state", phase: "acting" }],
-    [{ type: "progress", text: "Готово." }],
-    [{ type: "assistant", delta: "Готово.", reset: true }],
-    [{ type: "state", phase: "idle" }],
-  ]);
-  assert.equal(s.captionOpen, false);
-  assert.equal(s.mode, "idle");
-  assert.equal(s.label, "Готово.");
-});
-
-test("an action turn that ends in a long error explanation still opens the caption", () => {
-  const s = run([
-    [{ type: "state", phase: "acting" }],
-    [{ type: "assistant", delta: "I could not click Send: the Telegram window moved after capture, so the target shifted.", reset: true }],
-  ]);
-  assert.equal(s.captionOpen, true);
-});
-
-test("the next turn clears the previous caption", () => {
+test("the next turn clears previous reply state", () => {
   let s = run([[{ type: "assistant", delta: "Answer", reset: true }]]);
-  assert.equal(s.captionOpen, true);
+  assert.equal(s.reply, "Answer");
   s = pill.reduce(s, { type: "state", phase: "listening" });
   assert.equal(s.captionOpen, false);
   assert.equal(s.reply, "");

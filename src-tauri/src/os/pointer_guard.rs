@@ -32,6 +32,10 @@ pub const ESC_KEY_CODE: i64 = 53;
 pub const POST_APPROVAL_GRACE_MS: u64 = 250;
 /// Short suppression window (ms) around non-tagged third-party synthetic input helpers (e.g. enigo).
 pub const SYNTHETIC_OP_SUPPRESS_MS: u64 = 120;
+/// Tight window (ms) after a synthetic warp-and-restore click during which a macOS echo event
+/// matching Chief's own warp/restore delta vector is filtered out while real user movement
+/// still immediately trips `UserPointerTakeover`.
+pub const POST_RESTORE_ECHO_MS: u64 = 45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbortReason {
@@ -71,6 +75,8 @@ pub struct PointerSafetyState {
     last_esc_at: Option<Instant>,
     approval_grace_until: Option<Instant>,
     synthetic_suppress_until: Option<Instant>,
+    synthetic_warp_active: bool,
+    recent_restore: Option<(Instant, (f64, f64))>,
     tripped: Option<AbortReason>,
 }
 
@@ -83,6 +89,8 @@ impl PointerSafetyState {
     pub fn reset(&mut self) {
         self.deltas.clear();
         self.scroll_deltas.clear();
+        self.synthetic_warp_active = false;
+        self.recent_restore = None;
         self.tripped = None;
     }
 
@@ -103,6 +111,44 @@ impl PointerSafetyState {
 
     pub fn finish_synthetic_op(&mut self, now: Instant) {
         self.synthetic_suppress_until = Some(now + Duration::from_millis(80));
+    }
+
+    /// Marks the start of Chief's own warp -> synthetic click -> instant cursor restore sequence.
+    pub fn begin_cursor_roundtrip(&mut self, from: (f64, f64), to: (f64, f64), now: Instant) {
+        self.synthetic_warp_active = true;
+        self.recent_restore = Some((
+            now + Duration::from_millis(POST_RESTORE_ECHO_MS),
+            (to.0 - from.0, to.1 - from.1),
+        ));
+    }
+
+    /// Marks the completion of Chief's instant cursor restore. Real user movement right after this
+    /// still trips `UserPointerTakeover`, while a single macOS echo matching Chief's own warp or
+    /// restore jump vector within [`POST_RESTORE_ECHO_MS`] is filtered out.
+    pub fn finish_cursor_roundtrip(&mut self, from: (f64, f64), to: (f64, f64), now: Instant) {
+        self.synthetic_warp_active = false;
+        self.synthetic_suppress_until = None;
+        self.recent_restore = Some((
+            now + Duration::from_millis(POST_RESTORE_ECHO_MS),
+            (to.0 - from.0, to.1 - from.1),
+        ));
+    }
+
+    fn matches_recent_restore_echo(&self, delta_x: f64, delta_y: f64, now: Instant) -> bool {
+        let Some((until, (wx, wy))) = self.recent_restore else {
+            return false;
+        };
+        if now > until {
+            return false;
+        }
+        let warp_mag = wx.hypot(wy);
+        if warp_mag < 1.0 {
+            return false;
+        }
+        let tol = (warp_mag * 0.25).max(12.0);
+        let matches_forward = (delta_x - wx).hypot(delta_y - wy) <= tol;
+        let matches_return = (delta_x + wx).hypot(delta_y + wy) <= tol;
+        matches_forward || matches_return
     }
 
     /// Processes a single event observed by the passive `CGEventTap`.
@@ -135,7 +181,8 @@ impl PointerSafetyState {
         }
 
         // Ignore pointer/scroll noise during post-approval grace or an in-flight synthetic helper call.
-        if self.approval_grace_until.is_some_and(|until| now <= until)
+        if self.synthetic_warp_active
+            || self.approval_grace_until.is_some_and(|until| now <= until)
             || self
                 .synthetic_suppress_until
                 .is_some_and(|until| now <= until)
@@ -154,6 +201,10 @@ impl PointerSafetyState {
                 let mag = delta_x.hypot(delta_y);
                 // `CGWarpMouseCursorPosition` and synthetic absolute moves emit zero hardware delta.
                 if mag <= 1e-6 {
+                    return None;
+                }
+                // Filter out Chief's own warp/restore jump echo right after click-and-restore.
+                if self.matches_recent_restore_echo(delta_x, delta_y, now) {
                     return None;
                 }
                 while self
@@ -283,6 +334,22 @@ pub fn finish_synthetic_op() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .finish_synthetic_op(Instant::now());
+}
+
+pub fn begin_cursor_roundtrip(from: (f64, f64), to: (f64, f64)) {
+    runtime()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin_cursor_roundtrip(from, to, Instant::now());
+}
+
+pub fn finish_cursor_roundtrip(from: (f64, f64), to: (f64, f64)) {
+    runtime()
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish_cursor_roundtrip(from, to, Instant::now());
 }
 
 pub fn tripped_reason() -> Option<AbortReason> {
@@ -975,6 +1042,80 @@ mod tests {
                 t0 + Duration::from_millis(POST_APPROVAL_GRACE_MS + 30),
             ),
             Some(AbortReason::UserPointerTakeover)
+        );
+    }
+
+    #[test]
+    fn cursor_roundtrip_filters_own_warp_and_restore_echoes_but_trips_on_real_user_motion() {
+        let mut state = PointerSafetyState::new();
+        let t0 = Instant::now();
+        let user_pos = (120.0, 180.0);
+        let click_target = (920.0, 680.0);
+
+        // 1. During the atomic warp -> click -> restore roundtrip, untagged warp deltas are ignored.
+        state.begin_cursor_roundtrip(user_pos, click_target, t0);
+        assert_eq!(
+            state.on_event(
+                TapEvent {
+                    kind: TapEventKind::MouseMoved {
+                        delta_x: 800.0,
+                        delta_y: 500.0,
+                    },
+                    user_data: 0,
+                },
+                t0 + Duration::from_millis(1),
+            ),
+            None
+        );
+
+        // 2. Immediately after restore completes, a delayed macOS echo matching the return vector
+        //    (-800, -500) within POST_RESTORE_ECHO_MS is filtered out so Chief never self-aborts.
+        let t_done = t0 + Duration::from_millis(3);
+        state.finish_cursor_roundtrip(user_pos, click_target, t_done);
+        assert_eq!(
+            state.on_event(
+                TapEvent {
+                    kind: TapEventKind::MouseMoved {
+                        delta_x: -800.0,
+                        delta_y: -500.0,
+                    },
+                    user_data: 0,
+                },
+                t_done + Duration::from_millis(8),
+            ),
+            None,
+            "return warp echo must be filtered out"
+        );
+        assert_eq!(state.tripped(), None);
+
+        // 3. Real user hardware movement (different vector, > 28 px) right after restore STILL
+        //    immediately trips UserPointerTakeover!
+        assert_eq!(
+            state.on_event(
+                TapEvent {
+                    kind: TapEventKind::MouseMoved {
+                        delta_x: 18.0,
+                        delta_y: 12.0,
+                    },
+                    user_data: 0,
+                },
+                t_done + Duration::from_millis(12),
+            ),
+            None
+        );
+        assert_eq!(
+            state.on_event(
+                TapEvent {
+                    kind: TapEventKind::MouseMoved {
+                        delta_x: 18.0,
+                        delta_y: 12.0,
+                    },
+                    user_data: 0,
+                },
+                t_done + Duration::from_millis(20),
+            ),
+            Some(AbortReason::UserPointerTakeover),
+            "genuine user pointer motion right after restore must still stop the batch"
         );
     }
 }

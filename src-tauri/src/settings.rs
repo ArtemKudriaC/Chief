@@ -214,7 +214,10 @@ pub fn settings_save_tts(
     window
         .state::<LiveConfig>()
         .edit(|config| {
+            let enable = voice_replies && provider != TtsProvider::Off;
             config.tts.voice_replies = voice_replies;
+            config.tts.tts_enabled = Some(enable);
+            config.audio.tts_enabled = enable;
             config.tts.provider = Some(provider);
             config.audio.tts_provider = provider;
         })

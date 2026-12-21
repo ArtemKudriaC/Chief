@@ -107,6 +107,7 @@ fn card_action(app: AppHandle, card_id: String, action_id: String) {
             if !app.state::<Confirmations>().resolve(&card_id, approved) {
                 tracing::debug!("confirm card {card_id} had no pending request");
             }
+            os::confirm_panel::hide_confirm(&app);
             hud::emit(&app, ChiefEvent::DismissCard { id: card_id });
         }
         _ => {
@@ -121,7 +122,9 @@ fn card_dismissed(app: AppHandle, card_id: String) {
         audio.stop_confirm_listen(card_id.clone());
     }
     app.state::<CardActions>().forget(&card_id);
-    app.state::<Confirmations>().resolve(&card_id, false);
+    if app.state::<Confirmations>().resolve(&card_id, false) {
+        os::confirm_panel::hide_confirm(&app);
+    }
 }
 
 #[tauri::command]
@@ -320,6 +323,16 @@ fn overlay_ready(app: AppHandle) {
     os::overlay::mark_overlay_ready(&app);
 }
 
+#[tauri::command]
+fn confirm_ready(app: AppHandle) {
+    os::confirm_panel::mark_ready(&app);
+}
+
+#[tauri::command]
+fn confirm_resize(app: AppHandle, height: f64) {
+    os::confirm_panel::resize_confirm(&app, height);
+}
+
 /// Initial snapshot so a reloaded webview renders correct header state.
 #[tauri::command]
 fn hud_ready(app: AppHandle) {
@@ -338,6 +351,7 @@ pub fn interrupt_turn(app: &AppHandle, reason: &str) -> u64 {
         if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
             audio.stop_confirm_listen(id.clone());
         }
+        os::confirm_panel::hide_confirm(app);
         hud::emit(app, ChiefEvent::DismissCard { id });
     }
     hud::emit(app, ChiefEvent::FollowUp { active: false });
@@ -357,6 +371,7 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
         if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
             audio.stop_confirm_listen(id.clone());
         }
+        os::confirm_panel::hide_confirm(app);
         hud::emit(app, ChiefEvent::DismissCard { id });
     }
     if let Some(store) = app.try_state::<region::RegionStore>() {
@@ -367,6 +382,7 @@ pub fn kill_switch(app: &AppHandle) -> u64 {
         audio.cancel_followup();
         audio.end_voice_session();
     }
+    os::confirm_panel::hide_confirm(app);
     os::overlay::clear_overlay(app);
     hud::emit(app, ChiefEvent::FollowUp { active: false });
     hud::emit_state(app, Phase::Idle);
@@ -838,6 +854,8 @@ fn main() {
             hud_interrupt,
             mic_toggle,
             overlay_ready,
+            confirm_ready,
+            confirm_resize,
             hud_hide,
             open_settings,
             hud_toggle_input,
@@ -903,6 +921,9 @@ fn main() {
             if let Err(error) = os::overlay::create_overlay_window(app.handle()) {
                 tracing::warn!(%error, "Click-through screen overlay window unavailable");
             }
+            if let Err(error) = os::confirm_panel::create_confirm_window(app.handle()) {
+                tracing::warn!(%error, "Near-cursor confirmation popover window unavailable");
+            }
             let esc_handle = app.handle().clone();
             os::pointer_guard::set_double_esc_handler(move || {
                 tracing::info!("Global double-Esc kill switch triggered");
@@ -915,10 +936,13 @@ fn main() {
                     .state::<Confirmations>()
                     .latest_id()
                     .is_some();
-                if phase != Phase::Idle || (confirmation && hud_visible(&interrupt_handle)) {
+                if phase != Phase::Idle
+                    || (confirmation
+                        && (hud_visible(&interrupt_handle) || os::confirm_panel::is_visible()))
+                {
                     tracing::info!("Esc interrupt triggered");
                     keyboard_interrupt(&interrupt_handle);
-                } else if hud::caption_visible() {
+                } else if hud::caption_visible() || os::overlay::reply_visible() {
                     hud::emit(&interrupt_handle, ChiefEvent::DismissCaption);
                 }
             });
@@ -970,7 +994,8 @@ fn main() {
                 }
                 tauri::RunEvent::Exit => {
                     os::pointer_guard::shutdown();
-                    os::overlay::clear_overlay(app);
+                    os::confirm_panel::hide_confirm(app);
+    os::overlay::clear_overlay(app);
                     if let Some(audio) = app.try_state::<audio::RuntimeAudio>() {
                         audio.shutdown();
                     }
