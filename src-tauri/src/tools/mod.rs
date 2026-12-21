@@ -973,13 +973,12 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Run 1–6 macOS GUI steps. For plain clicks pass only click_labels:[text,...], the exact labels in click order (1–6, no steps), or click_nodes:[node_id,...] when a label is missing or not unique; use steps for everything else. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. Once a repeating task has visibly finished, send only {\"done\":true}. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
+                "description": "Run 1–6 macOS GUI steps. For plain clicks pass only click_labels:[text,...], the exact labels in the order the task asks, not in index order (1–6, no steps); use steps with node_id when a label is missing or not unique, and for everything else. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. Once a repeating task has visibly finished, send only {\"done\":true}. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
                         "done": {"type": "boolean"},
                         "click_labels": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}},
-                        "click_nodes": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "integer"}},
                         "steps": {
                             "type": "array",
                             "minItems": 1,

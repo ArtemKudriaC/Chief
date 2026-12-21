@@ -337,8 +337,8 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new(dir.path()).unwrap();
     for (model, tool_count, digest) in [
-        (Model::Haiku, 16, "26c0bdc00cf27f819a34e43b7f4797cfa850b83b0768bd798ed3780f9bb30ce8"),
-        (Model::Sonnet, 15, "2c12df0b3a798a6b05876ad35be0de8404c1845733817ab604d5b7c531febc12"),
+        (Model::Haiku, 16, "e4238627db0dfe2bb275c6862c89c90c971ba050448d80ea1fb347a227a3ec7e"),
+        (Model::Sonnet, 15, "3feb6c18e0ceaf7f8b2a1385402150973d39622db8f0f641c36078ca1cf52c0c"),
     ] {
         let build = |text, memory, voice, hint| {
             request_body_with_options(
@@ -355,7 +355,7 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
         let two = build("Ответь", "B", true, "Hint B");
         assert_eq!(
             one["system"][0]["text"].as_str().unwrap().chars().count(),
-            3978
+            3989
         );
         assert_eq!(
             one["tools"]

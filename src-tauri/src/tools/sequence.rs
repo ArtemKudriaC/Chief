@@ -328,7 +328,7 @@ pub fn resolve_click_labels(
             match if controls.is_empty() { &same[..] } else { &controls[..] } {
                 [only] => Ok(only.id),
                 [] => bail!("click_labels \"{label}\" was not found in the active ScreenIndex"),
-                many => bail!("click_labels \"{label}\" matches {} controls; use click_nodes", many.len()),
+                many => bail!("click_labels \"{label}\" matches {} controls; use steps with node_id", many.len()),
             }
         })
         .collect::<Result<Vec<usize>>>()?;
@@ -341,6 +341,8 @@ pub fn resolve_click_labels(
 }
 
 /// Steps of one `ui_act` call from either form: `steps`, or the compact `click_nodes: [id, ...]`.
+/// The model is offered `click_labels` only: given ids, it lists them in index order, not in the
+/// asked order (live run 23:41, 49% accuracy). `click_nodes` is what labels resolve to.
 /// Repeated neighbouring ids collapse into one click. Both forms at once are refused, because the
 /// intended order would be a guess.
 pub fn steps_from_input(input: &serde_json::Value) -> Result<Vec<UiStep>> {
@@ -348,7 +350,7 @@ pub fn steps_from_input(input: &serde_json::Value) -> Result<Vec<UiStep>> {
         input.get(field).filter(|v| !v.is_null() && v.as_array().is_none_or(|items| !items.is_empty()))
     };
     match (given("click_nodes"), given("steps")) {
-        (Some(_), Some(_)) => bail!("Pass either click_nodes or steps to ui_act, not both"),
+        (Some(_), Some(_)) => bail!("Pass either click_labels or steps to ui_act, not both"),
         (Some(ids), None) => {
             let mut ids: Vec<usize> = serde_json::from_value(ids.clone())
                 .context("ui_act click_nodes must be an array of integer node_id values")?;
@@ -366,7 +368,7 @@ pub fn steps_from_input(input: &serde_json::Value) -> Result<Vec<UiStep>> {
         (None, Some(steps)) => {
             serde_json::from_value(steps.clone()).context("Invalid ui_act steps payload")
         }
-        (None, None) => bail!("ui_act requires click_nodes or steps"),
+        (None, None) => bail!("ui_act requires click_labels or steps"),
     }
 }
 

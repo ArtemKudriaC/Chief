@@ -1942,6 +1942,12 @@ impl Brain {
                     if app.state::<AppState>().cancel.load(Ordering::SeqCst) {
                         bail!("Turn stopped");
                     }
+                    if name == "ui_act" {
+                        let form = ["click_labels", "steps", "click_nodes"]
+                            .into_iter()
+                            .find(|field| args[*field].as_array().is_some_and(|items| !items.is_empty()));
+                        tracing::info!(form = form.unwrap_or("none"), "ui_act call");
+                    }
                     if name == "ui_act" && tools.ui_act_needs_screen_text(&args) {
                         // Judge the click by what the screen shows: a "Delete" the AX tree names
                         // differently must still ask the user. Text unreadable, no click.
@@ -2748,7 +2754,7 @@ pub(crate) async fn build_post_action_observation_from_index(
         context_text.push_str(&format!("[OCR-Subtracted Set-of-Mark Tags]: {legend}\n"));
     }
     context_text.push_str(&format!(
-        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: match each target by its visible label/position (index rows are ordered top-to-bottom, NOT by task order), then pass its node_id or screenshot pixel x/y directly in the next `ui_act` call without calling `capture_screen`.\n",
+        "[Attached screenshot] {img_w}x{img_h} px mapped to ({:.0},{:.0} {:.0}x{:.0}) on display ({:.0},{:.0} {:.0}x{:.0} @{:.1}x). Fresh post-action state: call `ui_act` next with click_labels in task order (index rows are ordered top-to-bottom, NOT by task order); for a target without a unique label use steps with its node_id or screenshot pixel x/y. Do not call `capture_screen`.\n",
         geom.container.x,
         geom.container.y,
         geom.container.width,
