@@ -894,6 +894,7 @@ impl Brain {
         }
         let user_save_requested = session_requests_file_save(prompt, &history);
         tools.set_user_requested_file_save(user_save_requested);
+        tools.set_user_requested_submit(crate::tools::screen_index::requests_submit(prompt));
         tools.set_user_requested_text_entry(
             crate::tools::screen_index::requests_text_entry(prompt)
                 || (prev_turn_used_screen

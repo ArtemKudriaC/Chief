@@ -208,7 +208,7 @@ pub fn undo_last_action() -> Result<String> {
 
 // ---------------------------------------------------------------- Step schema
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct StepTarget {
     #[serde(default)]
     pub node_id: Option<usize>,
@@ -435,6 +435,7 @@ pub fn classify_sequence_safety_with_frame(
     som_tags: &[SomTag],
     attached_frame: Option<&ImageFrameGeometry>,
     user_requested_text_entry: bool,
+    user_requested_submit: bool,
 ) -> Result<ActionClass> {
     if steps.is_empty() || steps.len() > MAX_SEQUENCE_STEPS {
         bail!("ui_act requires between 1 and {MAX_SEQUENCE_STEPS} steps");
@@ -516,11 +517,11 @@ pub fn classify_sequence_safety_with_frame(
                     "escape" | "esc" | "cmd+f" | "cmd+c" | "pageup" | "pagedown" | "home" | "end" | "tab"
                 );
                 let safe_browser_navigation = !is_messaging && matches!(norm.as_str(), "cmd+t" | "cmd+l");
+                // Return sends in most apps: only a user who said so (send, enter) skips the card.
                 let safe_non_messaging_submit = direct_text_entry
-                    && matches!(
-                        norm.as_str(),
-                        "return" | "enter" | "cmd+return" | "cmd+enter" | "cmd+a" | "cmd+v"
-                    );
+                    && (matches!(norm.as_str(), "cmd+a" | "cmd+v")
+                        || (user_requested_submit
+                            && matches!(norm.as_str(), "return" | "enter" | "cmd+return" | "cmd+enter")));
                 if !safe_read_hotkey && !safe_browser_navigation && !safe_non_messaging_submit {
                     class = ActionClass::MutatingExternal;
                 }
@@ -755,15 +756,19 @@ fn post_tagged_drag(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> R
         input.0.move_mouse(start_i.0, start_i.1, Coordinate::Abs)?;
         std::thread::sleep(Duration::from_millis(18));
         input.0.button(Button::Left, Direction::Press)?;
-        for s in 1..=steps {
+        let moved = (1..=steps).try_for_each(|s| {
             let t = (s as f64) / (steps as f64);
             let cx = (from.x + (to.x - from.x) * t).round() as i32;
             let cy = (from.y + (to.y - from.y) * t).round() as i32;
             crate::tools::gui::record_programmatic_move_start((cx, cy));
             input.0.move_mouse(cx, cy, Coordinate::Abs)?;
             std::thread::sleep(step_delay);
-        }
-        input.0.button(Button::Left, Direction::Release)?;
+            Ok::<(), enigo::InputError>(())
+        });
+        // Release even when a move failed, so the button never stays pressed.
+        let released = input.0.button(Button::Left, Direction::Release);
+        moved?;
+        released?;
         Ok(())
     });
     crate::tools::gui::record_programmatic_move_finish(end_i);
@@ -775,6 +780,7 @@ fn post_tagged_drag(from: LogicalPoint, to: LogicalPoint, duration_ms: u64) -> R
 #[derive(Debug)]
 pub struct UiActBlocked {
     reason: String,
+    dropped_reason: &'static str,
     completed_steps: usize,
     unconfirmed_step: Option<serde_json::Value>,
     unexecuted_steps: Vec<serde_json::Value>,
@@ -784,6 +790,7 @@ impl UiActBlocked {
     pub fn before(input: &serde_json::Value, reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
+            dropped_reason: "precheck",
             completed_steps: 0,
             unconfirmed_step: None,
             unexecuted_steps: input["steps"].as_array().cloned().unwrap_or_default(),
@@ -794,10 +801,16 @@ impl UiActBlocked {
         let remaining = &steps[completed_steps..];
         Self {
             reason,
+            dropped_reason: "step_error",
             completed_steps,
             unconfirmed_step: attempted.then(|| json!(remaining[0])),
             unexecuted_steps: remaining[usize::from(attempted)..].iter().map(|step| json!(step)).collect(),
         }
+    }
+
+    fn dropped(mut self, reason: &'static str) -> Self {
+        self.dropped_reason = reason;
+        self
     }
 
     pub fn payload(&self) -> serde_json::Value {
@@ -805,6 +818,7 @@ impl UiActBlocked {
             "ok": false,
             "blocked": true,
             "reason": self.reason,
+            "dropped_reason": self.dropped_reason,
             "completed_steps": self.completed_steps,
             "unconfirmed_step": self.unconfirmed_step,
             "unexecuted_steps": self.unexecuted_steps,
@@ -830,6 +844,110 @@ pub struct SequenceRunOutcome {
 
 pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
     reason == Some(crate::os::pointer_guard::AbortReason::UserPointerTakeover)
+}
+
+/// Why a batch stopped early, for the `ui_act blocked` log and the tool result.
+fn batch_drop_reason(
+    cancelled: bool,
+    pointer: Option<crate::os::pointer_guard::AbortReason>,
+    app_changed: bool,
+    speech: bool,
+) -> &'static str {
+    use crate::os::pointer_guard::AbortReason;
+    match pointer {
+        _ if cancelled => "cancelled",
+        Some(AbortReason::UserPointerTakeover) => "user_pointer",
+        Some(AbortReason::DoubleEscape) => "double_escape",
+        None if app_changed => "window_changed",
+        None if speech => "user_speech",
+        None => "step_error",
+    }
+}
+
+/// Synthetic input a stopped batch must let go of, so no key or button stays held.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct HeldInput {
+    modifiers: bool,
+    left_button: bool,
+}
+
+fn held_input_after_block(steps: &[UiStep], failed_idx: usize, attempted: bool) -> HeldInput {
+    let dispatched = &steps[..failed_idx + usize::from(attempted)];
+    HeldInput {
+        modifiers: dispatched.iter().any(|step| matches!(step, UiStep::Hotkey { .. } | UiStep::TypeText { .. })),
+        left_button: attempted && matches!(steps[failed_idx], UiStep::Drag { .. }),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn release_held_input(held: &HeldInput) {
+    use enigo::{Button, Direction, Key, Keyboard, Mouse};
+    if *held == HeldInput::default() {
+        return;
+    }
+    let (modifiers, left_button) = (held.modifiers, held.left_button);
+    let _ = crate::os::desktop::with_input(move |input| {
+        if left_button {
+            let _ = input.0.button(Button::Left, Direction::Release);
+        }
+        if modifiers {
+            for key in [Key::Meta, Key::Shift, Key::Alt, Key::Control] {
+                let _ = input.0.key(key, Direction::Release);
+            }
+        }
+        Ok(())
+    });
+}
+
+/// What has keyboard focus before `type_text` pastes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TypingFocus {
+    Editable,
+    /// Accessibility names a control that cannot take text (a list row, a button, the window).
+    NotEditable(String),
+    /// No usable Accessibility answer (canvas, some Electron views): the screen check decides.
+    Unknown,
+}
+
+const TYPING_FOCUS_WAIT_MS: u64 = 300;
+
+fn is_non_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTable" | "AXOutline" | "AXList" | "AXRow" | "AXCell" | "AXButton" | "AXWindow"
+            | "AXStaticText" | "AXImage" | "AXCheckBox" | "AXRadioButton" | "AXMenuItem"
+            | "AXPopUpButton" | "AXToolbar" | "AXSplitGroup" | "AXApplication"
+    )
+}
+
+/// An app that was just activated (or a click that is still moving focus) can report the old
+/// focus for a moment; wait briefly for an editable field before refusing to type.
+#[cfg(any(test, target_os = "macos"))]
+async fn wait_for_typing_focus(
+    mut read: impl FnMut() -> TypingFocus,
+    timeout_ms: u64,
+    check_ready: impl Fn() -> Result<()>,
+) -> Result<TypingFocus> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        check_ready()?;
+        let focus = read();
+        if !matches!(focus, TypingFocus::NotEditable(_)) || Instant::now() >= deadline {
+            return Ok(focus);
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn typing_focus(pid: i32) -> TypingFocus {
+    if ax::focused_text_edit(pid).is_some() {
+        return TypingFocus::Editable;
+    }
+    match crate::os::current().focused_element_for_pid(pid) {
+        Some(field) if is_non_text_role(&field.role) => TypingFocus::NotEditable(field.role),
+        _ => TypingFocus::Unknown,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -949,10 +1067,49 @@ async fn wait_for_typed_text(
     }
 }
 
+/// Confirms a paste: Accessibility first, then a visible change in the input area for editors
+/// whose `AXValue` lags or never updates (Notes, SwiftUI and web editors), so a paste that did
+/// land is not reported as blocked and does not escalate the turn.
+#[cfg(any(test, target_os = "macos"))]
+async fn wait_for_typed_effect(
+    before: Option<&ax::FocusedTextEdit>,
+    text: &str,
+    value_before: Option<&str>,
+    mut read_focused: impl FnMut() -> Option<ax::FocusedTextEdit>,
+    observe: impl FnMut() -> (Option<String>, usize),
+    check_ready: impl Fn() -> Result<()>,
+) -> Result<(TypedVia, Option<ax::FocusedTextEdit>)> {
+    let Some(before) = before else {
+        return wait_for_typed_text(text, value_before, observe, check_ready).await.map(|via| (via, None));
+    };
+    let ax_error = match wait_for_text_effect(Some(before), "type_text", Some(text), &mut read_focused, &check_ready).await {
+        Ok(after) => return Ok((TypedVia::Accessibility, after)),
+        Err(error) => error,
+    };
+    check_ready()?;
+    if read_focused().is_some_and(|after| !before.same_editor(&after)) {
+        return Err(ax_error);
+    }
+    match wait_for_typed_text(text, value_before, observe, check_ready).await {
+        Ok(via) => Ok((via, None)),
+        Err(_) => Err(ax_error),
+    }
+}
+
 #[cfg(any(test, target_os = "macos"))]
 fn typed_text_crop(focused_rect: Option<LogicalRect>, anchor: LogicalPoint, win_rect: LogicalRect) -> LogicalRect {
-    focused_rect
-        .filter(|rect| rect.height <= TYPED_TEXT_INPUT_MAX_HEIGHT && rect.width >= 40.0)
+    let field = focused_rect.filter(|rect| rect.width >= 40.0);
+    if let Some(rect) = field.filter(|rect| rect.height > TYPED_TEXT_INPUT_MAX_HEIGHT) {
+        // A tall editor (a Notes body) puts the caret anywhere in it, not next to the click.
+        // ponytail: an animated region inside the editor would also count as a change.
+        let (x, y) = (rect.x.max(win_rect.x), rect.y.max(win_rect.y));
+        let clipped = LogicalRect::new(x, y, rect.right().min(win_rect.right()) - x, rect.bottom().min(win_rect.bottom()) - y);
+        if clipped.is_valid() {
+            return clipped;
+        }
+    }
+    field
+        .filter(|rect| rect.height <= TYPED_TEXT_INPUT_MAX_HEIGHT)
         .unwrap_or_else(|| {
             LogicalRect::new(
                 win_rect.x,
@@ -1339,28 +1496,37 @@ pub async fn run_ui_act_sequence(
                             tokio::time::sleep(Duration::from_millis(MUTATING_PREVIEW_MS)).await;
                             check_ready()?;
                         }
+                        let after_click = step_idx > 0 && matches!(
+                            steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
+                        );
+                        if let TypingFocus::NotEditable(role) = wait_for_typing_focus(
+                            || typing_focus(target_pid), TYPING_FOCUS_WAIT_MS, &check_ready,
+                        ).await? {
+                            bail!(
+                                "No editable field has focus in {target_app} (focus is on {role}), so nothing was typed. \
+                                 Click the text field first: send click -> type_text in one ui_act."
+                            );
+                        }
                         pre_type_gate(ax::focused_is_secure(target_pid))?;
                         let before = ax::focused_text_edit(target_pid);
-                        let screen_check = if before.is_none() {
-                            let focused_rect = crate::os::current()
+                        let focused_rect = before.as_ref().map(|edit| LogicalRect::from(edit.rect)).or_else(|| {
+                            crate::os::current()
                                 .focused_element_for_pid(target_pid)
                                 .and_then(|field| field.rect)
-                                .map(LogicalRect::from);
-                            let anchor = last_click
-                                .filter(|_| step_idx > 0 && matches!(
-                                    steps[step_idx - 1], UiStep::Click { .. } | UiStep::DoubleClick { .. }
-                                ))
-                                .or_else(|| ax::macos_impl::current_cg_cursor_location()
-                                    .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y))))
-                                .unwrap_or_else(|| win_rect.center());
-                            let crop = typed_text_crop(focused_rect, anchor, win_rect);
-                            let value = focused_value(target_pid);
-                            let grid = tokio::task::spawn_blocking(move || typed_text_grid(crop))
-                                .await.ok().flatten();
-                            Some((crop, value, grid))
-                        } else {
-                            None
+                                .map(LogicalRect::from)
+                        });
+                        let anchor = last_click
+                            .filter(|_| after_click)
+                            .or_else(|| ax::macos_impl::current_cg_cursor_location()
+                                .map(|(x, y)| LogicalPoint::new(f64::from(x), f64::from(y))))
+                            .unwrap_or_else(|| win_rect.center());
+                        let crop = typed_text_crop(focused_rect, anchor, win_rect);
+                        let value_before = match &before {
+                            Some(edit) => Some(edit.value.clone()),
+                            None => focused_value(target_pid),
                         };
+                        let grid_before = tokio::task::spawn_blocking(move || typed_text_grid(crop))
+                            .await.ok().flatten();
                         check_ready()?;
                         attempted = true;
                         let payload = text.clone();
@@ -1378,23 +1544,24 @@ pub async fn run_ui_act_sequence(
                             }
                             ax::pasteboard_type_text(&payload)
                         }).await??;
-                        if let Some((crop, value_before, grid_before)) = screen_check {
-                            let via = wait_for_typed_text(text, value_before.as_deref(), || {
+                        let (via, after) = wait_for_typed_effect(
+                            before.as_ref(), text, value_before.as_deref(),
+                            || ax::focused_text_edit(target_pid),
+                            || {
                                 let changed = grid_before.as_ref().zip(typed_text_grid(crop))
                                     .map_or(0, |(before, after)| changed_cells(before, &after));
                                 (focused_value(target_pid), changed)
-                            }, check_ready).await?;
-                            action_journal().lock().unwrap_or_else(|e| e.into_inner()).forget_unundoable_edit();
-                            typed_via.push(via);
+                            },
+                            &check_ready,
+                        ).await?;
+                        let mut journal = action_journal().lock().unwrap_or_else(|e| e.into_inner());
+                        if after.is_some() {
+                            journal.record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
                         } else {
-                            let after = wait_for_text_effect(
-                                before.as_ref(), "type_text", Some(text),
-                                || ax::focused_text_edit(target_pid), check_ready,
-                            ).await?;
-                            action_journal().lock().unwrap_or_else(|e| e.into_inner())
-                                .record_verified_edit(target_pid, &target_app, before, after, "type_text", Some(text))?;
-                            typed_via.push(TypedVia::Accessibility);
+                            journal.forget_unundoable_edit();
                         }
+                        drop(journal);
+                        typed_via.push(via);
                         crate::brain::input_fast_path::note_text_typed(
                             target_pid, text, ax::focused_text_edit(target_pid),
                         );
@@ -1426,9 +1593,16 @@ pub async fn run_ui_act_sequence(
             step_ms.push(step_started.elapsed().as_millis() as u64);
             if let Err(error) = step_result {
                 let reason = format!("{error:#}");
-                tracing::info!(step = step_idx + 1, attempted, ?step_ms, %reason, "ui_act blocked");
+                release_held_input(&held_input_after_block(&steps, step_idx, attempted));
+                let dropped_reason = batch_drop_reason(
+                    cancel.load(Ordering::SeqCst),
+                    crate::os::pointer_guard::tripped_reason(),
+                    crate::os::current().frontmost_app().map(|(pid, _)| pid) != Some(target_pid),
+                    speech_frozen(),
+                );
+                tracing::info!(step = step_idx + 1, attempted, ?step_ms, dropped_reason, %reason, "ui_act blocked");
                 return Ok(SequenceRunOutcome {
-                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)),
+                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason).dropped(dropped_reason)),
                     paused_by_speech: speech_frozen(),
                     paused_by_pointer: pauses_turn(crate::os::pointer_guard::tripped_reason()),
                     target_pid,
@@ -1931,7 +2105,7 @@ mod tests {
             },
         }];
         assert_eq!(
-            classify_sequence_safety_with_frame(&sidebar_steps, Some(&tg), &[], None, false).unwrap(),
+            classify_sequence_safety_with_frame(&sidebar_steps, Some(&tg), &[], None, false, false).unwrap(),
             ActionClass::ReadNavigation
         );
 
@@ -1947,11 +2121,11 @@ mod tests {
                 rect_norm: None,
             },
         }];
-        assert!(classify_sequence_safety_with_frame(&pane_steps, Some(&tg), &[], None, false).is_err());
+        assert!(classify_sequence_safety_with_frame(&pane_steps, Some(&tg), &[], None, false, false).is_err());
 
         // 3. Cmd+K in Telegram MUST be strictly rejected!
         let cmd_k_steps = vec![UiStep::Hotkey { keys: "Cmd+K".into() }];
-        assert!(classify_sequence_safety_with_frame(&cmd_k_steps, Some(&tg), &[], None, false).is_err());
+        assert!(classify_sequence_safety_with_frame(&cmd_k_steps, Some(&tg), &[], None, false, false).is_err());
 
         // 4. Drag in any app requires MutatingExternal confirmation.
         let ide = make_index("Visual Studio Code", vec![]);
@@ -1977,7 +2151,7 @@ mod tests {
             duration_ms: Some(240),
         }];
         assert_eq!(
-            classify_sequence_safety_with_frame(&drag_steps, Some(&ide), &[], None, false).unwrap(),
+            classify_sequence_safety_with_frame(&drag_steps, Some(&ide), &[], None, false, false).unwrap(),
             ActionClass::MutatingExternal
         );
     }
@@ -1997,27 +2171,27 @@ mod tests {
         let typed = UiStep::TypeText { text: "проверка".into() };
         let chain = vec![hotkey("Cmd+T"), hotkey("Cmd+L"), typed.clone(), hotkey("Cmd+C")];
         assert_eq!(
-            classify_sequence_safety_with_frame(&chain, Some(&dia), &[], None, true).unwrap(),
+            classify_sequence_safety_with_frame(&chain, Some(&dia), &[], None, true, true).unwrap(),
             ActionClass::ReadNavigation
         );
         assert_eq!(
-            classify_sequence_safety_with_frame(&[hotkey("Cmd+V")], Some(&dia), &[], None, true).unwrap(),
+            classify_sequence_safety_with_frame(&[hotkey("Cmd+V")], Some(&dia), &[], None, true, true).unwrap(),
             ActionClass::ReadNavigation
         );
         assert_eq!(
-            classify_sequence_safety_with_frame(&chain, Some(&dia), &[], None, false).unwrap(),
+            classify_sequence_safety_with_frame(&chain, Some(&dia), &[], None, false, false).unwrap(),
             ActionClass::MutatingExternal,
             "typing nobody asked for still shows a card"
         );
         for risky in [hotkey("Cmd+W"), hotkey("Cmd+Backspace"), hotkey("Cmd+Q")] {
             assert_eq!(
-                classify_sequence_safety_with_frame(&[risky], Some(&dia), &[], None, true).unwrap(),
+                classify_sequence_safety_with_frame(&[risky], Some(&dia), &[], None, true, true).unwrap(),
                 ActionClass::MutatingExternal
             );
         }
         for in_telegram in [vec![hotkey("Cmd+V")], vec![hotkey("Cmd+T")], vec![typed]] {
             assert_eq!(
-                classify_sequence_safety_with_frame(&in_telegram, Some(&tg), &[], None, true).unwrap(),
+                classify_sequence_safety_with_frame(&in_telegram, Some(&tg), &[], None, true, true).unwrap(),
                 ActionClass::MutatingExternal,
                 "Telegram keeps its card for {in_telegram:?}"
             );
@@ -2053,5 +2227,144 @@ mod tests {
         assert_eq!(som.len(), 1);
         assert_eq!(som[0].id, 1);
         assert_eq!(som[0].rect, LogicalRect::new(300.0, 52.0, 24.0, 24.0));
+    }
+
+    fn notes_body(value: &str) -> ax::FocusedTextEdit {
+        ax::FocusedTextEdit {
+            role: "AXTextArea".into(),
+            rect: ax::ScreenRect { x: 560.0, y: 120.0, width: 820.0, height: 640.0 },
+            value: value.into(),
+            selection: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn blind_ax_value_is_confirmed_by_pixels_so_the_turn_does_not_escalate() {
+        // Notes keeps the old AXValue after the paste; the editor itself shows the text.
+        let before = notes_body("Shopping");
+        let mut pixels = [0usize, 60].into_iter();
+        let (via, after) = wait_for_typed_effect(
+            Some(&before), "привет", Some(&before.value),
+            || Some(before.clone()),
+            || (Some(before.value.clone()), pixels.next().unwrap_or(60)),
+            || Ok(()),
+        ).await.unwrap();
+        assert_eq!(via, TypedVia::Screen);
+        assert!(after.is_none(), "a screen-confirmed paste is not journaled as an AX-verified edit");
+
+        let window = LogicalRect::new(300.0, 80.0, 1100.0, 760.0);
+        assert_eq!(
+            typed_text_crop(Some(LogicalRect::from(before.rect)), LogicalPoint::new(900.0, 700.0), window),
+            LogicalRect::new(560.0, 120.0, 820.0, 640.0),
+            "a tall editor is watched whole, wherever the caret lands"
+        );
+    }
+
+    #[tokio::test]
+    async fn blind_ax_value_with_no_visible_change_still_blocks() {
+        let before = notes_body("Shopping");
+        let error = wait_for_typed_effect(
+            Some(&before), "привет", Some(&before.value),
+            || Some(before.clone()), || (None, 3), || Ok(()),
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("no expected effect"));
+
+        let other = ax::FocusedTextEdit { rect: ax::ScreenRect { x: 40.0, y: 60.0, width: 200.0, height: 22.0 }, ..notes_body("") };
+        let error = wait_for_typed_effect(
+            Some(&before), "привет", Some(&before.value),
+            || Some(other.clone()), || (None, 500), || Ok(()),
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("focused field changed"), "focus moved to another field: pixels prove nothing");
+    }
+
+    #[tokio::test]
+    async fn typing_waits_for_activation_and_refuses_a_focus_that_takes_no_text() {
+        let mut activating = [
+            TypingFocus::NotEditable("AXOutline".into()),
+            TypingFocus::NotEditable("AXOutline".into()),
+            TypingFocus::Editable,
+        ].into_iter();
+        let focus = wait_for_typing_focus(|| activating.next().unwrap(), 1_000, || Ok(())).await.unwrap();
+        assert_eq!(focus, TypingFocus::Editable);
+
+        let started = Instant::now();
+        let focus = wait_for_typing_focus(|| TypingFocus::NotEditable("AXOutline".into()), 90, || Ok(())).await.unwrap();
+        assert_eq!(focus, TypingFocus::NotEditable("AXOutline".into()));
+        assert!(started.elapsed() >= Duration::from_millis(90));
+
+        let reads = std::cell::Cell::new(0);
+        let focus = wait_for_typing_focus(|| { reads.set(reads.get() + 1); TypingFocus::Unknown }, 1_000, || Ok(())).await.unwrap();
+        assert_eq!((focus, reads.get()), (TypingFocus::Unknown, 1), "no AX answer: go straight to the screen check");
+
+        assert!(is_non_text_role("AXOutline") && is_non_text_role("AXRow") && is_non_text_role("AXWindow"));
+        assert!(!is_non_text_role("AXGroup") && !is_non_text_role("AXWebArea"), "web and Electron editors keep typing");
+    }
+
+    #[test]
+    fn first_failure_stops_the_batch_and_releases_held_keys_and_buttons() {
+        let target = StepTarget { x: Some(10.0), y: Some(10.0), ..StepTarget::default() };
+        let steps = vec![
+            UiStep::Click { target: target.clone() },
+            UiStep::TypeText { text: "привет".into() },
+            UiStep::Hotkey { keys: "Return".into() },
+        ];
+        let payload = UiActBlocked::during(&steps, 1, true, "boom".into()).payload();
+        assert_eq!(payload["completed_steps"], 1);
+        assert_eq!(payload["unconfirmed_step"], json!(steps[1]));
+        assert_eq!(payload["unexecuted_steps"], json!([steps[2]]), "Return after the failed paste never runs");
+        assert_eq!(payload["dropped_reason"], "step_error");
+        assert_eq!(held_input_after_block(&steps, 1, true), HeldInput { modifiers: true, left_button: false });
+        assert_eq!(held_input_after_block(&steps, 0, true), HeldInput::default(), "a click leaves nothing held");
+        assert_eq!(held_input_after_block(&steps, 1, false), HeldInput::default(), "nothing typed yet");
+
+        let drag = vec![UiStep::Drag { from: target.clone(), to: target, duration_ms: None }];
+        assert_eq!(held_input_after_block(&drag, 0, true), HeldInput { modifiers: false, left_button: true });
+    }
+
+    #[tokio::test]
+    async fn pointer_takeover_or_window_change_drops_the_rest_with_a_reason() {
+        use crate::os::pointer_guard::AbortReason;
+        assert_eq!(batch_drop_reason(false, Some(AbortReason::UserPointerTakeover), false, false), "user_pointer");
+        assert_eq!(batch_drop_reason(false, Some(AbortReason::UserPointerTakeover), true, true), "user_pointer");
+        assert_eq!(batch_drop_reason(false, None, true, false), "window_changed");
+        assert_eq!(batch_drop_reason(false, None, false, true), "user_speech");
+        assert_eq!(batch_drop_reason(true, Some(AbortReason::DoubleEscape), true, false), "cancelled");
+        assert_eq!(batch_drop_reason(false, None, false, false), "step_error");
+
+        let steps = [UiStep::TypeText { text: "привет".into() }, UiStep::Hotkey { keys: "Return".into() }];
+        let payload = UiActBlocked::during(&steps, 0, false, AbortReason::UserPointerTakeover.message().into())
+            .dropped("user_pointer").payload();
+        assert_eq!(payload["dropped_reason"], "user_pointer");
+        assert!(payload["unconfirmed_step"].is_null());
+        assert_eq!(payload["unexecuted_steps"], json!(steps));
+
+        // The guard trips while waiting for focus: nothing is read or typed after it.
+        let tripped = std::cell::Cell::new(false);
+        let error = wait_for_typing_focus(
+            || { tripped.set(true); TypingFocus::NotEditable("AXOutline".into()) },
+            1_000,
+            || if tripped.get() { bail!("{}", AbortReason::UserPointerTakeover.message()) } else { Ok(()) },
+        ).await.unwrap_err();
+        assert!(error.to_string().contains("moved the pointer"));
+    }
+
+    #[test]
+    fn return_after_typing_needs_the_user_to_ask_for_send() {
+        let notes = make_index("Notes", vec![]);
+        let steps = [UiStep::TypeText { text: "привет".into() }, UiStep::Hotkey { keys: "Return".into() }];
+        assert_eq!(
+            classify_sequence_safety_with_frame(&steps, Some(&notes), &[], None, true, false).unwrap(),
+            ActionClass::MutatingExternal
+        );
+        assert_eq!(
+            classify_sequence_safety_with_frame(&steps, Some(&notes), &[], None, true, true).unwrap(),
+            ActionClass::ReadNavigation
+        );
+        use crate::tools::screen_index::requests_submit;
+        assert!(!requests_submit("напиши там привет"));
+        assert!(!requests_submit("type hello"));
+        for asked in ["напиши привет и отправь", "напечатай привет и нажми энтер", "type hi and press enter", "send it"] {
+            assert!(requests_submit(asked), "{asked:?}");
+        }
     }
 }

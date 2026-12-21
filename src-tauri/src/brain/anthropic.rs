@@ -634,6 +634,17 @@ mod tests {
     }
 
     #[test]
+    fn cached_tool_prefix_is_pinned_so_a_tool_edit_cannot_silently_bust_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::Registry::new(dir.path()).unwrap();
+        let sizes: Vec<usize> = [Model::Haiku, Model::Sonnet].into_iter().map(|model| {
+            let body = request_body(model, &[], registry.definitions_for_model(model, true).0, "", false);
+            serde_json::to_string(&body["tools"]).unwrap().len()
+        }).collect();
+        assert_eq!(sizes, [7338, 7085], "tools JSON changed: the cached prefix is rebuilt on the next turn");
+    }
+
+    #[test]
     fn system_prompt_is_compact_and_preserves_core_rules_and_cache_boundary() {
         assert_eq!(
             SYSTEM.chars().count(),
