@@ -315,7 +315,6 @@ impl Registry {
                     session.attached_image_frame.as_ref(),
                 )
                 .into_iter()
-                .filter(|text| !summary_steps.contains(text.as_str()))
                 .map(|text| format!("\"{text}\""))
                 .collect();
                 let summary_steps = if on_screen.is_empty() {
@@ -1993,6 +1992,17 @@ mod tests {
         let card = registry.prepare("ui_act", &json!({"click_nodes": [1]}), &mut session).unwrap();
         let card = card.approval.expect("a visible delete asks").summary;
         assert!(card.contains("Confirm") && card.contains("on screen: \"Удалить\""), "{card}");
+        // An openly named delete in the same batch does not hide the disguised one.
+        let mut both = session.live_screen_index().unwrap().clone();
+        let mut open = both.nodes.iter().find(|n| n.id == 1).unwrap().clone();
+        open.id = 9002;
+        open.text = "Удалить черновик".into();
+        open.rect.y += open.rect.height + 40.0;
+        both.nodes.push(open);
+        session.set_live_screen_index(both);
+        let card = registry.prepare("ui_act", &json!({"click_nodes": [9002, 1]}), &mut session).unwrap();
+        let card = card.approval.unwrap().summary;
+        assert!(card.contains("on screen: \"Удалить\""), "{card}");
 
         // Messaging app (Telegram) STILL strictly blocks clicks in message/composer pane!
         let tg_idx = screen_index::ScreenIndex {

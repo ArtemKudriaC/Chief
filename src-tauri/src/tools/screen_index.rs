@@ -567,7 +567,8 @@ impl ScreenIndex {
 
     /// Every text the user can read at `point`: the nodes under it and whatever is written on the
     /// innermost clickable control there, because a button reacts to its padding as well. A big
-    /// control (a chat row, a card) counts only when the text fills it: a preview line is content.
+    /// control (a chat row, a card) counts only when the text fills it or belongs to its name: a
+    /// preview line is content.
     pub(crate) fn texts_at(&self, point: LogicalPoint) -> impl Iterator<Item = &str> {
         let area = |n: &ScreenNode| n.rect.width * n.rect.height;
         let control = self
@@ -582,19 +583,21 @@ impl ScreenIndex {
                     )
             })
             .min_by(|a, b| area(a).total_cmp(&area(b)))
-            .map(|n| n.rect);
+            .map(|n| (n.rect, if is_named_control(&n.role, &n.text) { n.text.to_lowercase() } else { String::new() }));
         // One OCR line can run across two neighbouring buttons, so any real overlap counts.
-        let written_on = |control: LogicalRect, text: LogicalRect| {
+        let written_on = |(control, name): &(LogicalRect, String), node: &ScreenNode| {
+            let (text, label) = (node.rect, node.text.to_lowercase());
+            let related = !name.is_empty() && (label.contains(name.as_str()) || name.contains(&label));
             let across = control.right().min(text.right()) - control.x.max(text.x);
             let down = (control.y + control.height).min(text.y + text.height) - control.y.max(text.y);
             let fills = control.width * control.height <= 3.5 * text.width * text.height;
-            across >= 8.0 && down >= text.height / 2.0 && (control.height <= 60.0 || fills)
+            across >= 8.0 && down >= text.height / 2.0 && (control.height <= 60.0 || fills || related)
         };
         self.nodes
             .iter()
             .filter(move |n| {
                 n.rect.contains_point(point)
-                    || (n.source == NodeSource::Ocr && control.is_some_and(|c| written_on(c, n.rect)))
+                    || (n.source == NodeSource::Ocr && control.as_ref().is_some_and(|c| written_on(c, n)))
             })
             .map(|n| n.text.as_str())
     }

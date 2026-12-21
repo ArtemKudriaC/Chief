@@ -1073,7 +1073,8 @@ pub fn needs_screen_text(input: &serde_json::Value, index: &ScreenIndex) -> bool
     })
 }
 
-/// Destructive texts visible where these steps click, for the approval card.
+/// Destructive texts visible where a step clicks and missing from that step's own label, for the
+/// approval card.
 pub(crate) fn risky_texts(
     steps: &[UiStep],
     index: Option<&ScreenIndex>,
@@ -1088,7 +1089,7 @@ pub(crate) fn risky_texts(
         let Ok(at) = resolve_step_target_with_frame(target, index, som_tags, attached_frame) else { continue };
         for text in idx.texts_at(at.point).filter(|text| is_destructive_ui_label(text)) {
             let text = clip_label(text);
-            if !found.contains(&text) {
+            if !found.contains(&text) && !step_label(step, index).contains(&text) {
                 found.push(text);
             }
         }
@@ -2996,6 +2997,17 @@ mod tests {
             assert_eq!(class(risky.clone()), ActionClass::MutatingExternal, "{risky}");
         }
         assert_eq!(class(at(290.0, 310.0)), ActionClass::ReadNavigation, "between the buttons");
+
+        // A tall button whose name is part of the visible text is protected as a whole.
+        let tall = make_index("Google Chrome", vec![
+            node(9, "button", "File", (100.0, 500.0, 200.0, 80.0), NodeSource::Ax),
+            node(10, "text", "Delete file", (160.0, 532.0, 80.0, 16.0), NodeSource::Ocr),
+        ]);
+        let steps = steps_from_input(&at(110.0, 505.0)).unwrap();
+        assert_eq!(
+            classify_sequence_safety_with_frame(&steps, Some(&tall), &[], None, false, false).unwrap(),
+            ActionClass::MutatingExternal
+        );
 
         // A chat row exposed as one big button: its preview line is not the name of the action.
         let row = make_index("Google Chrome", vec![

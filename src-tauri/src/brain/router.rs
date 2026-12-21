@@ -2013,6 +2013,8 @@ impl Brain {
                             if let Ok(Ok(frame)) = now.await {
                                 tools.set_action_baseline(&frame);
                             }
+                            // The capture used up part of the grace for a hand still moving.
+                            crate::os::pointer_guard::note_user_approval();
                         }
                     }
                     let state = app.state::<AppState>();
