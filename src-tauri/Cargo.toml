@@ -60,7 +60,7 @@ features = ["tracing_backend"]
 [target.'cfg(unix)'.dependencies]
 fs2 = "0.4"
 nix = { version = "0.31", features = ["process", "signal"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = "2.1"

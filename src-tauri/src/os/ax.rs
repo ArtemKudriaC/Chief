@@ -83,6 +83,45 @@ pub struct InteractiveAxQueryResult {
     pub elements: Vec<InteractiveAxElement>,
     pub elapsed_ms: u64,
     pub timed_out: bool,
+    /// The walk did not see the whole tree: time budget, element/child caps, or a node that
+    /// failed to answer.
+    pub truncated: bool,
+    /// The app replaced part of its tree during the walk, so the result may mix old and new.
+    pub changed_midway: bool,
+    /// Largest `AXWebArea` met on the way, i.e. the page as opposed to the browser's own toolbar.
+    pub web_area: Option<ScreenRect>,
+}
+
+/// Bookkeeping of a tree walk over an app that may rebuild parts of its tree meanwhile. Ids are
+/// handed out in the order nodes are discovered, so a parent always precedes its children.
+#[derive(Default)]
+struct WalkTree {
+    nodes: Vec<(Option<usize>, bool)>,
+}
+
+impl WalkTree {
+    fn add(&mut self, parent: Option<usize>) -> usize {
+        self.nodes.push((parent, true));
+        self.nodes.len() - 1
+    }
+
+    fn parent(&self, id: usize) -> Option<usize> {
+        self.nodes[id].0
+    }
+
+    /// `false` once an ancestor was refreshed: the node belongs to a replaced branch.
+    fn is_live(&self, id: usize) -> bool {
+        self.nodes[id].1
+    }
+
+    /// Forgets everything below `id`, which is about to be read again.
+    fn refresh(&mut self, id: usize) {
+        for at in id + 1..self.nodes.len() {
+            if self.nodes[at].0.is_some_and(|parent| parent == id || !self.nodes[parent].1) {
+                self.nodes[at].1 = false;
+            }
+        }
+    }
 }
 
 /// Returns `true` for interactive Accessibility roles collected by the budgeted Companion
@@ -1911,6 +1950,8 @@ pub mod macos_impl {
     /// mouse/scroll events so pointer-takeover monitors distinguish Chief from hardware input.
     pub const CHIEF_SYNTHETIC_EVENT_USER_DATA: i64 = crate::os::pointer_guard::CHIEF_EVENT_TAG;
     const K_AX_ERROR_SUCCESS: i32 = 0;
+    /// The element no longer exists: the app rebuilt this part of its tree.
+    const K_AX_ERROR_INVALID_UI_ELEMENT: i32 = -25202;
     const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
     const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
 
@@ -2610,8 +2651,11 @@ pub mod macos_impl {
         use std::time::{Duration, Instant};
 
         let started = Instant::now();
-        let budget = Duration::from_millis(budget_ms.clamp(5, 100));
+        let budget = Duration::from_millis(budget_ms.clamp(5, 300));
         let deadline = started + budget;
+        /// Branches re-read because the app replaced them during the walk (a page clock needs one
+        /// or two). Past this the tree is changing too fast to trust.
+        const MAX_REFRESHES: usize = 24;
 
         let mut out = InteractiveAxQueryResult::default();
         if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
@@ -2666,8 +2710,11 @@ pub mod macos_impl {
             };
 
             let ax_type_id = AXUIElementGetTypeID();
-            let mut queue: VecDeque<(CfRef, usize, Option<ScreenRect>)> = VecDeque::new();
-            queue.push_back((win, 0, out.window_rect));
+            let mut tree = super::WalkTree::default();
+            let mut nodes: Vec<(CfRef, usize, Option<ScreenRect>)> = vec![(win, 0, out.window_rect)];
+            let mut queue = VecDeque::from([tree.add(None)]);
+            let mut found: Vec<(usize, InteractiveAxElement)> = Vec::new();
+            let mut refreshes = 0usize;
             let mut visited = 0usize;
             let depth_cap = max_depth.min(16);
             let elem_cap = max_elements.min(120);
@@ -2676,25 +2723,51 @@ pub mod macos_impl {
                 .map(|s| s.contains(&pid))
                 .unwrap_or(false);
 
-            while let Some((node, depth, clip_rect)) = queue.pop_front() {
+            while let Some(at) = queue.pop_front() {
+                if !tree.is_live(at) {
+                    continue;
+                }
+                let (node, depth, clip_rect) = (nodes[at].0.as_ptr(), nodes[at].1, nodes[at].2);
                 if Instant::now() >= deadline {
                     out.timed_out = true;
                     break;
                 }
                 visited += 1;
-                if visited > 700 || out.elements.len() >= elem_cap {
+                if visited > 700 || found.len() >= elem_cap {
+                    out.truncated = true;
                     break;
                 }
-                let _ = AXUIElementSetMessagingTimeout(node.as_ptr(), 0.025);
+                let _ = AXUIElementSetMessagingTimeout(node, 0.025);
 
                 let mut values: CFArrayRef = ptr::null();
-                if AXUIElementCopyMultipleAttributeValues(
-                    node.as_ptr(), attributes.as_ptr(), 0, &mut values,
-                ) != K_AX_ERROR_SUCCESS {
+                let status = AXUIElementCopyMultipleAttributeValues(
+                    node, attributes.as_ptr(), 0, &mut values,
+                );
+                if status == K_AX_ERROR_INVALID_UI_ELEMENT {
+                    // Its parent holds the replacement, unless the parent is gone too: then the
+                    // next pass climbs one more level.
+                    match tree.parent(at) {
+                        Some(parent) if refreshes < MAX_REFRESHES => {
+                            refreshes += 1;
+                            tree.refresh(parent);
+                            found.retain(|(origin, _)| *origin != parent && tree.is_live(*origin));
+                            queue.push_front(parent);
+                        }
+                        _ => out.changed_midway = true,
+                    }
                     continue;
                 }
-                let Some(values) = CfRef::wrap_owned(values) else { continue };
+                if status != K_AX_ERROR_SUCCESS {
+                    tracing::debug!(status, depth, "AX node did not answer");
+                    out.truncated = true;
+                    continue;
+                }
+                let Some(values) = CfRef::wrap_owned(values) else {
+                    out.truncated = true;
+                    continue;
+                };
                 if CFArrayGetCount(values.as_ptr()) != names.len() as isize {
+                    out.truncated = true;
                     continue;
                 }
                 let value = |index| CFArrayGetValueAtIndex(values.as_ptr(), index);
@@ -2705,7 +2778,10 @@ pub mod macos_impl {
                 let role = cf_to_string(value(0)).unwrap_or_default();
                 let mut child_clip = clip_rect;
                 if matches!(role.as_str(), "AXScrollArea" | "AXWebArea") {
-                    if let Some(area_rect) = ax_element_rect(node.as_ptr()) {
+                    if let Some(area_rect) = ax_element_rect(node) {
+                        if role == "AXWebArea" && out.web_area.is_none_or(|held| held.area() < area_rect.area()) {
+                            out.web_area = Some(area_rect);
+                        }
                         child_clip = match child_clip {
                             Some(prev) => intersect_screen_rects(prev, area_rect).or(Some(prev)),
                             None => Some(area_rect),
@@ -2725,14 +2801,14 @@ pub mod macos_impl {
                         combined
                     };
                     if matches_label(&label) {
-                        if let Some(rect) = ax_element_rect_min(node.as_ptr(), 8.0) {
+                        if let Some(rect) = ax_element_rect_min(node, 8.0) {
                             if is_visible_ax_candidate_rect(rect, clip_rect)
                                 && (!check_hit_test
                                     || deadline.saturating_duration_since(Instant::now())
                                         < Duration::from_millis(4)
-                                    || verify_ax_node_not_occluded_raw(app_el.as_ptr(), node.as_ptr(), rect))
+                                    || verify_ax_node_not_occluded_raw(app_el.as_ptr(), node, rect))
                             {
-                                out.elements.push(InteractiveAxElement { role, label, rect });
+                                found.push((at, InteractiveAxElement { role, label, rect }));
                             }
                         }
                     }
@@ -2742,7 +2818,9 @@ pub mod macos_impl {
                 if depth < depth_cap && !children.is_null()
                     && CFGetTypeID(children) == CFArrayGetTypeID()
                 {
-                    let count = CFArrayGetCount(children).min(48);
+                    let total = CFArrayGetCount(children);
+                    let count = total.min(48);
+                    out.truncated |= total > count;
                     for i in 0..count {
                         if Instant::now() >= deadline {
                             out.timed_out = true;
@@ -2751,14 +2829,17 @@ pub mod macos_impl {
                         let child = CFArrayGetValueAtIndex(children, i);
                         if !child.is_null() && CFGetTypeID(child) == ax_type_id {
                             if let Some(child) = CfRef::retain(child) {
-                                queue.push_back((child, depth + 1, child_clip));
+                                nodes.push((child, depth + 1, child_clip));
+                                queue.push_back(tree.add(Some(at)));
                             }
                         }
                     }
                 }
             }
+            out.elements = found.into_iter().map(|(_, element)| element).collect();
         }
 
+        out.truncated |= out.timed_out;
         out.elapsed_ms = started.elapsed().as_millis() as u64;
         out
     }
@@ -5222,5 +5303,35 @@ mod tests {
             assert!(!is_editable_focus(role, false), "{role} without an insertion point");
         }
         assert!(!is_editable_focus("AXStaticText", true), "selectable labels are not inputs");
+    }
+
+    #[test]
+    fn a_replaced_branch_is_forgotten_and_read_again_without_touching_its_siblings() {
+        // window -> page -> (header -> clock text, field -> button -> button text)
+        let mut tree = WalkTree::default();
+        let window = tree.add(None);
+        let page = tree.add(Some(window));
+        let (header, field) = (tree.add(Some(page)), tree.add(Some(page)));
+        let (clock, button) = (tree.add(Some(header)), tree.add(Some(field)));
+        let text = tree.add(Some(button));
+
+        // The clock ticked: only the header is read again.
+        tree.refresh(tree.parent(clock).unwrap());
+        assert!(!tree.is_live(clock));
+        assert!([window, page, header, field, button, text].iter().all(|&id| tree.is_live(id)));
+        let new_clock = tree.add(Some(header));
+
+        // The button was replaced. Its text is found dead first, then the button itself.
+        tree.refresh(tree.parent(text).unwrap());
+        assert!(tree.is_live(button) && !tree.is_live(text));
+        tree.refresh(tree.parent(button).unwrap());
+        assert!(!tree.is_live(button), "the old button must leave the result");
+        let new_button = tree.add(Some(field));
+        assert!(tree.is_live(new_button) && tree.is_live(new_clock) && tree.is_live(field));
+
+        // A replaced page takes every descendant with it, at any depth.
+        tree.refresh(page);
+        assert!([header, field, new_clock, new_button].iter().all(|&id| !tree.is_live(id)));
+        assert!(tree.is_live(page) && tree.is_live(window));
     }
 }

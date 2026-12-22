@@ -978,6 +978,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows,
         }
     }

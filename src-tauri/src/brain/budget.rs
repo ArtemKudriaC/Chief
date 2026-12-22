@@ -189,11 +189,25 @@ impl Budget {
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer(&mut file, &next)?;
         file.flush()?;
-        file.as_file().sync_all()?;
+        sync_ledger(file.as_file())?;
         file.persist(&self.path)
             .context("Cannot save Chief spending ledger")?;
         self.days = next;
         Ok(())
+    }
+}
+
+/// `File::sync_all` is `F_FULLFSYNC` on macOS (~10 ms, up to ~70 ms) and the ledger is written
+/// twice per model round. Plain `fsync` (~0.6 ms) plus the atomic rename survives a crash.
+// ponytail: a power cut can lose the last round's cents; go back to sync_all if that matters.
+fn sync_ledger(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        rustix::fs::fsync(file).map_err(Into::into)
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_all()
     }
 }
 

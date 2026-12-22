@@ -144,9 +144,12 @@ impl Operation {
     }
 }
 
+pub type PendingScreenText = tokio::task::JoinHandle<Result<Vec<screen_index::ScreenNode>>>;
+
 #[derive(Default)]
 pub struct ToolSession {
     vision_captures: usize,
+    pending_screen_text: Option<PendingScreenText>,
     live_screen_index: Option<screen_index::ScreenIndex>,
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
     last_window_grid: Option<(crate::os::coords::LogicalRect, Vec<u8>)>,
@@ -237,6 +240,12 @@ impl Registry {
                 });
             }
         }
+        let by_label = match name {
+            "ui_act" => sequence::resolve_click_labels(input, session.live_screen_index.as_ref())
+                .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?,
+            _ => None,
+        };
+        let input = by_label.as_ref().unwrap_or(input);
         let mut prepared = {
             let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
             guard
@@ -295,9 +304,24 @@ impl Registry {
             } else {
                 let summary_steps = steps
                     .iter()
-                    .map(sequence::UiStep::short_label)
+                    .map(|step| sequence::step_label(step, session.live_screen_index.as_ref()))
                     .collect::<Vec<_>>()
                     .join(" → ");
+                // A control can be named "Confirm" and read "Delete": show the word that matters.
+                let on_screen: Vec<String> = sequence::risky_texts(
+                    steps,
+                    session.live_screen_index.as_ref(),
+                    &session.som_tags,
+                    session.attached_image_frame.as_ref(),
+                )
+                .into_iter()
+                .map(|text| format!("\"{text}\""))
+                .collect();
+                let summary_steps = if on_screen.is_empty() {
+                    summary_steps
+                } else {
+                    format!("{summary_steps}, on screen: {}", on_screen.join(", "))
+                };
                 let anchor = steps
                     .iter()
                     .find_map(|step| match step {
@@ -588,7 +612,34 @@ impl ToolSession {
 
     pub fn set_live_screen_index(&mut self, index: screen_index::ScreenIndex) {
         self.untrusted_content = true;
+        self.pending_screen_text = None;
         self.live_screen_index = Some(index);
+    }
+
+    /// `true` when this call needs the text on the screen and the live index has only controls. See
+    /// [`sequence::needs_screen_text`].
+    pub fn needs_screen_text(&self, name: &str, input: &Value) -> bool {
+        self.live_screen_index.as_ref().is_some_and(|index| match name {
+            "ui_act" => sequence::needs_screen_text(input, index),
+            "overlay" => {
+                !index.has_ocr_text() && input["text_query"].as_str().is_some_and(|q| !q.trim().is_empty())
+            }
+            _ => false,
+        })
+    }
+
+    /// The live index when it lacks one of `click_labels`; see [`sequence::has_missing_label`].
+    pub fn index_missing_a_label(&self, input: &Value) -> Option<screen_index::ScreenIndex> {
+        self.live_screen_index.as_ref().filter(|index| sequence::has_missing_label(input, index)).cloned()
+    }
+
+    /// OCR of the live index's own frame, running while the model answers.
+    pub fn set_pending_screen_text(&mut self, task: PendingScreenText) {
+        self.pending_screen_text = Some(task);
+    }
+
+    pub fn take_pending_screen_text(&mut self) -> Option<PendingScreenText> {
+        self.pending_screen_text.take()
     }
 
     pub fn live_screen_index(&self) -> Option<&screen_index::ScreenIndex> {
@@ -607,6 +658,17 @@ impl ToolSession {
 
     pub fn last_window_grid(&self) -> Option<(crate::os::coords::LogicalRect, Vec<u8>)> {
         self.last_window_grid.clone()
+    }
+
+    /// The screen right before an action that had to wait for the user: what changed meanwhile is
+    /// not the effect of the action.
+    pub fn set_action_baseline(&mut self, frame: &crate::os::live_capture::LiveFrame) {
+        let Some(index) = self.live_screen_index.as_mut() else { return };
+        let window = if index.window_rect.is_valid() { index.window_rect } else { index.display.bounds };
+        if frame.display.bounds.contains_point(window.center()) {
+            index.frame_fingerprint = frame.fingerprint;
+            self.last_window_grid = Some((window, sequence::luma_grid_32x32(frame, window)));
+        }
     }
 
     pub fn set_som_tags(&mut self, tags: Vec<screen_index::SomTag>) {
@@ -628,6 +690,7 @@ impl ToolSession {
 
     pub fn clear_screen_frame(&mut self) {
         self.attached_image_frame = None;
+        self.pending_screen_text = None;
         self.live_screen_index = None;
         self.last_window_grid = None;
         self.som_tags.clear();
@@ -646,7 +709,9 @@ impl ToolSession {
             display: meta.captured_display.unwrap_or(display),
         });
         // Always clear stale AX/OCR nodes whenever a fresh screenshot is captured so earlier
-        // `node_id` / `text_query` targets cannot resolve to pre-click element positions.
+        // `node_id` / `text_query` targets cannot resolve to pre-click element positions. Text still
+        // being read from the earlier screen goes with them.
+        self.pending_screen_text = None;
         self.live_screen_index = Some(screen_index::ScreenIndex {
             captured_at: std::time::Instant::now(),
             app_name: meta.app_name,
@@ -664,6 +729,7 @@ impl ToolSession {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         });
     }
@@ -920,11 +986,12 @@ impl Tool for Builtin {
             }),
             Self::UiAct => json!({
                 "name": self.name(),
-                "description": "Run 1–6 macOS GUI steps. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
+                "description": "Run 1–6 macOS GUI steps. For plain clicks pass only click_labels:[text,...], the exact labels in the order the task asks, not in index order (1–6, no steps); use steps with node_id when a label is missing or not unique, and for everything else. Batch up to 6 visible clicks or [click, type_text] in one call without wait_settled between them. NEVER use wait_settled after ordinary clicks (only after switching windows or loading a new page). Target by screenshot x/y, rect_norm, node_id, som_tag, or text_query. Set done:true when this call completes the task so Chief stops without an extra round. Once a repeating task has visibly finished, send only {\"done\":true}. When continuing (done:false/omitted), ui_act automatically returns a fresh screenshot and updated [Live ScreenIndex] with new #node_id values — do not call capture_screen after ui_act unless you need full_screen, another window, or 2x region zoom.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
                         "done": {"type": "boolean"},
+                        "click_labels": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}},
                         "steps": {
                             "type": "array",
                             "minItems": 1,
@@ -958,7 +1025,7 @@ impl Tool for Builtin {
                             }
                         }
                     },
-                    "required": ["steps"],
+                    "required": [],
                     "additionalProperties": false
                 }
             }),
@@ -1220,11 +1287,7 @@ impl Tool for Builtin {
                         bail!("ui_act done must be a boolean");
                     }
                 }
-                let raw_steps = input
-                    .get("steps")
-                    .context("ui_act requires a steps array")?;
-                let steps: Vec<sequence::UiStep> = serde_json::from_value(raw_steps.clone())
-                    .context("Invalid ui_act steps payload")?;
+                let steps = sequence::steps_from_input(input)?;
                 if steps.is_empty() || steps.len() > sequence::MAX_SEQUENCE_STEPS {
                     bail!(
                         "ui_act requires between 1 and {} steps",
@@ -1441,6 +1504,7 @@ async fn resolve_index_for_overlay(
         hovered_node_id: None,
         selected_text: None,
         active_url: None,
+        screen_text: None,
         open_windows: Vec::new(),
     })
 }
@@ -1870,6 +1934,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: Some("https://gemini.google.com".into()),
+            screen_text: None,
             open_windows: Vec::new(),
         };
         session.set_live_screen_index(dia_idx);
@@ -1908,6 +1973,55 @@ mod tests {
             .unwrap();
         assert_eq!(del_click.action_class(), ActionClass::MutatingExternal);
 
+        // The compact form goes through the same checks before the first click.
+        let del_compact = registry.prepare("ui_act", &json!({"click_nodes": [1]}), &mut session).unwrap();
+        assert_eq!(del_compact.action_class(), ActionClass::MutatingExternal);
+        let unknown = registry
+            .prepare("ui_act", &json!({"click_nodes": [1, 999]}), &mut session)
+            .err()
+            .expect("one unknown id refuses the whole batch");
+        let payload = unknown.downcast_ref::<sequence::UiActBlocked>().unwrap().payload();
+        assert!(payload["reason"].as_str().unwrap().contains("node_id 999"), "{payload}");
+        assert_eq!(payload["completed_steps"], 0);
+        assert_eq!(payload["unexecuted_steps"].as_array().unwrap().len(), 2);
+
+        // Labels take the same path, so a risky button still needs the user's approval.
+        let label = session.live_screen_index().unwrap().node_by_id(1).unwrap().text.clone();
+        let by_label = registry.prepare("ui_act", &json!({"click_labels": [&label]}), &mut session).unwrap();
+        assert_eq!(by_label.action_class(), ActionClass::MutatingExternal);
+        let card = by_label.approval.unwrap().summary;
+        assert!(card.contains(&label), "the card must say what will be clicked: {card}");
+
+        // Named one way, reading another: the card shows the word on the screen.
+        let total = json!({"mode": "highlight", "text_query": "Total: 420"});
+        assert!(session.needs_screen_text("overlay", &total), "plain text is not among the controls");
+        assert!(!session.needs_screen_text("overlay", &json!({"mode": "clear"})));
+        assert!(!session.needs_screen_text("overlay", &json!({"mode": "highlight", "node_id": 1})));
+        let mut disguised = session.live_screen_index().unwrap().clone();
+        let button = disguised.nodes.iter_mut().find(|n| n.id == 1).unwrap();
+        button.text = "Confirm".into();
+        button.role = "button".into();
+        let mut text = button.clone();
+        text.id = 9001;
+        text.text = "Удалить".into();
+        text.source = screen_index::NodeSource::Ocr;
+        disguised.nodes.push(text);
+        session.set_live_screen_index(disguised);
+        let card = registry.prepare("ui_act", &json!({"click_nodes": [1]}), &mut session).unwrap();
+        let card = card.approval.expect("a visible delete asks").summary;
+        assert!(card.contains("Confirm") && card.contains("on screen: \"Удалить\""), "{card}");
+        // An openly named delete in the same batch does not hide the disguised one.
+        let mut both = session.live_screen_index().unwrap().clone();
+        let mut open = both.nodes.iter().find(|n| n.id == 1).unwrap().clone();
+        open.id = 9002;
+        open.text = "Удалить черновик".into();
+        open.rect.y += open.rect.height + 40.0;
+        both.nodes.push(open);
+        session.set_live_screen_index(both);
+        let card = registry.prepare("ui_act", &json!({"click_nodes": [9002, 1]}), &mut session).unwrap();
+        let card = card.approval.unwrap().summary;
+        assert!(card.contains("on screen: \"Удалить\""), "{card}");
+
         // Messaging app (Telegram) STILL strictly blocks clicks in message/composer pane!
         let tg_idx = screen_index::ScreenIndex {
             captured_at: std::time::Instant::now(),
@@ -1926,6 +2040,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
         session.set_live_screen_index(tg_idx);
@@ -1942,5 +2057,43 @@ mod tests {
                 &mut session,
             )
             .is_err());
+
+        // A node in the message history is refused in the compact form too.
+        let mut tg = session.live_screen_index().unwrap().clone();
+        tg.nodes = vec![screen_index::ScreenNode {
+            id: 5,
+            role: "link".into(),
+            text: "some link".into(),
+            rect: crate::os::coords::LogicalRect::new(700.0, 400.0, 90.0, 30.0),
+            source: screen_index::NodeSource::Ax,
+        }];
+        session.set_live_screen_index(tg);
+        assert!(registry.prepare("ui_act", &json!({"click_nodes": [5]}), &mut session).is_err());
+        assert!(registry.prepare("ui_act", &json!({"click_labels": ["some link"]}), &mut session).is_err());
+    }
+
+    #[tokio::test]
+    async fn text_read_from_an_earlier_screen_never_joins_a_new_one() {
+        let task = || tokio::spawn(async { Ok(Vec::new()) });
+        let mut session = ToolSession::default();
+        session.set_pending_screen_text(task());
+        session.set_captured_window(gui::WindowFrameMeta {
+            app_name: "Safari".into(),
+            pid: 1,
+            window_rect: crate::os::ax::ScreenRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+            image_width: 800,
+            image_height: 600,
+            captured_display: None,
+        });
+        assert!(session.take_pending_screen_text().is_none(), "capture_screen replaced the screen");
+
+        session.set_pending_screen_text(task());
+        let index = session.live_screen_index().unwrap().clone();
+        session.set_live_screen_index(index);
+        assert!(session.take_pending_screen_text().is_none());
+
+        session.set_pending_screen_text(task());
+        session.clear_screen_frame();
+        assert!(session.take_pending_screen_text().is_none());
     }
 }

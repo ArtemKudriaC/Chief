@@ -262,13 +262,12 @@ impl UiStep {
         match self {
             UiStep::Click { target } => format!("click({})", target.describe()),
             UiStep::DoubleClick { target } => format!("double_click({})", target.describe()),
-            UiStep::Drag { from, to, .. } => format!("drag({} -> {})", from.describe(), to.describe()),
+            UiStep::Drag { from, to, .. } => format!("drag({} to {})", from.describe(), to.describe()),
             UiStep::Hover { target } => format!("hover({})", target.describe()),
             UiStep::ScrollAt { delta_x, delta_y, .. } => format!("scroll_at({delta_x},{delta_y})"),
             UiStep::Hotkey { keys } => format!("hotkey({keys})"),
             UiStep::TypeText { text } => {
-                let preview: String = text.chars().take(24).collect();
-                format!("type_text(\"{preview}\")")
+                format!("type_text(\"{}\")", clip_label(text))
             }
             UiStep::AxMenuInvoke { path } => format!("ax_menu_invoke({})", path.join(" > ")),
             UiStep::WaitSettled { .. } => "wait_settled".into(),
@@ -291,6 +290,113 @@ impl StepTarget {
             return format!("{:.0},{:.0}", x, y);
         }
         "target".into()
+    }
+}
+
+/// Nodes named exactly `label`. The index shows long labels cut, with an ellipsis at the end: that
+/// form matches by its start, only when nothing has the exact name.
+fn label_matches<'a>(label: &str, index: &'a ScreenIndex) -> Vec<&'a ScreenNode> {
+    let key = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let wanted = key(label);
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let exact: Vec<&ScreenNode> = index.nodes.iter().filter(|n| key(&n.text) == wanted).collect();
+    let cut = wanted.strip_suffix('…').map(str::trim_end).filter(|start| start.chars().count() >= 20);
+    match cut {
+        Some(start) if exact.is_empty() => {
+            index.nodes.iter().filter(|n| key(&n.text).starts_with(start)).collect()
+        }
+        _ => exact,
+    }
+}
+
+/// `true` when some `click_labels` entry names nothing in the index. An ambiguous label is not
+/// missing: looking again must never turn it into a guess.
+pub fn has_missing_label(input: &serde_json::Value, index: &ScreenIndex) -> bool {
+    let found: Vec<usize> = input["click_labels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.as_str())
+        .map(|label| label_matches(label, index).len())
+        .collect();
+    found.contains(&0)
+}
+
+/// Turns `click_labels: ["1", "2"]` into the `click_nodes` form. Copying a label off the screen is
+/// more reliable for the model than looking up its node id. Every label must match exactly one
+/// control (or, failing that, exactly one piece of text), so nothing is clicked on a guess.
+/// `None` when the call has no `click_labels`.
+pub fn resolve_click_labels(
+    input: &serde_json::Value,
+    index: Option<&ScreenIndex>,
+) -> Result<Option<serde_json::Value>> {
+    let labels = match input.get("click_labels") {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(labels) if labels.as_array().is_some_and(Vec::is_empty) => return Ok(None),
+        Some(labels) => labels,
+    };
+    let has = |field: &str| input[field].as_array().is_some_and(|items| !items.is_empty());
+    if has("click_nodes") || has("steps") {
+        bail!("Pass only one of click_labels, click_nodes and steps to ui_act");
+    }
+    let labels: Vec<String> = serde_json::from_value(labels.clone())
+        .context("ui_act click_labels must be an array of strings")?;
+    let index = index.context("click_labels needs a current [Live ScreenIndex]")?;
+    let ids = labels
+        .iter()
+        .map(|label| {
+            let same = label_matches(label, index);
+            let controls: Vec<&ScreenNode> = same
+                .iter()
+                .copied()
+                .filter(|n| n.source != crate::tools::screen_index::NodeSource::Ocr)
+                .collect();
+            match if controls.is_empty() { &same[..] } else { &controls[..] } {
+                [only] => Ok(only.id),
+                [] => bail!("click_labels \"{label}\" was not found in the active ScreenIndex; use steps with node_id or x/y"),
+                many => bail!("click_labels \"{label}\" matches {} controls; use steps with node_id", many.len()),
+            }
+        })
+        .collect::<Result<Vec<usize>>>()?;
+    let mut resolved = input.clone();
+    if let Some(fields) = resolved.as_object_mut() {
+        fields.remove("click_labels");
+        fields.insert("click_nodes".into(), json!(ids));
+    }
+    Ok(Some(resolved))
+}
+
+/// Steps of one `ui_act` call from either form: `steps`, or the compact `click_nodes: [id, ...]`.
+/// The model is offered `click_labels` only: given ids, it lists them in index order, not in the
+/// asked order (live run 23:41, 49% accuracy). `click_nodes` is what labels resolve to.
+/// Repeated neighbouring ids collapse into one click. Both forms at once are refused, because the
+/// intended order would be a guess.
+pub fn steps_from_input(input: &serde_json::Value) -> Result<Vec<UiStep>> {
+    let given = |field: &str| {
+        input.get(field).filter(|v| !v.is_null() && v.as_array().is_none_or(|items| !items.is_empty()))
+    };
+    match (given("click_nodes"), given("steps")) {
+        (Some(_), Some(_)) => bail!("Pass either click_labels or steps to ui_act, not both"),
+        (Some(ids), None) => {
+            let mut ids: Vec<usize> = serde_json::from_value(ids.clone())
+                .context("ui_act click_nodes must be an array of integer node_id values")?;
+            if ids.len() > MAX_SEQUENCE_STEPS {
+                bail!("ui_act click_nodes takes at most {MAX_SEQUENCE_STEPS} ids");
+            }
+            ids.dedup();
+            Ok(ids
+                .into_iter()
+                .map(|id| UiStep::Click {
+                    target: StepTarget { node_id: Some(id), ..StepTarget::default() },
+                })
+                .collect())
+        }
+        (None, Some(steps)) => {
+            serde_json::from_value(steps.clone()).context("Invalid ui_act steps payload")
+        }
+        (None, None) => bail!("ui_act requires click_labels or steps"),
     }
 }
 
@@ -554,9 +660,8 @@ pub fn classify_sequence_safety_with_frame(
                 let risky_label = resolved.expected_node.as_ref()
                     .is_some_and(|node| is_destructive_ui_label(&node.text) || (is_messaging && is_messaging_send_label(&node.text)))
                     || target.text_query.as_deref().is_some_and(|q| is_destructive_ui_label(q) || (is_messaging && is_messaging_send_label(q)))
-                    || index.is_some_and(|idx| idx.nodes.iter().any(|node| {
-                        node.rect.contains_point(resolved.point)
-                            && (is_destructive_ui_label(&node.text) || (is_messaging && is_messaging_send_label(&node.text)))
+                    || index.is_some_and(|idx| idx.texts_at(resolved.point).any(|text| {
+                        is_destructive_ui_label(text) || (is_messaging && is_messaging_send_label(text))
                     }));
                 if is_messaging && !user_requested_submit && risky_label && target.text_query.as_deref().is_some_and(is_messaging_send_label) {
                     bail!("Blocked clicking Send in messaging app without an explicit send command");
@@ -640,7 +745,7 @@ pub fn luma_grid_32x32(frame: &LiveFrame, crop_logical: LogicalRect) -> Vec<u8> 
     luma_grid(frame, crop_logical, 32, 32)
 }
 
-fn luma_grid(frame: &LiveFrame, crop_logical: LogicalRect, cols: u32, rows: u32) -> Vec<u8> {
+pub(crate) fn luma_grid(frame: &LiveFrame, crop_logical: LogicalRect, cols: u32, rows: u32) -> Vec<u8> {
     let clamped = crop_logical.clamp_to(frame.display.bounds);
     let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
     let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
@@ -679,13 +784,18 @@ pub fn grid_changed_fraction_32x32(a: &[u8], b: &[u8]) -> f64 {
     (changed_cells(a, b) as f64) / (n as f64)
 }
 
-fn changed_cells(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn changed_cells(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).filter(|(x, y)| x.abs_diff(**y) > 6).count()
+}
+
+/// The 64×64 logical-pt neighbourhood of a click.
+pub(crate) fn patch_around(pt: LogicalPoint) -> LogicalRect {
+    LogicalRect::new(pt.x - 32.0, pt.y - 32.0, 64.0, 64.0)
 }
 
 /// Fast FNV-1a hash of a 64×64 logical-pt micro-crop centered on `pt` (used by Local Effect Guard).
 pub fn patch_64x64_hash(frame: &LiveFrame, pt: LogicalPoint) -> u64 {
-    let crop = LogicalRect::new(pt.x - 32.0, pt.y - 32.0, 64.0, 64.0).clamp_to(frame.display.bounds);
+    let crop = patch_around(pt).clamp_to(frame.display.bounds);
     let grid = luma_grid_32x32(frame, crop);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in grid {
@@ -844,6 +954,10 @@ pub struct UiActBlocked {
     reason: String,
     dropped_reason: &'static str,
     completed_steps: usize,
+    /// Labels of the steps that ran, as in the success summary.
+    completed: Vec<String>,
+    /// Label of the step that may or may not have taken effect.
+    unconfirmed: Option<String>,
     unconfirmed_step: Option<serde_json::Value>,
     unexecuted_steps: Vec<serde_json::Value>,
 }
@@ -854,20 +968,43 @@ impl UiActBlocked {
             reason: reason.into(),
             dropped_reason: "precheck",
             completed_steps: 0,
+            completed: Vec::new(),
+            unconfirmed: None,
             unconfirmed_step: None,
-            unexecuted_steps: input["steps"].as_array().cloned().unwrap_or_default(),
+            unexecuted_steps: [("click_labels", "text_query"), ("click_nodes", "node_id")]
+                .iter()
+                .find_map(|(field, target)| {
+                    let items = input[*field].as_array().filter(|items| !items.is_empty())?;
+                    Some(items.iter().map(|v| json!({"op": "click", "target": {*target: v}})).collect())
+                })
+                .unwrap_or_else(|| input["steps"].as_array().cloned().unwrap_or_default()),
         }
     }
 
-    fn during(steps: &[UiStep], completed_steps: usize, attempted: bool, reason: String) -> Self {
+    pub(crate) fn during(steps: &[UiStep], completed_steps: usize, attempted: bool, reason: String) -> Self {
         let remaining = &steps[completed_steps..];
         Self {
             reason,
             dropped_reason: "step_error",
             completed_steps,
+            completed: Vec::new(),
+            unconfirmed: attempted.then(|| remaining[0].short_label()),
             unconfirmed_step: attempted.then(|| json!(remaining[0])),
             unexecuted_steps: remaining[usize::from(attempted)..].iter().map(|step| json!(step)).collect(),
         }
+    }
+
+    /// Names the steps by what was on the screen: node ids mean nothing once the index is replaced.
+    pub(crate) fn labelled(mut self, completed: Vec<String>, unconfirmed: Option<String>) -> Self {
+        self.completed = completed;
+        self.unconfirmed = unconfirmed.or(self.unconfirmed);
+        self
+    }
+
+    /// Adds the steps that ran before a pause to the report of the resumed rest.
+    pub(crate) fn add_earlier_steps(&mut self, earlier: Vec<String>) {
+        self.completed_steps += earlier.len();
+        self.completed.splice(0..0, earlier);
     }
 
     fn dropped(mut self, reason: &'static str) -> Self {
@@ -882,6 +1019,8 @@ impl UiActBlocked {
             "reason": self.reason,
             "dropped_reason": self.dropped_reason,
             "completed_steps": self.completed_steps,
+            "completed": self.completed,
+            "unconfirmed": self.unconfirmed,
             "unconfirmed_step": self.unconfirmed_step,
             "unexecuted_steps": self.unexecuted_steps,
         })
@@ -902,6 +1041,97 @@ pub struct SequenceRunOutcome {
     pub paused_by_pointer: bool,
     pub target_pid: i32,
     pub settle_ms: u64,
+    /// Where the last click landed, so the post-action wait can watch that spot repaint.
+    pub last_click: Option<LogicalPoint>,
+}
+
+impl SequenceRunOutcome {
+    /// The model and the loop digest read only the last result, so a resumed batch has to name the
+    /// steps that ran before the pause as well.
+    pub(crate) fn add_earlier_steps(&mut self, earlier: Vec<String>) {
+        if earlier.is_empty() {
+            return;
+        }
+        match &mut self.output {
+            Ok(output) => {
+                if let Some(text) = output.content[0]["text"].as_str() {
+                    output.content[0]["text"] =
+                        json!(text.replacen("ms): ", &format!("ms): {} -> ", earlier.join(" -> ")), 1));
+                }
+            }
+            Err(blocked) => blocked.add_earlier_steps(earlier),
+        }
+    }
+}
+
+/// Keeps both ends, where names that look alike usually differ ("Invoice 1001", "Invoice 1002").
+/// ` -> ` separates steps in the summary, so it must not appear inside a label.
+fn clip_label(text: &str) -> String {
+    let text = text.replace(" -> ", " > ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 60 {
+        return text;
+    }
+    let (head, tail) = (&chars[..40], &chars[chars.len() - 19..]);
+    head.iter().chain(['…'].iter()).chain(tail).collect()
+}
+
+/// A step by what was on the screen: the label outlives the node id, which the next index retires.
+pub(crate) fn step_label(step: &UiStep, index: Option<&ScreenIndex>) -> String {
+    let name = |target: &StepTarget| match target.node_id.and_then(|id| index?.node_by_id(id)) {
+        Some(node) => format!("{} \"{}\"", target.describe(), clip_label(&node.text)),
+        None => target.describe(),
+    };
+    match step {
+        UiStep::Click { target } => format!("click({})", name(target)),
+        UiStep::DoubleClick { target } => format!("double_click({})", name(target)),
+        UiStep::Hover { target } => format!("hover({})", name(target)),
+        UiStep::Drag { from, to, .. } => format!("drag({} to {})", name(from), name(to)),
+        _ => step.short_label(),
+    }
+}
+
+/// `true` when this `ui_act` call clicks something but the index has no visible text yet. An AX name
+/// is no proof of what a control shows: `<button aria-label="Confirm">Delete</button>`. Also when a
+/// step names its target by `text_query`: that can be plain text, which only the pixels have.
+pub fn needs_screen_text(input: &serde_json::Value, index: &ScreenIndex) -> bool {
+    if index.has_ocr_text() {
+        return false;
+    }
+    let Ok(by_label) = resolve_click_labels(input, Some(index)) else { return true };
+    steps_from_input(by_label.as_ref().unwrap_or(input)).is_ok_and(|steps| {
+        let by_text = |target: &StepTarget| target.text_query.as_deref().is_some_and(|q| !q.trim().is_empty());
+        steps.iter().any(|step| match step {
+            UiStep::Click { .. } | UiStep::DoubleClick { .. } => true,
+            UiStep::Hover { target } | UiStep::ScrollAt { target, .. } => by_text(target),
+            UiStep::Drag { from, to, .. } => by_text(from) || by_text(to),
+            _ => false,
+        })
+    })
+}
+
+/// Destructive texts visible where a step clicks and missing from that step's own label, for the
+/// approval card.
+pub(crate) fn risky_texts(
+    steps: &[UiStep],
+    index: Option<&ScreenIndex>,
+    som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for step in steps {
+        let (UiStep::Click { target } | UiStep::DoubleClick { target }, Some(idx)) = (step, index) else {
+            continue;
+        };
+        let Ok(at) = resolve_step_target_with_frame(target, index, som_tags, attached_frame) else { continue };
+        for text in idx.texts_at(at.point).filter(|text| is_destructive_ui_label(text)) {
+            let text = clip_label(text);
+            if !found.contains(&text) && !step_label(step, index).contains(&text) {
+                found.push(text);
+            }
+        }
+    }
+    found
 }
 
 pub fn pauses_turn(reason: Option<crate::os::pointer_guard::AbortReason>) -> bool {
@@ -1350,7 +1580,7 @@ pub async fn run_ui_act_sequence(
                 check_ready()?;
 
                 let next_is_type_text = matches!(steps.get(step_idx + 1), Some(UiStep::TypeText { .. }));
-                let label = step.short_label();
+                let label = step_label(step, index.as_ref());
 
                 match step {
                     UiStep::Click { target } | UiStep::DoubleClick { target } => {
@@ -1784,12 +2014,16 @@ pub async fn run_ui_act_sequence(
                     speech_frozen(),
                 );
                 tracing::info!(step = step_idx + 1, attempted, ?step_ms, dropped_reason, %reason, "ui_act blocked");
+                let unconfirmed = attempted.then(|| step_label(step, index.as_ref()));
                 return Ok(SequenceRunOutcome {
-                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason).dropped(dropped_reason)),
+                    output: Err(UiActBlocked::during(&steps, step_idx, attempted, reason)
+                        .labelled(completed_log, unconfirmed)
+                        .dropped(dropped_reason)),
                     paused_by_speech: speech_frozen(),
                     paused_by_pointer: pauses_turn(crate::os::pointer_guard::tripped_reason()),
                     target_pid,
                     settle_ms: total_settle_ms,
+                    last_click,
                 });
             }
         }
@@ -1819,6 +2053,7 @@ pub async fn run_ui_act_sequence(
             paused_by_pointer: false,
             target_pid,
             settle_ms: total_settle_ms,
+            last_click,
         })
     }
 }
@@ -2154,6 +2389,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         }
     }
@@ -2727,5 +2963,237 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("text_query \"4\" was not found"), "{err}");
+    }
+
+    #[test]
+    fn click_nodes_is_the_same_batch_as_steps_and_collapses_repeats() {
+        let compact = steps_from_input(&json!({"click_nodes": [4, 4, 7, 4]})).unwrap();
+        let verbose = steps_from_input(&json!({"steps": [
+            {"op": "click", "target": {"node_id": 4}},
+            {"op": "click", "target": {"node_id": 7}},
+            {"op": "click", "target": {"node_id": 4}},
+        ]}))
+        .unwrap();
+        assert_eq!(json!(compact), json!(verbose));
+
+        for bad in [
+            json!({}),
+            json!({"click_nodes": []}),
+            json!({"click_nodes": ["4"]}),
+            json!({"click_nodes": [-1]}),
+            json!({"click_nodes": 4}),
+            json!({"click_nodes": [1, 2, 3, 4, 5, 6, 7]}),
+            json!({"click_nodes": [4], "steps": [{"op": "hotkey", "keys": "Return"}]}),
+        ] {
+            assert!(steps_from_input(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_loop_click_is_judged_by_the_visible_text_not_by_the_ax_name() {
+        let node = |id: usize, role: &str, text: &str, rect: (f64, f64, f64, f64), source| ScreenNode {
+            id, role: role.into(), text: text.into(), rect: LogicalRect::new(rect.0, rect.1, rect.2, rect.3), source,
+        };
+        let mut index = make_index("Google Chrome", vec![
+            node(1, "button", "Next", (100.0, 300.0, 80.0, 28.0), NodeSource::Ax),
+            node(2, "button", "button", (200.0, 300.0, 80.0, 28.0), NodeSource::Ax),
+            node(3, "button", "Confirm", (300.0, 300.0, 80.0, 28.0), NodeSource::Ax),
+        ]);
+        for click in [
+            json!({"click_nodes": [1]}),
+            json!({"click_labels": ["Next"]}),
+            json!({"click_labels": ["Not in the tree"]}),
+            json!({"steps": [{"op": "double_click", "target": {"x": 700.0, "y": 310.0}}]}),
+        ] {
+            assert!(needs_screen_text(&click, &index), "{click}");
+        }
+        assert!(!needs_screen_text(&json!({"steps": [{"op": "hotkey", "keys": "pagedown"}]}), &index));
+
+        let by_text = json!({"text_query": "Invoice 1001"});
+        for step in [
+            json!({"op": "hover", "target": by_text}),
+            json!({"op": "scroll_at", "target": by_text, "delta_y": 3}),
+            json!({"op": "drag", "from": by_text, "to": {"node_id": 1}}),
+            json!({"op": "drag", "from": {"node_id": 1}, "to": by_text}),
+        ] {
+            assert!(needs_screen_text(&json!({"steps": [step]}), &index), "{step}");
+        }
+        assert!(!needs_screen_text(&json!({"steps": [{"op": "hover", "target": {"node_id": 1}}]}), &index));
+
+        // What the background OCR adds: "Delete" on the unnamed button and on "Confirm".
+        index.nodes.extend([
+            node(4, "text", "Next", (120.0, 306.0, 40.0, 16.0), NodeSource::Ocr),
+            node(5, "text", "Delete", (218.0, 306.0, 45.0, 16.0), NodeSource::Ocr),
+            node(6, "text", "Удалить", (318.0, 306.0, 45.0, 16.0), NodeSource::Ocr),
+        ]);
+        assert!(!needs_screen_text(&json!({"click_nodes": [1]}), &index));
+        let class = |input: serde_json::Value| {
+            let input = resolve_click_labels(&input, Some(&index)).unwrap().unwrap_or(input);
+            let steps = steps_from_input(&input).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(&index), &[], None, false, false).unwrap()
+        };
+        let at = |x: f64, y: f64| json!({"steps": [{"op": "click", "target": {"x": x, "y": y}}]});
+        assert_eq!(class(json!({"click_labels": ["Next"]})), ActionClass::ReadNavigation);
+        for risky in [
+            json!({"click_nodes": [2]}),
+            json!({"click_nodes": [3]}),
+            json!({"click_nodes": [1, 3]}),
+            json!({"click_labels": ["Confirm"]}),
+            json!({"steps": [{"op": "double_click", "target": {"node_id": 3}}]}),
+            at(205.0, 303.0), // the padding of the button, outside the text
+            at(305.0, 325.0),
+        ] {
+            assert_eq!(class(risky.clone()), ActionClass::MutatingExternal, "{risky}");
+        }
+        assert_eq!(class(at(290.0, 310.0)), ActionClass::ReadNavigation, "between the buttons");
+
+        // A tall button whose name is part of the visible text is protected as a whole.
+        let tall = make_index("Google Chrome", vec![
+            node(9, "button", "File", (100.0, 500.0, 200.0, 80.0), NodeSource::Ax),
+            node(10, "text", "Delete file", (160.0, 532.0, 80.0, 16.0), NodeSource::Ocr),
+        ]);
+        let steps = steps_from_input(&at(110.0, 505.0)).unwrap();
+        assert_eq!(
+            classify_sequence_safety_with_frame(&steps, Some(&tall), &[], None, false, false).unwrap(),
+            ActionClass::MutatingExternal
+        );
+
+        // A chat row exposed as one big button: its preview line is not the name of the action.
+        let row = make_index("Google Chrome", vec![
+            node(7, "button", "Open conversation", (100.0, 400.0, 320.0, 72.0), NodeSource::Merged),
+            node(8, "text", "please delete the old file", (110.0, 448.0, 180.0, 14.0), NodeSource::Ocr),
+        ]);
+        let steps = steps_from_input(&json!({"click_nodes": [7]})).unwrap();
+        assert_eq!(
+            classify_sequence_safety_with_frame(&steps, Some(&row), &[], None, false, false).unwrap(),
+            ActionClass::ReadNavigation
+        );
+    }
+
+    #[test]
+    fn a_missing_label_is_looked_up_again_and_judged_by_the_new_text() {
+        let node = |id: usize, text: &str, x: f64, source| ScreenNode {
+            id, role: "button".into(), text: text.into(), rect: LogicalRect::new(x, 300.0, 72.0, 44.0), source,
+        };
+        // First command after launch: Chrome had no tree yet and OCR read "3" as a Cyrillic letter.
+        let old = make_index("Google Chrome", vec![node(1, "З", 100.0, NodeSource::Merged)]);
+        let call = json!({"click_labels": ["3"]});
+        assert!(has_missing_label(&call, &old));
+        let element = |label: &str, x: f64| ax::InteractiveAxElement {
+            role: "AXButton".into(), label: label.into(),
+            rect: ax::ScreenRect { x, y: 300.0, width: 72.0, height: 44.0 },
+        };
+        let mut index = old.with_controls(&[element("3", 100.0), element("Confirm", 300.0)], old.window_rect);
+        assert!(!index.has_ocr_text(), "text of the older screen must not vouch for new controls");
+        index.nodes.push(node(9001, "Удалить", 300.0, NodeSource::Ocr));
+        let class = |input: serde_json::Value| {
+            let input = resolve_click_labels(&input, Some(&index)).unwrap().unwrap();
+            let steps = steps_from_input(&input).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(&index), &[], None, false, false).unwrap()
+        };
+        assert_eq!(class(call), ActionClass::ReadNavigation);
+        assert_eq!(class(json!({"click_labels": ["Confirm"]})), ActionClass::MutatingExternal);
+
+        let twice = make_index("Finder", vec![node(1, "Open", 100.0, NodeSource::Ax), node(2, "Open", 300.0, NodeSource::Ax)]);
+        assert!(!has_missing_label(&json!({"click_labels": ["Open"]}), &twice), "ambiguous is not missing");
+        assert!(!has_missing_label(&json!({"steps": [{"op": "wait_ms", "ms": 1}]}), &twice));
+    }
+
+    #[test]
+    fn text_replaced_or_cut_in_the_index_still_asks_before_a_click() {
+        use crate::tools::screen_index::merge_and_deduplicate_nodes;
+        let window = LogicalRect::new(100.0, 50.0, 1200.0, 800.0);
+        let line = |text: &str, x: f64, y: f64, width: f64, height: f64| crate::os::vision_ocr::RawOcrBox {
+            text: text.into(),
+            x_left: (x - 100.0) / 1200.0,
+            y_top: (y - 50.0) / 800.0,
+            width: width / 1200.0,
+            height: height / 800.0,
+        };
+        let button = ax::InteractiveAxElement {
+            role: "AXButton".into(), label: "Confirm action".into(),
+            rect: ax::ScreenRect { x: 300.0, y: 300.0, width: 80.0, height: 28.0 },
+        };
+        let mut boxes: Vec<_> = (0..200).map(|n| line("row", 700.0, 60.0 + f64::from(n) * 3.0, 40.0, 2.0)).collect();
+        boxes.push(line("Delete", 317.0, 306.0, 45.0, 16.0));
+        boxes.push(line("Delete", 317.0, 800.0, 45.0, 16.0));
+        let mut index = make_index("Google Chrome", merge_and_deduplicate_nodes(&boxes, &[button], window, 160));
+        assert!(index.nodes.iter().all(|n| n.text != "Delete"), "one replaced by the AX name, one cut");
+        let named = index.nodes.iter().find(|n| n.text == "Confirm action").unwrap().id;
+        index.screen_text = Some(merge_and_deduplicate_nodes(&boxes, &[], window, usize::MAX));
+
+        let class = |step: serde_json::Value| {
+            let steps = steps_from_input(&json!({"steps": [step]})).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(&index), &[], None, false, false).unwrap()
+        };
+        assert_eq!(class(json!({"op": "click", "target": {"node_id": named}})), ActionClass::MutatingExternal);
+        assert!(index.texts_at(LogicalPoint::new(340.0, 808.0)).any(|text| text == "Delete"));
+
+        index.nodes.retain(|n| n.source == NodeSource::Ax);
+        assert!(!needs_screen_text(&json!({"click_nodes": [named]}), &index), "the text is already read");
+        index.screen_text = None;
+        assert!(needs_screen_text(&json!({"steps": [{"op": "click", "target": {"x": 1, "y": 1}}]}), &index));
+    }
+
+    #[test]
+    fn step_labels_name_every_target_and_keep_lookalikes_apart() {
+        let index = make_index("Finder", vec![
+            ScreenNode { id: 7, role: "row".into(), text: "a -> b.txt".into(), rect: LogicalRect::new(1.0, 1.0, 9.0, 9.0), source: NodeSource::Ax },
+            ScreenNode { id: 8, role: "row".into(), text: "Done".into(), rect: LogicalRect::new(1.0, 20.0, 9.0, 9.0), source: NodeSource::Ax },
+        ]);
+        let label = |step: serde_json::Value| step_label(&serde_json::from_value(step).unwrap(), Some(&index));
+        assert_eq!(label(json!({"op": "double_click", "target": {"node_id": 7}})), "double_click(#7 \"a > b.txt\")");
+        assert_eq!(
+            label(json!({"op": "drag", "from": {"node_id": 7}, "to": {"node_id": 8}})),
+            "drag(#7 \"a > b.txt\" to #8 \"Done\")"
+        );
+        let typed = |n: u32| label(json!({"op": "type_text", "text": format!("Invoice for customer number {n}")}));
+        assert_ne!(typed(1001), typed(1002));
+        let long = |n: u32| clip_label(&format!("{} {n}", "word ".repeat(30)));
+        assert_ne!(long(1), long(2));
+        assert_eq!(long(1).chars().count(), 60);
+    }
+
+    #[test]
+    fn click_labels_resolve_to_exactly_one_control_or_refuse_the_batch() {
+        let node = |id: usize, role: &str, text: &str, source| ScreenNode {
+            id,
+            role: role.into(),
+            text: text.into(),
+            rect: LogicalRect::new(100.0 + id as f64 * 60.0, 300.0, 50.0, 30.0),
+            source,
+        };
+        let index = make_index("Google Chrome", vec![
+            node(11, "button", "5", NodeSource::Ax),
+            node(12, "text", "t 5.9 s", NodeSource::Ocr),
+            node(13, "button", "1", NodeSource::Ax),
+            node(14, "text", "5", NodeSource::Ocr),
+            node(15, "button", "Open", NodeSource::Ax),
+            node(16, "button", "open", NodeSource::Ax),
+            node(17, "text", "Only  Text", NodeSource::Ocr),
+        ]);
+        let ids = |labels: serde_json::Value| {
+            resolve_click_labels(&json!({"click_labels": labels, "done": false}), Some(&index))
+                .map(|v| v.unwrap()["click_nodes"].clone())
+        };
+        assert_eq!(ids(json!(["1", "5"])).unwrap(), json!([13, 11]), "the order of the call, not of the list");
+        assert_eq!(ids(json!(["only text"])).unwrap(), json!([17]));
+        for bad in [json!(["1", "7"]), json!(["Open"]), json!([""]), json!([1]), json!("1"), json!(["5."])] {
+            assert!(ids(bad.clone()).is_err(), "{bad}");
+        }
+        let long = "Quarterly report for the northern region, final version".to_owned();
+        let mails = make_index("Mail", vec![node(21, "button", &long, NodeSource::Ax)]);
+        let cut = json!({"click_labels": ["Quarterly report for the north…"]});
+        assert_eq!(resolve_click_labels(&cut, Some(&mails)).unwrap().unwrap()["click_nodes"], json!([21]));
+        assert!(resolve_click_labels(&json!({"click_labels": ["Q…"]}), Some(&mails)).is_err());
+        let menu = make_index("Photos", vec![
+            node(31, "button", "Export selected photos…", NodeSource::Ax),
+            node(32, "button", "Export selected photos to iCloud", NodeSource::Ax),
+        ]);
+        let exact = json!({"click_labels": ["Export selected photos…"]});
+        assert_eq!(resolve_click_labels(&exact, Some(&menu)).unwrap().unwrap()["click_nodes"], json!([31]));
+        assert!(resolve_click_labels(&json!({"click_labels": ["1"]}), None).is_err(), "no index, no click");
+        assert!(resolve_click_labels(&json!({"click_labels": ["1"], "click_nodes": [13]}), Some(&index)).is_err());
+        assert!(resolve_click_labels(&json!({"click_nodes": [13]}), Some(&index)).unwrap().is_none());
     }
 }
