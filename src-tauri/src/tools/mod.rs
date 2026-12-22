@@ -165,6 +165,7 @@ pub struct ToolSession {
     user_requested_text_entry: bool,
     user_requested_submit: bool,
     user_requested_file: bool,
+    file_save_requested: bool,
     input_source: crate::audio::always_on::InputSource,
     explicit_wake_word: bool,
     active_chat_target: Option<(String, String)>,
@@ -534,9 +535,10 @@ impl Registry {
         Ok(Output::text(reply))
     }
 
-    /// In a long task the model gets the page itself, not only its picture.
+    /// In a long task or any file-collection/append turn the model gets the web page's text and
+    /// links directly instead of falling back to blind OCR.
     pub async fn page_text_for_long_task(&self, session: &mut ToolSession, at_least: std::time::Duration) -> Option<String> {
-        if !session.long_task {
+        if !session.should_read_page_text() {
             return None;
         }
         let page = page_text::read_front_page(at_least, std::time::Duration::from_secs(6)).await?;
@@ -774,6 +776,14 @@ impl ToolSession {
         self.long_task = true;
     }
 
+    pub fn set_file_save_requested(&mut self, requested: bool) {
+        self.file_save_requested = requested;
+    }
+
+    pub fn should_read_page_text(&self) -> bool {
+        self.long_task || self.user_requested_file || self.file_save_requested
+    }
+
     pub fn remember_approval(&mut self, operation: &Operation) {
         if let Operation::SaveTextFile { path, .. } = operation {
             self.approved_write_paths.insert(path.clone());
@@ -907,7 +917,7 @@ pub fn validate_output_text_path(raw: &str, home: &Path) -> Result<PathBuf> {
     } else if trimmed.starts_with('/') {
         PathBuf::from(trimmed)
     } else {
-        bail!("Output path must start with ~/ or / (e.g. ~/Desktop/notes.md)");
+        bail!("Output path must start with ~/ or / (e.g., ~/Desktop/output.md)");
     };
 
     let mut clean = PathBuf::new();
@@ -1237,7 +1247,7 @@ impl Tool for Builtin {
             }),
             Self::ScanScrollOcr => json!({
                 "name": self.name(),
-                "description": "Fast local 30 FPS scroll + Apple Vision OCR scanner for long feeds/channels/docs. Returns chronological oldest-to-newest text with === DATE === dividers.",
+                "description": "Fast local 30 FPS scroll + Apple Vision OCR scanner for long linear feeds/channels/chats (e.g., Telegram, Slack). Returns chronological oldest-to-newest text with === DATE === dividers. For regular web pages or multi-column grids, prefer open_url (page_text + links) or capture_screen instead of flat scan_scroll_ocr.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
@@ -1259,7 +1269,10 @@ impl Tool for Builtin {
                 "input_schema": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"},
+                        "path": {
+                            "type": "string",
+                            "description": "Required output path starting with ~/ or / (e.g., ~/Desktop/output.md). Relative paths are rejected."
+                        },
                         "content": {"type": "string"},
                         "append": {"type": "boolean"}
                     },
@@ -2073,6 +2086,50 @@ mod tests {
         assert!(validate_output_text_path("~/.ssh/id_rsa", &home).is_err());
         assert!(validate_output_text_path("~/Library/test.md", &home).is_err());
         assert!(validate_output_text_path("~/Desktop/evil.sh", &home).is_err());
+        let rel_err = validate_output_text_path("Desktop/notes.md", &home)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rel_err.contains("Output path must start with ~/ or /"),
+            "unexpected relative-path error: {rel_err}"
+        );
+        // Schema documents required path prefix.
+        let save_schema = Builtin::SaveTextFile.definition();
+        let path_desc = save_schema["input_schema"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(path_desc.contains("~/") && path_desc.contains("/"), "{path_desc}");
+
+        // ToolSession::should_read_page_text stays false for normal turns, true for file/long tasks.
+        let mut page_session = ToolSession::default();
+        assert!(!page_session.should_read_page_text());
+        page_session.set_file_save_requested(true);
+        assert!(page_session.should_read_page_text());
+
+        // Scenario 3 wording without the word "файл" auto-creates a new file in ~/Desktop,
+        // while unsafe targets or existing files still require confirmation.
+        let tmp_home = tempfile::tempdir().unwrap();
+        let real_home = tmp_home.path().canonicalize().unwrap();
+        let desktop = real_home.join("Desktop");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let mut s3_session = ToolSession::default();
+        s3_session.note_user_prompt(
+            "В открытом окне Finder собери название, размер и дату изменения первых 6 элементов и сохрани их в ~/Desktop/chief_test_native.md",
+        );
+        assert!(s3_session.user_requested_file);
+        let new_native = desktop.join("chief_test_native.md");
+        assert!(s3_session.may_create_without_a_card(&new_native, &real_home));
+        let hidden_md = desktop.join(".hidden.md");
+        assert!(!s3_session.may_create_without_a_card(&hidden_md, &real_home));
+        let script_sh = real_home.join("script.sh");
+        assert!(!s3_session.may_create_without_a_card(&script_sh, &real_home));
+        let etc_hosts = PathBuf::from("/etc/hosts");
+        assert!(!s3_session.may_create_without_a_card(&etc_hosts, &real_home));
+        // Existing file with append: true still requires confirmation until approved in this turn.
+        let existing_pag = desktop.join("chief_test_pagination.md");
+        std::fs::write(&existing_pag, "page 1\n").unwrap();
+        assert!(!s3_session.may_create_without_a_card(&existing_pag, &real_home));
+        assert!(!s3_session.write_already_approved(&existing_pag, true));
 
     }
 

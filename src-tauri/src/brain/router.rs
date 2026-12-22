@@ -1099,7 +1099,8 @@ impl Brain {
         };
         let spoken_to_chief = input_source != crate::audio::always_on::InputSource::AlwaysOn || explicit_wake_word;
         let long_prompt = long_task_prompt(prompt, &history).filter(|_| spoken_to_chief);
-        let file_requested = prompt_requests_file_save(long_prompt.as_deref().unwrap_or(prompt));
+        let file_requested = prompt_requests_file_save(long_prompt.as_deref().unwrap_or(prompt))
+            || (long_prompt.is_some() && history.back().is_some_and(turn_executed_save_text_file));
         if long_prompt.is_some() {
             long.activate();
         }
@@ -1128,6 +1129,7 @@ impl Brain {
         if long.is_active() {
             tools.set_long_task();
         }
+        tools.set_file_save_requested(file_requested);
         tools.note_user_prompt(prompt);
         tools.set_user_requested_submit(crate::tools::screen_index::requests_submit(prompt));
         tools.set_user_requested_text_entry(
@@ -2479,14 +2481,17 @@ impl Brain {
                         if name == "scan_scroll_ocr" && tools.last_scan_scrolled() {
                             used_scroll_tool = true;
                         }
+                        let mut saved_path: Option<String> = None;
                         if name == "save_text_file" {
                             saved_output_file = true;
                             telemetry.file_saves += 1;
                             saved_texts.extend(args["content"].as_str().map(str::to_owned));
                             if let Some(save) = tools.take_last_file_save() {
+                                saved_path = Some(save.path.display().to_string());
                                 long.note_save(save);
                             }
                         }
+                        long.note_tool_call(&name, saved_path, true);
                         if name == "ui_act" {
                             acted_ui = true;
                             tools.reset_vision_captures();
@@ -2546,6 +2551,10 @@ impl Brain {
                                 .collect();
                             tracing::warn!(tool = %name, blocked = true, dropped_reason = "precheck", reason = %reason, "Chief tool blocked in prepare");
                         }
+                        let failed_target = (name == "save_text_file")
+                            .then(|| args["path"].as_str().map(str::to_owned))
+                            .flatten();
+                        long.note_tool_call(&name, failed_target, false);
                         results.push(json!({
                             "type": "tool_result", "tool_use_id": id, "is_error": true,
                             "content": content
@@ -3518,6 +3527,76 @@ pub(crate) fn select_initial_model(
     config.brain.primary
 }
 
+fn turn_succeeded_tool_ids(turn: &TurnRecord) -> std::collections::HashSet<&str> {
+    let mut succeeded = std::collections::HashSet::new();
+    for msg in &turn.messages {
+        if msg["role"].as_str() != Some("user") {
+            continue;
+        }
+        let Some(blocks) = msg["content"].as_array() else {
+            continue;
+        };
+        for block in blocks {
+            if block["type"].as_str() == Some("tool_result") && block["is_error"] != true {
+                if let Some(id) = block["tool_use_id"].as_str() {
+                    succeeded.insert(id);
+                }
+            }
+        }
+    }
+    succeeded
+}
+
+fn turn_executed_save_text_file(turn: &TurnRecord) -> bool {
+    let succeeded_ids = turn_succeeded_tool_ids(turn);
+    turn.messages.iter().any(|msg| {
+        if msg["role"].as_str() != Some("assistant") {
+            return false;
+        }
+        if let Some(blocks) = msg["content"].as_array() {
+            blocks.iter().any(|block| match block["type"].as_str() {
+                Some("tool_use") => {
+                    block["name"].as_str() == Some("save_text_file")
+                        && block["id"].as_str().is_some_and(|id| succeeded_ids.contains(id))
+                }
+                Some("text") => block["text"]
+                    .as_str()
+                    .is_some_and(|text| long_turn::receipt_executed_tool(text, "save_text_file")),
+                _ => false,
+            })
+        } else if let Some(text) = msg["content"].as_str() {
+            long_turn::receipt_executed_tool(text, "save_text_file")
+        } else {
+            false
+        }
+    })
+}
+
+fn turn_executed_collection_tool(turn: &TurnRecord) -> bool {
+    if turn_executed_save_text_file(turn) {
+        return true;
+    }
+    // For non-save tools, only compacted long_task turns that succeeded with `open_url` count as a
+    // collection receipt (so a plain one-shot "Открой https://example.com" does not trigger long_task).
+    turn.messages.iter().any(|msg| {
+        if msg["role"].as_str() != Some("assistant") {
+            return false;
+        }
+        if let Some(blocks) = msg["content"].as_array() {
+            blocks.iter().any(|block| {
+                block["type"].as_str() == Some("text")
+                    && block["text"]
+                        .as_str()
+                        .is_some_and(|text| long_turn::receipt_executed_tool(text, "open_url"))
+            })
+        } else if let Some(text) = msg["content"].as_str() {
+            long_turn::receipt_executed_tool(text, "open_url")
+        } else {
+            false
+        }
+    })
+}
+
 fn long_task_prompt(prompt: &str, history: &VecDeque<TurnRecord>) -> Option<String> {
     let is_long = |text: &str| {
         long_turn::is_long_collection(text, prompt_requests_file_save(text), is_continuous_loop_prompt(text))
@@ -3525,15 +3604,28 @@ fn long_task_prompt(prompt: &str, history: &VecDeque<TurnRecord>) -> Option<Stri
     if is_long(prompt) {
         return Some(prompt.to_owned());
     }
+    let click_loop = is_continuous_loop_prompt(prompt);
+    if !click_loop && long_turn::is_collection_continuation(prompt) {
+        let recent_collection = history.back().is_some_and(turn_executed_collection_tool);
+        if prompt_requests_file_save(prompt) || recent_collection {
+            return Some(prompt.to_owned());
+        }
+    }
     if !long_turn::is_continue_request(prompt) {
         return None;
     }
     history
         .iter()
         .rev()
-        .filter_map(|turn| turn.messages.first().and_then(user_prompt_text))
-        .find(|earlier| !long_turn::is_continue_request(earlier))
-        .filter(|earlier| is_long(earlier))
+        .find_map(|turn| {
+            let earlier = turn.messages.first().and_then(user_prompt_text)?;
+            if long_turn::is_continue_request(&earlier) {
+                return None;
+            }
+            Some((earlier, turn_executed_collection_tool(turn)))
+        })
+        .filter(|(earlier, had_receipt)| is_long(earlier) || *had_receipt)
+        .map(|(earlier, _)| earlier)
 }
 
 fn may_be_declared_long(prompt: &str) -> bool {
@@ -4505,7 +4597,7 @@ fn normalized_command(text: &str) -> String {
 
 const READ_NAV_EXECUTION_HINT: &str = "Execution directive: the user requested or confirmed a read/navigation task. Execute the full chain immediately in this turn (focus/unhide app via open_app -> open target view via ui_act if needed -> for multi-page history call scan_scroll_ocr ONCE -> answer in 1–3 concise sentences). Do not pause or re-ask confirmation for reading, focusing, switching chats, or scanning; keep confirmation strictly for destructive, external, or state-mutating actions.";
 
-const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. For a chat history or one long feed of text follow the fast 3-step workflow: (1) Open/focus the app and verify the target view or chat header is active (using open_app / capture_screen / ui_act sidebar click if needed). (2) Call scan_scroll_ocr ONCE (pass reset_to_bottom: true when collecting up to the present/latest posts, and set stop_patterns to the month/date markers just older than the requested start date, e.g. ['август', 'июль', 'august', 'july'] when asked for 'до начала сентября'). (3) From the stitched chronological OCR transcript, filter strictly to the requested range and call save_text_file right away. Never stop mid-way to ask 'Продолжить?' or 'скажи, и я продолжу'. Even if top-of-history or page cap is reached early, ALWAYS call save_text_file before ending to persist every collected item with the exact date range reached.";
+const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. For regular web pages or multi-column grids, prefer open_url (which returns full page_text + links) or capture_screen rather than flat scan_scroll_ocr. For a chat history or one long linear text feed follow the fast 3-step workflow: (1) Open/focus the app and verify the target view or chat header is active (using open_app / capture_screen / ui_act sidebar click if needed). (2) Call scan_scroll_ocr ONCE (pass reset_to_bottom: true when collecting up to the present/latest posts, and set stop_patterns to the month/date markers just older than the requested start date, e.g. ['август', 'июль', 'august', 'july'] when asked for 'до начала сентября'). (3) From the extracted text, filter strictly to the requested range and call save_text_file right away. Never stop mid-way to ask 'Продолжить?' or 'скажи, и я продолжу'; never report clean completion if OCR left placeholders or unmatched values/prices — note every gap explicitly. Even if top-of-history or page cap is reached early, ALWAYS call save_text_file before ending to persist every collected item with the exact date range reached.";
 
 /// Detects mid-task continuation/permission bailout phrases (e.g. `"скажи, и я продолжу"`,
 /// `"продолжить?"`, `"want me to keep scrolling?"`) when an autonomous read/scroll/save task
@@ -4656,14 +4748,29 @@ pub fn prompt_requests_file_save(prompt: &str) -> bool {
         return true;
     }
     let lower = prompt.to_lowercase();
+    let has_safe_explicit_path = prompt
+        .split_whitespace()
+        .any(long_turn::is_explicit_safe_text_path);
+    if has_safe_explicit_path
+        && [
+            "добавь", "добавить", "продолжи", "продолжить", "add", "continue",
+        ]
+        .iter()
+        .any(|verb| padded.contains(&format!(" {verb} ")))
+    {
+        return true;
+    }
     (lower.contains("~/desktop/")
         || lower.contains("~/documents/")
+        || lower.contains("~/downloads/")
         || lower.contains(".md")
         || lower.contains(".txt")
-        || lower.contains(".csv"))
+        || lower.contains(".csv")
+        || lower.contains(".json"))
         && [
-            "собери", "выпиши", "сложи", "сделай", "создай", "обнови", "дополни", "collect",
-            "gather", "compile", "save", "write", "export", "update", "create",
+            "собери", "дособери", "выпиши", "сложи", "сделай", "создай", "обнови", "дополни", "допиши",
+            "дописать", "collect", "gather", "compile", "save", "write", "append", "export", "update",
+            "create",
         ]
         .iter()
         .any(|verb| padded.contains(&format!(" {verb} ")))
@@ -6629,6 +6736,90 @@ mod tests {
         assert!(text.len() < 2_000, "{}", text.len());
         assert!(history_has_outside_content(&sent), "titles from the screen stay marked as outside content");
         assert_eq!(long_task_prompt("продолжай", &history).as_deref(), Some(LONG_TASK));
+    }
+
+    #[test]
+    fn followup_collection_and_append_page_prompts_route_to_long_task_while_short_commands_stay_short() {
+        let none = VecDeque::new();
+        for prompt in [
+            "Дособери в тот же файл ~/Desktop/chief_test_pagination.md 3-ю страницу сайта books.toscrape.com без дублей",
+            "Допиши стр. 3 в конец ~/Desktop/chief_test_pagination.md",
+            "Добавь следующую страницу в ~/Desktop/chief_test_pagination.md",
+            "Продолжи сбор в ~/Desktop/books.md",
+            "Add page 3 to ~/Desktop/books.md",
+            "Collect page 3 into ~/Desktop/books.md",
+            "Append page 3 to ~/Desktop/books.md",
+        ] {
+            assert_eq!(long_task_prompt(prompt, &none).as_deref(), Some(prompt), "{prompt}");
+        }
+
+        // Failed non-long save_text_file or plain one-shot open_url must NOT trigger collection receipts.
+        let failed_save_history = VecDeque::from([TurnRecord {
+            messages: vec![
+                json!({"role": "user", "content": "сохрани"}),
+                json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "save_text_file", "input": {"path": "rel.md"}}]}),
+                json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Output path must start with ~/ or /"}]}),
+                json!({"role": "assistant", "content": "Ошибка пути."}),
+            ],
+        }]);
+        assert!(!turn_executed_collection_tool(failed_save_history.back().unwrap()));
+        assert_eq!(long_task_prompt("Добавь следующую страницу", &failed_save_history), None);
+
+        let plain_open_history = VecDeque::from([TurnRecord {
+            messages: vec![
+                json!({"role": "user", "content": "Открой https://example.com"}),
+                json!({"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "open_url", "input": {"url": "https://example.com"}}]}),
+                json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "Opened"}]}),
+                json!({"role": "assistant", "content": "Открыл."}),
+            ],
+        }]);
+        assert!(!turn_executed_collection_tool(plain_open_history.back().unwrap()));
+        assert_eq!(long_task_prompt("Добавь эту страницу в закладки", &plain_open_history), None);
+        assert_eq!(long_task_prompt("Продолжай", &plain_open_history), None);
+
+        // Follow-up without repeating the file path, right after a compacted long_task with an executed tool receipt.
+        let long = LongTurn::default();
+        long.activate();
+        long.note_tool_call("open_url", None, true);
+        long.note_tool_call("open_url", None, true);
+        long.note_save(crate::brain::long_turn::FileSave {
+            path: "/Users/t/Desktop/chief_test_pagination.md".into(),
+            total_chars: 2500,
+            total_lines: 44,
+            first_line_added: "A Light in the Attic".into(),
+        });
+        long.note_tool_call(
+            "save_text_file",
+            Some("/Users/t/Desktop/chief_test_pagination.md".into()),
+            true,
+        );
+        let mut history = VecDeque::new();
+        push_turn_history(
+            &mut history,
+            TurnRecord {
+                messages: long.compact_history("Собери первые 2 страницы в ~/Desktop/chief_test_pagination.md", "Готово."),
+            },
+        );
+        for followup in [
+            "Дособери 3-ю страницу без дублей",
+            "Добавь следующую страницу",
+            "Продолжи сбор",
+            "Continue collecting",
+        ] {
+            assert_eq!(long_task_prompt(followup, &history).as_deref(), Some(followup), "{followup}");
+        }
+
+        // Negative cases stay non-long even with prior history.
+        for short in [
+            "Напиши привет в Telegram",
+            "Напиши привет",
+            "Нажимай кнопку КЛИК каждый раз, когда она появляется, пока не остановится таймер",
+            "Нажимай кнопки от 1 до 6 по порядку, пока не остановится таймер",
+            "что такое markdown?",
+            "Запиши купить молоко в файл ~/Desktop/todo.txt",
+        ] {
+            assert_eq!(long_task_prompt(short, &history), None, "{short}");
+        }
     }
 
     #[test]
