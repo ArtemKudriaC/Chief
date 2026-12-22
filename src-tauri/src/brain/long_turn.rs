@@ -17,7 +17,7 @@ const IDLE_ROUNDS_AFTER_HINT: usize = 3;
 const COST_SHARE_BEFORE_WRAP_UP: f64 = 0.8;
 pub(crate) const DROPPED_ROUNDS_PREFIX: &str = "[Earlier rounds of this task]";
 
-pub(crate) const LONG_TASK_STARTED: &str = "Long task mode is on: more rounds, a spending limit for the task. Save every item with save_text_file (append: true) right after you read it, while its screenshot is current, then go to the next one. Do not collect items in memory: old screenshots are dropped. Each save reports what the file holds.";
+pub(crate) const LONG_TASK_STARTED: &str = "Long task mode is on: more rounds, a spending limit for the task. Save every item with save_text_file (append: true) right after you read it, while its screenshot is current, then go to the next one. Do not collect items in memory: old screenshots are dropped. Each save reports what the file holds. If the user named no folder, create the file in ~/Desktop as .txt or .md.";
 pub(crate) const LONG_UNSAVED_NUDGE: &str = "The user asked for a file and nothing is written yet. Save what you have read with save_text_file now, or continue collecting. If nothing can be collected, say plainly what blocks it. Never write invented or placeholder items.";
 pub(crate) const LONG_CUT_NUDGE: &str = "Your last reply was cut at the output limit and was not executed. Repeat it in smaller parts: one item per save_text_file call with append: true.";
 const STALL_NUDGE: &str = "[Nothing new for several rounds: the screen repeats and nothing was saved. Change the approach now: another control, open_url, scrolling elsewhere, or the next item. If the task is finished or blocked, save what you have and say so.]";

@@ -770,8 +770,27 @@ impl ToolSession {
             Operation::UiAct(steps) => {
                 sequence::steps_shape(steps, self.live_screen_index.as_ref(), &self.som_tags, self.attached_image_frame.as_ref())
             }
+            Operation::SaveTextFile { path, append, .. } => {
+                let home = dirs::home_dir().unwrap_or_default();
+                self.save_shape(path, *append, &home)
+            }
             _ => String::new(),
         }
+    }
+
+    fn save_shape(&self, path: &Path, append: bool, home: &Path) -> String {
+        let inside = path.strip_prefix(home).unwrap_or(path);
+        let folder = match inside.components().next().map(|part| part.as_os_str().to_string_lossy()) {
+            _ if inside.components().count() == 1 => "home folder itself".to_owned(),
+            Some(first) if matches!(first.as_ref(), "Desktop" | "Documents" | "Downloads") => first.into_owned(),
+            _ => "another folder".to_owned(),
+        };
+        let extension = path.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_default();
+        format!(
+            "folder={folder} extension={extension} exists={} append={append} file_requested={}",
+            path.exists(),
+            self.user_requested_file
+        )
     }
 
     pub fn take_last_file_save(&mut self) -> Option<FileSave> {
@@ -2118,6 +2137,12 @@ mod tests {
         ] {
             assert!(!free(&asked, raw), "{raw}");
         }
+        let shape = asked.save_shape(&home.join("secret plan.txt"), true, &home);
+        assert_eq!(shape, "folder=home folder itself extension=txt exists=false append=true file_requested=true");
+        let shape = did_not_ask.save_shape(&home.join("Desktop/full.txt"), false, &home);
+        assert_eq!(shape, "folder=Desktop extension=txt exists=true append=false file_requested=false");
+        let shape = asked.save_shape(&home.join("Private project/a.md"), false, &home);
+        assert!(shape.starts_with("folder=another folder ") && !shape.contains("Private"), "{shape}");
         asked.note_user_correction("Листай дальше");
         assert!(free(&asked, "~/Desktop/a.txt"));
         asked.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, false);
