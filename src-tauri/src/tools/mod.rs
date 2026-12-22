@@ -765,6 +765,11 @@ impl ToolSession {
         }
     }
 
+    /// Without a yes, the next typing asks again even into a search field.
+    pub fn note_not_approved(&mut self) {
+        self.search_focus_was_lost = true;
+    }
+
     pub fn approval_shape(&self, operation: &Operation) -> String {
         match operation {
             Operation::UiAct(steps) => {
@@ -2459,6 +2464,8 @@ mod tests {
         assert!(registry.prepare("ui_act", &click, &mut session).unwrap().approval.is_none());
         assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "the next typing asks");
         assert!(session.unasked_search_steps_from_end.is_empty());
+        session.note_not_approved();
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "nobody said yes");
         assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_none(), "then search is free again");
         assert_eq!(session.unasked_search_steps_from_end, [2, 1]);
 

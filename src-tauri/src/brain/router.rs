@@ -1465,6 +1465,7 @@ impl Brain {
         let mut used_overlay_tool = false;
         let mut saved_output_file = false;
         let mut auto_nudges = 0usize;
+        let mut unanswered_questions = 0usize;
         let mut acted_ui = false;
         let mut overlay_nudges = 0usize;
         let mut last_round_needs_followup_tool = false;
@@ -2178,7 +2179,14 @@ impl Brain {
                         let t_approval = std::time::Instant::now();
                         let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
-                        approved.map_err(anyhow::Error::from)?;
+                        if let Err(ended) = approved {
+                            tools.note_not_approved();
+                            if goes_on_without_an_answer(&ended, long.is_active(), unanswered_questions) {
+                                unanswered_questions += 1;
+                                bail!(UNANSWERED_QUESTION);
+                            }
+                            return Err(ended.into());
+                        }
                         tools.remember_approval(&prepared.operation);
                         crate::os::pointer_guard::note_user_approval();
                         if name == "ui_act" && crate::privacy::guard_frontmost().is_ok() {
@@ -4289,6 +4297,14 @@ impl std::fmt::Display for ConfirmationEnded {
 
 impl std::error::Error for ConfirmationEnded {}
 
+const MAX_UNANSWERED_QUESTIONS: usize = 2;
+const UNANSWERED_QUESTION: &str = "Nobody answered the question about this step, so it was NOT done. The user is probably away. Do not ask for it again: go on with steps that need no approval (scroll, click, open_url, capture_screen) and save what you have read.";
+
+/// A long task skips a step nobody approved. A refusal or a stop still ends the turn.
+fn goes_on_without_an_answer(ended: &ConfirmationEnded, long_task: bool, unanswered_before: usize) -> bool {
+    matches!(ended, ConfirmationEnded::TimedOut) && long_task && unanswered_before < MAX_UNANSWERED_QUESTIONS
+}
+
 fn default_confirm_anchor(front_pid: Option<i32>) -> crate::os::coords::LogicalPoint {
     use crate::os::ax::AppAutomation;
     use crate::os::coords::{primary_display, LogicalRect};
@@ -5117,6 +5133,16 @@ mod tests {
         assert_eq!(turn_audio_policy_for(true, false, false), (false, true));
         assert_eq!(turn_audio_policy_for(true, false, true), (true, true));
         assert_eq!(turn_audio_policy_for(true, true, true), (false, false));
+    }
+
+    #[test]
+    fn only_a_long_task_goes_on_after_a_question_nobody_answered() {
+        assert!(goes_on_without_an_answer(&ConfirmationEnded::TimedOut, true, 0));
+        assert!(goes_on_without_an_answer(&ConfirmationEnded::TimedOut, true, 1));
+        assert!(!goes_on_without_an_answer(&ConfirmationEnded::TimedOut, true, MAX_UNANSWERED_QUESTIONS));
+        assert!(!goes_on_without_an_answer(&ConfirmationEnded::TimedOut, false, 0));
+        assert!(!goes_on_without_an_answer(&ConfirmationEnded::Declined, true, 0), "a no is a no");
+        assert!(!goes_on_without_an_answer(&ConfirmationEnded::Stopped, true, 0));
     }
 
     #[tokio::test]
