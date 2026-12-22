@@ -1735,6 +1735,29 @@ impl FocusedTextEdit {
     }
 }
 
+/// A web page as the accessibility tree of the browser describes it.
+pub struct Page {
+    pub url: String,
+    pub nodes: Vec<PageNode>,
+}
+
+pub struct PageNode {
+    pub role: String,
+    pub value: String,
+    pub label: String,
+    pub url: String,
+}
+
+pub fn page_nodes(pid: i32, budget: std::time::Duration) -> Option<Page> {
+    #[cfg(target_os = "macos")]
+    return macos_impl::page_nodes(pid, budget);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, budget);
+        None
+    }
+}
+
 /// Read the focused editable field without changing accessibility settings or focus.
 const FOCUS_READ_TIMEOUTS: [f32; 2] = [0.015, 0.25];
 
@@ -1744,6 +1767,84 @@ fn is_text_edit_role(role: &str) -> bool {
 
 fn is_editable_focus(role: &str, has_insertion_point: bool) -> bool {
     is_text_edit_role(role) || (has_insertion_point && role != "AXStaticText")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FocusedField {
+    pub role: String,
+    pub subrole: String,
+    pub labels: Vec<String>,
+    pub ancestors: Vec<String>,
+    pub page_urls: Vec<String>,
+}
+
+fn lowercase_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_search_word(word: &str) -> bool {
+    word == "search" || word.starts_with("поиск")
+}
+
+fn starts_like_a_search_label(label: &str) -> bool {
+    lowercase_words(label).first().is_some_and(|word| is_search_word(word))
+}
+
+fn is_messaging_or_mail_page(url: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "mail", "email", "webmail", "gmail", "fastmail", "inbox", "outlook", "messages", "messenger", "messaging",
+        "direct", "dm", "im", "chat", "chats", "slack", "discord", "telegram", "whatsapp", "wechat", "skype", "teams",
+        "element", "viber", "signal",
+    ];
+    let Ok(url) = reqwest::Url::parse(url) else { return true };
+    let Some(host) = url.host_str() else { return true };
+    let address = format!("{}/{}", host.replace('.', "/"), url.path()).to_lowercase();
+    address.split('/').any(|part| NAMES.contains(&part))
+}
+
+fn is_messaging_or_mail_bundle(bundle_id: &str) -> bool {
+    let id = bundle_id.to_lowercase();
+    [
+        "mail", "mobilesms", "telegram", "whatsapp", "slack", "discord", "messenger", "archon", "teams", "outlook",
+        "thunderbird", "viber", "signal", "riot", "element", "skype", "wechat", "naver.line", "readdle.spark",
+        "superhuman", "mimestream", "chat",
+    ]
+    .iter()
+    .any(|name| id.contains(name))
+}
+
+fn is_search_entry_focus(field: &FocusedField, in_browser: bool) -> bool {
+    if !matches!(field.role.as_str(), "AXSearchField" | "AXTextField" | "AXComboBox")
+        || field.subrole == "AXSecureTextField"
+    {
+        return false;
+    }
+    let labelled_first = field.labels.iter().any(|label| starts_like_a_search_label(label));
+    let pages = field.ancestors.iter().filter(|role| *role == "AXWebArea").count();
+    if field.ancestors.last().is_none_or(|top| top != "AXWindow") || field.page_urls.len() != pages {
+        return false;
+    }
+    if pages > 0 {
+        return labelled_first && !field.page_urls.iter().any(|url| is_messaging_or_mail_page(url));
+    }
+    labelled_first
+        || (in_browser
+            && field.labels.iter().any(|label| lowercase_words(label).iter().any(|word| is_search_word(word))))
+}
+
+pub fn focus_is_search_entry(pid: i32, in_browser: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return bundle_id_for_pid(pid).is_some_and(|id| !is_messaging_or_mail_bundle(&id))
+        && macos_impl::focused_field(pid).is_some_and(|field| is_search_entry_focus(&field, in_browser));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, in_browser);
+        false
+    }
 }
 
 fn first_answer<T>(timeouts: &[f32], mut read: impl FnMut(f32) -> Option<T>) -> Option<T> {
@@ -2801,6 +2902,13 @@ pub mod macos_impl {
                         combined
                     };
                     if matches_label(&label) {
+                        let role = if matches!(role.as_str(), "AXTextField" | "AXComboBox")
+                            && ax_string_attr(node, "AXSubrole").as_deref() == Some("AXSearchField")
+                        {
+                            "AXSearchField".to_owned()
+                        } else {
+                            role
+                        };
                         if let Some(rect) = ax_element_rect_min(node, 8.0) {
                             if is_visible_ax_candidate_rect(rect, clip_rect)
                                 && (!check_hit_test
@@ -3117,6 +3225,41 @@ pub mod macos_impl {
             };
             let role = ax_string_attr(focused.as_ptr(), "AXRole").unwrap_or_default();
             node_is_secure(focused.as_ptr(), &role)
+        }
+    }
+
+    pub fn focused_field(pid: i32) -> Option<FocusedField> {
+        const MAX_ANCESTORS: usize = 120;
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.15);
+            let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            let role = ax_string_attr(focused.as_ptr(), "AXRole")?;
+            let subrole = ax_string_attr(focused.as_ptr(), "AXSubrole").unwrap_or_default();
+            let labels = ["AXTitle", "AXDescription", "AXPlaceholderValue"]
+                .iter()
+                .filter_map(|attr| ax_string_attr(focused.as_ptr(), attr))
+                .collect();
+            let mut page_urls = Vec::new();
+            let mut ancestors = Vec::new();
+            let mut current = focused;
+            while ancestors.len() < MAX_ANCESTORS {
+                let Some(parent) = ax_copy_attr(current.as_ptr(), "AXParent") else { break };
+                let parent_role = ax_string_attr(parent.as_ptr(), "AXRole").unwrap_or_default();
+                let done = parent_role == "AXWindow";
+                if parent_role == "AXWebArea" {
+                    page_urls.extend(ax_url_or_string_attr(parent.as_ptr(), "AXURL"));
+                }
+                ancestors.push(parent_role);
+                if done {
+                    break;
+                }
+                current = parent;
+            }
+            Some(FocusedField { role, subrole, labels, ancestors, page_urls })
         }
     }
 
@@ -3599,6 +3742,76 @@ pub mod macos_impl {
     /// Posts crisp pixel-unit vertical scroll-wheel bursts (`kCGScrollEventUnitPixel`) at `point`.
     pub fn post_pixel_scroll_wheel(point: (i32, i32), total_dy_px: i32) -> Result<()> {
         post_pixel_scroll_wheel_xy(point, 0, total_dy_px)
+    }
+
+    /// The nodes of the page in the focused window, in reading order. Fields the user types into
+    /// are left out with everything inside them.
+    pub fn page_nodes(pid: i32, budget: std::time::Duration) -> Option<super::Page> {
+        const MAX_VISITED: usize = 8_000;
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + budget;
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.25);
+            ensure_enhanced_ax_for_pid(pid, app_el.as_ptr());
+            let window = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow")?;
+            let attribute_names =
+                ["AXRole", "AXHidden", "AXChildren", "AXValue", "AXDescription", "AXTitle", "AXURL"].map(cf_str);
+            let names = attribute_names.each_ref().map(CfRef::as_ptr);
+            let attributes = CfRef::wrap_owned(CFArrayCreate(
+                ptr::null(), names.as_ptr(), names.len() as isize, &kCFTypeArrayCallBacks,
+            ))?;
+            let mut page: Option<super::Page> = None;
+            let mut stack = vec![(window, false)];
+            let mut visited = 0usize;
+            while let Some((node, in_page)) = stack.pop() {
+                visited += 1;
+                if visited > MAX_VISITED || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let mut values: CFArrayRef = ptr::null();
+                let status =
+                    AXUIElementCopyMultipleAttributeValues(node.as_ptr(), attributes.as_ptr(), 0, &mut values);
+                if status != K_AX_ERROR_SUCCESS {
+                    continue;
+                }
+                let Some(values) = CfRef::wrap_owned(values) else { continue };
+                if CFArrayGetCount(values.as_ptr()) != names.len() as isize {
+                    continue;
+                }
+                let value = |index| CFArrayGetValueAtIndex(values.as_ptr(), index);
+                let text = |index| cf_to_string(value(index)).unwrap_or_default();
+                let role = text(0);
+                if value(1) == kCFBooleanTrue || super::is_text_edit_role(&role) || role == "AXSecureTextField" {
+                    continue;
+                }
+                let url = if CFGetTypeID(value(6)) == CFURLGetTypeID() {
+                    cf_to_string(CFURLGetString(value(6))).unwrap_or_default()
+                } else {
+                    text(6)
+                };
+                if role == "AXWebArea" && page.is_none() {
+                    page = Some(super::Page { url: url.clone(), nodes: Vec::new() });
+                }
+                let in_page = in_page || role == "AXWebArea";
+                if let Some(page) = page.as_mut().filter(|_| in_page) {
+                    let label = Some(text(4)).filter(|label| !label.trim().is_empty()).unwrap_or_else(|| text(5));
+                    page.nodes.push(super::PageNode { role, value: text(3), label, url });
+                }
+                let children = value(2);
+                if !children.is_null() && CFGetTypeID(children) == CFArrayGetTypeID() {
+                    for i in (0..CFArrayGetCount(children)).rev() {
+                        let child = CFArrayGetValueAtIndex(children, i);
+                        if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID() {
+                            stack.extend(CfRef::retain(child).map(|child| (child, in_page)));
+                        }
+                    }
+                }
+            }
+            page
+        }
     }
 
     /// Best-effort browser URL lookup via Accessibility without triggering Automation dialogs.
@@ -4456,6 +4669,91 @@ pub mod macos_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_focused_field_labelled_as_search_takes_typing_without_a_card() {
+        let field = |role: &str, label: &str, above: &[&str]| FocusedField {
+            role: role.into(),
+            labels: vec![label.into()],
+            ancestors: above.iter().map(|role| (*role).to_owned()).collect(),
+            page_urls: above
+                .iter()
+                .filter(|role| **role == "AXWebArea")
+                .map(|_| "https://shop.example.com/all".into())
+                .collect(),
+            ..FocusedField::default()
+        };
+        const PAGE: &[&str] = &["AXGroup", "AXWebArea", "AXGroup", "AXWindow"];
+        const TOOLBAR: &[&str] = &["AXToolbar", "AXWindow"];
+        let page = |role: &str, label: &str| is_search_entry_focus(&field(role, label, PAGE), true);
+        for role in ["AXSearchField", "AXTextField", "AXComboBox"] {
+            for label in ["Search", "Search input", "Поиск", "🔍 Поиск по сайту"] {
+                assert!(page(role, label), "{role} {label}");
+            }
+            for label in ["", "Research notes", "Add a comment", "Reply to search team", "Message"] {
+                assert!(!page(role, label), "{role} {label}");
+            }
+        }
+        for role in ["AXTextArea", "AXSecureTextField", "AXGroup", "AXButton"] {
+            assert!(!page(role, "Search"), "{role}");
+        }
+        let password = FocusedField { subrole: "AXSecureTextField".into(), ..field("AXTextField", "Search", PAGE) };
+        assert!(!is_search_entry_focus(&password, true));
+
+        let address_bar = field("AXTextField", "Address and search bar", TOOLBAR);
+        assert!(is_search_entry_focus(&address_bar, true));
+        assert!(!is_search_entry_focus(&address_bar, false), "an address bar needs a browser");
+        assert!(is_search_entry_focus(&field("AXTextField", "Адресная строка и строка поиска", TOOLBAR), true));
+        for above in [&["AXGroup"][..], &["AXGroup", "AXWebArea"][..], &[][..]] {
+            assert!(!is_search_entry_focus(&field("AXTextField", "Search", above), true), "the walk did not finish");
+        }
+    }
+
+    #[test]
+    fn a_search_field_on_a_messenger_or_mail_page_still_asks() {
+        let inside = |pages: usize, urls: &[&str]| {
+            let mut ancestors = vec!["AXWebArea".to_owned(); pages];
+            ancestors.push("AXWindow".into());
+            let field = FocusedField {
+                role: "AXTextField".into(),
+                labels: vec!["Search".into()],
+                ancestors,
+                page_urls: urls.iter().map(|url| (*url).to_owned()).collect(),
+                ..FocusedField::default()
+            };
+            is_search_entry_focus(&field, true)
+        };
+        let shop = "https://shop.example.com/search";
+        assert!(inside(1, &[shop]));
+        assert!(inside(2, &[shop, shop]));
+        assert!(!inside(2, &[shop, "https://mail.google.com/mail/u/0/"]), "a frame inside a mail page");
+        assert!(!inside(2, &["about:blank", shop]), "a frame with no address of its own");
+        assert!(!inside(2, &[shop]), "one page did not tell its address");
+        for url in [
+            "https://web.telegram.org/k/", "https://web.whatsapp.com/", "https://app.slack.com/client/T1",
+            "https://discord.com/channels/@me", "https://mail.google.com/mail/u/0/", "https://outlook.live.com/mail/0/",
+            "https://www.icloud.com/mail/", "https://example.com/messages/12", "https://www.instagram.com/direct/inbox/",
+            "https://www.linkedin.com/messaging/", "https://vk.com/im", "https://x.com/i/chat",
+            "https://app.fastmail.com/", "about:srcdoc", "not a url",
+        ] {
+            assert!(!inside(1, &[url]), "{url}");
+        }
+        assert!(!inside(1, &[]), "an unknown page");
+    }
+
+    #[test]
+    fn messengers_and_mail_are_known_by_their_bundle_whatever_their_name_is_in_the_system_language() {
+        for id in [
+            "com.apple.mail", "com.apple.MobileSMS", "ru.keepcoder.Telegram", "com.tdesktop.Telegram",
+            "net.whatsapp.WhatsApp", "com.tinyspeck.slackmacgap", "com.hnc.Discord", "com.microsoft.Outlook",
+            "com.microsoft.teams2", "com.tencent.xinWeChat", "com.readdle.SparkDesktop",
+        ] {
+            assert!(is_messaging_or_mail_bundle(id), "{id}");
+        }
+        for id in ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.dia", "com.apple.Notes"] {
+            assert!(!is_messaging_or_mail_bundle(id), "{id}");
+        }
+    }
 
     #[test]
     fn background_restore_puts_the_text_back_only_if_nobody_copied_since() {

@@ -18,7 +18,22 @@ pub fn web_url(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub fn open_url(url: Url) -> Result<String> {
+fn open_in_browser_args<'a>(url: &'a Url, front_app: Option<&'a str>) -> Option<[&'a str; 3]> {
+    front_app.filter(|app| super::sequence::is_browser(app)).map(|app| ["-a", app, url.as_str()])
+}
+
+pub async fn open_url(url: Url) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::os::ax::AppAutomation;
+        let front = crate::os::current().frontmost_app().map(|(_, name)| name);
+        if let Some(args) = open_in_browser_args(&url, front.as_deref()) {
+            let opened = Command::new("/usr/bin/open").args(args).kill_on_drop(true).status().await;
+            if opened.is_ok_and(|status| status.success()) {
+                return Ok(format!("Opened the URL in {}", args[1]));
+            }
+        }
+    }
     open::that_detached(url.as_str())?;
     Ok("Opened the URL".into())
 }
@@ -168,4 +183,20 @@ async fn bounded_output(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Str
         text.push_str("\nOutput truncated");
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_opens_in_the_browser_in_front_and_otherwise_in_the_default_one() {
+        let url = web_url("https://example.com/shop?a=1").unwrap();
+        assert_eq!(
+            open_in_browser_args(&url, Some("Google Chrome")),
+            Some(["-a", "Google Chrome", "https://example.com/shop?a=1"])
+        );
+        assert_eq!(open_in_browser_args(&url, Some("Telegram")), None);
+        assert_eq!(open_in_browser_args(&url, None), None);
+    }
 }

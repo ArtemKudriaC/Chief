@@ -447,7 +447,8 @@ pub fn settings_save_brain(
         .state::<LiveConfig>()
         .edit(|config| {
             config.brain = brain;
-            config.budget = budget;
+            config.budget.daily_cap_usd = budget.daily_cap_usd;
+            config.budget.monthly_cap_usd = budget.monthly_cap_usd;
         })
         .map_err(ui_error)
 }

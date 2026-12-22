@@ -2,6 +2,7 @@ mod app_ui;
 mod calendar;
 pub mod clip;
 mod cards;
+mod page_text;
 pub mod code;
 pub mod custom;
 pub mod gui;
@@ -21,6 +22,7 @@ use std::{
     sync::{atomic::AtomicBool, Mutex, RwLock},
 };
 
+use crate::brain::long_turn::FileSave;
 use crate::hud::{Card, Section, SectionFormat};
 use crate::memory::{self, MemoryEdit, WriteProposal};
 
@@ -112,6 +114,7 @@ pub enum Operation {
         path: PathBuf,
         content: String,
         append: bool,
+        must_be_new: bool,
     },
     GetWeather(Option<String>),
     ShowCard(Box<Card>),
@@ -125,7 +128,7 @@ pub enum Operation {
     ProposeMemory(WriteProposal),
     AutoMemory(memory::AutoSave),
     RunScript(code::PreparedScript),
-    Escalate,
+    Escalate { long_task: bool },
 }
 
 impl Operation {
@@ -154,9 +157,14 @@ pub struct ToolSession {
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
     last_window_grid: Option<(crate::os::coords::LogicalRect, Vec<u8>)>,
     som_tags: Vec<screen_index::SomTag>,
-    user_requested_file_save: bool,
+    approved_write_paths: std::collections::HashSet<PathBuf>,
+    last_file_save: Option<FileSave>,
+    long_task: bool,
+    unasked_search_steps_from_end: Vec<usize>,
+    search_focus_was_lost: bool,
     user_requested_text_entry: bool,
     user_requested_submit: bool,
+    user_requested_file: bool,
     input_source: crate::audio::always_on::InputSource,
     explicit_wake_word: bool,
     active_chat_target: Option<(String, String)>,
@@ -195,13 +203,9 @@ impl Registry {
         *guard = rebuilt;
     }
 
-    pub fn definitions(&self, can_escalate: bool) -> Vec<Value> {
+    pub fn definitions(&self) -> Vec<Value> {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .filter(|(name, _)| can_escalate || *name != Builtin::Escalate.name())
-            .map(|(_, tool)| tool.definition())
-            .collect()
+        guard.values().map(|tool| tool.definition()).collect()
     }
 
     pub fn definitions_for_model(
@@ -210,7 +214,7 @@ impl Registry {
         web_search: bool,
     ) -> (Vec<Value>, u64) {
         let haiku = model == crate::brain::Model::Haiku;
-        let mut tools = self.definitions(haiku);
+        let mut tools = self.definitions();
         let max_searches = u64::from(haiku && web_search);
         if max_searches != 0 {
             tools.insert(0, json!({
@@ -269,15 +273,33 @@ impl Registry {
             }
         }
         if let Operation::UiAct(ref steps) = prepared.operation {
-            let mut class = sequence::classify_sequence_safety_with_frame(
-                steps,
-                session.live_screen_index.as_ref(),
-                &session.som_tags,
-                session.attached_image_frame.as_ref(),
-                session.user_requested_text_entry,
-                session.user_requested_submit,
-            )
-            .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?;
+            let judge = |search_steps: &[usize]| {
+                sequence::classify_beyond_search(
+                    steps,
+                    search_steps,
+                    session.live_screen_index.as_ref(),
+                    &session.som_tags,
+                    session.attached_image_frame.as_ref(),
+                    session.user_requested_text_entry,
+                    session.user_requested_submit,
+                )
+                .map_err(|error| anyhow::Error::from(sequence::UiActBlocked::before(input, format!("{error:#}"))))
+            };
+            let mut class = judge(&[])?;
+            let needs_a_card = class != ActionClass::ReadNavigation;
+            let search_steps = if needs_a_card && session.long_task && !session.search_focus_was_lost {
+                sequence::search_entry_steps(
+                    steps,
+                    session.live_screen_index.as_ref(),
+                    &session.som_tags,
+                    session.attached_image_frame.as_ref(),
+                )
+            } else {
+                Vec::new()
+            };
+            if !search_steps.is_empty() {
+                class = judge(&search_steps)?;
+            }
             let target_app = session
                 .live_screen_index
                 .as_ref()
@@ -299,9 +321,14 @@ impl Registry {
             ) {
                 class = ActionClass::MutatingExternal;
             }
+            session.unasked_search_steps_from_end.clear();
             if class == ActionClass::ReadNavigation {
                 prepared.approval = None;
+                session.unasked_search_steps_from_end = search_steps.iter().map(|at| steps.len() - at).collect();
             } else {
+                if steps.iter().any(|step| matches!(step, sequence::UiStep::TypeText { .. })) {
+                    session.search_focus_was_lost = false;
+                }
                 let summary_steps = steps
                     .iter()
                     .map(|step| sequence::step_label(step, session.live_screen_index.as_ref()))
@@ -365,19 +392,13 @@ impl Registry {
                 });
             }
         }
-        // Writing/updating a safe user-requested text/markdown output file after the user
-        // explicitly asked to collect and save items does not require a second confirmation,
-        // EXCEPT when originating from Always-On without an explicit wake word (fail-closed).
-        if matches!(prepared.operation, Operation::SaveTextFile { .. })
-            && session.user_requested_file_save
-            && !crate::audio::always_on::always_on_requires_confirmation(
-                session.input_source,
-                session.explicit_wake_word,
-                None,
-                true,
-            )
-        {
-            prepared.approval = None;
+        if let Operation::SaveTextFile { path, append, must_be_new, .. } = &mut prepared.operation {
+            if session.write_already_approved(path, *append) {
+                prepared.approval = None;
+            } else if dirs::home_dir().is_some_and(|home| session.may_create_without_a_card(path, &home)) {
+                *must_be_new = true;
+                prepared.approval = None;
+            }
         }
         Ok(prepared)
     }
@@ -390,8 +411,11 @@ impl Registry {
     ) -> Result<Output> {
         let reply = match op {
             Operation::OpenUrl(url) => {
-
-                shell::open_url(url)?
+                let opened = shell::open_url(url).await?;
+                match self.page_text_for_long_task(session, std::time::Duration::from_millis(1_500)).await {
+                    Some(page) => format!("{opened}\n{page}"),
+                    None => opened,
+                }
             }
             Operation::OpenApp { name, background } => {
                 crate::privacy::guard_app_name(&name)?;
@@ -475,35 +499,25 @@ impl Registry {
                 path,
                 content,
                 append,
+                must_be_new,
             } => {
-                let bytes = content.len();
-                let display_path = path.display().to_string();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)
-                            .context("Could not create parent directory")?;
-                    }
-                    if append {
-                        use std::io::Write;
-                        let mut file = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .context("Could not open output file for appending")?;
-                        file.write_all(content.as_bytes())
-                            .context("Could not append to output file")?;
-                    } else {
-                        std::fs::write(&path, content.as_bytes())
-                            .context("Could not write output file")?;
-                    }
-                    Ok(())
+                let added = content.chars().count();
+                let save = tokio::task::spawn_blocking(move || {
+                    write_output_file(&path, &content, append, must_be_new)
                 })
                 .await??;
-                if append {
-                    format!("Appended {bytes} bytes to {display_path}")
-                } else {
-                    format!("Saved {bytes} bytes to {display_path}")
+                if must_be_new {
+                    session.approved_write_paths.insert(save.path.clone());
                 }
+                let reply = format!(
+                    "{} {added} chars, total {} chars / {} lines in {}",
+                    if append { "Appended" } else { "Saved" },
+                    save.total_chars,
+                    save.total_lines,
+                    save.path.display()
+                );
+                session.last_file_save = Some(save);
+                reply
             }
             Operation::GetWeather(location) => return weather::get_weather(location).await,
             Operation::ShowCard(card) => {
@@ -515,9 +529,19 @@ impl Registry {
             Operation::Overlay(_) | Operation::UiAct(_) => {
                 bail!("Overlay and ui_act actions are executed with the Tauri AppHandle by the router")
             }
-            Operation::Escalate => bail!("Escalation is handled by the model router"),
+            Operation::Escalate { .. } => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
+    }
+
+    /// In a long task the model gets the page itself, not only its picture.
+    pub async fn page_text_for_long_task(&self, session: &mut ToolSession, at_least: std::time::Duration) -> Option<String> {
+        if !session.long_task {
+            return None;
+        }
+        let page = page_text::read_front_page(at_least, std::time::Duration::from_secs(6)).await?;
+        session.untrusted_content = true;
+        Some(page)
     }
 
     pub async fn run_overlay(
@@ -567,11 +591,15 @@ impl Registry {
             session.som_tags.clone(),
             session.attached_image_frame,
             action_class,
+            &session.unasked_search_steps_from_end,
             app,
             cancel,
             speech_freeze_flag,
         )
         .await?;
+        if outcome.output.as_ref().is_err_and(|blocked| blocked.to_string().contains(sequence::SEARCH_FOCUS_LOST)) {
+            session.search_focus_was_lost = true;
+        }
 
         Ok(outcome)
     }
@@ -742,8 +770,78 @@ impl ToolSession {
         self.user_requested_submit = requested;
     }
 
-    pub fn set_user_requested_file_save(&mut self, requested: bool) {
-        self.user_requested_file_save = requested;
+    pub fn set_long_task(&mut self) {
+        self.long_task = true;
+    }
+
+    pub fn remember_approval(&mut self, operation: &Operation) {
+        if let Operation::SaveTextFile { path, .. } = operation {
+            self.approved_write_paths.insert(path.clone());
+        }
+    }
+
+    /// Without a yes, the next typing asks again even into a search field.
+    pub fn note_not_approved(&mut self) {
+        self.search_focus_was_lost = true;
+    }
+
+    pub fn approval_shape(&self, operation: &Operation) -> String {
+        match operation {
+            Operation::UiAct(steps) => {
+                sequence::steps_shape(steps, self.live_screen_index.as_ref(), &self.som_tags, self.attached_image_frame.as_ref())
+            }
+            Operation::SaveTextFile { path, append, .. } => {
+                let home = dirs::home_dir().unwrap_or_default();
+                self.save_shape(path, *append, &home)
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn save_shape(&self, path: &Path, append: bool, home: &Path) -> String {
+        let inside = path.strip_prefix(home).unwrap_or(path);
+        let folder = match inside.components().next().map(|part| part.as_os_str().to_string_lossy()) {
+            _ if inside.components().count() == 1 => "home folder itself".to_owned(),
+            Some(first) if matches!(first.as_ref(), "Desktop" | "Documents" | "Downloads") => first.into_owned(),
+            _ => "another folder".to_owned(),
+        };
+        let extension = path.extension().map(|ext| ext.to_string_lossy().into_owned()).unwrap_or_default();
+        format!(
+            "folder={folder} extension={extension} exists={} append={append} file_requested={}",
+            path.exists(),
+            self.user_requested_file
+        )
+    }
+
+    pub fn take_last_file_save(&mut self) -> Option<FileSave> {
+        self.last_file_save.take()
+    }
+
+    pub fn note_user_prompt(&mut self, prompt: &str) {
+        self.user_requested_file = crate::brain::long_turn::asks_to_save_to_a_file(prompt);
+    }
+
+    pub fn note_user_correction(&mut self, instruction: &str) {
+        use crate::brain::long_turn::{asks_to_save_to_a_file, refuses_something};
+        self.user_requested_file = asks_to_save_to_a_file(instruction)
+            || (self.user_requested_file && !refuses_something(instruction));
+    }
+
+    fn is_ambient_speech(&self) -> bool {
+        crate::audio::always_on::always_on_requires_confirmation(
+            self.input_source,
+            self.explicit_wake_word,
+            None,
+            true,
+        )
+    }
+
+    fn may_create_without_a_card(&self, path: &Path, home: &Path) -> bool {
+        self.user_requested_file && !self.is_ambient_speech() && is_new_text_file_in_a_user_folder(path, home)
+    }
+
+    fn write_already_approved(&self, path: &Path, append: bool) -> bool {
+        !self.is_ambient_speech() && self.approved_write_paths.contains(path) && (append || !has_content(path))
     }
 
     pub fn set_input_source(
@@ -856,6 +954,93 @@ pub fn validate_output_text_path(raw: &str, home: &Path) -> Result<PathBuf> {
         );
     }
     Ok(clean)
+}
+
+fn has_content(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.len() > 0,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn is_new_text_file_in_a_user_folder(canonical: &Path, home: &Path) -> bool {
+    let Some(inside_home) = home.canonicalize().ok().and_then(|home| canonical.strip_prefix(home).ok()) else {
+        return false;
+    };
+    let parts: Vec<_> = inside_home.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+    let in_a_user_folder =
+        parts.len() > 1 && matches!(parts[0].as_ref(), "Desktop" | "Documents" | "Downloads");
+    let hidden = parts.iter().any(|part| part.starts_with('.'));
+    let text_file = canonical.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "csv" | "json")
+    });
+    let missing = std::fs::symlink_metadata(canonical)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    in_a_user_folder && !hidden && text_file && missing
+}
+
+fn canonical_output_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    let clean = validate_output_text_path(raw, home)?;
+    let real_home = home.canonicalize().context("Home directory is unavailable")?;
+    let mut existing = clean.as_path();
+    let mut not_created_yet = Vec::new();
+    let mut real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(_) if existing.is_symlink() => bail!("Output path is a broken link"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                not_created_yet.push(existing.file_name().context("Invalid output path")?);
+                existing = existing.parent().context("Invalid output path")?;
+            }
+            Err(error) => return Err(error).context("Could not check the output path"),
+        }
+    };
+    real.extend(not_created_yet.iter().rev());
+    if real.is_dir() {
+        bail!("Output path is a folder");
+    }
+    validate_output_text_path(real.to_str().context("Output path is not valid UTF-8")?, &real_home)
+}
+
+fn write_output_file(path: &Path, content: &str, append: bool, must_be_new: bool) -> Result<FileSave> {
+    use std::io::Write;
+    let parent = path.parent().context("Output path has no folder")?;
+    std::fs::create_dir_all(parent).context("Could not create parent directory")?;
+    if parent.canonicalize()? != parent || path.is_symlink() {
+        bail!("The output path changed after it was approved");
+    }
+    if must_be_new {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .context("The file appeared in the meantime; save again to ask the user")?
+            .write_all(content.as_bytes())
+            .context("Could not write output file")?;
+    } else if append {
+        let before = std::fs::read(path).unwrap_or_default();
+        let joins_last_line =
+            !before.is_empty() && !before.ends_with(b"\n") && !content.starts_with('\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .context("Could not open output file for appending")?;
+        let separator = if joins_last_line { "\n" } else { "" };
+        file.write_all(format!("{separator}{content}").as_bytes())
+            .context("Could not append to output file")?;
+    } else {
+        std::fs::write(path, content).context("Could not write output file")?;
+    }
+    let on_disk = std::fs::read(path).context("Could not read the output file back")?;
+    let text = String::from_utf8_lossy(&on_disk);
+    let first_line = content.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    Ok(FileSave {
+        path: path.to_path_buf(),
+        total_chars: text.chars().count(),
+        total_lines: text.lines().count(),
+        first_line_added: first_line.trim().chars().take(80).collect(),
+    })
 }
 
 fn build_tool_map(custom_dir: &Path) -> BTreeMap<String, Box<dyn Tool>> {
@@ -1149,11 +1334,16 @@ impl Tool for Builtin {
                     "additionalProperties": false
                 }
             }),
-            Self::Escalate => schema(
-                self.name(),
-                "Switch this turn to Sonnet for complex multi-step reasoning.",
-                &[],
-            ),
+            Self::Escalate => json!({
+                "name": self.name(),
+                "description": "Switch this turn to Sonnet for complex multi-step reasoning. Set long_task: true (on any model) when the task means going through a series of posts, cards or pages and collecting from each: it raises the round limit. Never for a short command.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"long_task": {"type": "boolean"}},
+                    "required": [],
+                    "additionalProperties": false
+                }
+            }),
         }
     }
 
@@ -1384,7 +1574,7 @@ impl Tool for Builtin {
             Self::SaveTextFile => {
                 let raw_path = text("path", 512)?;
                 let home = dirs::home_dir().context("Home directory is unavailable")?;
-                let path = validate_output_text_path(&raw_path, &home)?;
+                let path = canonical_output_path(&raw_path, &home)?;
                 let content = input["content"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 256 * 1024 && !s.contains('\0'))
@@ -1394,14 +1584,20 @@ impl Tool for Builtin {
                     .get("append")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let verb = if append { "Append to" } else { "Save" };
-                let summary = format!("{verb} {}", path.display());
+                let verb = match (append, has_content(&path)) {
+                    (true, _) => "Append to",
+                    (false, false) => "Save",
+                    (false, true) => "Replace everything in",
+                };
+                let summary =
+                    format!("{verb} {} (more additions to it in this task will not ask)", path.display());
                 let preview: String = content.chars().take(1200).collect();
                 Prepared {
                     operation: Operation::SaveTextFile {
                         path,
                         content,
                         append,
+                        must_be_new: false,
                     },
                     approval: Some(Approval {
                         summary,
@@ -1459,7 +1655,9 @@ impl Tool for Builtin {
                     approval: Some(approval),
                 }
             }
-            Self::Escalate => read(Operation::Escalate),
+            Self::Escalate => read(Operation::Escalate {
+                long_task: input["long_task"].as_bool().unwrap_or(false),
+            }),
         })
     }
 }
@@ -1793,12 +1991,10 @@ mod tests {
     fn core_tool_surface_is_at_most_16_orthogonal_builtins() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new(dir.path()).unwrap();
-        let haiku_defs = registry.definitions(true);
-        let sonnet_defs = registry.definitions(false);
+        let haiku_defs = registry.definitions_for_model(crate::brain::Model::Haiku, false).0;
+        let sonnet_defs = registry.definitions_for_model(crate::brain::Model::Sonnet, false).0;
         assert_eq!(haiku_defs.len(), 16);
-        assert_eq!(sonnet_defs.len(), 15);
-        assert!(haiku_defs.iter().any(|d| d["name"] == "escalate"));
-        assert!(!sonnet_defs.iter().any(|d| d["name"] == "escalate"));
+        assert_eq!(sonnet_defs, haiku_defs, "either model may declare a long task");
         for required in [
             "open_app",
             "open_url",
@@ -1811,6 +2007,7 @@ mod tests {
             "show_card",
             "propose_memory",
             "run_script",
+            "escalate",
         ] {
             assert!(
                 sonnet_defs.iter().any(|d| d["name"] == required),
@@ -1877,24 +2074,166 @@ mod tests {
         assert!(validate_output_text_path("~/Library/test.md", &home).is_err());
         assert!(validate_output_text_path("~/Desktop/evil.sh", &home).is_err());
 
-        // User-requested save skips double confirmation; unrequested save requires confirmation.
-        let unreq = registry
-            .prepare(
-                "save_text_file",
-                &json!({"path": "~/Desktop/notes.md", "content": "hello"}),
-                &mut session,
-            )
-            .unwrap();
-        assert!(unreq.approval.is_some());
-        session.set_user_requested_file_save(true);
-        let req_save = registry
-            .prepare(
-                "save_text_file",
-                &json!({"path": "~/Desktop/notes.md", "content": "hello"}),
-                &mut session,
-            )
-            .unwrap();
-        assert!(req_save.approval.is_none());
+    }
+
+    #[test]
+    fn one_approval_covers_later_additions_to_the_same_file_in_the_same_turn_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let save = |path: &str, append: bool, session: &mut ToolSession| {
+            registry.prepare("save_text_file", &json!({"path": path, "content": "x", "append": append}), session)
+        };
+        let (a, b) = ("~/chief-unit-test/a.txt", "~/chief-unit-test/b.txt");
+        let mut turn = ToolSession::default();
+
+        let first = save(a, true, &mut turn).unwrap();
+        assert!(first.approval.is_some(), "the first write asks");
+        assert!(save(a, true, &mut turn).unwrap().approval.is_some(), "asking alone grants nothing");
+        turn.remember_approval(&first.operation);
+        for _ in 0..3 {
+            assert!(save(a, true, &mut turn).unwrap().approval.is_none());
+        }
+        assert!(save("~/chief-unit-test/./a.txt", true, &mut turn).unwrap().approval.is_none());
+        assert!(save(b, true, &mut turn).unwrap().approval.is_some(), "another file asks");
+        for blocked in ["~/chief-unit-test/../../escape.txt", "/etc/escape.txt", "~/Library/a.txt", "~/.ssh/a.txt"] {
+            assert!(save(blocked, true, &mut turn).is_err(), "{blocked}");
+        }
+        assert!(save(a, true, &mut ToolSession::default()).unwrap().approval.is_some(), "the next turn asks");
+
+        let clipboard = registry.prepare("read_clipboard", &json!({}), &mut turn).unwrap();
+        assert!(clipboard.approval.is_some());
+    }
+
+    #[test]
+    fn replacing_a_file_that_has_content_asks_even_after_an_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("a.txt");
+        let operation = Operation::SaveTextFile { path: path.clone(), content: "x".into(), append: true, must_be_new: false };
+        let mut turn = ToolSession::default();
+        assert!(!turn.write_already_approved(&path, true));
+        turn.remember_approval(&operation);
+        assert!(turn.write_already_approved(&path, false), "nothing to lose yet");
+        std::fs::write(&path, "collected").unwrap();
+        assert!(turn.write_already_approved(&path, true));
+        assert!(!turn.write_already_approved(&path, false));
+        turn.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, false);
+        assert!(!turn.write_already_approved(&path, true), "ambient speech asks before every write");
+        turn.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, true);
+        assert!(turn.write_already_approved(&path, true));
+    }
+
+    #[test]
+    fn only_a_new_text_file_the_user_asked_for_in_a_user_folder_is_created_without_a_card() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for folder in ["Desktop", "Documents", "Downloads", "Projects"] {
+            std::fs::create_dir(home.join(folder)).unwrap();
+        }
+        symlink(home.join("Projects"), home.join("Desktop/projects")).unwrap();
+        symlink(home.join("Documents"), home.join("docs")).unwrap();
+        std::fs::write(home.join("Desktop/empty.txt"), "").unwrap();
+        std::fs::write(home.join("Desktop/full.txt"), "x").unwrap();
+        symlink(home.join("Desktop/gone.txt"), home.join("Desktop/link.txt")).unwrap();
+        let mut asked = ToolSession::default();
+        asked.note_user_prompt("Собери рецепты в текстовый файл");
+        let mut did_not_ask = ToolSession::default();
+        did_not_ask.note_user_prompt("Собери рецепты");
+        let free = |session: &ToolSession, raw: &str| {
+            canonical_output_path(raw, &home).is_ok_and(|path| session.may_create_without_a_card(&path, &home))
+        };
+
+        let allowed = [
+            "~/Desktop/a.txt", "~/Documents/a.md", "~/Downloads/a.CSV", "~/Desktop/new/a.json", "~/docs/a.txt",
+        ];
+        for raw in allowed {
+            assert!(free(&asked, raw), "{raw}");
+            assert!(!free(&did_not_ask, raw), "{raw}: the user did not ask for a file");
+        }
+        for raw in [
+            "~/a.txt", "~/Projects/a.txt", "~/Desktop/projects/a.txt", "~/Desktop/../a.txt", "~/Desktop/.a.txt",
+            "~/Desktop/.hidden/a.txt", "~/Desktop/a.sh", "~/Desktop/a.yaml", "~/Desktop/a.html", "~/Desktop/a.log",
+            "~/Desktop/a", "~/Desktop/empty.txt", "~/Desktop/full.txt", "~/Desktop/link.txt", "~/DesktopOther/a.txt",
+        ] {
+            assert!(!free(&asked, raw), "{raw}");
+        }
+        let shape = asked.save_shape(&home.join("secret plan.txt"), true, &home);
+        assert_eq!(shape, "folder=home folder itself extension=txt exists=false append=true file_requested=true");
+        let shape = did_not_ask.save_shape(&home.join("Desktop/full.txt"), false, &home);
+        assert_eq!(shape, "folder=Desktop extension=txt exists=true append=false file_requested=false");
+        let shape = asked.save_shape(&home.join("Private project/a.md"), false, &home);
+        assert!(shape.starts_with("folder=another folder ") && !shape.contains("Private"), "{shape}");
+        asked.note_user_correction("Листай дальше");
+        assert!(free(&asked, "~/Desktop/a.txt"));
+        asked.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, false);
+        assert!(!free(&asked, "~/Desktop/a.txt"), "ambient speech asks");
+        asked.set_input_source(crate::audio::always_on::InputSource::default(), false);
+        asked.note_user_correction("Не сохраняй в файл");
+        assert!(!free(&asked, "~/Desktop/a.txt"), "the user changed their mind");
+    }
+
+    #[tokio::test]
+    async fn a_file_created_without_a_card_takes_additions_but_not_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("notes.txt");
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+        let create = |content: &str| Operation::SaveTextFile {
+            path: path.clone(),
+            content: content.into(),
+            append: true,
+            must_be_new: true,
+        };
+        registry.run(create("day 1"), &mut session, &AtomicBool::new(false)).await.unwrap();
+        assert!(session.write_already_approved(&path, true));
+        assert!(!session.write_already_approved(&path, false), "a replacement asks");
+
+        let mut other = ToolSession::default();
+        assert!(registry.run(create("other"), &mut other, &AtomicBool::new(false)).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "day 1", "a file that appeared meanwhile is untouched");
+        assert!(!other.write_already_approved(&path, true));
+    }
+
+    #[test]
+    fn output_paths_are_resolved_through_links_before_they_are_judged() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for folder in ["Desktop", ".ssh", "Library"] {
+            std::fs::create_dir(home.join(folder)).unwrap();
+        }
+        symlink(outside.path(), home.join("out")).unwrap();
+        symlink(home.join(".ssh"), home.join("keys")).unwrap();
+        symlink(home.join("Library"), home.join("lib")).unwrap();
+        symlink(home.join("missing.txt"), home.join("broken.txt")).unwrap();
+        symlink(home.join("Desktop"), home.join("desk")).unwrap();
+        std::fs::create_dir(home.join("folder.txt")).unwrap();
+        for blocked in ["~/out/a.txt", "~/keys/a.txt", "~/lib/a.txt", "~/broken.txt", "~/folder.txt"] {
+            assert!(canonical_output_path(blocked, &home).is_err(), "{blocked}");
+        }
+        assert_eq!(canonical_output_path("~/desk/a.txt", &home).unwrap(), home.join("Desktop/a.txt"));
+        assert_eq!(canonical_output_path("~/new/deep/a.txt", &home).unwrap(), home.join("new/deep/a.txt"));
+    }
+
+    #[test]
+    fn every_save_reports_what_the_file_holds_and_a_swapped_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("notes");
+        let path = folder.join("a.txt");
+        let first = write_output_file(&path, "День 1\nвода", true, false).unwrap();
+        assert_eq!((first.total_chars, first.total_lines), (11, 2));
+        let second = write_output_file(&path, "День 2", true, false).unwrap();
+        assert_eq!((second.total_chars, second.total_lines), (18, 3));
+        assert_eq!(second.first_line_added, "День 2");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "День 1\nвода\nДень 2");
+
+        let elsewhere = dir.path().join("elsewhere.txt");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert!(write_output_file(&path, "x", true, false).is_err());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
     }
 
     #[test]
@@ -2095,5 +2434,59 @@ mod tests {
         session.set_pending_screen_text(task());
         session.clear_screen_frame();
         assert!(session.take_pending_screen_text().is_none());
+    }
+
+    #[test]
+    fn a_long_task_searches_without_a_card_and_a_lost_focus_makes_only_the_next_typing_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let search_index = || {
+            let mut session = ToolSession::default();
+            session.set_captured_window(gui::WindowFrameMeta {
+                app_name: "Google Chrome".into(),
+                pid: 1,
+                window_rect: crate::os::ax::ScreenRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+                image_width: 800,
+                image_height: 600,
+                captured_display: None,
+            });
+            let mut index = session.live_screen_index().unwrap().clone();
+            index.nodes = vec![screen_index::ScreenNode {
+                id: 1,
+                role: "searchfield".into(),
+                text: "Search".into(),
+                rect: crate::os::coords::LogicalRect::new(100.0, 100.0, 200.0, 30.0),
+                source: screen_index::NodeSource::Ax,
+            }];
+            index
+        };
+        let input = json!({"steps": [
+            {"op": "click", "target": {"node_id": 1}},
+            {"op": "type_text", "text": "coffee"},
+            {"op": "hotkey", "keys": "Return"},
+        ]});
+        let mut session = ToolSession::default();
+        session.set_live_screen_index(search_index());
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "a short command asks");
+        assert!(session.unasked_search_steps_from_end.is_empty());
+
+        session.set_long_task();
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_none());
+        assert_eq!(session.unasked_search_steps_from_end, [2, 1], "the runner checks the focus before these");
+
+        session.search_focus_was_lost = true;
+        let click = json!({"steps": [{"op": "click", "target": {"node_id": 1}}]});
+        assert!(registry.prepare("ui_act", &click, &mut session).unwrap().approval.is_none());
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "the next typing asks");
+        assert!(session.unasked_search_steps_from_end.is_empty());
+        session.note_not_approved();
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "nobody said yes");
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_none(), "then search is free again");
+        assert_eq!(session.unasked_search_steps_from_end, [2, 1]);
+
+        session.set_user_requested_text_entry(true);
+        let typing = json!({"steps": [{"op": "type_text", "text": "coffee"}]});
+        assert!(registry.prepare("ui_act", &typing, &mut session).unwrap().approval.is_none());
+        assert!(session.unasked_search_steps_from_end.is_empty(), "typing the user asked for goes into any field");
     }
 }
