@@ -1092,14 +1092,21 @@ pub(crate) fn step_label(step: &UiStep, index: Option<&ScreenIndex>) -> String {
 }
 
 /// `true` when this `ui_act` call clicks something but the index has no visible text yet. An AX name
-/// is no proof of what a control shows: `<button aria-label="Confirm">Delete</button>`.
+/// is no proof of what a control shows: `<button aria-label="Confirm">Delete</button>`. Also when a
+/// step names its target by `text_query`: that can be plain text, which only the pixels have.
 pub fn needs_screen_text(input: &serde_json::Value, index: &ScreenIndex) -> bool {
     if index.has_ocr_text() {
         return false;
     }
     let Ok(by_label) = resolve_click_labels(input, Some(index)) else { return true };
     steps_from_input(by_label.as_ref().unwrap_or(input)).is_ok_and(|steps| {
-        steps.iter().any(|step| matches!(step, UiStep::Click { .. } | UiStep::DoubleClick { .. }))
+        let by_text = |target: &StepTarget| target.text_query.as_deref().is_some_and(|q| !q.trim().is_empty());
+        steps.iter().any(|step| match step {
+            UiStep::Click { .. } | UiStep::DoubleClick { .. } => true,
+            UiStep::Hover { target } | UiStep::ScrollAt { target, .. } => by_text(target),
+            UiStep::Drag { from, to, .. } => by_text(from) || by_text(to),
+            _ => false,
+        })
     })
 }
 
@@ -3001,6 +3008,17 @@ mod tests {
             assert!(needs_screen_text(&click, &index), "{click}");
         }
         assert!(!needs_screen_text(&json!({"steps": [{"op": "hotkey", "keys": "pagedown"}]}), &index));
+
+        let by_text = json!({"text_query": "Invoice 1001"});
+        for step in [
+            json!({"op": "hover", "target": by_text}),
+            json!({"op": "scroll_at", "target": by_text, "delta_y": 3}),
+            json!({"op": "drag", "from": by_text, "to": {"node_id": 1}}),
+            json!({"op": "drag", "from": {"node_id": 1}, "to": by_text}),
+        ] {
+            assert!(needs_screen_text(&json!({"steps": [step]}), &index), "{step}");
+        }
+        assert!(!needs_screen_text(&json!({"steps": [{"op": "hover", "target": {"node_id": 1}}]}), &index));
 
         // What the background OCR adds: "Delete" on the unnamed button and on "Confirm".
         index.nodes.extend([

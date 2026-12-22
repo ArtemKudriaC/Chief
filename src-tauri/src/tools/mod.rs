@@ -616,9 +616,16 @@ impl ToolSession {
         self.live_screen_index = Some(index);
     }
 
-    /// See [`sequence::needs_screen_text`].
-    pub fn ui_act_needs_screen_text(&self, input: &Value) -> bool {
-        self.live_screen_index.as_ref().is_some_and(|index| sequence::needs_screen_text(input, index))
+    /// `true` when this call needs the text on the screen and the live index has only controls. See
+    /// [`sequence::needs_screen_text`].
+    pub fn needs_screen_text(&self, name: &str, input: &Value) -> bool {
+        self.live_screen_index.as_ref().is_some_and(|index| match name {
+            "ui_act" => sequence::needs_screen_text(input, index),
+            "overlay" => {
+                !index.has_ocr_text() && input["text_query"].as_str().is_some_and(|q| !q.trim().is_empty())
+            }
+            _ => false,
+        })
     }
 
     /// The live index when it lacks one of `click_labels`; see [`sequence::has_missing_label`].
@@ -1986,6 +1993,10 @@ mod tests {
         assert!(card.contains(&label), "the card must say what will be clicked: {card}");
 
         // Named one way, reading another: the card shows the word on the screen.
+        let total = json!({"mode": "highlight", "text_query": "Total: 420"});
+        assert!(session.needs_screen_text("overlay", &total), "plain text is not among the controls");
+        assert!(!session.needs_screen_text("overlay", &json!({"mode": "clear"})));
+        assert!(!session.needs_screen_text("overlay", &json!({"mode": "highlight", "node_id": 1})));
         let mut disguised = session.live_screen_index().unwrap().clone();
         let button = disguised.nodes.iter_mut().find(|n| n.id == 1).unwrap();
         button.text = "Confirm".into();

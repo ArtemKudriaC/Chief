@@ -1534,6 +1534,9 @@ impl Brain {
                             return;
                         }
                         let args = tool_block["input"].clone();
+                        if tools.needs_screen_text(&name, &args) {
+                            return; // it waits for the text on the screen in the normal path
+                        }
                         let Ok(prepared) = self.tools.prepare(&name, &args, &mut tools) else {
                             return;
                         };
@@ -1948,9 +1951,10 @@ impl Brain {
                             .find(|field| args[*field].as_array().is_some_and(|items| !items.is_empty()));
                         tracing::info!(form = form.unwrap_or("none"), "ui_act call");
                     }
-                    if name == "ui_act" && tools.ui_act_needs_screen_text(&args) {
+                    if tools.needs_screen_text(&name, &args) {
                         // Judge the click by what the screen shows: a "Delete" the AX tree names
-                        // differently must still ask the user. Text unreadable, no click.
+                        // differently must still ask the user. Text unreadable, no click. The same
+                        // text answers a `text_query`, which can name plain text.
                         crate::privacy::guard_frontmost()?;
                         let started = std::time::Instant::now();
                         let mut index = tools.live_screen_index().cloned().context("No screen index")?;
@@ -1967,7 +1971,7 @@ impl Brain {
                         tools.set_live_screen_index(index);
                         tracing::info!(
                             screen_text_wait_ms = started.elapsed().as_millis() as u64,
-                            "screen text checked before a click"
+                            "screen text read before an action"
                         );
                     }
                     // A browser publishes its controls a moment after Chief first asks, so the index
@@ -2995,6 +2999,7 @@ async fn capture_post_action_observation(
             // Clear stale nodes while preserving active app/window metadata for safety checks.
             if let Some(mut idx) = prev_index {
                 idx.nodes.clear();
+                idx.screen_text = None;
                 idx.frame_fingerprint = 0;
                 tools.set_live_screen_index(idx);
             }
