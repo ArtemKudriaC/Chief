@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 pub(crate) const MAX_LONG_ROUNDS: usize = 80;
 const TURN_TIMEOUT: Duration = Duration::from_secs(350);
-const LONG_TURN_TIMEOUT: Duration = Duration::from_secs(720);
+pub(crate) const LONG_TURN_TIMEOUT: Duration = Duration::from_secs(720);
 const TIME_KEPT_FOR_LAST_ROUND: Duration = Duration::from_secs(30);
 const TIME_KEPT_FOR_WRAP_UP: Duration = Duration::from_secs(90);
 const IDLE_ROUNDS_BEFORE_HINT: usize = 5;

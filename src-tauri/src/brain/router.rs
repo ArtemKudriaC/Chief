@@ -2096,7 +2096,7 @@ impl Brain {
                                 spawn_screen_text(window, pre_action_frame.clone().filter(|_| covered))
                             }
                         };
-                        index.nodes.extend(finish_screen_text(task, &args, long.is_active()).await?);
+                        index.nodes.extend(finish_screen_text(task, &args, wait_for_recognition_start(long.is_active())).await?);
                         tools.set_live_screen_index(index);
                         tracing::info!(
                             screen_text_wait_ms = started.elapsed().as_millis() as u64,
@@ -2131,7 +2131,7 @@ impl Brain {
                             }
                             // New controls are judged by the text on the screen now.
                             let task = spawn_screen_text(window, None);
-                            fresh.nodes.extend(finish_screen_text(task, &args, long.is_active()).await?);
+                            fresh.nodes.extend(finish_screen_text(task, &args, wait_for_recognition_start(long.is_active())).await?);
                             tools.set_live_screen_index(fresh);
                             break;
                         }
@@ -3041,25 +3041,42 @@ fn spawn_screen_text(
 }
 
 const SLOW_TEXT_RECOGNITION_START: Duration = Duration::from_secs(180);
+static TEXT_RECOGNITION_STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const TEXT_RECOGNITION_NEEDS_A_RESTART: &str = "text recognition in macOS is stuck and clicks stay blocked until Chief is restarted. Do not try more clicks: save what you have, then tell the user to restart Chief";
 const TEXT_RECOGNITION_WORKS_NOW: &str = "text recognition was still starting. It works now and nothing was clicked or typed: call capture_screen, then repeat the step";
+
+fn wait_for_recognition_start(long_task: bool) -> Option<Duration> {
+    (long_task && !TEXT_RECOGNITION_STUCK.load(Ordering::SeqCst)).then_some(SLOW_TEXT_RECOGNITION_START)
+}
 
 /// Text unreadable, no click.
 async fn finish_screen_text(
     mut task: crate::tools::PendingScreenText,
     args: &Value,
-    long_task: bool,
+    slow_start: Option<Duration>,
 ) -> Result<Vec<crate::tools::screen_index::ScreenNode>> {
     let text = match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
         Ok(Ok(read)) => read,
         Ok(Err(error)) => Err(error.into()),
-        Err(_) if long_task => {
-            let late = tokio::time::timeout(SLOW_TEXT_RECOGNITION_START, task).await;
-            let works_now = matches!(late, Ok(Ok(Ok(_))));
-            tracing::warn!(works_now, "Text recognition was slow to start");
-            Err(anyhow::anyhow!(if works_now { TEXT_RECOGNITION_WORKS_NOW } else { "text recognition timed out" }))
+        Err(_) => {
+            let late = match slow_start {
+                Some(limit) => tokio::time::timeout(limit, task).await.ok(),
+                None => None,
+            };
+            let stuck = late.is_none() && (slow_start.is_some() || TEXT_RECOGNITION_STUCK.load(Ordering::SeqCst));
+            let works_now = matches!(late, Some(Ok(Ok(_))));
+            TEXT_RECOGNITION_STUCK.store(stuck, Ordering::SeqCst);
+            tracing::warn!(works_now, stuck, "Text recognition did not answer in time");
+            Err(anyhow::anyhow!(match (works_now, stuck) {
+                (true, _) => TEXT_RECOGNITION_WORKS_NOW,
+                (_, true) => TEXT_RECOGNITION_NEEDS_A_RESTART,
+                _ => "text recognition timed out",
+            }))
         }
-        Err(_) => Err(anyhow::anyhow!("text recognition timed out")),
     };
+    if text.is_ok() {
+        TEXT_RECOGNITION_STUCK.store(false, Ordering::SeqCst);
+    }
     text.map_err(|error| {
         crate::tools::sequence::UiActBlocked::before(
             args, format!("Could not read the text on the screen: {error:#}"),
@@ -5112,8 +5129,8 @@ mod tests {
             })
         };
         let (long, short) = tokio::join!(
-            finish_screen_text(slow(), &args, true),
-            finish_screen_text(slow(), &args, false),
+            finish_screen_text(slow(), &args, wait_for_recognition_start(true)),
+            finish_screen_text(slow(), &args, wait_for_recognition_start(false)),
         );
         let long = long.expect_err("the old screen must be read again").to_string();
         assert!(long.contains(TEXT_RECOGNITION_WORKS_NOW), "{long}");
@@ -5124,10 +5141,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(3300)).await;
             anyhow::bail!("no recognizer")
         });
-        let broken = finish_screen_text(broken, &args, true).await.expect_err("unreadable").to_string();
+        let broken = finish_screen_text(broken, &args, wait_for_recognition_start(true)).await.expect_err("unreadable").to_string();
         assert!(broken.contains("timed out"), "{broken}");
+
+        let hung = tokio::spawn(std::future::pending());
+        let hung = finish_screen_text(hung, &args, Some(Duration::from_millis(50))).await.expect_err("hung").to_string();
+        assert!(hung.contains("restart Chief"), "{hung}");
+        assert_eq!(wait_for_recognition_start(true), None, "the long wait is spent once, not on every click");
         let quick = tokio::spawn(async { Ok(Vec::new()) });
-        assert!(finish_screen_text(quick, &args, true).await.is_ok());
+        assert!(finish_screen_text(quick, &args, None).await.is_ok());
+        assert_eq!(wait_for_recognition_start(true), Some(SLOW_TEXT_RECOGNITION_START), "it answers again");
     }
 
     #[tokio::test]

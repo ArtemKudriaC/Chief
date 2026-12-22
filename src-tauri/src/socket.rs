@@ -152,7 +152,7 @@ fn send(prompt: &str) -> Result<()> {
     let mut stream = UnixStream::connect(&socket)
         .with_context(|| format!("Cannot connect to {}. Start Chief first.", socket.display()))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_read_timeout(Some(Duration::from_secs(370)))?;
+    stream.set_read_timeout(Some(crate::brain::long_turn::LONG_TURN_TIMEOUT + Duration::from_secs(20)))?;
     serde_json::to_writer(
         &mut stream,
         &Request {
