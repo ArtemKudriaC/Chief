@@ -395,8 +395,7 @@ impl Registry {
     ) -> Result<Output> {
         let reply = match op {
             Operation::OpenUrl(url) => {
-
-                shell::open_url(url)?
+                shell::open_url(url).await?
             }
             Operation::OpenApp { name, background } => {
                 crate::privacy::guard_app_name(&name)?;
@@ -743,6 +742,15 @@ impl ToolSession {
     pub fn remember_approval(&mut self, operation: &Operation) {
         if let Operation::SaveTextFile { path, .. } = operation {
             self.approved_write_paths.insert(path.clone());
+        }
+    }
+
+    pub fn approval_shape(&self, operation: &Operation) -> String {
+        match operation {
+            Operation::UiAct(steps) => {
+                sequence::steps_shape(steps, self.live_screen_index.as_ref(), &self.som_tags, self.attached_image_frame.as_ref())
+            }
+            _ => String::new(),
         }
     }
 

@@ -2173,6 +2173,7 @@ impl Brain {
                         burst_starting = None;
                         pre_action_frame = None;
                         telemetry.approvals_asked += 1;
+                        tracing::info!(tool = %name, asks = %tools.approval_shape(&prepared.operation), "Approval card shown");
                         let t_approval = std::time::Instant::now();
                         let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;

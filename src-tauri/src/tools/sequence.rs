@@ -590,7 +590,7 @@ fn is_editable_screen_role(role: &str) -> bool {
     )
 }
 
-fn is_browser(app_name: &str) -> bool {
+pub(crate) fn is_browser(app_name: &str) -> bool {
     matches!(
         app_name.trim().to_lowercase().as_str(),
         "safari" | "google chrome" | "chromium" | "arc" | "brave browser" | "dia" | "microsoft edge" | "firefox"
@@ -654,6 +654,32 @@ pub(crate) fn search_entry_steps(
         };
     }
     search_steps
+}
+
+pub(crate) fn steps_shape(
+    steps: &[UiStep],
+    index: Option<&ScreenIndex>,
+    som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
+) -> String {
+    let role = |target: &StepTarget| {
+        resolve_step_target_with_frame(target, index, som_tags, attached_frame)
+            .ok()
+            .and_then(|resolved| resolved.expected_node)
+            .map_or_else(|| "unknown".to_owned(), |node| node.role)
+    };
+    let shapes = steps.iter().map(|step| match step {
+        UiStep::Click { target } => format!("click {}", role(target)),
+        UiStep::DoubleClick { target } => format!("double_click {}", role(target)),
+        UiStep::Drag { from, .. } => format!("drag {}", role(from)),
+        UiStep::Hover { .. } => "hover".into(),
+        UiStep::ScrollAt { .. } => "scroll".into(),
+        UiStep::Hotkey { keys } => format!("hotkey {keys}"),
+        UiStep::TypeText { .. } => "type_text".into(),
+        UiStep::AxMenuInvoke { .. } => "menu".into(),
+        UiStep::WaitSettled { .. } => "wait".into(),
+    });
+    format!("{}: {}", index.map_or("no app", |i| i.app_name.as_str()), shapes.collect::<Vec<_>>().join(" > "))
 }
 
 pub(crate) fn without_steps(steps: &[UiStep], left_out: &[usize]) -> Vec<UiStep> {
@@ -2488,6 +2514,25 @@ mod tests {
         let mut reads = 0;
         require_search_focus(true, || { reads += 1; reads == 3 }).await.expect("a late focus is fine");
         require_search_focus(false, || false).await.expect("steps the user saw on a card are not checked");
+    }
+
+    #[test]
+    fn the_logged_shape_of_a_card_names_the_field_and_never_the_text() {
+        let field = ScreenNode {
+            id: 1,
+            role: "input".into(),
+            text: "Private chat".into(),
+            rect: LogicalRect::new(400.0, 100.0, 200.0, 30.0),
+            source: NodeSource::Ax,
+        };
+        let steps: Vec<UiStep> = serde_json::from_value(json!([
+            {"op": "click", "target": {"node_id": 1}},
+            {"op": "type_text", "text": "my secret"},
+            {"op": "hotkey", "keys": "Return"},
+        ]))
+        .unwrap();
+        let shape = steps_shape(&steps, Some(&make_index("Dia", vec![field])), &[], None);
+        assert_eq!(shape, "Dia: click input > type_text > hotkey Return");
     }
 
     #[test]
