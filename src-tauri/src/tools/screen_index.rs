@@ -432,9 +432,29 @@ pub fn compute_delta(
     delta
 }
 
+/// Maximum character count per node text serialized into `[Live ScreenIndex]`.
+const DENSE_PROMPT_NODE_CHAR_LIMIT: usize = 88;
+/// Maximum byte size of `[Live ScreenIndex]` before trailing nodes are omitted.
+const DENSE_PROMPT_BYTE_LIMIT: usize = 3400;
+
+/// Serialized `[Live ScreenIndex]` prompt block with explicit truncation counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DensePromptIndex {
+    pub text: String,
+    pub omitted_nodes: usize,
+    pub truncated_nodes: usize,
+}
+
+impl DensePromptIndex {
+    pub fn is_truncated(&self) -> bool {
+        self.omitted_nodes > 0 || self.truncated_nodes > 0
+    }
+}
+
 impl ScreenIndex {
-    /// Serializes the spatial DOM into a dense ~300–900 token text block for Claude.
-    pub fn to_dense_prompt_text(&self) -> String {
+    /// Serializes the spatial DOM into a dense ~300–900 token text block for Claude,
+    /// tracking whether any nodes were dropped at the byte cap or trimmed at the per-node char cap.
+    pub fn to_dense_prompt(&self) -> DensePromptIndex {
         let mut out = String::with_capacity(2048);
         out.push_str(&format!(
             "[Live ScreenIndex] App: {} | Window: {} | Display: {}x{}@{:.1}x | Bounds: ({:.0},{:.0} {:.0}x{:.0}) | Nodes: {} (ocr={}ms, ax={}ms{})\n",
@@ -541,11 +561,20 @@ impl ScreenIndex {
 
         if self.nodes.is_empty() {
             out.push_str("(No text or interactive controls detected on screen.)\n");
-            return out;
+            return DensePromptIndex {
+                text: out,
+                omitted_nodes: 0,
+                truncated_nodes: 0,
+            };
         }
 
+        let mut omitted_nodes = 0usize;
+        let mut truncated_nodes = 0usize;
         for (idx, node) in self.nodes.iter().enumerate() {
-            let text = truncate_chars(&node.text, 88);
+            if node.text.chars().count() > DENSE_PROMPT_NODE_CHAR_LIMIT {
+                truncated_nodes += 1;
+            }
+            let text = truncate_chars(&node.text, DENSE_PROMPT_NODE_CHAR_LIMIT);
             out.push_str(&format!(
                 "\"{}\" [{}] node_id={} @({:.0},{:.0} {:.0}x{:.0})\n",
                 text,
@@ -556,15 +585,29 @@ impl ScreenIndex {
                 node.rect.width,
                 node.rect.height,
             ));
-            if out.len() >= 3400 {
-                out.push_str(&format!(
-                    "... ({} more nodes omitted)\n",
-                    self.nodes.len().saturating_sub(idx + 1)
-                ));
+            if out.len() >= DENSE_PROMPT_BYTE_LIMIT {
+                omitted_nodes = self.nodes.len().saturating_sub(idx + 1);
+                out.push_str(&format!("... ({omitted_nodes} more nodes omitted)\n"));
                 break;
             }
         }
-        out
+        DensePromptIndex {
+            text: out,
+            omitted_nodes,
+            truncated_nodes,
+        }
+    }
+
+    /// Serializes the spatial DOM into a dense ~300–900 token text block for Claude.
+    pub fn to_dense_prompt_text(&self) -> String {
+        self.to_dense_prompt().text
+    }
+
+    /// `true` when serializing this index for the prompt drops nodes at the 3,400-byte limit
+    /// or trims any node's text at the 88-character limit.
+    #[cfg(test)]
+    pub fn is_prompt_truncated(&self) -> bool {
+        self.to_dense_prompt().is_truncated()
     }
 
     /// `false` for an index built during a click loop from the AX tree alone: it lacks plain text,
@@ -1149,10 +1192,137 @@ pub fn should_attach_screen_context_with_history(
     false
 }
 
+fn normalize_yo_lower(prompt: &str) -> String {
+    prompt.trim().to_lowercase().replace('ё', "е")
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Multi-window / full-display / external-monitor phrases (require full-display vision, not just
+/// the active window).
+const FULL_DISPLAY_CUES: &[&str] = &[
+    "весь экран",
+    "всем экране",
+    "всего экрана",
+    "всему экрану",
+    "рабочий стол",
+    "рабочем столе",
+    "все окна",
+    "второй монитор",
+    "другой монитор",
+    "full screen",
+    "entire screen",
+    "whole desktop",
+    "all windows",
+    "other monitor",
+    "second display",
+];
+
+/// Screen / page / window / document scope phrases shared by cursor-scope exclusion and
+/// truncated-index content escalation.
+const SCREEN_AREA_CUES: &[&str] = &[
+    "на экране",
+    "с экрана",
+    "страниц",
+    "в окне",
+    "этом окне",
+    "активном окне",
+    "в документе",
+    "в статье",
+    "на сайте",
+    "on screen",
+    "on the screen",
+    "on my screen",
+    "on the page",
+    "this page",
+    "this window",
+    "this document",
+];
+
+/// Structural / positional region phrases shared by cursor-scope exclusion and reading/positional
+/// active-window vision attachment.
+const POSITIONAL_REGION_CUES: &[&str] = &[
+    "абзац",
+    "параграф",
+    "внизу",
+    "вверху",
+    "наверху",
+    "снизу",
+    "сверху",
+    "нижней части",
+    "верхней части",
+    "правой части",
+    "левой части",
+    "paragraph",
+    "last line",
+    "first line",
+    "at the bottom",
+    "at the top",
+    "bottom of",
+    "top of",
+    "on the left",
+    "on the right",
+    "left side",
+    "right side",
+];
+
+/// Returns `true` when the prompt refers to a wider screen/page/window/document area or a
+/// structural/positional region rather than the exact point under the mouse cursor.
+fn has_broad_screen_scope_marker(lower: &str) -> bool {
+    const EXTRA_SCOPE_CUES: &[&str] = &[
+        "экран",
+        "последнем",
+        "последней",
+        "последнюю",
+        "последнее",
+        "последний",
+        "последние",
+        "последних",
+        "первом",
+        "первой",
+        "первую",
+        "первое",
+        "первый",
+        "первые",
+        "первых",
+        "справа",
+        "слева",
+        "в конце",
+        "в начале",
+        "по центру",
+        "в центре",
+        "at the end",
+        "at the beginning",
+    ];
+    if contains_any(lower, FULL_DISPLAY_CUES)
+        || contains_any(lower, SCREEN_AREA_CUES)
+        || contains_any(lower, POSITIONAL_REGION_CUES)
+        || contains_any(lower, EXTRA_SCOPE_CUES)
+    {
+        return true;
+    }
+    // Word-bounded English spatial tokens (avoiding collisions like "top" in "stop",
+    // and excluding bare "right" so deictic "right here" stays cursor-focused).
+    lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .any(|word| matches!(word, "bottom" | "top"))
+}
+
 /// Returns `true` when the user refers deictically to whatever sits under their pointer
-/// (`"что это"`, `"тут"`, `"сюда"`, `"вот этот"`, `"what is this"`, `"here"`, `"under my cursor"`).
+/// (`"что это"`, `"что тут?"`, `"под курсором"`, `"what is this"`, `"right here"`),
+/// excluding broader screen/page/window/positional queries.
 pub fn is_deictic_cursor_query(prompt: &str) -> bool {
-    let lower = prompt.trim().to_lowercase();
+    let lower = normalize_yo_lower(prompt);
+    const EXPLICIT_CURSOR_CUES: &[&str] = &[
+        "под курсором",
+        "under my cursor",
+        "under the cursor",
+    ];
+    if EXPLICIT_CURSOR_CUES.iter().any(|c| lower.contains(c)) {
+        return true;
+    }
     const CUES: &[&str] = &[
         "что это",
         "что тут",
@@ -1161,19 +1331,16 @@ pub fn is_deictic_cursor_query(prompt: &str) -> bool {
         "вот эта",
         "вот это",
         "сюда",
-        "под курсором",
         "объясни это",
         "объясни этот",
         "what is this",
         "what's this",
         "right here",
-        "under my cursor",
-        "under the cursor",
         "this icon",
         "this button",
         "this chart",
     ];
-    CUES.iter().any(|c| lower.contains(c))
+    CUES.iter().any(|c| lower.contains(c)) && !has_broad_screen_scope_marker(&lower)
 }
 
 /// Finds the smallest-area `ScreenNode` containing `cursor` (logical coordinates).
@@ -1417,22 +1584,71 @@ impl RenderedCrop {
 /// Returns `true` when the user explicitly asks about multiple windows, another display, or the
 /// whole desktop (requiring full-display capture rather than a tight active-window crop).
 pub fn requests_full_display_vision(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    [
-        "весь экран",
-        "рабочий стол",
-        "все окна",
-        "второй монитор",
-        "другой монитор",
-        "full screen",
-        "entire screen",
-        "whole desktop",
-        "all windows",
-        "other monitor",
-        "second display",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue))
+    contains_any(&normalize_yo_lower(prompt), FULL_DISPLAY_CUES)
+}
+
+fn is_screen_reading_or_positional_query(lower: &str) -> bool {
+    const READING_CUES: &[&str] = &[
+        // Russian — reading / text extraction & line/boundary positions
+        "что написано",
+        "что тут написано",
+        "что здесь написано",
+        "прочитай",
+        "прочти",
+        "зачитай",
+        "о чем написано",
+        "о чем там написано",
+        "в конце страницы",
+        "в начале страницы",
+        "в конце экрана",
+        "в начале экрана",
+        "в конце документа",
+        "в начале документа",
+        "последняя строка",
+        "последнюю строку",
+        "последней строке",
+        "первая строка",
+        "первую строку",
+        "первой строке",
+        // English — reading / text extraction
+        "what is written",
+        "what's written",
+        "whats written",
+        "what does it say",
+        "read this",
+        "read the ",
+    ];
+    contains_any(lower, POSITIONAL_REGION_CUES) || contains_any(lower, READING_CUES)
+}
+
+fn is_screen_content_query(prompt: &str, lower: &str) -> bool {
+    const EXTRA_CONTENT_CUES: &[&str] = &[
+        "что написано",
+        "о чем",
+        "прочитай",
+        "прочти",
+        "переведи",
+        "объясни",
+        "перескажи",
+        "суммариз",
+        "резюмир",
+        "что не так",
+        "ошибк",
+        "сообщен",
+        "текст",
+        "error",
+        "message",
+        "text",
+        "paragraph",
+        "explain",
+        "translate",
+        "summarize",
+        "what does",
+        "what is on",
+    ];
+    crate::tools::screen::should_preattach_screen(prompt)
+        || contains_any(lower, SCREEN_AREA_CUES)
+        || contains_any(lower, EXTRA_CONTENT_CUES)
 }
 
 /// Crops a compact `300x300` logical pt RAM micro-crop centered on `cursor` for deictic non-text
@@ -1460,12 +1676,27 @@ pub fn decide_visual_attachment(prompt: &str, index: &ScreenIndex) -> VisualAtta
     decide_visual_attachment_with_history(prompt, index, false)
 }
 
+#[cfg(test)]
 pub fn decide_visual_attachment_with_history(
     prompt: &str,
     index: &ScreenIndex,
     prev_turn_used_screen: bool,
 ) -> VisualAttachDecision {
-    let lower = prompt.to_lowercase();
+    decide_visual_attachment_with_truncation(
+        prompt,
+        index,
+        prev_turn_used_screen,
+        index.is_prompt_truncated(),
+    )
+}
+
+pub fn decide_visual_attachment_with_truncation(
+    prompt: &str,
+    index: &ScreenIndex,
+    prev_turn_used_screen: bool,
+    index_truncated: bool,
+) -> VisualAttachDecision {
+    let lower = normalize_yo_lower(prompt);
 
     if is_keyboard_only_command(prompt)
         || (prev_turn_used_screen && is_short_affirmative_followup(prompt))
@@ -1483,8 +1714,8 @@ pub fn decide_visual_attachment_with_history(
         };
     }
 
-    // 0b. Deictic cursor query ("что это", "тут", "this", "here") over a non-text area (icon/chart/photo)
-    //     -> fast compact 300x300 RAM micro-crop centered on the cursor!
+    // 0b. Deictic cursor query ("что это", "что тут?", "под курсором", "what is this", "right here")
+    //     over a non-text area (icon/chart/photo) -> fast compact 300x300 RAM micro-crop centered on the cursor!
     if is_deictic_cursor_query(prompt) && index.hovered_node_id.is_none() {
         if let Some(cur) = index.cursor {
             if index.display.bounds.contains_point(cur) {
@@ -1541,11 +1772,39 @@ pub fn decide_visual_attachment_with_history(
         };
     }
 
+    // 2b. Explicit full-display / multi-window requests always need pixels so the router can attach
+    //     the full display frame rather than staying TextOnly on the active window's index.
+    if requests_full_display_vision(prompt) {
+        return VisualAttachDecision::AttachLatestCrop {
+            reason: "full_display_query",
+        };
+    }
+
     // 3. Pointing/highlighting query whose target is NOT found in live OCR/AX nodes
     //    (e.g. "Покажи, где здесь поиск" when the browser only shows a magnifying-glass icon).
-    if is_pointing_or_highlight_query(prompt) && !pointing_query_matches_index(prompt, index) {
+    if is_pointing_or_highlight_query(prompt) {
+        return if pointing_query_matches_index(prompt, index) {
+            VisualAttachDecision::TextOnly
+        } else {
+            VisualAttachDecision::AttachLatestCrop {
+                reason: "pointing_unmatched_target",
+            }
+        };
+    }
+
+    // 4. Reading / positional queries ("что написано", "последний абзац", "внизу экрана")
+    //    need real pixels of the active window on Round 1 instead of guessing from partial OCR.
+    if is_screen_reading_or_positional_query(&lower) {
         return VisualAttachDecision::AttachLatestCrop {
-            reason: "pointing_unmatched_target",
+            reason: "screen_reading_query",
+        };
+    }
+
+    // 5. Truncated ScreenIndex (nodes omitted at 3,400B cap or text trimmed at 88 chars) must not
+    //    stay blind TextOnly when the user asks about page/screen content.
+    if index_truncated && is_screen_content_query(prompt, &lower) {
+        return VisualAttachDecision::AttachLatestCrop {
+            reason: "truncated_screen_index",
         };
     }
 
@@ -2853,5 +3112,187 @@ mod tests {
         assert!(!is_vanished_control(&el("AXTextField"), &shot(false), &click(true)), "an empty field is flat");
         let elsewhere = ActedClick { point: LogicalPoint::new(5.0, 5.0), ..click(true) };
         assert!(!is_vanished_control(&el("AXButton"), &shot(false), &elsewhere));
+    }
+
+    #[test]
+    fn broad_screen_reading_and_truncated_index_attach_active_window_crop_not_cursor_micro_crop() {
+        let disp = sample_display();
+        let cursor = LogicalPoint::new(400.0, 300.0);
+        let make_index = |nodes: Vec<ScreenNode>| ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Dia".into(),
+            pid: 512,
+            window_title: "Article".into(),
+            display: disp,
+            window_rect: LogicalRect::new(0.0, 25.0, 1512.0, 957.0),
+            frame_fingerprint: 777,
+            nodes,
+            ax_elapsed_ms: 12,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 48,
+            delta: ScreenDelta::default(),
+            cursor: Some(cursor),
+            hovered_node_id: None,
+            selected_text: None,
+            active_url: Some("https://example.com/article".into()),
+            screen_text: None,
+            open_windows: Vec::new(),
+        };
+
+        // Dense page exceeding the 3,400-byte prompt cap (omitted trailing nodes).
+        let mut byte_truncated = make_index(
+            (1..=100)
+                .map(|i| ScreenNode {
+                    id: i,
+                    role: "text".into(),
+                    text: format!("Paragraph line {i}: sample article sentence with enough words"),
+                    rect: LogicalRect::new(40.0, (i as f64) * 18.0, 600.0, 16.0),
+                    source: NodeSource::Ocr,
+                })
+                .collect(),
+        );
+        byte_truncated.nodes[0].text = "Merge pull request".into();
+        let dense_bytes = byte_truncated.to_dense_prompt();
+        assert!(dense_bytes.omitted_nodes > 0, "expected omitted nodes past 3400B cap");
+        assert!(dense_bytes.is_truncated());
+
+        // Short node count (>= 8) but a node exceeds the 88-char truncation limit.
+        let mut char_truncated = make_index(
+            (1..=12)
+                .map(|i| ScreenNode {
+                    id: i,
+                    role: "text".into(),
+                    text: format!("Line {i}"),
+                    rect: LogicalRect::new(40.0, (i as f64) * 24.0, 400.0, 18.0),
+                    source: NodeSource::Ocr,
+                })
+                .collect(),
+        );
+        char_truncated.nodes[11].text = "A".repeat(120);
+        let dense_chars = char_truncated.to_dense_prompt();
+        assert_eq!(dense_chars.omitted_nodes, 0);
+        assert_eq!(dense_chars.truncated_nodes, 1);
+        assert!(dense_chars.is_truncated());
+
+        // Compact non-truncated index (>= 8 short nodes).
+        let mut compact = make_index(
+            (1..=12)
+                .map(|i| ScreenNode {
+                    id: i,
+                    role: "text".into(),
+                    text: format!("Line {i}"),
+                    rect: LogicalRect::new(40.0, (i as f64) * 24.0, 200.0, 18.0),
+                    source: NodeSource::Ocr,
+                })
+                .collect(),
+        );
+        compact.nodes[0].text = "Merge pull request".into();
+        assert!(!compact.to_dense_prompt().is_truncated());
+
+        // 1. Exact regression phrase: must attach active-window crop, NOT cursor micro-crop or TextOnly,
+        //    and must stay on front_window (not full_display).
+        let exact_ru = "Что тут написано в последнем абзаце на экране ?";
+        assert!(!is_deictic_cursor_query(exact_ru));
+        assert!(!requests_full_display_vision(exact_ru));
+        assert!(matches!(
+            decide_visual_attachment(exact_ru, &byte_truncated),
+            VisualAttachDecision::AttachLatestCrop { .. }
+        ));
+        assert!(matches!(
+            decide_visual_attachment(exact_ru, &compact),
+            VisualAttachDecision::AttachLatestCrop { reason: "screen_reading_query" }
+        ));
+
+        // 2. English page/paragraph equivalents also attach active-window crop (not micro-crop / TextOnly).
+        for en_prompt in [
+            "What is written in the last paragraph on this page?",
+            "What is this in the last paragraph on this page?",
+            "Read the last paragraph on this page",
+        ] {
+            assert!(!is_deictic_cursor_query(en_prompt), "{en_prompt}");
+            assert!(!requests_full_display_vision(en_prompt), "{en_prompt}");
+            assert!(
+                matches!(
+                    decide_visual_attachment(en_prompt, &byte_truncated),
+                    VisualAttachDecision::AttachLatestCrop { .. }
+                ),
+                "expected AttachLatestCrop for {en_prompt:?}"
+            );
+        }
+
+        // 3. Truncated ScreenIndex escalates screen/page content queries from blind TextOnly to AttachLatestCrop,
+        //    while non-truncated compact index keeps them TextOnly.
+        assert_eq!(
+            decide_visual_attachment("Что на экране?", &compact),
+            VisualAttachDecision::TextOnly
+        );
+        assert_eq!(
+            decide_visual_attachment("Что на экране?", &byte_truncated),
+            VisualAttachDecision::AttachLatestCrop { reason: "truncated_screen_index" }
+        );
+        assert_eq!(
+            decide_visual_attachment("What does this TypeScript error mean?", &compact),
+            VisualAttachDecision::TextOnly
+        );
+        assert_eq!(
+            decide_visual_attachment("What does this TypeScript error mean?", &char_truncated),
+            VisualAttachDecision::AttachLatestCrop { reason: "truncated_screen_index" }
+        );
+
+        // 4. True cursor deictic queries (without broad scope markers) still get AttachCursorMicroCrop.
+        for cursor_prompt in [
+            "что тут написано?",
+            "что тут?",
+            "что под курсором?",
+            "что это за кнопка?",
+            "What is right here?",
+        ] {
+            assert!(is_deictic_cursor_query(cursor_prompt), "{cursor_prompt}");
+            assert_eq!(
+                decide_visual_attachment(cursor_prompt, &byte_truncated),
+                VisualAttachDecision::AttachCursorMicroCrop { center: cursor },
+                "expected AttachCursorMicroCrop for {cursor_prompt:?}"
+            );
+        }
+
+        // 5. Explicit full-display / multi-window requests trigger full_display vision + AttachLatestCrop.
+        for full_prompt in ["что на всём экране?", "что на всем экране?", "show me all windows"] {
+            assert!(requests_full_display_vision(full_prompt), "{full_prompt}");
+            assert_eq!(
+                decide_visual_attachment(full_prompt, &compact),
+                VisualAttachDecision::AttachLatestCrop { reason: "full_display_query" },
+                "expected full_display_query AttachLatestCrop for {full_prompt:?}"
+            );
+        }
+
+        // 6. Fast action / Telegram / Notes / non-truncated TextOnly invariants remain unaffected.
+        for text_only in [
+            "Подсвети кнопку Merge pull request",
+            "Отправь отчёт Пете",
+            "слушай, отправь ему документ после обеда",
+            "send it to Anna",
+            "Открой Notes",
+            "отправь",
+            "нажми enter",
+        ] {
+            assert_eq!(
+                decide_visual_attachment_with_history(text_only, &compact, false),
+                VisualAttachDecision::TextOnly,
+                "compact TextOnly regression for {text_only:?}"
+            );
+            assert_eq!(
+                decide_visual_attachment_with_history(text_only, &byte_truncated, false),
+                VisualAttachDecision::TextOnly,
+                "truncated TextOnly regression for {text_only:?}"
+            );
+        }
+        assert_eq!(
+            decide_visual_attachment_with_history("Да.", &byte_truncated, true),
+            VisualAttachDecision::TextOnly
+        );
+        assert_eq!(
+            decide_visual_attachment_with_history("Напиши привет в Telegram", &compact, false),
+            VisualAttachDecision::AttachLatestCrop { reason: "vision_on_action" }
+        );
     }
 }
