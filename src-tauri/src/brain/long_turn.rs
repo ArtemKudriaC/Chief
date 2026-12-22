@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 pub(crate) const MAX_LONG_ROUNDS: usize = 80;
@@ -295,6 +296,19 @@ pub(crate) fn texts_of_successful_results(results: &[Value]) -> Vec<&str> {
             _ => Vec::new(),
         })
         .collect()
+}
+
+/// The last picture the model gets this round, whichever tool took it, as 32x32 average brightness.
+pub(crate) fn last_picture_grid(results: &[Value]) -> Option<Vec<u8>> {
+    let data = results
+        .iter()
+        .filter_map(|block| block["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image")
+        .filter_map(|part| part["source"]["data"].as_str())
+        .next_back()?;
+    let picture = image::load_from_memory(&STANDARD.decode(data).ok()?).ok()?;
+    Some(picture.thumbnail_exact(32, 32).to_luma8().into_raw())
 }
 
 // ponytail: a playing video always looks new; the spending limit ends such a turn.
@@ -680,6 +694,34 @@ mod tests {
         assert_eq!(guard.idle_rounds, 1, "back to a screen already seen");
         let failed = [json!({"type": "tool_result", "is_error": true, "content": "Failed"})];
         assert!(texts_of_successful_results(&failed).is_empty());
+    }
+
+    fn screenshot(size: (u32, u32), dark_rows: std::ops::Range<u32>) -> Value {
+        let page = image::RgbImage::from_fn(size.0, size.1, |_, y| {
+            let row = y * 100 / size.1;
+            image::Rgb(if dark_rows.contains(&row) { [40; 3] } else { [240; 3] })
+        });
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        page.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        json!({"type": "tool_result", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": STANDARD.encode(jpeg.into_inner())}},
+            {"type": "text", "text": "Active window screenshot"},
+        ]})
+    }
+
+    #[test]
+    fn a_page_opened_by_link_and_seen_in_a_screenshot_is_progress() {
+        let mut guard = StallGuard::default();
+        let mut look = |results: &[Value]| {
+            guard.observe(RoundSigns { window_luma_grid: last_picture_grid(results), ..Default::default() });
+            guard.idle_rounds
+        };
+        let opened = json!({"type": "tool_result", "content": "Opened the link"});
+        assert_eq!(look(&[screenshot((1024, 773), 10..30)]), 0);
+        assert_eq!(look(std::slice::from_ref(&opened)), 1, "no picture came with this round");
+        assert_eq!(look(&[opened.clone(), screenshot((1568, 1184), 50..80)]), 0, "a new page");
+        assert_eq!(look(&[screenshot((1568, 1184), 10..30)]), 1, "the first page again, only sharper");
+        assert_eq!(look(&[screenshot((1024, 773), 50..80)]), 2, "the second page again");
     }
 
     #[test]

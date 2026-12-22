@@ -2694,7 +2694,7 @@ impl Brain {
                     RoundSigns {
                         saved: saved_texts.iter().map(String::as_str).collect(),
                         result_texts: long_turn::texts_of_successful_results(&results),
-                        window_luma_grid: tools.last_window_grid().map(|(_, grid)| grid),
+                        window_luma_grid: long_turn::last_picture_grid(&results),
                     },
                     rounds_remaining_after,
                     telemetry.started.elapsed(),
