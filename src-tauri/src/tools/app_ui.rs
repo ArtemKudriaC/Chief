@@ -1989,6 +1989,10 @@ pub async fn scan_scroll_ocr(
             header.push('\n');
             header.push_str(&rn);
         }
+        if let Some(warning) = ocr_quality_warning(&resolved_name, &transcript, collected_pages.len()) {
+            header.push('\n');
+            header.push_str(&warning);
+        }
         let body = if transcript.trim().is_empty() {
             format!("{header}\n\n(No text recognized by Vision OCR.)")
         } else {
@@ -2098,6 +2102,80 @@ pub fn select_window_for_app<'a>(
         }
     }
     None
+}
+
+/// Detects degraded, fragmentary, or grid-misaligned `scan_scroll_ocr` transcripts so the model
+/// does not silently treat flat OCR output as a reliable structured table/list.
+pub(crate) fn ocr_quality_warning(
+    app_name: &str,
+    transcript: &str,
+    pages_scanned: usize,
+) -> Option<String> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let non_empty_lines: Vec<&str> = transcript
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("=== DATE:"))
+        .collect();
+
+    if non_empty_lines.is_empty() || (pages_scanned >= 2 && non_empty_lines.len() < 3) {
+        reasons.push("empty or sparse OCR transcript");
+    }
+
+    let ellipsis_lines = non_empty_lines
+        .iter()
+        .filter(|line| line.contains("...") || line.contains('…'))
+        .count();
+    if ellipsis_lines >= 2 && ellipsis_lines * 4 >= non_empty_lines.len() {
+        reasons.push("multiple truncated/fragmentary lines with ellipsis");
+    }
+
+    let placeholder_lines = non_empty_lines
+        .iter()
+        .filter(|line| {
+            let lower = line.to_lowercase();
+            lower.contains("не распознан")
+                || lower.contains("нераспознан")
+                || lower.contains("unrecognized")
+                || lower.contains("[unreadable")
+                || lower.contains("[?")
+        })
+        .count();
+    if placeholder_lines > 0 {
+        reasons.push("unrecognized text markers present");
+    }
+
+    let is_currency = |ch: char| matches!(ch, '£' | '$' | '€' | '₽');
+    let detached_price_lines = non_empty_lines
+        .iter()
+        .filter(|line| {
+            let currency_count = line.chars().filter(|ch| is_currency(*ch)).count();
+            currency_count == 1 && line.chars().count() <= 16 && line.chars().any(|ch| ch.is_ascii_digit())
+        })
+        .count();
+    let multi_price_lines = non_empty_lines
+        .iter()
+        .filter(|line| line.chars().filter(|ch| is_currency(*ch)).count() >= 2)
+        .count();
+    if detached_price_lines >= 3 || multi_price_lines >= 2 {
+        reasons.push("multi-column grid layout risk (values/prices may shift across items)");
+    }
+
+    let is_browser = super::sequence::is_browser(app_name);
+    if is_browser {
+        reasons.push("flat OCR on a browser page may merge or misalign columns");
+    }
+
+    if reasons.is_empty() {
+        return None;
+    }
+
+    let advice = if is_browser {
+        "Do NOT treat this flat OCR transcript as a reliable structured list; prefer open_url (full page_text + links) or direct visual reading (capture_screen), and explicitly report any gaps or uncertain items rather than claiming clean completion."
+    } else {
+        "Do NOT treat this OCR transcript as a complete structured list; verify visually if needed and explicitly note any gaps, placeholders, or uncertain values rather than claiming clean completion."
+    };
+    Some(format!("ocr_quality_warning: {}. {advice}", reasons.join("; ")))
 }
 
 #[cfg(target_os = "macos")]
@@ -2725,5 +2803,32 @@ mod tests {
         assert!(lines[6].starts_with("[PHOTO_CROP_#6]"));
         assert_eq!(lines[7], "[Photo/media post without text caption]");
         assert_eq!(page.rows.len(), 3);
+    }
+
+    #[test]
+    fn ocr_quality_warning_flags_degraded_grid_empty_and_browser_transcripts_but_not_clean_chats() {
+        // Clean linear chat transcript in Telegram (even with casual ellipses and "???"): no warning.
+        let mut clean_lines = vec!["=== DATE: 12 декабря ===".to_owned()];
+        clean_lines.push("Анна".into());
+        clean_lines.push("Ну ладно... Ты где???".into());
+        clean_lines.push("Иван".into());
+        clean_lines.push("Подожди... уже выхожу!".into());
+        for i in 0..16 {
+            clean_lines.push(format!("Обычное сообщение номер {i} в чате."));
+        }
+        assert_eq!(ocr_quality_warning("Telegram", &clean_lines.join("\n"), 2), None);
+
+        // Empty or sparse transcript: warns.
+        let empty_warn = ocr_quality_warning("Notes", "", 2).expect("empty transcript must warn");
+        assert!(empty_warn.starts_with("ocr_quality_warning:"));
+        assert!(empty_warn.contains("empty or sparse"));
+
+        // Truncated/ellipsis + detached prices (multi-column grid shift risk): warns.
+        let grid_ocr = "Unicorn Tracks Unbound: How Eight...\nTechnologies ... Chronicle 2 ...\n£50.27\n£14.27\n£18.78\n(название не распознано)";
+        let grid_warn = ocr_quality_warning("Google Chrome", grid_ocr, 3).expect("grid/browser OCR must warn");
+        assert!(grid_warn.contains("truncated/fragmentary"));
+        assert!(grid_warn.contains("unrecognized text markers"));
+        assert!(grid_warn.contains("multi-column grid layout risk"));
+        assert!(grid_warn.contains("open_url"));
     }
 }

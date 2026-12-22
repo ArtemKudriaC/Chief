@@ -859,7 +859,7 @@ mod tests {
             let body = request_body(model, &[], registry.definitions_for_model(model, true).0, "", false);
             serde_json::to_string(&body["tools"]).unwrap().len()
         }).collect();
-        assert_eq!(sizes, [8480, 8416], "tools JSON changed: the cached prefix is rebuilt on the next turn");
+        assert_eq!(sizes, [8761, 8697], "tools JSON changed: the cached prefix is rebuilt on the next turn");
     }
 
     #[test]
@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(auto["system"][1], any["system"][1], "memory block");
         let tools = any["tools"].to_string();
         assert!(tools.contains("click_labels") && !tools.contains("click_nodes"), "ids invite index order");
-        assert_eq!(serde_json::to_string(&any["tools"]).unwrap().len(), 8480, "Haiku tools pin unchanged");
+        assert_eq!(serde_json::to_string(&any["tools"]).unwrap().len(), 8761, "Haiku tools pin unchanged");
     }
 
     #[test]

@@ -338,8 +338,8 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new(dir.path()).unwrap();
     for (model, tool_count, digest) in [
-        (Model::Haiku, 16, "4e5800e529de598abea283b09fbb08772b47ac578ee39da5d2dd3e5ce974afb6"),
-        (Model::Sonnet, 16, "1105d993b80d0892b5e344d47cd556e69c314e7cee072a5f945a3b7a11294f40"),
+        (Model::Haiku, 16, "2989fbed07a4e3b323c1a057b651c1b79e0620086b35e958113285f4071b3ed4"),
+        (Model::Sonnet, 16, "7671b5f902bd6432fb927e495c456102289bd69846785e09107f033752e7c18f"),
     ] {
         let build = |text, memory, voice, hint| {
             request_body_with_options(
