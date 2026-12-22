@@ -2495,6 +2495,8 @@ impl Brain {
             // In GUI tasks on Haiku:
             // - After `ui_act` in a continuous loop (`!done`), force `tool_choice: any`: left on
             //   `auto`, Haiku writes 50-70 tokens of narration before every call (~250 ms a round).
+            //   Not when the user asked for something read on the way (`wants_findings`): a forced
+            //   call leaves no room to write it down, and earlier screens are dropped.
             //   It ends the loop with `ui_act {"done": true}` (`is_finish_signal`), and the round
             //   after that is unforced.
             // - After `capture_screen` in a single-shot GUI action (not yet acted), force the next
@@ -2510,7 +2512,8 @@ impl Brain {
                     .iter()
                     .all(|r| r.tool_name == "capture_screen" && r.succeeded);
             last_round_needs_followup_tool = haiku_gui_route
-                && ((continuous_loop && all_ui_act_continuing) || only_capture_before_action);
+                && ((continuous_loop && !wants_findings(prompt) && all_ui_act_continuing)
+                    || only_capture_before_action);
             if user_save_requested
                 && !saved_output_file
                 && used_scroll_tool
@@ -3350,6 +3353,22 @@ pub(crate) fn is_continuous_loop_prompt(prompt: &str) -> bool {
         "as they appear",
     ];
     LOOP_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Returns `true` when a click loop also has to report what it saw ("click Next and tell me the
+/// code on each page"), so the model must be free to write notes between clicks.
+// ponytail: word list; a missed phrase loses notes, an extra match costs ~250 ms a round.
+pub(crate) fn wants_findings(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    const CUES: &[&str] = &[
+        "скажи", "расскаж", "сообщ", "запиш", "выпиш", "напиш", "назов", "прочит", "прочти", "читай",
+        "собер", "собир", "перечисл", "сколько", "какой", "какая", "какое", "какие", "что ", "найд", "ищи",
+        "запомн", "запомин", "посчит", "считай", "покаж", "резюм", "итог", "сохран", "отчёт", "отчет", "сравн",
+        "tell", "report", "list", "write", "note", "read", "collect", "gather", "how many", "how much",
+        "which", "what", "find", "look for", "search", "count", "summar", "remember", "record", "extract",
+        "save", "show me", "give me", "compare", "each page",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
 }
 
 /// True when the reply has non-blank text before its first tool call: the spoken preface
@@ -5678,6 +5697,7 @@ mod tests {
             assert!(crate::tools::screen_index::is_gui_action_prompt(prompt), "{prompt}");
             assert!(crate::tools::screen_index::needs_visual_target(prompt), "{prompt}");
             assert!(is_continuous_loop_prompt(prompt), "{prompt}");
+            assert!(!wants_findings(prompt), "{prompt}");
             assert_eq!(
                 select_initial_model(&cfg, prompt, false, &[]),
                 cfg.brain.primary,
@@ -5697,6 +5717,14 @@ mod tests {
                 try_action_short_circuit(&[finished], prompt, false),
                 Some("Готово.".into())
             );
+        }
+
+        // A loop that must report what it read stays free to write notes between clicks.
+        for prompt in [
+            "Click Next until the last page and tell me the code on each page",
+            "Нажимай «Далее», пока не дойдёшь до конца, и выпиши код с каждой страницы",
+        ] {
+            assert!(is_continuous_loop_prompt(prompt) && wants_findings(prompt), "{prompt}");
         }
 
         // Single-shot Notes action stays on Haiku and closes immediately after ui_act with type_text,
@@ -5848,6 +5876,7 @@ mod tests {
                 hovered_node_id: None,
                 selected_text: None,
                 active_url: Some("http://127.0.0.1:8765/?mode=single".into()),
+                screen_text: None,
                 open_windows: Vec::new(),
             }
         };

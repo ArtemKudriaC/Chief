@@ -87,6 +87,7 @@ impl Fixture {
             hovered_node_id: None,
             selected_text: None,
             active_url: self.active_url.clone(),
+            screen_text: None,
             open_windows: self
                 .open_windows
                 .iter()

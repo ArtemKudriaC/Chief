@@ -2382,6 +2382,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         }
     }
@@ -3078,6 +3079,42 @@ mod tests {
         let twice = make_index("Finder", vec![node(1, "Open", 100.0, NodeSource::Ax), node(2, "Open", 300.0, NodeSource::Ax)]);
         assert!(!has_missing_label(&json!({"click_labels": ["Open"]}), &twice), "ambiguous is not missing");
         assert!(!has_missing_label(&json!({"steps": [{"op": "wait_ms", "ms": 1}]}), &twice));
+    }
+
+    #[test]
+    fn text_replaced_or_cut_in_the_index_still_asks_before_a_click() {
+        use crate::tools::screen_index::merge_and_deduplicate_nodes;
+        let window = LogicalRect::new(100.0, 50.0, 1200.0, 800.0);
+        let line = |text: &str, x: f64, y: f64, width: f64, height: f64| crate::os::vision_ocr::RawOcrBox {
+            text: text.into(),
+            x_left: (x - 100.0) / 1200.0,
+            y_top: (y - 50.0) / 800.0,
+            width: width / 1200.0,
+            height: height / 800.0,
+        };
+        let button = ax::InteractiveAxElement {
+            role: "AXButton".into(), label: "Confirm action".into(),
+            rect: ax::ScreenRect { x: 300.0, y: 300.0, width: 80.0, height: 28.0 },
+        };
+        let mut boxes: Vec<_> = (0..200).map(|n| line("row", 700.0, 60.0 + f64::from(n) * 3.0, 40.0, 2.0)).collect();
+        boxes.push(line("Delete", 317.0, 306.0, 45.0, 16.0));
+        boxes.push(line("Delete", 317.0, 800.0, 45.0, 16.0));
+        let mut index = make_index("Google Chrome", merge_and_deduplicate_nodes(&boxes, &[button], window, 160));
+        assert!(index.nodes.iter().all(|n| n.text != "Delete"), "one replaced by the AX name, one cut");
+        let named = index.nodes.iter().find(|n| n.text == "Confirm action").unwrap().id;
+        index.screen_text = Some(merge_and_deduplicate_nodes(&boxes, &[], window, usize::MAX));
+
+        let class = |step: serde_json::Value| {
+            let steps = steps_from_input(&json!({"steps": [step]})).unwrap();
+            classify_sequence_safety_with_frame(&steps, Some(&index), &[], None, false, false).unwrap()
+        };
+        assert_eq!(class(json!({"op": "click", "target": {"node_id": named}})), ActionClass::MutatingExternal);
+        assert!(index.texts_at(LogicalPoint::new(340.0, 808.0)).any(|text| text == "Delete"));
+
+        index.nodes.retain(|n| n.source == NodeSource::Ax);
+        assert!(!needs_screen_text(&json!({"click_nodes": [named]}), &index), "the text is already read");
+        index.screen_text = None;
+        assert!(needs_screen_text(&json!({"steps": [{"op": "click", "target": {"x": 1, "y": 1}}]}), &index));
     }
 
     #[test]

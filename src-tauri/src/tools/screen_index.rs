@@ -102,6 +102,10 @@ pub struct ScreenIndex {
     pub selected_text: Option<String>,
     /// Active browser tab URL (`AXDocument` / `AXWebArea`), if frontmost app is a browser.
     pub active_url: Option<String>,
+    /// Every line read from the pixels, for the check before a click; the model never sees it. In
+    /// `nodes` a longer AX name can replace the text of a control, and a dense page is cut. `None`
+    /// when the pixels were not read.
+    pub screen_text: Option<Vec<ScreenNode>>,
     /// Compact map of visible on-screen windows (`CGWindowList`, <2ms, zero permissions).
     pub open_windows: Vec<ax::OpenWindowSummary>,
 }
@@ -565,14 +569,14 @@ impl ScreenIndex {
     /// `false` for an index built during a click loop from the AX tree alone: it lacks plain text,
     /// so it must not stand in for a full one.
     pub(crate) fn has_ocr_text(&self) -> bool {
-        has_ocr(&self.nodes)
+        self.screen_text.is_some() || has_ocr(&self.nodes)
     }
 
     /// This index with only the controls and the window of a newer AX walk: the text read earlier belongs to an
     /// older screen, so the caller reads the pixels again before a click.
     pub(crate) fn with_controls(&self, elements: &[InteractiveAxElement], window_rect: LogicalRect) -> Self {
         let nodes = merge_and_deduplicate_nodes(&[], elements, window_rect, MAX_INDEX_NODES);
-        Self { nodes, window_rect, ..self.clone() }
+        Self { nodes, window_rect, screen_text: None, ..self.clone() }
     }
 
     /// Every text the user can read at `point`: the nodes under it and whatever is written on the
@@ -605,6 +609,7 @@ impl ScreenIndex {
         };
         self.nodes
             .iter()
+            .chain(self.screen_text.iter().flatten())
             .filter(move |n| {
                 n.rect.contains_point(point)
                     || (n.source == NodeSource::Ocr && control.as_ref().is_some_and(|c| written_on(c, n)))
@@ -1871,6 +1876,8 @@ pub async fn build_screen_index(
 
     let window_title = ax_out.window_title.unwrap_or_default();
     let nodes = merge_and_deduplicate_nodes(&ocr_boxes, &ax_out.elements, container, MAX_INDEX_NODES);
+    let screen_text = (!report.ocr_skipped)
+        .then(|| merge_and_deduplicate_nodes(&ocr_boxes, &[], container, usize::MAX));
     let hovered_node_id = cursor.and_then(|c| find_hovered_node_id(&nodes, c));
     // Text read only for the safety check never reached the model: compare controls with controls.
     let previous = previous.map(|mut prev| {
@@ -1880,7 +1887,7 @@ pub async fn build_screen_index(
         prev
     });
     let mut delta = compute_delta(previous.as_ref(), &front_app, &window_title, &nodes);
-    if previous.as_ref().is_some_and(|prev| prev.has_ocr_text() != has_ocr(&nodes)) {
+    if previous.as_ref().is_some_and(|prev| has_ocr(&prev.nodes) != has_ocr(&nodes)) {
         // One of the two indexes has no OCR text: the difference is the method, not the screen.
         delta.appeared.clear();
         delta.removed.clear();
@@ -1903,6 +1910,7 @@ pub async fn build_screen_index(
         hovered_node_id,
         selected_text,
         active_url,
+        screen_text,
         open_windows,
     }, report))
 }
@@ -2168,6 +2176,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
 
@@ -2222,6 +2231,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
 
@@ -2270,6 +2280,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
 
@@ -2440,6 +2451,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: Some("https://gemini.google.com/app".into()),
+            screen_text: None,
             open_windows: vec![],
         };
 
@@ -2531,6 +2543,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
         for stale in &snap1 {
@@ -2617,6 +2630,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
         store.update(idx, None);
@@ -2691,6 +2705,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
         let prompt = idx.to_dense_prompt_text();
@@ -2755,6 +2770,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
         assert_eq!(ax_needs_ocr(&before, window, Some(&previous), None), Some("ax_unchanged"));

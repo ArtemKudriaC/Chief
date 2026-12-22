@@ -722,6 +722,7 @@ impl ToolSession {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         });
     }
@@ -1496,6 +1497,7 @@ async fn resolve_index_for_overlay(
         hovered_node_id: None,
         selected_text: None,
         active_url: None,
+        screen_text: None,
         open_windows: Vec::new(),
     })
 }
@@ -1925,6 +1927,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: Some("https://gemini.google.com".into()),
+            screen_text: None,
             open_windows: Vec::new(),
         };
         session.set_live_screen_index(dia_idx);
@@ -2026,6 +2029,7 @@ mod tests {
             hovered_node_id: None,
             selected_text: None,
             active_url: None,
+            screen_text: None,
             open_windows: Vec::new(),
         };
         session.set_live_screen_index(tg_idx);
