@@ -1735,6 +1735,29 @@ impl FocusedTextEdit {
     }
 }
 
+/// A web page as the accessibility tree of the browser describes it.
+pub struct Page {
+    pub url: String,
+    pub nodes: Vec<PageNode>,
+}
+
+pub struct PageNode {
+    pub role: String,
+    pub value: String,
+    pub label: String,
+    pub url: String,
+}
+
+pub fn page_nodes(pid: i32, budget: std::time::Duration) -> Option<Page> {
+    #[cfg(target_os = "macos")]
+    return macos_impl::page_nodes(pid, budget);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, budget);
+        None
+    }
+}
+
 /// Read the focused editable field without changing accessibility settings or focus.
 const FOCUS_READ_TIMEOUTS: [f32; 2] = [0.015, 0.25];
 
@@ -3719,6 +3742,76 @@ pub mod macos_impl {
     /// Posts crisp pixel-unit vertical scroll-wheel bursts (`kCGScrollEventUnitPixel`) at `point`.
     pub fn post_pixel_scroll_wheel(point: (i32, i32), total_dy_px: i32) -> Result<()> {
         post_pixel_scroll_wheel_xy(point, 0, total_dy_px)
+    }
+
+    /// The nodes of the page in the focused window, in reading order. Fields the user types into
+    /// are left out with everything inside them.
+    pub fn page_nodes(pid: i32, budget: std::time::Duration) -> Option<super::Page> {
+        const MAX_VISITED: usize = 8_000;
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + budget;
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.25);
+            ensure_enhanced_ax_for_pid(pid, app_el.as_ptr());
+            let window = ax_copy_attr(app_el.as_ptr(), "AXFocusedWindow")?;
+            let attribute_names =
+                ["AXRole", "AXHidden", "AXChildren", "AXValue", "AXDescription", "AXTitle", "AXURL"].map(cf_str);
+            let names = attribute_names.each_ref().map(CfRef::as_ptr);
+            let attributes = CfRef::wrap_owned(CFArrayCreate(
+                ptr::null(), names.as_ptr(), names.len() as isize, &kCFTypeArrayCallBacks,
+            ))?;
+            let mut page: Option<super::Page> = None;
+            let mut stack = vec![(window, false)];
+            let mut visited = 0usize;
+            while let Some((node, in_page)) = stack.pop() {
+                visited += 1;
+                if visited > MAX_VISITED || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let mut values: CFArrayRef = ptr::null();
+                let status =
+                    AXUIElementCopyMultipleAttributeValues(node.as_ptr(), attributes.as_ptr(), 0, &mut values);
+                if status != K_AX_ERROR_SUCCESS {
+                    continue;
+                }
+                let Some(values) = CfRef::wrap_owned(values) else { continue };
+                if CFArrayGetCount(values.as_ptr()) != names.len() as isize {
+                    continue;
+                }
+                let value = |index| CFArrayGetValueAtIndex(values.as_ptr(), index);
+                let text = |index| cf_to_string(value(index)).unwrap_or_default();
+                let role = text(0);
+                if value(1) == kCFBooleanTrue || super::is_text_edit_role(&role) || role == "AXSecureTextField" {
+                    continue;
+                }
+                let url = if CFGetTypeID(value(6)) == CFURLGetTypeID() {
+                    cf_to_string(CFURLGetString(value(6))).unwrap_or_default()
+                } else {
+                    text(6)
+                };
+                if role == "AXWebArea" && page.is_none() {
+                    page = Some(super::Page { url: url.clone(), nodes: Vec::new() });
+                }
+                let in_page = in_page || role == "AXWebArea";
+                if let Some(page) = page.as_mut().filter(|_| in_page) {
+                    let label = Some(text(4)).filter(|label| !label.trim().is_empty()).unwrap_or_else(|| text(5));
+                    page.nodes.push(super::PageNode { role, value: text(3), label, url });
+                }
+                let children = value(2);
+                if !children.is_null() && CFGetTypeID(children) == CFArrayGetTypeID() {
+                    for i in (0..CFArrayGetCount(children)).rev() {
+                        let child = CFArrayGetValueAtIndex(children, i);
+                        if !child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID() {
+                            stack.extend(CfRef::retain(child).map(|child| (child, in_page)));
+                        }
+                    }
+                }
+            }
+            page
+        }
     }
 
     /// Best-effort browser URL lookup via Accessibility without triggering Automation dialogs.

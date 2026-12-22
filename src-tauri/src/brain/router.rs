@@ -2206,7 +2206,7 @@ impl Brain {
                     if let Operation::CaptureScreen(mode) = prepared.operation {
                         match mode {
                             crate::tools::CaptureMode::FrontWindow => {
-                                let (out, hud_label, window_frame) =
+                                let (mut out, hud_label, window_frame) =
                                     crate::tools::screen::run_capture_screen_tool(
                                         crate::tools::screen::ScreenTarget::FrontWindow,
                                         Some(app),
@@ -2226,6 +2226,9 @@ impl Brain {
                                             label: Some(label),
                                         },
                                     );
+                                }
+                                if let Some(page) = self.tools.page_text_for_long_task(&mut tools, Duration::ZERO).await {
+                                    out.content.push(json!({"type": "text", "text": page}));
                                 }
                                 return Ok(out);
                             }

@@ -2,6 +2,7 @@ mod app_ui;
 mod calendar;
 pub mod clip;
 mod cards;
+mod page_text;
 pub mod code;
 pub mod custom;
 pub mod gui;
@@ -410,7 +411,11 @@ impl Registry {
     ) -> Result<Output> {
         let reply = match op {
             Operation::OpenUrl(url) => {
-                shell::open_url(url).await?
+                let opened = shell::open_url(url).await?;
+                match self.page_text_for_long_task(session, std::time::Duration::from_millis(1_500)).await {
+                    Some(page) => format!("{opened}\n{page}"),
+                    None => opened,
+                }
             }
             Operation::OpenApp { name, background } => {
                 crate::privacy::guard_app_name(&name)?;
@@ -527,6 +532,16 @@ impl Registry {
             Operation::Escalate { .. } => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
+    }
+
+    /// In a long task the model gets the page itself, not only its picture.
+    pub async fn page_text_for_long_task(&self, session: &mut ToolSession, at_least: std::time::Duration) -> Option<String> {
+        if !session.long_task {
+            return None;
+        }
+        let page = page_text::read_front_page(at_least, std::time::Duration::from_secs(6)).await?;
+        session.untrusted_content = true;
+        Some(page)
     }
 
     pub async fn run_overlay(
