@@ -1084,16 +1084,24 @@ fn sampler_sleep(capture_took: Duration) -> Duration {
     RING_INTERVAL.saturating_sub(capture_took).max(Duration::from_millis(50))
 }
 
-fn sampler_should_run(phase: crate::state::Phase, ran: Duration) -> bool {
-    phase != crate::state::Phase::Idle && ran < RING_MAX_RUN
+pub(crate) fn sampler_should_run(
+    phase: crate::state::Phase,
+    followup_waiting: bool,
+    ran: Duration,
+) -> bool {
+    phase != crate::state::Phase::Idle && !followup_waiting && ran < RING_MAX_RUN
 }
 
 static SAMPLER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Samples the active display at 2 fps on its own thread while a voice session is active, and
-/// stops (dropping the held frame) as soon as Chief returns to Idle. Nothing runs while idle.
+/// stops (dropping the held frame) as soon as Chief returns to Idle or enters silent follow-up
+/// waiting. Nothing runs while idle or silently waiting for speech.
 pub fn start_frame_sampler(app: &tauri::AppHandle) {
     use tauri::Manager;
+    if app.state::<crate::state::AppState>().followup_waiting() {
+        return;
+    }
     if SAMPLER_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -1104,7 +1112,7 @@ pub fn start_frame_sampler(app: &tauri::AppHandle) {
             let started = Instant::now();
             let state = app.state::<crate::state::AppState>();
             let mut first = true;
-            while sampler_should_run(state.phase(), started.elapsed()) {
+            while sampler_should_run(state.phase(), state.followup_waiting(), started.elapsed()) {
                 let tick = Instant::now();
                 if burst_fps_active() {
                     // The 60 fps burst already streams this display; a cold shot would only slow it.
@@ -1239,9 +1247,13 @@ mod tests {
     #[test]
     fn sampler_runs_only_during_a_session_and_resolution_steps_up_on_retry() {
         use crate::state::Phase;
-        assert!(!sampler_should_run(Phase::Idle, Duration::ZERO));
-        assert!(sampler_should_run(Phase::Listening, Duration::from_secs(1)));
-        assert!(!sampler_should_run(Phase::Acting, RING_MAX_RUN));
+        assert!(!sampler_should_run(Phase::Idle, false, Duration::ZERO));
+        assert!(
+            !sampler_should_run(Phase::Listening, true, Duration::from_secs(1)),
+            "silent open follow-up must capture zero live_capture frames"
+        );
+        assert!(sampler_should_run(Phase::Listening, false, Duration::from_secs(1)));
+        assert!(!sampler_should_run(Phase::Acting, false, RING_MAX_RUN));
         assert_eq!(VisionResolution::for_attempt(0), VisionResolution::Medium);
         assert_eq!(VisionResolution::for_attempt(1), VisionResolution::High);
         assert!(VisionResolution::Medium.max_edge() < VisionResolution::High.max_edge());

@@ -209,10 +209,9 @@ p, h2, h3, pre { margin: 0; }
   animation: orb-idle 3.2s ease-in-out infinite;
 }
 
-/* Listening / Follow-up: live audio-reactive ember-cyan sphere */
+/* Active recording: bright audio-reactive orange sphere */
 .hud[data-mode="listening"]:not(.muted) .orb,
-.hud[data-voice-capture]:not(.muted) .orb,
-.hud[data-followup]:not(.muted) .orb {
+.hud[data-voice-capture]:not([data-followup]):not(.muted) .orb {
   background: radial-gradient(circle at 32% 28%, #fff7ed 0%, #fb923c 44%, #ea580c 100%);
   box-shadow: 0 0 12px rgba(249, 115, 22, 0.65), inset 0 1px 2px rgba(255, 255, 255, 0.7);
   transform: scale(calc(1 + var(--orb-level, 0) * 0.24));
@@ -220,11 +219,23 @@ p, h2, h3, pre { margin: 0; }
 }
 
 .hud[data-mode="listening"]:not(.muted) .orb-halo,
-.hud[data-voice-capture]:not(.muted) .orb-halo,
-.hud[data-followup]:not(.muted) .orb-halo {
+.hud[data-voice-capture]:not([data-followup]):not(.muted) .orb-halo {
   opacity: 0.75;
   background: radial-gradient(circle, rgba(249, 115, 22, 0.42) 0%, transparent 72%);
   transform: scale(calc(1.1 + var(--orb-level, 0) * 0.55));
+}
+
+/* Open session waiting (follow-up): calm amber breathing glow, distinct from standby and active recording */
+.hud[data-followup][data-mode="idle"]:not(.muted) .orb {
+  background: radial-gradient(circle at 34% 30%, #fef3c7 0%, #fbbf24 52%, #d97706 100%);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.5), inset 0 1px 1.5px rgba(255, 255, 255, 0.68);
+  animation: orb-followup 2.6s ease-in-out infinite;
+}
+
+.hud[data-followup][data-mode="idle"]:not(.muted) .orb-halo {
+  opacity: 0.48;
+  background: radial-gradient(circle, rgba(245, 158, 11, 0.34) 0%, transparent 72%);
+  animation: orb-followup-halo 2.6s ease-in-out infinite;
 }
 
 /* Thinking: luminous rotating iridescent orb */
@@ -271,20 +282,20 @@ p, h2, h3, pre { margin: 0; }
   animation: none;
 }
 
-/* Always-On active ready state (subtle luminous cyan-teal aura) */
-.hud[data-always-on="listening"][data-mode="idle"]:not(.muted) .orb {
+/* Always-On active ready state (standby only; never overrides open follow-up or active recording) */
+.hud[data-always-on="listening"][data-mode="idle"]:not([data-followup]):not([data-voice-capture]):not(.muted) .orb {
   background: radial-gradient(circle at 32% 28%, #ecfeff 0%, #38bdf8 52%, #0284c7 100%);
   box-shadow: 0 0 11px rgba(56, 189, 248, 0.5), inset 0 1px 1.5px rgba(255, 255, 255, 0.7);
   animation: orb-idle 2.4s ease-in-out infinite;
 }
 
-.hud[data-always-on="listening"][data-mode="idle"]:not(.muted) .orb-halo {
+.hud[data-always-on="listening"][data-mode="idle"]:not([data-followup]):not([data-voice-capture]):not(.muted) .orb-halo {
   opacity: 0.42;
   background: radial-gradient(circle, rgba(56, 189, 248, 0.32) 0%, transparent 72%);
 }
 
-/* Always-On paused (active call or ambient budget guard) */
-.hud[data-always-on="paused"][data-mode="idle"] .orb {
+/* Always-On paused (active call or ambient budget guard; standby only) */
+.hud[data-always-on="paused"][data-mode="idle"]:not([data-followup]):not([data-voice-capture]) .orb {
   background: radial-gradient(circle at 35% 30%, rgba(254, 243, 199, 0.65), rgba(245, 158, 11, 0.55) 60%, rgba(180, 83, 9, 0.72));
   box-shadow: 0 0 6px rgba(245, 158, 11, 0.25);
   opacity: 0.68;
@@ -321,6 +332,16 @@ p, h2, h3, pre { margin: 0; }
 @keyframes orb-listen {
   0%, 100% { filter: brightness(1); }
   50% { filter: brightness(1.16); }
+}
+
+@keyframes orb-followup {
+  0%, 100% { opacity: 0.96; transform: scale(1); }
+  50% { opacity: 0.72; transform: scale(0.93); }
+}
+
+@keyframes orb-followup-halo {
+  0%, 100% { opacity: 0.52; transform: scale(1.06); }
+  50% { opacity: 0.22; transform: scale(0.96); }
 }
 
 @keyframes orb-act {

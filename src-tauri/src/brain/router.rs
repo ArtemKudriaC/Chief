@@ -633,7 +633,9 @@ impl Brain {
         if should_followup {
             let app_handle = app.clone();
             let gen = state.stop_generation();
-            let grace_ms = (effective_followup_secs.clamp(1, 30) * 1000) as u32;
+            let grace_ms = (effective_followup_secs
+                .clamp(1, crate::config::FOLLOWUP_UNTIL_STOP_SECS)
+                * 1000) as u32;
             tauri::async_runtime::spawn(async move {
                 // Only pause briefly after speaker drain when TTS actually played; in silent mode
                 // arm follow-up immediately with zero artificial delay.

@@ -315,6 +315,8 @@ impl Default for ShortcutConfig {
 }
 
 pub const DEFAULT_INITIAL_PROMPT: &str = "Голосовые команды для macOS на русском языке с названиями программ: Google Meet, Gemini, Dia, Telegram, Cursor, Safari, Finder, Terminal, Google Chrome, Gmail, Slack, Notion, Linear, GitHub, IntelliJ IDEA, VS Code.";
+/// Open follow-up session ("Until Stop") safety fuse: 600s (10 min) of total silence.
+pub const FOLLOWUP_UNTIL_STOP_SECS: u64 = 600;
 const LEGACY_INITIAL_PROMPT: &str = "Русский и English. Google Chat, Gmail, Slack, Telegram, Calendar, Notion, Linear, GitHub, Dia, Google Chrome, Terminal, IntelliJ IDEA, VS Code. Чат, канал, AI Lab Sync, standup, git status, pull request, Cargo, Rust, Tauri, API, JSON, clipboard.";
 
 impl AudioConfig {
@@ -346,7 +348,7 @@ impl Default for AudioConfig {
             tts_voice_en: "en-US-AndrewMultilingualNeural".into(),
             tts_rate: 1.1,
             voice_barge_in: true,
-            voice_followup_secs: 7,
+            voice_followup_secs: FOLLOWUP_UNTIL_STOP_SECS,
             russian_voice: crate::models::RUSSIAN_VOICE.into(),
             english_voice: crate::models::ENGLISH_VOICE.into(),
             min_silence_duration_ms: 700,
@@ -430,7 +432,7 @@ impl Config {
         } else {
             1.1
         };
-        cfg.audio.voice_followup_secs = cfg.audio.voice_followup_secs.min(30);
+        cfg.audio.voice_followup_secs = cfg.audio.voice_followup_secs.min(FOLLOWUP_UNTIL_STOP_SECS);
         cfg.audio.tts_idle_unload_secs = cfg.audio.tts_idle_unload_secs.min(3600);
         cfg.audio.whisper_mode_rms_threshold = if cfg.audio.whisper_mode_rms_threshold.is_finite() {
             cfg.audio.whisper_mode_rms_threshold.clamp(0.0, 0.1)
@@ -648,6 +650,12 @@ mod tests {
         assert!(cfg.audio.whisper_model_path.is_none());
         assert_eq!(cfg.audio.asr_backend, "whisper");
         assert!(!cfg.tts.voice_replies, "voice replies must be silent-by-default on actions");
+        assert_eq!(cfg.audio.voice_followup_secs, FOLLOWUP_UNTIL_STOP_SECS);
+        assert!((cfg.audio.always_on_min_rms_db - (-46.0)).abs() < 1e-6);
+        assert_eq!(
+            Config::parse("[audio]\nvoice_followup_secs = 9999\n").unwrap().audio.voice_followup_secs,
+            FOLLOWUP_UNTIL_STOP_SECS
+        );
         assert_eq!(cfg.ui.cursor_glide_ms, 160);
         assert_eq!(Config::parse("[ui]\ncursor_glide_ms = 0\n").unwrap().ui.cursor_glide_ms, 0);
         assert_eq!(Config::parse("[ui]\ncursor_glide_ms = 5000\n").unwrap().ui.cursor_glide_ms, 400);

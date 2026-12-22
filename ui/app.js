@@ -124,7 +124,8 @@ function waveTick(time) {
 }
 
 function syncWave() {
-  const voice = phase === "speaking" || ((phase === "listening" || voiceCapture || followUpActive) && micEnabled);
+  const activeCapture = (phase === "listening" || (voiceCapture && !followUpActive)) && micEnabled;
+  const voice = phase === "speaking" || activeCapture;
   if (voice && !reducedMotion.matches) {
     if (!raf) raf = requestAnimationFrame(waveTick);
     return;
@@ -142,7 +143,9 @@ reducedMotion.addEventListener("change", syncWave);
 function applyPill(event) {
   pill = window.ChiefPill.reduce(pill, event, performance.now());
   hud.dataset.mode = pill.mode;
-  const titleText = pill.label || (followUpActive && pill.mode === "idle" ? "Listening…" : `Chief (${phase})`);
+  const titleText = pill.label || (followUpActive && pill.mode === "idle"
+    ? "Session open — waiting for you (Stop / Esc)"
+    : `Chief (${phase})`);
   if (orbButton) {
     orbButton.title = titleText;
     orbButton.setAttribute("aria-label", titleText);
@@ -214,8 +217,16 @@ function syncContent() {
     invoke("hud_caption", { visible: captionShown }).catch(console.error);
     queueResize();
   }
-  const active = pill.mode === "listening" || pill.mode === "working" || pill.mode === "speaking" || voiceCapture || followUpActive;
-  stopButton.hidden = !active && !hasConfirmCard();
+  const { stopVisible } = window.ChiefPill.visualState({
+    mode: pill.mode,
+    phase,
+    followUpActive,
+    voiceCapture,
+    alwaysOn: hud.dataset.alwaysOn || "off",
+    micEnabled,
+    hasConfirmCard: hasConfirmCard(),
+  });
+  stopButton.hidden = !stopVisible;
   syncDismissTimer();
   syncScrollEdges();
 }

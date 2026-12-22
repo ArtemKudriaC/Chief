@@ -491,7 +491,8 @@ pub fn settings_save_voice(
         }
         config.audio.tts_rate = clamped_rate;
         config.audio.voice_barge_in = voice_barge_in;
-        config.audio.voice_followup_secs = voice_followup_secs.min(30);
+        config.audio.voice_followup_secs =
+            voice_followup_secs.min(crate::config::FOLLOWUP_UNTIL_STOP_SECS);
     })
     .map_err(ui_error)?;
     let audio_cfg = live.get().audio;

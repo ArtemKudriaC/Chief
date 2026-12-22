@@ -97,6 +97,9 @@ pub struct AppState {
     pub cancel: Arc<AtomicBool>,
     pub mic_enabled: AtomicBool,
     voice_turn_active: AtomicBool,
+    /// True while an open follow-up window is silently waiting for speech onset.
+    /// Keeps `live_capture`'s 2 fps frame sampler stopped until the user actually speaks.
+    followup_waiting: AtomicBool,
     /// Today's Anthropic spend in hundredths of a cent (fed by brain/budget.rs in Phase 2).
     spend_today_centi_cents: AtomicU64,
     pub config: Config,
@@ -114,6 +117,7 @@ impl AppState {
             cancel: Arc::new(AtomicBool::new(false)),
             mic_enabled: AtomicBool::new(config.audio.enabled),
             voice_turn_active: AtomicBool::new(false),
+            followup_waiting: AtomicBool::new(false),
             spend_today_centi_cents: AtomicU64::new(0),
             config,
         }
@@ -174,6 +178,9 @@ impl AppState {
             if *cur == Phase::Idle && next != Phase::Idle {
                 self.cancel.store(false, Ordering::SeqCst);
             }
+            if next != Phase::Listening {
+                self.followup_waiting.store(false, Ordering::Release);
+            }
             *cur = next;
             Ok(next)
         } else {
@@ -185,6 +192,9 @@ impl AppState {
         let mut current = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancel.load(Ordering::SeqCst) || !current.can_go(next) {
             return Err(*current);
+        }
+        if next != Phase::Listening {
+            self.followup_waiting.store(false, Ordering::Release);
         }
         *current = next;
         Ok(next)
@@ -199,10 +209,19 @@ impl AppState {
         self.voice_turn_active.load(Ordering::Acquire)
     }
 
+    pub fn set_followup_waiting(&self, waiting: bool) {
+        self.followup_waiting.store(waiting, Ordering::Release);
+    }
+
+    pub fn followup_waiting(&self) -> bool {
+        self.followup_waiting.load(Ordering::Acquire)
+    }
+
     pub fn cancel_all(&self) -> u64 {
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         self.cancel.store(true, Ordering::SeqCst);
         self.voice_turn_active.store(false, Ordering::Release);
+        self.followup_waiting.store(false, Ordering::Release);
         if let Some(token) = self
             .active_turn_token
             .lock()

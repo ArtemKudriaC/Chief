@@ -146,7 +146,10 @@ pub struct SpeechTracker {
     pre_roll: VecDeque<f32>,
     pre_roll_cap: usize,
     speech_buf: Vec<f32>,
+    /// Samples recorded since speech onset (bounded by `MAX_CAPTURE`).
     frames: usize,
+    /// Silence samples waited before speech onset (bounded by `grace_samples`).
+    wait_samples: usize,
     speech_started: bool,
     silence_after_speech: usize,
     min_silence_samples: usize,
@@ -163,6 +166,7 @@ impl SpeechTracker {
             pre_roll_cap,
             speech_buf: Vec::new(),
             frames: 0,
+            wait_samples: 0,
             speech_started: false,
             silence_after_speech: 0,
             min_silence_samples: ms_to_samples(min_silence_duration_ms.clamp(250, 4000)),
@@ -174,6 +178,7 @@ impl SpeechTracker {
         self.pre_roll.clear();
         self.speech_buf.clear();
         self.frames = 0;
+        self.wait_samples = 0;
         self.speech_started = false;
         self.silence_after_speech = 0;
         self.grace_samples = ms_to_samples(grace_ms);
@@ -198,6 +203,7 @@ impl SpeechTracker {
         self.speech_buf.clear();
         self.speech_buf.extend_from_slice(preroll);
         self.frames = preroll.len();
+        self.wait_samples = 0;
         self.speech_started = true;
         self.silence_after_speech = 0;
     }
@@ -219,6 +225,7 @@ impl SpeechTracker {
         }
         self.speech_started = false;
         self.frames = 0;
+        self.wait_samples = 0;
         self.pre_roll.clear();
         let mut audio = std::mem::take(&mut self.speech_buf);
         let trailing_pad = ms_to_samples(TRAILING_PAD_MS);
@@ -277,20 +284,27 @@ impl SpeechTracker {
     }
 
     pub fn push(&mut self, frame: &[f32], vad_detected: bool, vad_segment_ready: bool) -> Utterance {
-        self.frames += frame.len();
         if !self.speech_started {
             if vad_detected {
                 self.speech_started = true;
+                self.wait_samples = 0;
+                self.frames = self.pre_roll.len() + frame.len();
                 self.silence_after_speech = 0;
                 self.speech_buf.reserve(self.pre_roll.len() + frame.len());
                 self.speech_buf.extend(self.pre_roll.drain(..));
                 self.speech_buf.extend_from_slice(frame);
             } else {
+                self.wait_samples += frame.len();
                 let excess = (self.pre_roll.len() + frame.len()).saturating_sub(self.pre_roll_cap);
                 self.pre_roll.drain(..excess.min(self.pre_roll.len()));
                 self.pre_roll.extend(frame.iter().copied());
+                if self.wait_samples >= self.grace_samples {
+                    return Utterance::Empty;
+                }
+                return Utterance::Waiting;
             }
         } else {
+            self.frames += frame.len();
             self.speech_buf.extend_from_slice(frame);
             if vad_detected {
                 self.silence_after_speech = 0;
@@ -300,9 +314,8 @@ impl SpeechTracker {
         }
 
         let capped = self.frames >= MAX_CAPTURE;
-        let hangover_elapsed =
-            self.speech_started && self.silence_after_speech >= self.min_silence_samples;
-        if self.speech_started && (vad_segment_ready || hangover_elapsed || capped) {
+        let hangover_elapsed = self.silence_after_speech >= self.min_silence_samples;
+        if vad_segment_ready || hangover_elapsed || capped {
             let mut audio = std::mem::take(&mut self.speech_buf);
             // Trim excess trailing silence while keeping a ~250ms natural tail pad.
             let trailing_pad = ms_to_samples(TRAILING_PAD_MS);
@@ -312,11 +325,7 @@ impl SpeechTracker {
             }
             return Utterance::Speech(audio);
         }
-        if capped || (!self.speech_started && self.frames >= self.grace_samples) {
-            Utterance::Empty
-        } else {
-            Utterance::Waiting
-        }
+        Utterance::Waiting
     }
 }
 
@@ -447,7 +456,7 @@ impl Endpoint {
         let boosted = boost_quiet_frame_for_vad(frame);
         self.vad.accept_waveform(&boosted);
         let detected = self.vad.detected();
-        let capped = self.tracker.frames + frame.len() >= MAX_CAPTURE;
+        let capped = self.tracker.speech_started && self.tracker.frames + frame.len() >= MAX_CAPTURE;
         if capped {
             self.vad.flush();
         }
@@ -695,5 +704,57 @@ mod tests {
         );
         assert!(idle_ms >= 700, "idle hangover must stay ~700ms, got {idle_ms}ms");
         assert!(barge_ms < idle_ms);
+    }
+
+    #[test]
+    fn long_silence_before_speech_does_not_consume_max_capture_budget() {
+        let mut tracker = SpeechTracker::new(700, 600_000);
+        let quiet = vec![0.0_f32; 512]; // 32ms per block
+        let preroll = vec![0.03_f32; 512];
+        let speech = vec![0.15_f32; 512];
+
+        // 60s of silence (> MAX_CAPTURE = 24s) must stay Waiting in an open 600s session.
+        let blocks_60s = (RATE as usize * 60) / 512;
+        for _ in 0..blocks_60s {
+            assert_eq!(tracker.push(&quiet, false, false), Utterance::Waiting);
+        }
+        assert!(!tracker.speech_started());
+
+        // Tag the last pre-roll frame before speech onset.
+        assert_eq!(tracker.push(&preroll, false, false), Utterance::Waiting);
+
+        // 10s of continuous speech after 60s silence must NOT be prematurely cut by MAX_CAPTURE.
+        let blocks_10s = (RATE as usize * 10) / 512;
+        for _ in 0..blocks_10s {
+            assert_eq!(tracker.push(&speech, true, false), Utterance::Waiting);
+        }
+        assert!(tracker.speech_started());
+
+        // 700ms trailing silence finishes the full ~10s utterance with pre-roll intact.
+        let mut emitted = None;
+        for _ in 0..30 {
+            if let Utterance::Speech(audio) = tracker.push(&quiet, false, false) {
+                emitted = Some(audio);
+                break;
+            }
+        }
+        let audio = emitted.expect("10s utterance after 60s silence must complete cleanly");
+        assert!(audio.len() >= RATE as usize * 10, "got {} samples", audio.len());
+        assert!(
+            audio.iter().take(512 * 15).any(|&s| (s - 0.03).abs() < 1e-6),
+            "pre-roll marker must survive long silence"
+        );
+
+        // Safety fuse: 600s of pure silence still expires cleanly with Utterance::Empty.
+        tracker.reset_with_grace(600_000);
+        let blocks_600s = (RATE as usize * 600).div_ceil(512);
+        let mut expired = false;
+        for _ in 0..=blocks_600s {
+            if tracker.push(&quiet, false, false) == Utterance::Empty {
+                expired = true;
+                break;
+            }
+        }
+        assert!(expired, "600s safety fuse must close an abandoned silent session");
     }
 }

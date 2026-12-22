@@ -11,7 +11,7 @@ use crate::brain::turn_gate::{self, Classification};
 
 /// Default local VAD proximity floor in dBFS. Distant room voices quieter than this are
 /// dropped locally before opening ElevenLabs WebSocket or starting `live_capture`.
-pub const DEFAULT_ALWAYS_ON_MIN_RMS_DB: f32 = -34.0;
+pub const DEFAULT_ALWAYS_ON_MIN_RMS_DB: f32 = -46.0;
 
 /// Ambient budget guard window (5 minutes).
 pub const AMBIENT_BUDGET_WINDOW: Duration = Duration::from_secs(300);
@@ -643,9 +643,13 @@ mod tests {
 
     #[test]
     fn proximity_gate_drops_quiet_room_speech_locally_before_cloud_socket() {
-        // -40 dBFS (~0.01 linear) is quieter than -34 dBFS -> dropped locally.
-        let (passed_quiet, db_quiet) = passes_proximity_gate(0.01, DEFAULT_ALWAYS_ON_MIN_RMS_DB);
+        // -52 dBFS (~0.0025 linear) is quieter than -46 dBFS -> dropped locally.
+        let (passed_quiet, db_quiet) = passes_proximity_gate(0.0025, DEFAULT_ALWAYS_ON_MIN_RMS_DB);
         assert!(!passed_quiet, "distant voice ({db_quiet:.1} dB) must be dropped locally");
+        // -42.9 dBFS (~0.00716 linear, quiet normal speech on MacBook Pro mic) -> passes at -46.0 dBFS.
+        let quiet_user_rms = 10.0_f32.powf(-42.9 / 20.0);
+        let (passed_soft, db_soft) = passes_proximity_gate(quiet_user_rms, DEFAULT_ALWAYS_ON_MIN_RMS_DB);
+        assert!(passed_soft, "user voice at {db_soft:.1} dB must pass -46.0 dBFS gate");
         // -24 dBFS (~0.063 linear) is close user speech -> passes.
         let (passed_close, db_close) = passes_proximity_gate(0.063, DEFAULT_ALWAYS_ON_MIN_RMS_DB);
         assert!(passed_close, "near-field voice ({db_close:.1} dB) must pass");

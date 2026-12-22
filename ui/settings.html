@@ -419,15 +419,17 @@
             <div class="setting-row">
               <div class="row-info">
                 <label class="row-label" for="voice-followup-secs">Follow-up window</label>
-                <span class="row-desc">Keep listening briefly after voice replies without pressing ⌥Space</span>
+                <span class="row-desc">Keep conversation open after a command without pressing ⌥Space ($0 in silence)</span>
               </div>
               <div class="row-control">
                 <div class="select-wrap select-compact">
                   <select id="voice-followup-secs">
                     <option value="0">Off</option>
                     <option value="5">5s</option>
-                    <option value="7">7s</option>
                     <option value="10">10s</option>
+                    <option value="20">20s</option>
+                    <option value="30">30s</option>
+                    <option value="600">Until Stop</option>
                   </select>
                   <svg class="select-chevron" aria-hidden="true" fill="currentColor"><use href="#ico-chevron" /></svg>
                 </div>

@@ -1301,9 +1301,9 @@ async function refresh(catalogOnly = false) {
   voiceState.rate = Number.isFinite(config.audio.tts_rate) ? config.audio.tts_rate : 1.1;
   $("#tts-provider").value = voiceState.provider;
   $("#voice-barge-in").checked = config.audio.voice_barge_in !== false;
-  const fSecs = Number.isFinite(config.audio.voice_followup_secs) ? config.audio.voice_followup_secs : 7;
-  const validFollowup = ["0", "5", "7", "10"];
-  $("#voice-followup-secs").value = validFollowup.includes(String(fSecs)) ? String(fSecs) : "7";
+  const fSecs = Number.isFinite(config.audio.voice_followup_secs) ? config.audio.voice_followup_secs : 600;
+  const validFollowup = ["0", "5", "10", "20", "30", "600"];
+  $("#voice-followup-secs").value = validFollowup.includes(String(fSecs)) ? String(fSecs) : "600";
   syncVoiceUI();
 
   shortcuts.ptt = config.shortcuts.push_to_talk || "";

@@ -100,7 +100,40 @@
     return Math.min(20000, Math.max(5000, 3000 + chars * 45));
   }
 
-  const api = { STOP_LABEL, STOP_MS, NOTICE_MS, initial, reduce, captionDismissMs };
+  /**
+   * Resolves the pill's semantic visual state and Stop-button visibility so
+   * standby, open follow-up waiting, and active recording stay strictly distinct
+   * even when Always-On listening is enabled.
+   */
+  function visualState({
+    mode = "idle",
+    phase = "idle",
+    followUpActive = false,
+    voiceCapture = false,
+    alwaysOn = "off",
+    micEnabled = true,
+    hasConfirmCard = false,
+  } = {}) {
+    const stopVisible = Boolean(
+      mode === "listening" || mode === "working" || mode === "speaking" || voiceCapture || followUpActive || hasConfirmCard,
+    );
+    if (mode === "stopped") return { visual: "stopped", stopVisible };
+    if (phase === "thinking") return { visual: "thinking", stopVisible };
+    if (phase === "acting") return { visual: "acting", stopVisible };
+    if (phase === "speaking" || mode === "speaking") return { visual: "speaking", stopVisible };
+    if (!micEnabled) return { visual: "muted", stopVisible };
+    if (mode === "listening" || (voiceCapture && !followUpActive)) {
+      return { visual: "recording", stopVisible };
+    }
+    if (followUpActive && mode === "idle") {
+      return { visual: "followup_waiting", stopVisible };
+    }
+    if (alwaysOn === "listening") return { visual: "always_on", stopVisible };
+    if (alwaysOn === "paused") return { visual: "always_on_paused", stopVisible };
+    return { visual: "standby", stopVisible };
+  }
+
+  const api = { STOP_LABEL, STOP_MS, NOTICE_MS, initial, reduce, captionDismissMs, visualState };
   if (typeof module === "object" && module.exports) module.exports = api;
   else global.ChiefPill = api;
 })(typeof window === "undefined" ? globalThis : window);

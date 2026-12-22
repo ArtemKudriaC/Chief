@@ -2,6 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const pill = require("./pill.js");
 
 function run(events, start = pill.initial()) {
@@ -87,4 +89,73 @@ test("a memory notice shows for 2 s, survives the turn ending, and yields to lis
   let t = run([[{ type: "notice", text: "Забыл: Browser: Dia" }, 0], [{ type: "state", phase: "listening" }, 500]]);
   assert.equal(t.mode, "listening");
   assert.equal(run([[{ type: "notice", text: "  " }, 0]]).mode, "idle");
+});
+
+test("pill visual states separate standby, open follow-up waiting, and active recording with Stop visibility", () => {
+  // Standby (Always-On off): gray orb, Stop hidden.
+  assert.deepEqual(
+    pill.visualState({ mode: "idle", phase: "idle", alwaysOn: "off" }),
+    { visual: "standby", stopVisible: false },
+  );
+
+  // Standby (Always-On listening): cyan orb, Stop hidden.
+  assert.deepEqual(
+    pill.visualState({ mode: "idle", phase: "idle", alwaysOn: "listening" }),
+    { visual: "always_on", stopVisible: false },
+  );
+
+  // Open session waiting for user speech: distinct amber waiting state + Stop button visible,
+  // even when Always-On is active and voiceCapture is set.
+  assert.deepEqual(
+    pill.visualState({
+      mode: "idle",
+      phase: "idle",
+      followUpActive: true,
+      voiceCapture: true,
+      alwaysOn: "listening",
+    }),
+    { visual: "followup_waiting", stopVisible: true },
+  );
+
+  // Active speech recording: bright orange audio-reactive state + Stop button visible.
+  assert.deepEqual(
+    pill.visualState({
+      mode: "listening",
+      phase: "listening",
+      followUpActive: false,
+      voiceCapture: true,
+      alwaysOn: "listening",
+    }),
+    { visual: "recording", stopVisible: true },
+  );
+});
+
+test("style.css isolates Always-On standby from open follow-up waiting and active recording", () => {
+  const css = fs.readFileSync(path.join(__dirname, "style.css"), "utf8");
+
+  // Always-On standby rules MUST exclude open follow-up and active capture so they never paint over them.
+  assert.match(
+    css,
+    /\.hud\[data-always-on="listening"\]\[data-mode="idle"\]:not\(\[data-followup\]\):not\(\[data-voice-capture\]\):not\(\.muted\)\s+\.orb\b/,
+  );
+  assert.match(
+    css,
+    /\.hud\[data-always-on="listening"\]\[data-mode="idle"\]:not\(\[data-followup\]\):not\(\[data-voice-capture\]\):not\(\.muted\)\s+\.orb-halo\b/,
+  );
+  assert.match(
+    css,
+    /\.hud\[data-always-on="paused"\]\[data-mode="idle"\]:not\(\[data-followup\]\):not\(\[data-voice-capture\]\)\s+\.orb\b/,
+  );
+
+  // Open follow-up waiting has its own calm amber breathing rule distinct from active recording.
+  assert.match(
+    css,
+    /\.hud\[data-followup\]\[data-mode="idle"\]:not\(\.muted\)\s+\.orb\s*\{[^}]*orb-followup\b/s,
+  );
+
+  // Active voice-capture orange rule excludes silent follow-up waiting.
+  assert.match(
+    css,
+    /\.hud\[data-voice-capture\]:not\(\[data-followup\]\):not\(\.muted\)\s+\.orb\b/,
+  );
 });

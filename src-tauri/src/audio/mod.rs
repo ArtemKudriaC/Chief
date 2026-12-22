@@ -62,6 +62,8 @@ enum Control {
     FollowUp {
         grace_ms: u32,
         metrics: Option<Arc<VoiceTurnMetrics>>,
+        deadline: Option<Instant>,
+        expected_generation: Option<u64>,
     },
     BargeInListen,
     /// A HUD mic click while Chief is already listening: send what was said, or close the
@@ -210,7 +212,12 @@ impl RuntimeAudio {
     /// Triggers a bounded follow-up listening window of `grace_ms` milliseconds.
     pub fn follow_up_with_grace(&self, grace_ms: u32, metrics: Option<Arc<VoiceTurnMetrics>>) {
         if let Some(audio) = &*self.current.lock().unwrap_or_else(|e| e.into_inner()) {
-            let _ = audio.mic.send(Control::FollowUp { grace_ms, metrics });
+            let _ = audio.mic.send(Control::FollowUp {
+                grace_ms,
+                metrics,
+                deadline: None,
+                expected_generation: None,
+            });
         } else if let Some(m) = metrics {
             m.log_followup_end("error");
         }
@@ -388,6 +395,11 @@ struct Recording {
     whisper_mode: bool,
     ptt_active_rms: f32,
     input_source: always_on::InputSource,
+    /// Remaining deadline of an open follow-up session, if this utterance started inside one.
+    followup_deadline: Option<Instant>,
+    /// `AppState::stop_generation()` at capture time, so an explicit Stop/Esc/Cancel during STT
+    /// prevents the worker from re-arming the follow-up window.
+    stop_generation: u64,
 }
 
 /// Computes active-speech RMS over the top 50% loudest 20ms frames in a raw capture buffer,
@@ -670,7 +682,10 @@ fn capture_loop(
     let mut target = None;
     let mut held = None::<Vec<f32>>;
     let mut push_started_at: Option<Instant> = None;
+    let mut push_toggles_followup = false;
     let mut in_followup = false;
+    let mut followup_deadline: Option<Instant> = None;
+    let mut utterance_followup_deadline: Option<Instant> = None;
     let mut followup_metrics: Option<Arc<VoiceTurnMetrics>> = None;
     let mut last_sequence: Option<u64> = None;
     let mut level_at = Instant::now() - LEVEL_INTERVAL;
@@ -796,12 +811,29 @@ fn capture_loop(
                                 .unwrap_or_else(|e| e.into_inner());
                             rt.filter.reset();
                         }
+                        let silent_followup = in_followup
+                            && matches!(target, Some(Target::Turn(_)))
+                            && !detectors.as_ref().is_some_and(|(_, ep)| ep.speech_started());
+                        if silent_followup {
+                            // Short tap closes the open follow-up session cleanly (zero flash/chime/WS);
+                            // holding past SHORT_TAP_MAX seamlessly promotes to walkie-talkie PTT.
+                            held = Some(Vec::new());
+                            push_started_at = Some(Instant::now());
+                            push_toggles_followup = true;
+                            continue;
+                        }
                         if in_followup {
                             in_followup = false;
+                            followup_deadline = None;
+                            utterance_followup_deadline = None;
+                            state.set_followup_waiting(false);
                             if let Some(m) = followup_metrics.take() {
                                 m.log_followup_end("cancelled");
                             }
                             hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        } else {
+                            followup_deadline = None;
+                            utterance_followup_deadline = None;
                         }
                         barge_in_gate.reset();
                         playback.set_duck(false);
@@ -851,86 +883,141 @@ fn capture_loop(
                         let was_short_tap = push_started_at
                             .take()
                             .is_some_and(|t| t.elapsed() < SHORT_TAP_MAX);
+                        let toggled_followup = std::mem::take(&mut push_toggles_followup);
                         if let Some(samples) = held.take() {
-                            if was_short_tap
-                                && target.is_some()
-                                && !state.cancel.load(Ordering::Acquire)
-                                && state.mic_enabled()
-                            {
-                                // Short tap on Option+Space: stay in hands-free VAD listening mode
-                                // (no walkie-talkie hold required) and prewarm TTS sidecar if enabled.
-                                if config.tts_active() {
-                                    playback.prewarm_sidecar();
-                                }
-                                // The cloud session streamed the held buffer from the key press; the VAD
-                                // recording starts later, so `finish` would never reuse it and the phrase
-                                // would go out twice. Drop it (billed) and stream again from speech onset.
-                                let billed = partial_gate.restart_cloud();
-                                if billed > 0.0 {
-                                    bill_cloud_seconds(&app, partial_gate.cloud.as_deref(), billed);
-                                }
-                                if let Some((wake, endpoint)) = &mut detectors {
-                                    wake.reset();
-                                    endpoint.reset_with_grace(DEFAULT_GRACE_MS);
-                                    for chunk in samples.chunks(FRAME) {
-                                        let _ = endpoint.accept(chunk);
+                            match followup_push_release_action(toggled_followup, was_short_tap) {
+                                FollowUpPushRelease::CloseSession => {
+                                    tracing::info!(reason = "hotkey_toggle_off", "capture_window_closed");
+                                    if in_followup {
+                                        in_followup = false;
+                                        followup_deadline = None;
+                                        utterance_followup_deadline = None;
+                                        state.set_followup_waiting(false);
+                                        if let Some(m) = followup_metrics.take() {
+                                            m.log_followup_end("cancelled");
+                                        }
+                                        hud::emit(&app, ChiefEvent::FollowUp { active: false });
                                     }
-                                }
-                            } else {
-                                partial_gate.reset_and_abort();
-                                let (whisper_mode, active_rms) = detect_ptt_whisper_mode(
-                                    &samples,
-                                    true,
-                                    config.whisper_mode_rms_threshold,
-                                );
-                                if samples.len() >= capture::RATE as usize / 6
-                                    && active_rms >= MIN_PTT_RMS
-                                    && !state.cancel.load(Ordering::Acquire)
-                                    && state.mic_enabled()
-                                {
-                                    let is_turn = matches!(target, Some(Target::Turn(_)));
-                                    let meta = capture_meta(duplex.as_ref());
-                                    if is_turn && !whisper_mode && config.tts_active() {
-                                        playback.prewarm_sidecar();
-                                    }
-                                    submit_recording(
-                                        &app,
-                                        &utterances,
-                                        target.take(),
-                                        samples,
-                                        meta,
-                                        whisper_mode,
-                                        active_rms,
-                                        always_on::InputSource::Hotkey,
-                                        &mut rms_meter,
-                                    );
-                                    barge_in_gate.reset();
+                                    partial_gate.reset_and_abort();
+                                    finish_capture(&app, target.take(), &mut rms_meter);
+                                    teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
                                     if let Some((wake, endpoint)) = &mut detectors {
                                         wake.reset();
                                         endpoint.reset();
                                     }
-                                    if is_turn && !whisper_mode && config.tts_active() {
-                                        ensure_duplex(
-                                            &mut duplex,
-                                            &mut cpal_stream,
-                                            &playback,
-                                            &vpio_mic_tx,
-                                            &vpio_mic_rx,
-                                            &frames_rx,
-                                        );
-                                        vpio_bypassed = true;
+                                }
+                                FollowUpPushRelease::StartHandsFreeVad
+                                    if target.is_some()
+                                        && !state.cancel.load(Ordering::Acquire)
+                                        && state.mic_enabled() =>
+                                {
+                                    // Short tap on Option+Space: stay in hands-free VAD listening mode
+                                    // (no walkie-talkie hold required) and prewarm TTS sidecar if enabled.
+                                    if config.tts_active() {
+                                        playback.prewarm_sidecar();
                                     }
-                                } else {
-                                    finish_capture(&app, target.take(), &mut rms_meter);
-                                    teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                                    // The cloud session streamed the held buffer from the key press; the VAD
+                                    // recording starts later, so `finish` would never reuse it and the phrase
+                                    // would go out twice. Drop it (billed) and stream again from speech onset.
+                                    let billed = partial_gate.restart_cloud();
+                                    if billed > 0.0 {
+                                        bill_cloud_seconds(&app, partial_gate.cloud.as_deref(), billed);
+                                    }
+                                    if let Some((wake, endpoint)) = &mut detectors {
+                                        wake.reset();
+                                        endpoint.reset_with_grace(DEFAULT_GRACE_MS);
+                                        for chunk in samples.chunks(FRAME) {
+                                            let _ = endpoint.accept(chunk);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if in_followup {
+                                        in_followup = false;
+                                        followup_deadline = None;
+                                        utterance_followup_deadline = None;
+                                        state.set_followup_waiting(false);
+                                        if let Some(m) = followup_metrics.take() {
+                                            m.log_followup_end("cancelled");
+                                        }
+                                        hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                                    }
+                                    partial_gate.reset_and_abort();
+                                    let (whisper_mode, active_rms) = detect_ptt_whisper_mode(
+                                        &samples,
+                                        true,
+                                        config.whisper_mode_rms_threshold,
+                                    );
+                                    if samples.len() >= capture::RATE as usize / 6
+                                        && active_rms >= MIN_PTT_RMS
+                                        && !state.cancel.load(Ordering::Acquire)
+                                        && state.mic_enabled()
+                                    {
+                                        let is_turn = matches!(target, Some(Target::Turn(_)));
+                                        let meta = capture_meta(duplex.as_ref());
+                                        if is_turn && !whisper_mode && config.tts_active() {
+                                            playback.prewarm_sidecar();
+                                        }
+                                        submit_recording(
+                                            &app,
+                                            &utterances,
+                                            target.take(),
+                                            samples,
+                                            meta,
+                                            whisper_mode,
+                                            active_rms,
+                                            always_on::InputSource::Hotkey,
+                                            None,
+                                            &mut rms_meter,
+                                        );
+                                        barge_in_gate.reset();
+                                        if let Some((wake, endpoint)) = &mut detectors {
+                                            wake.reset();
+                                            endpoint.reset();
+                                        }
+                                        if is_turn && !whisper_mode && config.tts_active() {
+                                            ensure_duplex(
+                                                &mut duplex,
+                                                &mut cpal_stream,
+                                                &playback,
+                                                &vpio_mic_tx,
+                                                &vpio_mic_rx,
+                                                &frames_rx,
+                                            );
+                                            vpio_bypassed = true;
+                                        }
+                                    } else {
+                                        finish_capture(&app, target.take(), &mut rms_meter);
+                                        teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
+                                    }
                                 }
                             }
                         }
                     }
-                    Ok(Control::FollowUp { grace_ms, metrics }) => {
+                    Ok(Control::FollowUp {
+                        grace_ms,
+                        metrics,
+                        deadline,
+                        expected_generation,
+                    }) => {
+                        let gen_ok = expected_generation
+                            .is_none_or(|expected| state.stop_generation() == expected);
+                        let (effective_grace_ms, effective_deadline) = match deadline {
+                            Some(existing) => {
+                                let rem = existing.saturating_duration_since(Instant::now()).as_millis();
+                                (rem.min(u128::from(u32::MAX)) as u32, existing)
+                            }
+                            None => (
+                                grace_ms,
+                                Instant::now() + Duration::from_millis(u64::from(grace_ms)),
+                            ),
+                        };
                         let can_arm = held.is_none()
                             && target.is_none()
                             && state.mic_enabled()
+                            && !state.cancel.load(Ordering::Acquire)
+                            && gen_ok
+                            && effective_grace_ms > 0
                             && (duplex.is_some() || cpal_stream.is_some());
                         if !can_arm {
                             if let Some(m) = metrics {
@@ -978,6 +1065,13 @@ fn capture_loop(
                         target = begin_capture(&app, "follow_up");
                         if target.is_some() {
                             in_followup = true;
+                            followup_deadline = Some(effective_deadline);
+                            utterance_followup_deadline = None;
+                            tracing::info!(
+                                grace_ms = effective_grace_ms,
+                                reopened = deadline.is_some(),
+                                "followup_window_opened"
+                            );
                             if let Some(m) = &metrics {
                                 m.mark_followup_armed();
                             }
@@ -987,7 +1081,7 @@ fn capture_loop(
                             level_at = Instant::now() - LEVEL_INTERVAL;
                             if let Some((wake, endpoint)) = &mut detectors {
                                 wake.reset();
-                                endpoint.reset_with_grace(grace_ms);
+                                endpoint.reset_with_grace(effective_grace_ms);
                                 if let Some(preroll) = &tail_preroll {
                                     tracing::info!(preroll_samples = preroll.len(), "Follow-up keeps speech from the TTS tail");
                                     endpoint.seed_followup_preroll(preroll);
@@ -1070,6 +1164,11 @@ fn capture_loop(
                     }
                     Ok(Control::CancelFollowUp) if in_followup => {
                         in_followup = false;
+                        followup_deadline = None;
+                        utterance_followup_deadline = None;
+                        push_toggles_followup = false;
+                        held = None;
+                        state.set_followup_waiting(false);
                         if let Some(m) = followup_metrics.take() {
                             m.log_followup_end("cancelled");
                         }
@@ -1085,10 +1184,16 @@ fn capture_loop(
                     Ok(Control::EndVoiceSession) => {
                         if in_followup {
                             in_followup = false;
+                            followup_deadline = None;
+                            utterance_followup_deadline = None;
+                            state.set_followup_waiting(false);
                             if let Some(m) = followup_metrics.take() {
                                 m.log_followup_end("cancelled");
                             }
                             hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        } else {
+                            followup_deadline = None;
+                            utterance_followup_deadline = None;
                         }
                         if target.is_none() && held.is_none() && !playback.is_speaking() {
                             teardown_duplex(&mut duplex, &playback, &mut barge_in_gate, &vpio_mic_rx);
@@ -1211,11 +1316,13 @@ fn capture_loop(
                 if !state.mic_enabled() {
                     if in_followup {
                         in_followup = false;
+                        state.set_followup_waiting(false);
                         if let Some(m) = followup_metrics.take() {
                             m.log_followup_end("cancelled");
                         }
                         hud::emit(&app, ChiefEvent::FollowUp { active: false });
                     }
+                    push_toggles_followup = false;
                     held = None;
                     cpal_stream = None;
                     while frames_rx.try_recv().is_ok() {}
@@ -1241,6 +1348,7 @@ fn capture_loop(
                     }
                     tracing::warn!(%error, "Chief microphone disconnected");
                     cpal_stream = None;
+                    push_toggles_followup = false;
                     held = None;
                     last_sequence = None;
                     while frames_rx.try_recv().is_ok() {}
@@ -1279,13 +1387,19 @@ fn capture_loop(
                     }
                     if in_followup {
                         in_followup = false;
+                        followup_deadline = None;
+                        utterance_followup_deadline = None;
                         if let Some(m) = followup_metrics.take() {
                             m.log_followup_end("cancelled");
                         }
                         hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                    } else {
+                        followup_deadline = None;
+                        utterance_followup_deadline = None;
                     }
                     partial_gate.reset_and_abort();
                     finish_capture(&app, target.take(), &mut rms_meter);
+                    push_toggles_followup = false;
                     held = None;
                     wake.reset();
                     endpoint.reset();
@@ -1307,7 +1421,22 @@ fn capture_loop(
                 // 1. Active held PTT capture.
                 if let Some(samples) = &mut held {
                     samples.extend_from_slice(&aec_frame);
-                    emit_level_throttled(&app, &mut rms_meter, &aec_frame, &mut level_at);
+                    if push_toggles_followup && held_streams_to_cloud(push_started_at) {
+                        push_toggles_followup = false;
+                        in_followup = false;
+                        state.set_followup_waiting(false);
+                        if let Some(m) = followup_metrics.take() {
+                            m.log_followup_end("cancelled");
+                        }
+                        hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        hud::emit_state(&app, Phase::Listening);
+                        crate::os::live_capture::start_frame_sampler(&app);
+                        rms_meter.reset();
+                        level_at = Instant::now() - LEVEL_INTERVAL;
+                    }
+                    if !push_toggles_followup {
+                        emit_level_throttled(&app, &mut rms_meter, &aec_frame, &mut level_at);
+                    }
                     if matches!(target, Some(Target::Turn(_))) && held_streams_to_cloud(push_started_at) {
                         maybe_dispatch_partial(&mut partial_gate, &partials, samples);
                     }
@@ -1332,6 +1461,7 @@ fn capture_loop(
                             whisper_mode,
                             active_rms,
                             always_on::InputSource::Hotkey,
+                            None,
                             &mut rms_meter,
                         );
                         held = None;
@@ -1346,16 +1476,21 @@ fn capture_loop(
                             m.observe_followup_rms(capture::rms(&aec_frame));
                         }
                     }
-                    emit_level_throttled(&app, &mut rms_meter, &aec_frame, &mut level_at);
                     let outcome = endpoint.accept(&aec_frame);
                     if in_followup && endpoint.speech_started() {
                         in_followup = false;
+                        utterance_followup_deadline = followup_deadline;
+                        state.set_followup_waiting(false);
                         if let Some(m) = followup_metrics.take() {
                             m.log_followup_end("speech_detected");
                         }
+                        crate::os::live_capture::start_frame_sampler(&app);
                         hud::emit(&app, ChiefEvent::FollowUp { active: false });
                         hud::emit_state(&app, Phase::Listening);
                         crate::os::cue(false);
+                    }
+                    if should_emit_audio_level(in_followup, endpoint.speech_started()) {
+                        emit_level_throttled(&app, &mut rms_meter, &aec_frame, &mut level_at);
                     }
                     if matches!(outcome, Utterance::Waiting)
                         && matches!(target, Some(Target::Turn(_)))
@@ -1388,6 +1523,8 @@ fn capture_loop(
                                 }
                                 hud::emit(&app, ChiefEvent::FollowUp { active: false });
                             }
+                            followup_deadline = None;
+                            utterance_followup_deadline = None;
                             partial_gate.reset_and_abort();
                             finish_capture(&app, target.take(), &mut rms_meter);
                             wake.reset();
@@ -1399,6 +1536,7 @@ fn capture_loop(
                             }
                         }
                         Utterance::Speech(samples) => {
+                            let was_in_followup = in_followup;
                             if in_followup {
                                 in_followup = false;
                                 if let Some(m) = followup_metrics.take() {
@@ -1406,6 +1544,10 @@ fn capture_loop(
                                 }
                                 hud::emit(&app, ChiefEvent::FollowUp { active: false });
                             }
+                            let rec_deadline = utterance_followup_deadline
+                                .take()
+                                .or(if was_in_followup { followup_deadline } else { None });
+                            followup_deadline = None;
                             partial_gate.reset_and_abort();
                             let meta = capture_meta(duplex.as_ref());
                             let active_rms = ptt_active_rms(&samples);
@@ -1421,6 +1563,7 @@ fn capture_loop(
                                 false,
                                 active_rms,
                                 always_on::InputSource::Hotkey,
+                                rec_deadline,
                                 &mut rms_meter,
                             );
                             barge_in_gate.reset();
@@ -1554,8 +1697,11 @@ fn capture_loop(
                         }
                         hud::emit(&app, ChiefEvent::FollowUp { active: false });
                     }
+                    followup_deadline = None;
+                    utterance_followup_deadline = None;
                     partial_gate.reset_and_abort();
                     finish_capture(&app, target.take(), &mut rms_meter);
+                    push_toggles_followup = false;
                     held = None;
                     wake.reset();
                     endpoint.reset();
@@ -1576,7 +1722,22 @@ fn capture_loop(
 
                 if let Some(samples) = &mut held {
                     samples.extend_from_slice(&frame.samples);
-                    emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
+                    if push_toggles_followup && held_streams_to_cloud(push_started_at) {
+                        push_toggles_followup = false;
+                        in_followup = false;
+                        state.set_followup_waiting(false);
+                        if let Some(m) = followup_metrics.take() {
+                            m.log_followup_end("cancelled");
+                        }
+                        hud::emit(&app, ChiefEvent::FollowUp { active: false });
+                        hud::emit_state(&app, Phase::Listening);
+                        crate::os::live_capture::start_frame_sampler(&app);
+                        rms_meter.reset();
+                        level_at = Instant::now() - LEVEL_INTERVAL;
+                    }
+                    if !push_toggles_followup {
+                        emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
+                    }
                     if matches!(target, Some(Target::Turn(_))) && held_streams_to_cloud(push_started_at) {
                         maybe_dispatch_partial(&mut partial_gate, &partials, samples);
                     }
@@ -1601,6 +1762,7 @@ fn capture_loop(
                             whisper_mode,
                             active_rms,
                             always_on::InputSource::Hotkey,
+                            None,
                             &mut rms_meter,
                         );
                         held = None;
@@ -1633,16 +1795,21 @@ fn capture_loop(
                             m.observe_followup_rms(capture::rms(&frame.samples));
                         }
                     }
-                    emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
                     let outcome = endpoint.accept(&frame.samples);
                     if in_followup && endpoint.speech_started() {
                         in_followup = false;
+                        utterance_followup_deadline = followup_deadline;
+                        state.set_followup_waiting(false);
                         if let Some(m) = followup_metrics.take() {
                             m.log_followup_end("speech_detected");
                         }
+                        crate::os::live_capture::start_frame_sampler(&app);
                         hud::emit(&app, ChiefEvent::FollowUp { active: false });
                         hud::emit_state(&app, Phase::Listening);
                         crate::os::cue(false);
+                    }
+                    if should_emit_audio_level(in_followup, endpoint.speech_started()) {
+                        emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
                     }
                     if matches!(outcome, Utterance::Waiting)
                         && matches!(target, Some(Target::Turn(_)))
@@ -1785,6 +1952,7 @@ fn capture_loop(
                                     false,
                                     active_rms,
                                     always_on::InputSource::AlwaysOn,
+                                    None,
                                     &mut rms_meter,
                                 );
                             }
@@ -1832,6 +2000,8 @@ fn capture_loop(
                             }
                             hud::emit(&app, ChiefEvent::FollowUp { active: false });
                         }
+                        followup_deadline = None;
+                        utterance_followup_deadline = None;
                         partial_gate.reset_and_abort();
                         finish_capture(&app, target.take(), &mut rms_meter);
                         wake.reset();
@@ -1840,6 +2010,7 @@ fn capture_loop(
                         }
                     }
                     Utterance::Speech(samples) => {
+                        let was_in_followup = in_followup;
                         if in_followup {
                             in_followup = false;
                             if let Some(m) = followup_metrics.take() {
@@ -1853,6 +2024,15 @@ fn capture_loop(
                         } else {
                             always_on::InputSource::Hotkey
                         };
+                        let rec_deadline = if source == always_on::InputSource::Hotkey {
+                            utterance_followup_deadline
+                                .take()
+                                .or(if was_in_followup { followup_deadline } else { None })
+                        } else {
+                            utterance_followup_deadline = None;
+                            None
+                        };
+                        followup_deadline = None;
                         partial_gate.reset_and_abort();
                         let meta = capture_meta(None);
                         let active_rms = ptt_active_rms(&samples);
@@ -1887,6 +2067,7 @@ fn capture_loop(
                             false,
                             active_rms,
                             source,
+                            rec_deadline,
                             &mut rms_meter,
                         );
                         barge_in_gate.reset();
@@ -1984,8 +2165,12 @@ fn submit_recording(
     whisper_mode: bool,
     ptt_active_rms: f32,
     input_source: always_on::InputSource,
+    followup_deadline: Option<Instant>,
     rms_meter: &mut RmsMeter,
 ) {
+    let state = app.state::<AppState>();
+    state.set_followup_waiting(false);
+    let stop_generation = state.stop_generation();
     if let Some(target) = target {
         rms_meter.reset();
         hud::emit_audio_level(app, 0.0);
@@ -2008,6 +2193,8 @@ fn submit_recording(
                 whisper_mode,
                 ptt_active_rms,
                 input_source,
+                followup_deadline,
+                stop_generation,
             })
         {
             finish_capture(app, Some(recording.target), rms_meter);
@@ -2100,14 +2287,20 @@ fn begin_capture(app: &AppHandle, reason: &str) -> Option<Target> {
                 }
             }
         };
+        let is_followup = reason == "follow_up";
+        state.set_followup_waiting(is_followup);
         if !state.begin_capture(generation) {
+            state.set_followup_waiting(false);
             tracing::info!(reason, phase = ?state.phase(), "capture_refused cause=state_changed");
             return None;
         }
-        // Leaving Idle: take the first frame now, so it is ready before the user finishes speaking.
-        crate::os::live_capture::start_frame_sampler(app);
+        // In silent follow-up waiting, defer the 2 fps screen sampler until actual speech onset
+        // so long open sessions consume zero screen-capture CPU/GPU and zero cloud STT cost.
+        if !is_followup {
+            crate::os::live_capture::start_frame_sampler(app);
+        }
         crate::show_hud(app);
-        if reason != "follow_up" {
+        if !is_followup {
             hud::emit_state(app, Phase::Listening);
         }
         Target::Turn(guard)
@@ -2180,7 +2373,31 @@ fn end_capture_action(target: Option<TargetKind>, speech_started: bool) -> EndCa
     }
 }
 
+/// Suppresses 28 Hz HUD audio-level IPC while an open follow-up session is silently waiting.
+pub(crate) fn should_emit_audio_level(in_followup: bool, speech_started: bool) -> bool {
+    !in_followup || speech_started
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FollowUpPushRelease {
+    CloseSession,
+    SubmitPtt,
+    StartHandsFreeVad,
+}
+
+pub(crate) fn followup_push_release_action(
+    started_in_silent_followup: bool,
+    was_short_tap: bool,
+) -> FollowUpPushRelease {
+    match (started_in_silent_followup, was_short_tap) {
+        (true, true) => FollowUpPushRelease::CloseSession,
+        (false, true) => FollowUpPushRelease::StartHandsFreeVad,
+        (_, false) => FollowUpPushRelease::SubmitPtt,
+    }
+}
+
 fn finish_capture(app: &AppHandle, target: Option<Target>, rms_meter: &mut RmsMeter) {
+    app.state::<AppState>().set_followup_waiting(false);
     if let Some(target) = target {
         rms_meter.reset();
         hud::emit_audio_level(app, 0.0);
@@ -2212,6 +2429,129 @@ fn publish_mic(app: &AppHandle, enabled: bool) {
     crate::tray::refresh(app);
 }
 
+const MAX_CONSECUTIVE_STT_ERRORS: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SttDropReason {
+    ShortBurst,
+    EmptyTranscript,
+    SttError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FollowUpReopenDecision {
+    Reopen { remaining_ms: u32 },
+    Close(&'static str),
+}
+
+/// Pure decision for whether an open follow-up session should re-arm after a non-actionable
+/// utterance (cough / sigh / short burst / transient STT error) without extending the safety fuse.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_followup_reopen(
+    followup_deadline: Option<Instant>,
+    now: Instant,
+    reason: SttDropReason,
+    consecutive_stt_errors: &mut u32,
+    cancelled: bool,
+    mic_enabled: bool,
+    generation_matches: bool,
+    configured_followup_secs: u64,
+) -> FollowUpReopenDecision {
+    if cancelled || !mic_enabled || !generation_matches {
+        *consecutive_stt_errors = 0;
+        return FollowUpReopenDecision::Close("cancelled");
+    }
+    if configured_followup_secs == 0 {
+        *consecutive_stt_errors = 0;
+        return FollowUpReopenDecision::Close("disabled");
+    }
+    let Some(deadline) = followup_deadline else {
+        *consecutive_stt_errors = 0;
+        return FollowUpReopenDecision::Close("not_in_followup");
+    };
+    match reason {
+        SttDropReason::SttError => {
+            *consecutive_stt_errors = consecutive_stt_errors.saturating_add(1);
+            if *consecutive_stt_errors >= MAX_CONSECUTIVE_STT_ERRORS {
+                *consecutive_stt_errors = 0;
+                return FollowUpReopenDecision::Close("stt_error_limit");
+            }
+        }
+        SttDropReason::ShortBurst | SttDropReason::EmptyTranscript => {
+            *consecutive_stt_errors = 0;
+        }
+    }
+    let remaining_ms = deadline.saturating_duration_since(now).as_millis();
+    if remaining_ms == 0 {
+        *consecutive_stt_errors = 0;
+        return FollowUpReopenDecision::Close("deadline_expired");
+    }
+    let capped = remaining_ms.min(u128::from(u32::MAX)) as u32;
+    FollowUpReopenDecision::Reopen { remaining_ms: capped }
+}
+
+fn finish_or_reopen_followup(
+    app: &AppHandle,
+    mic_ctrl: &Sender<Control>,
+    recording: Recording,
+    reason: SttDropReason,
+    consecutive_stt_errors: &mut u32,
+) {
+    let mut dummy_meter = RmsMeter::default();
+    let is_confirm = matches!(recording.target, Target::Confirmation(_));
+    let is_turn = matches!(recording.target, Target::Turn(_));
+    let state = app.state::<AppState>();
+    let configured_secs = app
+        .state::<crate::config::LiveConfig>()
+        .get()
+        .audio
+        .voice_followup_secs;
+    let decision = if is_turn {
+        decide_followup_reopen(
+            recording.followup_deadline,
+            Instant::now(),
+            reason,
+            consecutive_stt_errors,
+            state.cancel.load(Ordering::Acquire),
+            state.mic_enabled(),
+            state.stop_generation() == recording.stop_generation,
+            configured_secs,
+        )
+    } else {
+        FollowUpReopenDecision::Close("non_turn")
+    };
+    // Releases Turn mutex and returns AppState to Idle (stopping any active 2 fps live_capture).
+    finish_capture(app, Some(recording.target), &mut dummy_meter);
+    match decision {
+        FollowUpReopenDecision::Reopen { remaining_ms } => {
+            if let Some(deadline) = recording.followup_deadline {
+                tracing::info!(
+                    reason = ?reason,
+                    remaining_ms,
+                    "Reopening open follow-up session after non-actionable utterance"
+                );
+                let _ = mic_ctrl.send(Control::FollowUp {
+                    grace_ms: remaining_ms,
+                    metrics: None,
+                    deadline: Some(deadline),
+                    expected_generation: Some(recording.stop_generation),
+                });
+            }
+        }
+        FollowUpReopenDecision::Close(why) => {
+            if why == "stt_error_limit" {
+                tracing::warn!(
+                    max_errors = MAX_CONSECUTIVE_STT_ERRORS,
+                    "Closing open follow-up session after repeated STT errors"
+                );
+            }
+            if !is_confirm {
+                let _ = mic_ctrl.send(Control::EndVoiceSession);
+            }
+        }
+    }
+}
+
 enum SttWork {
     Final(Recording),
     Partial(PartialRequest),
@@ -2237,6 +2577,7 @@ fn transcribe(
     cloud: Option<Arc<stt_cloud::CloudStt>>,
 ) {
     let mut whisper = None;
+    let mut consecutive_stt_errors: u32 = 0;
     loop {
         let work = if whisper.is_some() {
             crossbeam_channel::select_biased! {
@@ -2327,6 +2668,7 @@ fn transcribe(
                 let is_confirm = matches!(recording.target, Target::Confirmation(_));
                 let is_barge_in = matches!(recording.target, Target::BargeIn);
                 if state.cancel.load(Ordering::Acquire) || !state.mic_enabled() {
+                    consecutive_stt_errors = 0;
                     bill_abandoned_cloud(&app, cloud.as_deref());
                     if is_barge_in {
                         barge_in_busy.store(false, Ordering::Release);
@@ -2352,8 +2694,13 @@ fn transcribe(
                         if voiced < kws_vad::MIN_VOICED_MS {
                             tracing::info!(voiced_ms = voiced, "stt_rejected_short_burst");
                             bill_abandoned_cloud(&app, cloud.as_deref());
-                            finish_capture(&app, Some(recording.target), &mut dummy_meter);
-                            let _ = mic_ctrl.send(Control::EndVoiceSession);
+                            finish_or_reopen_followup(
+                                &app,
+                                &mic_ctrl,
+                                recording,
+                                SttDropReason::ShortBurst,
+                                &mut consecutive_stt_errors,
+                            );
                             continue;
                         }
                     }
@@ -2457,13 +2804,17 @@ fn transcribe(
                             barge_in_busy.store(false, Ordering::Release);
                             crate::brain::steer::unfreeze_after_false_positive(Some(&app));
                         }
-                        finish_capture(&app, Some(recording.target), &mut dummy_meter);
-                        if !is_confirm {
-                            let _ = mic_ctrl.send(Control::EndVoiceSession);
-                        }
+                        finish_or_reopen_followup(
+                            &app,
+                            &mic_ctrl,
+                            recording,
+                            SttDropReason::SttError,
+                            &mut consecutive_stt_errors,
+                        );
                         continue;
                     }
                     _ => {
+                        consecutive_stt_errors = 0;
                         if is_barge_in {
                             barge_in_busy.store(false, Ordering::Release);
                             crate::brain::steer::unfreeze_after_false_positive(Some(&app));
@@ -2488,12 +2839,16 @@ fn transcribe(
                         barge_in_busy.store(false, Ordering::Release);
                         crate::brain::steer::unfreeze_after_false_positive(Some(&app));
                     }
-                    finish_capture(&app, Some(recording.target), &mut dummy_meter);
-                    if !is_confirm {
-                        let _ = mic_ctrl.send(Control::EndVoiceSession);
-                    }
+                    finish_or_reopen_followup(
+                        &app,
+                        &mic_ctrl,
+                        recording,
+                        SttDropReason::EmptyTranscript,
+                        &mut consecutive_stt_errors,
+                    );
                     continue;
                 }
+                consecutive_stt_errors = 0;
                 match recording.target {
                     Target::Confirmation(id) => {
                         Brain::resolve_voice(&app, &id, text);
@@ -3176,5 +3531,243 @@ mod tests {
         assert!(barge_in_onset_plan(Phase::Idle).is_none());
         assert!(barge_in_onset_plan(Phase::Listening).is_none());
         assert_eq!(kws_vad::BARGE_IN_HANGOVER_MS, 280);
+    }
+
+    #[test]
+    fn open_followup_silence_has_zero_cloud_ws_zero_live_capture_zero_levels_and_hotkey_toggles_off() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Audio-level IPC is suppressed during silent follow-up and resumes on speech onset.
+        assert!(!should_emit_audio_level(true, false));
+        assert!(should_emit_audio_level(true, true));
+        assert!(should_emit_audio_level(false, false));
+
+        // 2. Short hotkey tap during silent follow-up closes the session; hold submits PTT.
+        assert_eq!(
+            followup_push_release_action(true, true),
+            FollowUpPushRelease::CloseSession
+        );
+        assert_eq!(
+            followup_push_release_action(true, false),
+            FollowUpPushRelease::SubmitPtt
+        );
+        assert_eq!(
+            followup_push_release_action(false, true),
+            FollowUpPushRelease::StartHandsFreeVad
+        );
+
+        // 3. Silent follow-up keeps live_capture frame sampler stopped even while AppState is Listening.
+        let app_state = AppState::new(crate::config::Config::default());
+        app_state.set_followup_waiting(true);
+        assert!(app_state.begin_capture(app_state.stop_generation()));
+        assert_eq!(app_state.phase(), Phase::Listening);
+        assert!(
+            !crate::os::live_capture::sampler_should_run(
+                app_state.phase(),
+                app_state.followup_waiting(),
+                Duration::from_secs(5),
+            ),
+            "silent follow-up must keep 2 fps live_capture stopped"
+        );
+        app_state.set_followup_waiting(false);
+        assert!(
+            crate::os::live_capture::sampler_should_run(
+                app_state.phase(),
+                app_state.followup_waiting(),
+                Duration::from_secs(5),
+            ),
+            "speech onset immediately enables live_capture"
+        );
+
+        // 4. 60 seconds of silence in an open 600s follow-up opens ZERO ElevenLabs sockets ($0).
+        struct CountingSocket;
+        impl stt_cloud::Transport for CountingSocket {
+            fn send(&mut self, _: String) -> Result<()> {
+                Ok(())
+            }
+            fn recv(&mut self, _: Duration) -> Result<Option<String>> {
+                Ok(Some(r#"{"message_type":"committed_transcript","text":"Отправь"}"#.into()))
+            }
+            fn close(&mut self) {}
+        }
+        struct CountingConnector(AtomicUsize);
+        impl stt_cloud::Connector for CountingConnector {
+            fn connect(&self) -> Result<Box<dyn stt_cloud::Transport>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(CountingSocket))
+            }
+        }
+        let connector = Arc::new(CountingConnector(AtomicUsize::new(0)));
+        let cloud = stt_cloud::CloudStt::new("mock", connector.clone());
+        let mut tracker = kws_vad::SpeechTracker::new(350, 600_000);
+        let quiet = vec![0.0_f32; capture::FRAME];
+        let speech = vec![0.12_f32; capture::FRAME];
+
+        let blocks_60s = (capture::RATE as usize * 60) / capture::FRAME;
+        for _ in 0..blocks_60s {
+            let outcome = tracker.push(&quiet, false, false);
+            assert_eq!(outcome, Utterance::Waiting);
+            if matches!(outcome, Utterance::Waiting) && tracker.speech_started() {
+                cloud.feed(1, tracker.live_samples());
+            }
+        }
+        assert_eq!(
+            connector.0.load(Ordering::SeqCst),
+            0,
+            "60s of silent follow-up must open zero cloud STT sockets ($0)"
+        );
+
+        // Speaking after 60s opens the socket on demand and commits cleanly.
+        for _ in 0..6 {
+            let outcome = tracker.push(&speech, true, false);
+            assert_eq!(outcome, Utterance::Waiting);
+            if tracker.speech_started() {
+                cloud.feed(1, tracker.live_samples());
+            }
+        }
+        let heard = cloud.finish(tracker.live_samples()).expect("cloud transcript after 60s pause");
+        assert_eq!(heard.text, "Отправь");
+        assert_eq!(connector.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn followup_reopens_with_remaining_deadline_after_cough_or_short_burst_and_caps_stt_errors() {
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(600);
+        let mut errors = 0u32;
+
+        // 1. Cough (empty transcript) 15s into a 600s open session reopens with 585s left (NOT 600s).
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(15),
+                SttDropReason::EmptyTranscript,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Reopen { remaining_ms: 585_000 }
+        );
+        assert_eq!(errors, 0);
+
+        // 2. Short noise burst 590s into the same session reopens with only 10s remaining.
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(590),
+                SttDropReason::ShortBurst,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Reopen { remaining_ms: 10_000 }
+        );
+        assert_eq!(errors, 0);
+
+        // 3. Once the 600s safety fuse has elapsed, noise does NOT reopen the session.
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(601),
+                SttDropReason::EmptyTranscript,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Close("deadline_expired")
+        );
+
+        // 4. Consecutive STT errors reopen twice, then close on the 3rd consecutive failure.
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(20),
+                SttDropReason::SttError,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Reopen { remaining_ms: 580_000 }
+        );
+        assert_eq!(errors, 1);
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(25),
+                SttDropReason::SttError,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Reopen { remaining_ms: 575_000 }
+        );
+        assert_eq!(errors, 2);
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(30),
+                SttDropReason::SttError,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Close("stt_error_limit")
+        );
+        assert_eq!(errors, 0, "error counter resets after closing the session");
+
+        // 5. Explicit Stop / Esc / hotkey cancel during STT ALWAYS closes and never reopens.
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(5),
+                SttDropReason::EmptyTranscript,
+                &mut errors,
+                true,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Close("cancelled")
+        );
+        assert_eq!(
+            decide_followup_reopen(
+                Some(deadline),
+                t0 + Duration::from_secs(5),
+                SttDropReason::ShortBurst,
+                &mut errors,
+                false,
+                true,
+                false, // stop_generation bumped by explicit Stop/Esc/Cancel while STT was running
+                600,
+            ),
+            FollowUpReopenDecision::Close("cancelled")
+        );
+
+        // 6. Non-followup utterance (deadline = None) never enters follow-up on empty/noise.
+        assert_eq!(
+            decide_followup_reopen(
+                None,
+                t0 + Duration::from_secs(5),
+                SttDropReason::EmptyTranscript,
+                &mut errors,
+                false,
+                true,
+                true,
+                600,
+            ),
+            FollowUpReopenDecision::Close("not_in_followup")
+        );
     }
 }
