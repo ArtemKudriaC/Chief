@@ -1235,18 +1235,21 @@ impl Brain {
                         }
                     }
 
+                    let dense_prompt = idx.to_dense_prompt();
+                    let index_truncated = dense_prompt.is_truncated();
                     let decision =
-                        crate::tools::screen_index::decide_visual_attachment_with_history(
+                        crate::tools::screen_index::decide_visual_attachment_with_truncation(
                             prompt,
                             &idx,
                             prev_turn_used_screen,
+                            index_truncated,
                         );
                     wants_vision = !matches!(
                         decision,
                         crate::tools::screen_index::VisualAttachDecision::TextOnly
                     );
                     let badge_label = idx.app_name.clone();
-                    let mut context_text = idx.to_dense_prompt_text();
+                    let mut context_text = dense_prompt.text;
 
                     // Do NOT register a fake `attached_image_frame` when `decision == TextOnly`:
                     // `rect_norm` already falls back to `idx.window_rect`, while registering an
@@ -1265,6 +1268,12 @@ impl Brain {
                                     .await
                                 {
                                     tools.set_window_frame(geom);
+                                    tracing::info!(
+                                        vision_resolution = "cursor_micro_crop",
+                                        image_w = img_w,
+                                        image_h = img_h,
+                                        "vision_image_attached"
+                                    );
                                     context_text.push_str(&format!(
                                         "[Attached 300x300 cursor micro-crop] {img_w}x{img_h} px centered on pointer ({:.0},{:.0}) covering ({:.0},{:.0} {:.0}x{:.0}). Use screenshot pixel x/y in `ui_act` or image_point in `overlay`.\n",
                                         center.x,
@@ -1279,7 +1288,7 @@ impl Brain {
                             }
                         }
                         crate::tools::screen_index::VisualAttachDecision::AttachLatestCrop {
-                            ..
+                            reason,
                         } => {
                             if let Some(frame) = staged.frame {
                                 let som_tags =
@@ -1302,7 +1311,14 @@ impl Brain {
                                 ).await {
                                     tools.set_last_window_grid(crop_rect, crop_grid);
                                     let (img_w, img_h) = (geom.image_width, geom.image_height);
-                                    tracing::info!(vision_resolution = "round_one_crop", image_w = img_w, image_h = img_h, "vision_image_attached");
+                                    tracing::info!(
+                                        vision_resolution = "round_one_crop",
+                                        reason,
+                                        index_truncated,
+                                        image_w = img_w,
+                                        image_h = img_h,
+                                        "vision_image_attached"
+                                    );
                                     if !som_tags.is_empty() {
                                         let legend = som_tags
                                             .iter()
