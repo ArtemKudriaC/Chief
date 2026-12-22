@@ -158,6 +158,8 @@ pub struct ToolSession {
     approved_write_paths: std::collections::HashSet<PathBuf>,
     last_file_save: Option<FileSave>,
     long_task: bool,
+    unasked_search_steps_from_end: Vec<usize>,
+    search_focus_was_lost: bool,
     user_requested_text_entry: bool,
     user_requested_submit: bool,
     input_source: crate::audio::always_on::InputSource,
@@ -268,16 +270,17 @@ impl Registry {
             }
         }
         if let Operation::UiAct(ref steps) = prepared.operation {
-            let judged_steps = if session.long_task {
-                sequence::steps_without_search_entry(
+            let search_steps = if session.long_task && !session.search_focus_was_lost {
+                sequence::search_entry_steps(
                     steps,
                     session.live_screen_index.as_ref(),
                     &session.som_tags,
                     session.attached_image_frame.as_ref(),
                 )
             } else {
-                steps.clone()
+                Vec::new()
             };
+            let judged_steps = sequence::without_steps(steps, &search_steps);
             let mut class = sequence::classify_sequence_safety_with_frame(
                 &judged_steps,
                 session.live_screen_index.as_ref(),
@@ -308,8 +311,10 @@ impl Registry {
             ) {
                 class = ActionClass::MutatingExternal;
             }
+            session.unasked_search_steps_from_end.clear();
             if class == ActionClass::ReadNavigation {
                 prepared.approval = None;
+                session.unasked_search_steps_from_end = search_steps.iter().map(|at| steps.len() - at).collect();
             } else {
                 let summary_steps = steps
                     .iter()
@@ -552,11 +557,15 @@ impl Registry {
             session.som_tags.clone(),
             session.attached_image_frame,
             action_class,
+            &session.unasked_search_steps_from_end,
             app,
             cancel,
             speech_freeze_flag,
         )
         .await?;
+        if outcome.output.as_ref().is_err_and(|blocked| blocked.to_string().contains(sequence::SEARCH_FOCUS_LOST)) {
+            session.search_focus_was_lost = true;
+        }
 
         Ok(outcome)
     }
@@ -742,7 +751,13 @@ impl ToolSession {
     }
 
     fn write_already_approved(&self, path: &Path, append: bool) -> bool {
-        self.approved_write_paths.contains(path) && (append || !has_content(path))
+        let ambient_speech = crate::audio::always_on::always_on_requires_confirmation(
+            self.input_source,
+            self.explicit_wake_word,
+            None,
+            true,
+        );
+        !ambient_speech && self.approved_write_paths.contains(path) && (append || !has_content(path))
     }
 
     pub fn set_input_source(
@@ -1992,6 +2007,10 @@ mod tests {
         std::fs::write(&path, "collected").unwrap();
         assert!(turn.write_already_approved(&path, true));
         assert!(!turn.write_already_approved(&path, false));
+        turn.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, false);
+        assert!(!turn.write_already_approved(&path, true), "ambient speech asks before every write");
+        turn.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, true);
+        assert!(turn.write_already_approved(&path, true));
     }
 
     #[test]
@@ -2234,5 +2253,48 @@ mod tests {
         session.set_pending_screen_text(task());
         session.clear_screen_frame();
         assert!(session.take_pending_screen_text().is_none());
+    }
+
+    #[test]
+    fn a_long_task_searches_without_a_card_until_the_focus_was_lost_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let search_index = || {
+            let mut session = ToolSession::default();
+            session.set_captured_window(gui::WindowFrameMeta {
+                app_name: "Google Chrome".into(),
+                pid: 1,
+                window_rect: crate::os::ax::ScreenRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 },
+                image_width: 800,
+                image_height: 600,
+                captured_display: None,
+            });
+            let mut index = session.live_screen_index().unwrap().clone();
+            index.nodes = vec![screen_index::ScreenNode {
+                id: 1,
+                role: "searchfield".into(),
+                text: "Search".into(),
+                rect: crate::os::coords::LogicalRect::new(100.0, 100.0, 200.0, 30.0),
+                source: screen_index::NodeSource::Ax,
+            }];
+            index
+        };
+        let input = json!({"steps": [
+            {"op": "click", "target": {"node_id": 1}},
+            {"op": "type_text", "text": "coffee"},
+            {"op": "hotkey", "keys": "Return"},
+        ]});
+        let mut session = ToolSession::default();
+        session.set_live_screen_index(search_index());
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "a short command asks");
+        assert!(session.unasked_search_steps_from_end.is_empty());
+
+        session.set_long_task();
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_none());
+        assert_eq!(session.unasked_search_steps_from_end, [2, 1], "the runner checks the focus before these");
+
+        session.search_focus_was_lost = true;
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some());
+        assert!(session.unasked_search_steps_from_end.is_empty());
     }
 }

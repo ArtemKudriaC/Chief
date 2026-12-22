@@ -1822,7 +1822,8 @@ impl Brain {
                         escalated_sonnet_rounds,
                         long.is_active(),
                     );
-                    if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, !acted_ui)
+                    let ended_without_acting = !acted_ui && !saved_output_file && !long.is_active();
+                    if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, ended_without_acting)
                         .filter(|_| rounds_remaining >= 2)
                     {
                         tracing::info!(reason, "Escalating Haiku GUI turn to Sonnet");
@@ -1974,6 +1975,9 @@ impl Brain {
                 }
                 "max_tokens" if long.is_active() => {
                     stream_sentences.reset();
+                    if let Some(speech) = speech.filter(|_| streamed_any_sentence) {
+                        speech.stop_playback();
+                    }
                     hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
                     let said = match round_text.trim() {
                         "" => "[reply cut at the output limit]",
@@ -4125,7 +4129,7 @@ fn push_turn_history(history: &mut VecDeque<TurnRecord>, mut latest: TurnRecord)
     }
 }
 
-fn is_stale_screen_context_block(text: &str) -> bool {
+pub(super) fn is_stale_screen_context_block(text: &str) -> bool {
     text.starts_with("[Screen context] ")
         || text.starts_with("[Live ScreenIndex]")
         || text.contains("[Live ScreenIndex] App:")

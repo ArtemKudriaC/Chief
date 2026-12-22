@@ -1746,6 +1746,27 @@ fn is_editable_focus(role: &str, has_insertion_point: bool) -> bool {
     is_text_edit_role(role) || (has_insertion_point && role != "AXStaticText")
 }
 
+fn is_search_entry_focus(role: &str, subrole: &str, ancestors: &[String], in_browser: bool) -> bool {
+    if subrole == "AXSearchField" || role == "AXSearchField" {
+        return true;
+    }
+    in_browser
+        && matches!(role, "AXTextField" | "AXComboBox")
+        && ancestors.last().is_some_and(|top| top == "AXWindow")
+        && !ancestors.iter().any(|ancestor| ancestor == "AXWebArea")
+}
+
+pub fn focus_is_search_entry(pid: i32, in_browser: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return macos_impl::focused_role_and_ancestors(pid)
+        .is_some_and(|(role, subrole, ancestors)| is_search_entry_focus(&role, &subrole, &ancestors, in_browser));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, in_browser);
+        false
+    }
+}
+
 fn first_answer<T>(timeouts: &[f32], mut read: impl FnMut(f32) -> Option<T>) -> Option<T> {
     timeouts.iter().find_map(|&timeout| read(timeout))
 }
@@ -3127,6 +3148,33 @@ pub mod macos_impl {
         }
     }
 
+    pub fn focused_role_and_ancestors(pid: i32) -> Option<(String, String, Vec<String>)> {
+        const MAX_ANCESTORS: usize = 40;
+        if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        unsafe {
+            let app_el = CfRef::wrap_owned(AXUIElementCreateApplication(pid))?;
+            let _ = AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.15);
+            let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement")?;
+            let role = ax_string_attr(focused.as_ptr(), "AXRole")?;
+            let subrole = ax_string_attr(focused.as_ptr(), "AXSubrole").unwrap_or_default();
+            let mut ancestors = Vec::new();
+            let mut current = focused;
+            while ancestors.len() < MAX_ANCESTORS {
+                let Some(parent) = ax_copy_attr(current.as_ptr(), "AXParent") else { break };
+                let parent_role = ax_string_attr(parent.as_ptr(), "AXRole").unwrap_or_default();
+                let done = matches!(parent_role.as_str(), "AXWindow" | "AXWebArea");
+                ancestors.push(parent_role);
+                if done {
+                    break;
+                }
+                current = parent;
+            }
+            Some((role, subrole, ancestors))
+        }
+    }
+
     pub fn focused_element_for_pid(pid: i32) -> Option<FocusedElementInfo> {
         if pid <= 0 || !unsafe { AXIsProcessTrusted() } {
             return None;
@@ -4463,6 +4511,20 @@ pub mod macos_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_search_field_or_the_address_bar_counts_as_search_entry() {
+        let up = |roles: &[&str]| roles.iter().map(|role| (*role).to_owned()).collect::<Vec<_>>();
+        let page = up(&["AXGroup", "AXWebArea"]);
+        let toolbar = up(&["AXGroup", "AXToolbar", "AXWindow"]);
+        assert!(is_search_entry_focus("AXTextField", "AXSearchField", &page, true));
+        assert!(is_search_entry_focus("AXTextField", "", &toolbar, true));
+        assert!(!is_search_entry_focus("AXTextField", "", &toolbar, false), "an address bar needs a browser");
+        assert!(!is_search_entry_focus("AXTextField", "", &page, true), "a page field");
+        assert!(!is_search_entry_focus("AXTextArea", "", &page, true), "a message composer");
+        assert!(!is_search_entry_focus("AXTextArea", "", &toolbar, true));
+        assert!(!is_search_entry_focus("AXTextField", "", &up(&["AXGroup"]), true), "the walk did not reach a window");
+    }
 
     #[test]
     fn background_restore_puts_the_text_back_only_if_nobody_copied_since() {

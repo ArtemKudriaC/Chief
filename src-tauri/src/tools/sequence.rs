@@ -606,21 +606,21 @@ fn is_plain_search_text(text: &str) -> bool {
     !text.contains(['\n', '\r']) && text.chars().count() <= 200 && (!has_scheme || web_address)
 }
 
-pub(crate) fn steps_without_search_entry(
+pub(crate) fn search_entry_steps(
     steps: &[UiStep],
     index: Option<&ScreenIndex>,
     som_tags: &[SomTag],
     attached_frame: Option<&ImageFrameGeometry>,
-) -> Vec<UiStep> {
+) -> Vec<usize> {
     let Some(index) = index.filter(|i| !crate::audio::always_on::is_messaging_or_mail_app(&i.app_name))
     else {
-        return steps.to_vec();
+        return Vec::new();
     };
     let in_browser = is_browser(&index.app_name);
     let mut in_search_field = false;
     let mut typed = false;
-    let mut judged = Vec::with_capacity(steps.len());
-    for step in steps {
+    let mut search_steps = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
         let key = match step {
             UiStep::Hotkey { keys } => keys.trim().to_ascii_lowercase(),
             _ => String::new(),
@@ -635,9 +635,9 @@ pub(crate) fn steps_without_search_entry(
         if part_of_search {
             typed |= matches!(step, UiStep::TypeText { .. });
             in_search_field = !matches!(key.as_str(), "return" | "enter");
+            search_steps.push(at);
             continue;
         }
-        judged.push(step.clone());
         if matches!(step, UiStep::WaitSettled { .. }) {
             continue;
         }
@@ -653,7 +653,22 @@ pub(crate) fn steps_without_search_entry(
             _ => false,
         };
     }
-    judged
+    search_steps
+}
+
+pub(crate) fn without_steps(steps: &[UiStep], left_out: &[usize]) -> Vec<UiStep> {
+    steps.iter().enumerate().filter(|(at, _)| !left_out.contains(at)).map(|(_, step)| step.clone()).collect()
+}
+
+pub(crate) const SEARCH_FOCUS_LOST: &str = "The search field does not hold the focus, so nothing was typed or sent there. \
+     Look at the screen again; the next typing will ask the user first.";
+
+#[cfg(any(test, target_os = "macos"))]
+async fn require_search_focus(needed: bool, is_search_entry: impl FnMut() -> bool) -> Result<()> {
+    if needed && !poll_until(TYPING_FOCUS_WAIT_MS, FOCUS_POLL_MS, is_search_entry).await {
+        bail!(SEARCH_FOCUS_LOST);
+    }
+    Ok(())
 }
 
 pub fn classify_sequence_safety_with_frame(
@@ -1554,6 +1569,7 @@ pub async fn run_ui_act_sequence(
     som_tags: Vec<SomTag>,
     attached_frame: Option<ImageFrameGeometry>,
     action_class: ActionClass,
+    unasked_search_steps_from_end: &[usize],
     app: Option<&AppHandle>,
     cancel: &AtomicBool,
     speech_freeze_flag: Option<&AtomicBool>,
@@ -1566,6 +1582,7 @@ pub async fn run_ui_act_sequence(
             som_tags,
             attached_frame,
             action_class,
+            unasked_search_steps_from_end,
             app,
             cancel,
             speech_freeze_flag,
@@ -1614,6 +1631,7 @@ pub async fn run_ui_act_sequence(
             .unwrap_or_else(|| "Desktop".into());
 
         let messaging = ax::is_messaging_app(&target_app);
+        let in_browser = is_browser(&target_app);
         let pointer_guard = crate::os::pointer_guard::PointerGuardHandle::acquire(true);
         let mut completed_log: Vec<String> = Vec::with_capacity(total_steps);
         let mut total_settle_ms: u64 = 0;
@@ -1647,6 +1665,7 @@ pub async fn run_ui_act_sequence(
 
                 let next_is_type_text = matches!(steps.get(step_idx + 1), Some(UiStep::TypeText { .. }));
                 let label = step_label(step, index.as_ref());
+                let unasked_search = unasked_search_steps_from_end.contains(&(total_steps - step_idx));
 
                 match step {
                     UiStep::Click { target } | UiStep::DoubleClick { target } => {
@@ -1901,6 +1920,7 @@ pub async fn run_ui_act_sequence(
                         if edit_key.is_some() && before_edit.is_none() {
                             bail!("The edit shortcut requires a verifiable focused text field.");
                         }
+                        require_search_focus(unasked_search, || ax::focus_is_search_entry(target_pid, in_browser)).await?;
                         check_ready()?;
                         attempted = true;
                         let keys_to_post = keys.clone();
@@ -1985,6 +2005,7 @@ pub async fn run_ui_act_sequence(
                         let grid_before = tokio::task::spawn_blocking(move || typed_text_grid(crop))
                             .await.ok().flatten();
                         let grid_ms = t_grid.elapsed().as_millis() as u64;
+                        require_search_focus(unasked_search, || ax::focus_is_search_entry(target_pid, in_browser)).await?;
                         check_ready()?;
                         attempted = true;
                         let payload = text.clone();
@@ -2460,6 +2481,15 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn unasked_search_typing_stops_when_the_focus_is_elsewhere() {
+        let error = require_search_focus(true, || false).await.unwrap_err();
+        assert_eq!(error.to_string(), SEARCH_FOCUS_LOST);
+        let mut reads = 0;
+        require_search_focus(true, || { reads += 1; reads == 3 }).await.expect("a late focus is fine");
+        require_search_focus(false, || false).await.expect("steps the user saw on a card are not checked");
+    }
+
     #[test]
     fn search_entry_needs_no_card_in_a_long_task_and_everything_else_still_does() {
         let field = |role: &str, y: f64| ScreenNode {
@@ -2473,7 +2503,8 @@ mod tests {
         let class = |app: &str, steps: serde_json::Value| {
             let index = make_index(app, nodes());
             let steps: Vec<UiStep> = serde_json::from_value(steps).unwrap();
-            let judged = steps_without_search_entry(&steps, Some(&index), &[], None);
+            let search = search_entry_steps(&steps, Some(&index), &[], None);
+            let judged = without_steps(&steps, &search);
             classify_sequence_safety_with_frame(&judged, Some(&index), &[], None, false, false)
         };
         let click = |id: usize| json!({"op": "click", "target": {"node_id": id}});

@@ -377,7 +377,7 @@ pub(crate) fn cache_finished_rounds(body: &mut Value, dynamic_block_of_first_rou
     let Some(messages) = body["messages"].as_array_mut() else { return };
     let changes_next_round = |block: &Value| {
         block["type"] == "image"
-            || block["text"].as_str().is_some_and(|text| text.contains("[Live ScreenIndex]"))
+            || block["text"].as_str().is_some_and(super::router::is_stale_screen_context_block)
     };
     let first_changing = messages
         .iter()
@@ -398,7 +398,7 @@ pub(crate) fn cache_finished_rounds(body: &mut Value, dynamic_block_of_first_rou
     }
 }
 
-/// Returns `true` when the active turn (messages after the latest non-`tool_result` user message)
+/// Returns `true` when the active turn (messages after the latest user message without a `tool_result`)
 /// contains an assistant `tool_use` message that does not start with a `thinking` /
 /// `redacted_thinking` block — e.g. mid-turn escalation from Haiku to Sonnet.
 pub(crate) fn has_unthought_assistant_tool_use(messages: &[Value]) -> bool {
@@ -407,7 +407,7 @@ pub(crate) fn has_unthought_assistant_tool_use(messages: &[Value]) -> bool {
         .rposition(|msg| {
             msg["role"] == "user"
                 && !msg["content"].as_array().is_some_and(|blocks| {
-                    !blocks.is_empty() && blocks.iter().all(|b| b["type"] == "tool_result")
+                    blocks.iter().any(|b| b["type"] == "tool_result")
                 })
         })
         .unwrap_or(0);
@@ -778,45 +778,77 @@ mod tests {
 
     #[test]
     fn a_long_turn_caches_its_finished_rounds_and_keeps_everything_before_the_screenshot_identical() {
-        let round = |id: usize, screen: Value| {
+        let shot = || json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}});
+        let index = |n: usize| json!({"type": "text", "text": format!("[Live ScreenIndex] App: Browser, round {n}")});
+        let round = |n: usize, extra: Option<&str>| {
+            let mut results = vec![
+                json!({"type": "tool_result", "tool_use_id": format!("t{n}"), "content": [index(n), shot()]}),
+            ];
+            results.extend(extra.map(|text| json!({"type": "text", "text": text})));
             [
-                json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{id}"), "name": "ui_act", "input": {}}]}),
-                json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{id}"), "content": [screen]}]}),
+                json!({"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "next", "signature": "s"},
+                    {"type": "tool_use", "id": format!("t{n}"), "name": "ui_act", "input": {}},
+                ]}),
+                json!({"role": "user", "content": results}),
             ]
         };
-        let old = json!({"type": "text", "text": "[previous screenshot omitted]"});
-        let shot = json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}});
-        let user = json!({"role": "user", "content": "collect"});
-        let two: Vec<Value> = [vec![user.clone()], round(1, old.clone()).to_vec(), round(2, shot.clone()).to_vec()].concat();
-        let three: Vec<Value> =
-            [vec![user], round(1, old.clone()).to_vec(), round(2, old).to_vec(), round(3, shot).to_vec()].concat();
+        let user = json!({"role": "user", "content": [
+            {"type": "text", "text": "[Screen context] [Screen not attached]"},
+            {"type": "text", "text": "collect"},
+        ]});
         let mut first_dynamic = None;
-        let mut build = |messages: &[Value], hint: &str| {
+        let mut messages = vec![user];
+        let mut bodies = Vec::new();
+        for n in 1..=4 {
+            messages.extend(round(n, (n == 2).then_some("Change the approach.")));
+            crate::brain::router::trim_images(&mut messages);
             let tools = vec![json!({"name": "ui_act"})];
-            let mut body = request_body_with_options(Model::Sonnet, messages, tools, "memory", false, Some(hint), false);
+            let hint = format!("12:0{n}");
+            let mut body = request_body_with_options(Model::Sonnet, &messages, tools, "memory", false, Some(&hint), false);
             cache_finished_rounds(&mut body, &mut first_dynamic);
-            body
-        };
-        let (a, b) = (build(&two, "12:01"), build(&three, "12:02"));
-        assert_eq!(a["system"], b["system"], "a new minute must not move the cached prefix");
-        let marked = |body: &Value| {
-            let messages = body["messages"].as_array().unwrap();
-            let marked: Vec<usize> = (0..messages.len())
-                .filter(|&at| messages[at].to_string().contains("cache_control"))
-                .collect();
-            marked
-        };
-        assert_eq!((marked(&a), marked(&b)), (vec![3], vec![5]));
-        let unmarked = |body: &Value, until: usize| {
-            serde_json::to_string(&body["messages"].as_array().unwrap()[..until])
-                .unwrap()
-                .replace(",\"cache_control\":{\"type\":\"ephemeral\"}", "")
-                .replace("\"cache_control\":{\"type\":\"ephemeral\"},", "")
-        };
-        assert_eq!(unmarked(&a, 4), unmarked(&b, 4));
-        for body in [&a, &b] {
             assert!(body.to_string().matches("\"cache_control\"").count() <= 4, "the API takes four markers");
+            bodies.push(body);
         }
+        let marked_message = |body: &Value| {
+            let messages = body["messages"].as_array().unwrap();
+            let marked: Vec<usize> =
+                (0..messages.len()).filter(|&at| messages[at].to_string().contains("cache_control")).collect();
+            assert_eq!(marked.len(), 1);
+            marked[0]
+        };
+        let prefix = |body: &Value, until: usize| {
+            let mut messages = body["messages"].as_array().unwrap()[..=until].to_vec();
+            for block in messages.iter_mut().filter_map(|m| m["content"].as_array_mut()).flatten() {
+                block.as_object_mut().unwrap().remove("cache_control");
+            }
+            messages
+        };
+        for (n, pair) in bodies.windows(2).enumerate() {
+            let cached = marked_message(&pair[0]);
+            assert_eq!(cached, 2 * n + 1);
+            assert_eq!(pair[0]["system"], pair[1]["system"], "a new minute must not move the cached prefix");
+            assert_eq!(pair[0]["thinking"], pair[1]["thinking"]);
+            assert_eq!(prefix(&pair[0], cached), prefix(&pair[1], cached), "round {n}");
+        }
+    }
+
+    #[test]
+    fn text_beside_a_tool_result_does_not_hide_the_calls_made_before_the_model_switch() {
+        let messages = vec![
+            json!({"role": "user", "content": "collect"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "escalate", "input": {}}]}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "switched"},
+                {"type": "text", "text": "Save what you have and finish."},
+            ]}),
+        ];
+        let body = request_body_with_options(Model::Sonnet, &messages, vec![], "", false, None, false);
+        assert_eq!(body["thinking"]["type"], "between_tools");
+        let mut next = messages;
+        next.push(json!({"role": "user", "content": "new request"}));
+        let body = request_body_with_options(Model::Sonnet, &next, vec![], "", false, None, false);
+        assert_eq!(body["thinking"]["type"], "adaptive");
     }
 
     #[test]
