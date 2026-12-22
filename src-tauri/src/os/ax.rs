@@ -2801,6 +2801,13 @@ pub mod macos_impl {
                         combined
                     };
                     if matches_label(&label) {
+                        let role = if matches!(role.as_str(), "AXTextField" | "AXComboBox")
+                            && ax_string_attr(node, "AXSubrole").as_deref() == Some("AXSearchField")
+                        {
+                            "AXSearchField".to_owned()
+                        } else {
+                            role
+                        };
                         if let Some(rect) = ax_element_rect_min(node, 8.0) {
                             if is_visible_ax_candidate_rect(rect, clip_rect)
                                 && (!check_hit_test

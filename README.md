@@ -213,6 +213,7 @@ web_search = true
 [budget]
 daily_cap_usd = 5.0
 monthly_cap_usd = 100.0
+max_turn_cost_usd = 0.50         # one long collection task stops here and reports what it saved
 
 [general]
 launch_at_login = false

@@ -180,6 +180,7 @@ pub struct BudgetConfig {
     pub daily_cap_usd: f64,
     pub monthly_cap_usd: f64,
     pub soft_monthly_usd: f64,
+    pub max_turn_cost_usd: f64,
     pub stt_usd_per_hour: f64,
     /// Keyterms surcharge per hour of audio. Set it to the provider's current price.
     pub stt_keyterms_usd_per_hour: f64,
@@ -374,6 +375,7 @@ impl Default for BudgetConfig {
             daily_cap_usd: 5.0,
             monthly_cap_usd: 100.0,
             soft_monthly_usd: 15.0,
+            max_turn_cost_usd: 0.50,
             stt_usd_per_hour: 0.22,
             stt_keyterms_usd_per_hour: 0.0,
             prices: LlmPrices::default(),
@@ -417,6 +419,9 @@ impl Config {
             _ => "local".into(),
         };
         cfg.budget.prices.fill_unset_from(&LlmPrices::default());
+        if !(cfg.budget.max_turn_cost_usd.is_finite() && cfg.budget.max_turn_cost_usd >= 0.0) {
+            cfg.budget.max_turn_cost_usd = BudgetConfig::default().max_turn_cost_usd;
+        }
         if !(cfg.budget.stt_keyterms_usd_per_hour.is_finite() && cfg.budget.stt_keyterms_usd_per_hour >= 0.0) {
             cfg.budget.stt_keyterms_usd_per_hour = 0.0;
         }
@@ -662,6 +667,15 @@ mod tests {
         assert_eq!(cfg.hud.margin_top, 10.0);
         assert_eq!(cfg.shortcuts, ShortcutConfig::default());
         assert_eq!(cfg.budget.monthly_cap_usd, 100.0);
+    }
+
+    #[test]
+    fn long_task_spending_limit_has_a_default_and_rejects_nonsense() {
+        assert_eq!(Config::parse("").unwrap().budget.max_turn_cost_usd, 0.50);
+        for (value, expected) in [("0.2", 0.2), ("0.0", 0.0), ("-1.0", 0.50), ("nan", 0.50), ("inf", 0.50)] {
+            let cfg = Config::parse(&format!("[budget]\nmax_turn_cost_usd = {value}\n")).unwrap();
+            assert_eq!(cfg.budget.max_turn_cost_usd, expected, "{value}");
+        }
     }
 
     #[test]

@@ -208,7 +208,8 @@ fn is_reasonable_ax_control_rect(rect: LogicalRect) -> bool {
 pub fn compact_ax_role(role: &str) -> String {
     match role {
         "AXButton" => "button".into(),
-        "AXTextField" | "AXSearchField" | "AXComboBox" => "input".into(),
+        "AXSearchField" => "searchfield".into(),
+        "AXTextField" | "AXComboBox" => "input".into(),
         "AXLink" => "link".into(),
         "AXTab" => "tab".into(),
         "AXMenuItem" => "menu".into(),
@@ -2408,7 +2409,7 @@ mod tests {
         let nodes = merge_and_deduplicate_nodes(&ocr, &ax_elems, container, 160);
         let search = nodes.iter().find(|n| n.text == "Search").unwrap();
         assert_eq!(search.source, NodeSource::Merged);
-        assert_eq!(search.role, "input");
+        assert_eq!(search.role, "searchfield");
         assert_eq!(search.rect, LogicalRect::new(110.0, 56.0, 260.0, 36.0));
 
         // Oversized AX container was NOT used to expand "Heading"'s tight OCR box.

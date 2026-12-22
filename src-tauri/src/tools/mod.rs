@@ -21,6 +21,7 @@ use std::{
     sync::{atomic::AtomicBool, Mutex, RwLock},
 };
 
+use crate::brain::long_turn::FileSave;
 use crate::hud::{Card, Section, SectionFormat};
 use crate::memory::{self, MemoryEdit, WriteProposal};
 
@@ -125,7 +126,7 @@ pub enum Operation {
     ProposeMemory(WriteProposal),
     AutoMemory(memory::AutoSave),
     RunScript(code::PreparedScript),
-    Escalate,
+    Escalate { long_task: bool },
 }
 
 impl Operation {
@@ -154,7 +155,9 @@ pub struct ToolSession {
     attached_image_frame: Option<crate::os::coords::ImageFrameGeometry>,
     last_window_grid: Option<(crate::os::coords::LogicalRect, Vec<u8>)>,
     som_tags: Vec<screen_index::SomTag>,
-    user_requested_file_save: bool,
+    approved_write_paths: std::collections::HashSet<PathBuf>,
+    last_file_save: Option<FileSave>,
+    long_task: bool,
     user_requested_text_entry: bool,
     user_requested_submit: bool,
     input_source: crate::audio::always_on::InputSource,
@@ -195,13 +198,9 @@ impl Registry {
         *guard = rebuilt;
     }
 
-    pub fn definitions(&self, can_escalate: bool) -> Vec<Value> {
+    pub fn definitions(&self) -> Vec<Value> {
         let guard = self.tools.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .filter(|(name, _)| can_escalate || *name != Builtin::Escalate.name())
-            .map(|(_, tool)| tool.definition())
-            .collect()
+        guard.values().map(|tool| tool.definition()).collect()
     }
 
     pub fn definitions_for_model(
@@ -210,7 +209,7 @@ impl Registry {
         web_search: bool,
     ) -> (Vec<Value>, u64) {
         let haiku = model == crate::brain::Model::Haiku;
-        let mut tools = self.definitions(haiku);
+        let mut tools = self.definitions();
         let max_searches = u64::from(haiku && web_search);
         if max_searches != 0 {
             tools.insert(0, json!({
@@ -269,8 +268,18 @@ impl Registry {
             }
         }
         if let Operation::UiAct(ref steps) = prepared.operation {
+            let judged_steps = if session.long_task {
+                sequence::steps_without_search_entry(
+                    steps,
+                    session.live_screen_index.as_ref(),
+                    &session.som_tags,
+                    session.attached_image_frame.as_ref(),
+                )
+            } else {
+                steps.clone()
+            };
             let mut class = sequence::classify_sequence_safety_with_frame(
-                steps,
+                &judged_steps,
                 session.live_screen_index.as_ref(),
                 &session.som_tags,
                 session.attached_image_frame.as_ref(),
@@ -365,19 +374,10 @@ impl Registry {
                 });
             }
         }
-        // Writing/updating a safe user-requested text/markdown output file after the user
-        // explicitly asked to collect and save items does not require a second confirmation,
-        // EXCEPT when originating from Always-On without an explicit wake word (fail-closed).
-        if matches!(prepared.operation, Operation::SaveTextFile { .. })
-            && session.user_requested_file_save
-            && !crate::audio::always_on::always_on_requires_confirmation(
-                session.input_source,
-                session.explicit_wake_word,
-                None,
-                true,
-            )
-        {
-            prepared.approval = None;
+        if let Operation::SaveTextFile { path, append, .. } = &prepared.operation {
+            if session.write_already_approved(path, *append) {
+                prepared.approval = None;
+            }
         }
         Ok(prepared)
     }
@@ -476,34 +476,19 @@ impl Registry {
                 content,
                 append,
             } => {
-                let bytes = content.len();
-                let display_path = path.display().to_string();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)
-                            .context("Could not create parent directory")?;
-                    }
-                    if append {
-                        use std::io::Write;
-                        let mut file = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&path)
-                            .context("Could not open output file for appending")?;
-                        file.write_all(content.as_bytes())
-                            .context("Could not append to output file")?;
-                    } else {
-                        std::fs::write(&path, content.as_bytes())
-                            .context("Could not write output file")?;
-                    }
-                    Ok(())
-                })
-                .await??;
-                if append {
-                    format!("Appended {bytes} bytes to {display_path}")
-                } else {
-                    format!("Saved {bytes} bytes to {display_path}")
-                }
+                let added = content.chars().count();
+                let save =
+                    tokio::task::spawn_blocking(move || write_output_file(&path, &content, append))
+                        .await??;
+                let reply = format!(
+                    "{} {added} chars, total {} chars / {} lines in {}",
+                    if append { "Appended" } else { "Saved" },
+                    save.total_chars,
+                    save.total_lines,
+                    save.path.display()
+                );
+                session.last_file_save = Some(save);
+                reply
             }
             Operation::GetWeather(location) => return weather::get_weather(location).await,
             Operation::ShowCard(card) => {
@@ -515,7 +500,7 @@ impl Registry {
             Operation::Overlay(_) | Operation::UiAct(_) => {
                 bail!("Overlay and ui_act actions are executed with the Tauri AppHandle by the router")
             }
-            Operation::Escalate => bail!("Escalation is handled by the model router"),
+            Operation::Escalate { .. } => bail!("Escalation is handled by the model router"),
         };
         Ok(Output::text(reply))
     }
@@ -742,8 +727,22 @@ impl ToolSession {
         self.user_requested_submit = requested;
     }
 
-    pub fn set_user_requested_file_save(&mut self, requested: bool) {
-        self.user_requested_file_save = requested;
+    pub fn set_long_task(&mut self) {
+        self.long_task = true;
+    }
+
+    pub fn remember_approval(&mut self, operation: &Operation) {
+        if let Operation::SaveTextFile { path, .. } = operation {
+            self.approved_write_paths.insert(path.clone());
+        }
+    }
+
+    pub fn take_last_file_save(&mut self) -> Option<FileSave> {
+        self.last_file_save.take()
+    }
+
+    fn write_already_approved(&self, path: &Path, append: bool) -> bool {
+        self.approved_write_paths.contains(path) && (append || !has_content(path))
     }
 
     pub fn set_input_source(
@@ -856,6 +855,69 @@ pub fn validate_output_text_path(raw: &str, home: &Path) -> Result<PathBuf> {
         );
     }
     Ok(clean)
+}
+
+fn has_content(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.len() > 0,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn canonical_output_path(raw: &str, home: &Path) -> Result<PathBuf> {
+    let clean = validate_output_text_path(raw, home)?;
+    let real_home = home.canonicalize().context("Home directory is unavailable")?;
+    let mut existing = clean.as_path();
+    let mut not_created_yet = Vec::new();
+    let mut real = loop {
+        match existing.canonicalize() {
+            Ok(real) => break real,
+            Err(_) if existing.is_symlink() => bail!("Output path is a broken link"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                not_created_yet.push(existing.file_name().context("Invalid output path")?);
+                existing = existing.parent().context("Invalid output path")?;
+            }
+            Err(error) => return Err(error).context("Could not check the output path"),
+        }
+    };
+    real.extend(not_created_yet.iter().rev());
+    if real.is_dir() {
+        bail!("Output path is a folder");
+    }
+    validate_output_text_path(real.to_str().context("Output path is not valid UTF-8")?, &real_home)
+}
+
+fn write_output_file(path: &Path, content: &str, append: bool) -> Result<FileSave> {
+    use std::io::Write;
+    let parent = path.parent().context("Output path has no folder")?;
+    std::fs::create_dir_all(parent).context("Could not create parent directory")?;
+    if parent.canonicalize()? != parent || path.is_symlink() {
+        bail!("The output path changed after it was approved");
+    }
+    if append {
+        let before = std::fs::read(path).unwrap_or_default();
+        let joins_last_line =
+            !before.is_empty() && !before.ends_with(b"\n") && !content.starts_with('\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .context("Could not open output file for appending")?;
+        let separator = if joins_last_line { "\n" } else { "" };
+        file.write_all(format!("{separator}{content}").as_bytes())
+            .context("Could not append to output file")?;
+    } else {
+        std::fs::write(path, content).context("Could not write output file")?;
+    }
+    let on_disk = std::fs::read(path).context("Could not read the output file back")?;
+    let text = String::from_utf8_lossy(&on_disk);
+    let first_line = content.lines().find(|line| !line.trim().is_empty()).unwrap_or_default();
+    Ok(FileSave {
+        path: path.to_path_buf(),
+        total_chars: text.chars().count(),
+        total_lines: text.lines().count(),
+        first_line_added: first_line.trim().chars().take(80).collect(),
+    })
 }
 
 fn build_tool_map(custom_dir: &Path) -> BTreeMap<String, Box<dyn Tool>> {
@@ -1149,11 +1211,16 @@ impl Tool for Builtin {
                     "additionalProperties": false
                 }
             }),
-            Self::Escalate => schema(
-                self.name(),
-                "Switch this turn to Sonnet for complex multi-step reasoning.",
-                &[],
-            ),
+            Self::Escalate => json!({
+                "name": self.name(),
+                "description": "Switch this turn to Sonnet for complex multi-step reasoning. Set long_task: true (on any model) when the task means going through a series of posts, cards or pages and collecting from each: it raises the round limit. Never for a short command.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"long_task": {"type": "boolean"}},
+                    "required": [],
+                    "additionalProperties": false
+                }
+            }),
         }
     }
 
@@ -1384,7 +1451,7 @@ impl Tool for Builtin {
             Self::SaveTextFile => {
                 let raw_path = text("path", 512)?;
                 let home = dirs::home_dir().context("Home directory is unavailable")?;
-                let path = validate_output_text_path(&raw_path, &home)?;
+                let path = canonical_output_path(&raw_path, &home)?;
                 let content = input["content"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 256 * 1024 && !s.contains('\0'))
@@ -1394,8 +1461,13 @@ impl Tool for Builtin {
                     .get("append")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let verb = if append { "Append to" } else { "Save" };
-                let summary = format!("{verb} {}", path.display());
+                let verb = match (append, has_content(&path)) {
+                    (true, _) => "Append to",
+                    (false, false) => "Save",
+                    (false, true) => "Replace everything in",
+                };
+                let summary =
+                    format!("{verb} {} (more additions to it in this task will not ask)", path.display());
                 let preview: String = content.chars().take(1200).collect();
                 Prepared {
                     operation: Operation::SaveTextFile {
@@ -1459,7 +1531,9 @@ impl Tool for Builtin {
                     approval: Some(approval),
                 }
             }
-            Self::Escalate => read(Operation::Escalate),
+            Self::Escalate => read(Operation::Escalate {
+                long_task: input["long_task"].as_bool().unwrap_or(false),
+            }),
         })
     }
 }
@@ -1793,12 +1867,10 @@ mod tests {
     fn core_tool_surface_is_at_most_16_orthogonal_builtins() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new(dir.path()).unwrap();
-        let haiku_defs = registry.definitions(true);
-        let sonnet_defs = registry.definitions(false);
+        let haiku_defs = registry.definitions_for_model(crate::brain::Model::Haiku, false).0;
+        let sonnet_defs = registry.definitions_for_model(crate::brain::Model::Sonnet, false).0;
         assert_eq!(haiku_defs.len(), 16);
-        assert_eq!(sonnet_defs.len(), 15);
-        assert!(haiku_defs.iter().any(|d| d["name"] == "escalate"));
-        assert!(!sonnet_defs.iter().any(|d| d["name"] == "escalate"));
+        assert_eq!(sonnet_defs, haiku_defs, "either model may declare a long task");
         for required in [
             "open_app",
             "open_url",
@@ -1811,6 +1883,7 @@ mod tests {
             "show_card",
             "propose_memory",
             "run_script",
+            "escalate",
         ] {
             assert!(
                 sonnet_defs.iter().any(|d| d["name"] == required),
@@ -1877,24 +1950,90 @@ mod tests {
         assert!(validate_output_text_path("~/Library/test.md", &home).is_err());
         assert!(validate_output_text_path("~/Desktop/evil.sh", &home).is_err());
 
-        // User-requested save skips double confirmation; unrequested save requires confirmation.
-        let unreq = registry
-            .prepare(
-                "save_text_file",
-                &json!({"path": "~/Desktop/notes.md", "content": "hello"}),
-                &mut session,
-            )
-            .unwrap();
-        assert!(unreq.approval.is_some());
-        session.set_user_requested_file_save(true);
-        let req_save = registry
-            .prepare(
-                "save_text_file",
-                &json!({"path": "~/Desktop/notes.md", "content": "hello"}),
-                &mut session,
-            )
-            .unwrap();
-        assert!(req_save.approval.is_none());
+    }
+
+    #[test]
+    fn one_approval_covers_later_additions_to_the_same_file_in_the_same_turn_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path()).unwrap();
+        let save = |path: &str, append: bool, session: &mut ToolSession| {
+            registry.prepare("save_text_file", &json!({"path": path, "content": "x", "append": append}), session)
+        };
+        let (a, b) = ("~/chief-unit-test/a.txt", "~/chief-unit-test/b.txt");
+        let mut turn = ToolSession::default();
+
+        let first = save(a, true, &mut turn).unwrap();
+        assert!(first.approval.is_some(), "the first write asks");
+        assert!(save(a, true, &mut turn).unwrap().approval.is_some(), "asking alone grants nothing");
+        turn.remember_approval(&first.operation);
+        for _ in 0..3 {
+            assert!(save(a, true, &mut turn).unwrap().approval.is_none());
+        }
+        assert!(save("~/chief-unit-test/./a.txt", true, &mut turn).unwrap().approval.is_none());
+        assert!(save(b, true, &mut turn).unwrap().approval.is_some(), "another file asks");
+        for blocked in ["~/chief-unit-test/../../escape.txt", "/etc/escape.txt", "~/Library/a.txt", "~/.ssh/a.txt"] {
+            assert!(save(blocked, true, &mut turn).is_err(), "{blocked}");
+        }
+        assert!(save(a, true, &mut ToolSession::default()).unwrap().approval.is_some(), "the next turn asks");
+
+        let clipboard = registry.prepare("read_clipboard", &json!({}), &mut turn).unwrap();
+        assert!(clipboard.approval.is_some());
+    }
+
+    #[test]
+    fn replacing_a_file_that_has_content_asks_even_after_an_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("a.txt");
+        let operation = Operation::SaveTextFile { path: path.clone(), content: "x".into(), append: true };
+        let mut turn = ToolSession::default();
+        assert!(!turn.write_already_approved(&path, true));
+        turn.remember_approval(&operation);
+        assert!(turn.write_already_approved(&path, false), "nothing to lose yet");
+        std::fs::write(&path, "collected").unwrap();
+        assert!(turn.write_already_approved(&path, true));
+        assert!(!turn.write_already_approved(&path, false));
+    }
+
+    #[test]
+    fn output_paths_are_resolved_through_links_before_they_are_judged() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for folder in ["Desktop", ".ssh", "Library"] {
+            std::fs::create_dir(home.join(folder)).unwrap();
+        }
+        symlink(outside.path(), home.join("out")).unwrap();
+        symlink(home.join(".ssh"), home.join("keys")).unwrap();
+        symlink(home.join("Library"), home.join("lib")).unwrap();
+        symlink(home.join("missing.txt"), home.join("broken.txt")).unwrap();
+        symlink(home.join("Desktop"), home.join("desk")).unwrap();
+        std::fs::create_dir(home.join("folder.txt")).unwrap();
+        for blocked in ["~/out/a.txt", "~/keys/a.txt", "~/lib/a.txt", "~/broken.txt", "~/folder.txt"] {
+            assert!(canonical_output_path(blocked, &home).is_err(), "{blocked}");
+        }
+        assert_eq!(canonical_output_path("~/desk/a.txt", &home).unwrap(), home.join("Desktop/a.txt"));
+        assert_eq!(canonical_output_path("~/new/deep/a.txt", &home).unwrap(), home.join("new/deep/a.txt"));
+    }
+
+    #[test]
+    fn every_save_reports_what_the_file_holds_and_a_swapped_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap().join("notes");
+        let path = folder.join("a.txt");
+        let first = write_output_file(&path, "День 1\nвода", true).unwrap();
+        assert_eq!((first.total_chars, first.total_lines), (11, 2));
+        let second = write_output_file(&path, "День 2", true).unwrap();
+        assert_eq!((second.total_chars, second.total_lines), (18, 3));
+        assert_eq!(second.first_line_added, "День 2");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "День 1\nвода\nДень 2");
+
+        let elsewhere = dir.path().join("elsewhere.txt");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert!(write_output_file(&path, "x", true).is_err());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
     }
 
     #[test]

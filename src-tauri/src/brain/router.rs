@@ -9,6 +9,7 @@ use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 
 use super::{
     anthropic::{self, Anthropic, StreamError, MAX_OUTPUT},
+    long_turn::{self, AfterRound, LongLimits, LongTurn, RoundSigns, StopReason},
     budget::{Budget, Usage},
     confirm::{
         parse_voice_confirm, route_voice_confirmation, ConfirmDecision, VoiceConfirmOutcome,
@@ -70,6 +71,14 @@ struct TurnTelemetry<'a> {
     conversation_mode: bool,
     side_talk_layer: &'static str,
     ambient_ctx_turns: usize,
+    long_task: bool,
+    finish: &'static str,
+    turn_cost_usd: f64,
+    haiku_rounds: usize,
+    sonnet_rounds: usize,
+    turn_cache_read_tokens: u64,
+    file_saves: usize,
+    approvals_asked: usize,
 }
 
 impl TurnTelemetry<'_> {
@@ -129,6 +138,14 @@ impl Drop for TurnTelemetry<'_> {
             escalation = self.escalation.unwrap_or("none"),
             e2e_ms = self.started.elapsed().as_millis() as u64,
             rounds = self.rounds,
+            haiku_rounds = self.haiku_rounds,
+            sonnet_rounds = self.sonnet_rounds,
+            turn_cost_usd = self.turn_cost_usd,
+            turn_cache_read_tokens = self.turn_cache_read_tokens,
+            file_saves = self.file_saves,
+            approvals_asked = self.approvals_asked,
+            long_task = self.long_task,
+            finish = self.finish,
             completed = self.saved.load(Ordering::Acquire),
             "Turn phase timing telemetry"
         );
@@ -456,6 +473,8 @@ impl Brain {
             speech.prewarm();
         }
         let mut interrupted = false;
+        let mut timed_out = false;
+        let long = LongTurn::default();
 
         let result = tokio::select! {
             biased;
@@ -467,7 +486,7 @@ impl Brain {
                 interrupted = true;
                 Err(anyhow::anyhow!("Turn stopped"))
             }
-            result = tokio::time::timeout(Duration::from_secs(350), async {
+            result = async {
                 let response = self
                     .run(
                         app,
@@ -481,14 +500,17 @@ impl Brain {
                         explicit_wake_word,
                         conversation_mode,
                         stt_audio_sec,
+                        &long,
                     )
                     .await?;
                 if let Some(speech) = &speech {
                     speech.finish().await;
                 }
                 Ok(response)
-            }) => {
-                result.unwrap_or_else(|_| Err(anyhow::anyhow!("This Chief turn timed out")))
+            } => result,
+            () = long.deadline() => {
+                timed_out = true;
+                Err(anyhow::anyhow!("This Chief turn timed out"))
             }
         };
         state.clear_turn_token(&turn_token);
@@ -506,7 +528,7 @@ impl Brain {
                 m.set_interrupt_reason(reason);
                 m.log_playback_summary();
             }
-            if turn_saved.load(Ordering::Acquire) {
+            if turn_saved.load(Ordering::Acquire) && !long.is_active() {
                 let mut history = self.history.lock().await;
                 if let Some(spoken) = exact_spoken {
                     replace_last_assistant_in_history(&mut history, spoken);
@@ -521,6 +543,27 @@ impl Brain {
             hud::emit(app, ChiefEvent::DismissCard { id });
         }
         let cancelled = interrupted || state.cancel.load(Ordering::SeqCst);
+        let result = match result {
+            Err(error) if long.is_active() && !turn_saved.load(Ordering::Acquire) => {
+                let reason = match (cancelled, timed_out) {
+                    (true, _) => StopReason::User,
+                    (_, true) => StopReason::TimeLimit,
+                    _ => StopReason::Error,
+                };
+                tracing::info!(finish = reason.as_str(), file_saves = long.save_count(), "Long task ended early");
+                let report = long.report(reason, is_russian_prompt(prompt));
+                let messages = long.compact_history(prompt, &report);
+                push_turn_history(&mut *self.history.lock().await, TurnRecord { messages });
+                if timed_out && !cancelled {
+                    hud::emit(app, ChiefEvent::Progress { text: String::new() });
+                    hud::emit(app, ChiefEvent::Assistant { delta: report.clone(), reset: true });
+                    Ok(report)
+                } else {
+                    Err(error.context(report))
+                }
+            }
+            other => other,
+        };
         if let Err(error) = &result {
             if !cancelled {
                 let err_text = format!("{error:#}");
@@ -863,6 +906,7 @@ impl Brain {
         explicit_wake_word: bool,
         conversation_mode: bool,
         stt_audio_sec: f64,
+        long: &LongTurn,
     ) -> Result<String> {
         let voice_mode = speech.is_some();
         let mut telemetry = TurnTelemetry {
@@ -889,6 +933,14 @@ impl Brain {
             conversation_mode,
             side_talk_layer: "none",
             ambient_ctx_turns: 0,
+            long_task: false,
+            finish: "unfinished",
+            turn_cost_usd: 0.0,
+            haiku_rounds: 0,
+            sonnet_rounds: 0,
+            turn_cache_read_tokens: 0,
+            file_saves: 0,
+            approvals_asked: 0,
         };
 
         let command_focus = {
@@ -1045,7 +1097,22 @@ impl Brain {
         } else {
             Vec::new()
         };
-        let mut model = select_initial_model(&config, prompt, prev_turn_used_screen, &other_apps);
+        let spoken_to_chief = input_source != crate::audio::always_on::InputSource::AlwaysOn || explicit_wake_word;
+        let long_prompt = long_task_prompt(prompt, &history).filter(|_| spoken_to_chief);
+        let file_requested = prompt_requests_file_save(long_prompt.as_deref().unwrap_or(prompt));
+        if long_prompt.is_some() {
+            long.activate();
+        }
+        let mut model = match long_prompt.as_deref() {
+            Some(task) => {
+                use crate::os::ax::AppAutomation;
+                let messaging_app_in_front = crate::os::current()
+                    .frontmost_app()
+                    .is_some_and(|(_, name)| crate::os::ax::is_messaging_app(&name));
+                initial_model_for_long_task(&config, task, messaging_app_in_front)
+            }
+            None => select_initial_model(&config, prompt, prev_turn_used_screen, &other_apps),
+        };
         let post_screen_affirmative =
             prev_turn_used_screen && crate::tools::screen_index::is_short_affirmative_followup(prompt);
         let haiku_gui_route = (gui_action || post_screen_affirmative) && model == config.brain.primary;
@@ -1058,7 +1125,9 @@ impl Brain {
             tools.mark_untrusted_content();
         }
         let user_save_requested = session_requests_file_save(prompt, &history);
-        tools.set_user_requested_file_save(user_save_requested);
+        if long.is_active() {
+            tools.set_long_task();
+        }
         tools.set_user_requested_submit(crate::tools::screen_index::requests_submit(prompt));
         tools.set_user_requested_text_entry(
             crate::tools::screen_index::requests_text_entry(prompt)
@@ -1372,7 +1441,7 @@ impl Brain {
         let mut citations = Vec::new();
         let pointing_query = crate::tools::screen_index::is_pointing_or_highlight_query(prompt);
         let pointing_has_screen = screen_index_attached || vision_attached;
-        let continuous_loop = is_continuous_loop_prompt(prompt);
+        let mut continuous_loop = is_continuous_loop_prompt(prompt) && !long.is_active();
         let always_on_hint = (input_source == crate::audio::always_on::InputSource::AlwaysOn)
             .then(|| crate::audio::always_on::ALWAYS_ON_EXECUTION_HINT.to_owned());
         let execution_hint = join_hints(
@@ -1387,6 +1456,10 @@ impl Brain {
             ),
             context_hint,
         );
+        let execution_hint = join_hints(
+            execution_hint,
+            long.is_active().then(|| long_turn::LONG_TASK_STARTED.to_owned()),
+        );
         let mut used_scroll_tool = false;
         let mut used_overlay_tool = false;
         let mut saved_output_file = false;
@@ -1400,7 +1473,10 @@ impl Brain {
         let (action_tools, _) =
             self.tools.definitions_for_model(super::budget::Model::Sonnet, false);
 
-        let max_rounds = max_rounds_for(continuous_loop);
+        let mut max_rounds =
+            if long.is_active() { long_turn::MAX_LONG_ROUNDS } else { max_rounds_for(continuous_loop) };
+        let mut limits = LongLimits::new(config.budget.max_turn_cost_usd);
+        let mut dynamic_block_of_first_long_round = None;
         let mut loop_digest = LoopDigest::default();
         // 60 fps capture for the length of a multi-step turn. Both slots are locals of this future,
         // so every way out of the turn (reply, error, cancel, abort) stops the stream.
@@ -1409,7 +1485,16 @@ impl Brain {
             .then(start_burst);
         let mut force_ocr: Option<&'static str> = None;
 
-        for round_idx in 0..max_rounds {
+        for round_idx in 0..long_turn::MAX_LONG_ROUNDS {
+            if round_idx >= max_rounds {
+                break;
+            }
+            if long.is_active() && limits.next_round_would_pass_cost_cap() {
+                telemetry.finish = StopReason::CostCap.as_str();
+                let spoken = speech.filter(|_| !silent_action);
+                return Ok(self.stop_long_turn(app, spoken, history, prompt, long, StopReason::CostCap, turn_saved).await);
+            }
+            telemetry.long_task = long.is_active();
             let round_started = std::time::Instant::now();
             if mid_turn_escalated && model == config.brain.escalation {
                 escalated_sonnet_rounds += 1;
@@ -1441,8 +1526,8 @@ impl Brain {
                     && round_idx + 1 < max_rounds,
             );
             let mut count_tokens_ms = 0u64;
-            let (request, input_tokens) = loop {
-                let request = anthropic::request_body_with_options(
+            let built = loop {
+                let mut request = anthropic::request_body_with_options(
                     model,
                     &messages,
                     definitions.clone(),
@@ -1451,6 +1536,9 @@ impl Brain {
                     execution_hint.as_deref(),
                     require_tool_use,
                 );
+                if long.is_active() {
+                    anthropic::cache_finished_rounds(&mut request, &mut dynamic_block_of_first_long_round);
+                }
                 let estimate = anthropic::estimate_input_tokens(&request);
                 let tokens = if anthropic::needs_exact_count(estimate, CONTEXT_CEILING) {
                     let counting = std::time::Instant::now();
@@ -1461,14 +1549,25 @@ impl Brain {
                     estimate
                 };
                 if tokens <= CONTEXT_CEILING {
-                    break (request, tokens);
+                    break Some((request, tokens));
                 }
                 let Some(oldest) = history.pop_front() else {
+                    if long.is_active() {
+                        if long.drop_old_rounds(&mut messages, turn_start) {
+                            continue;
+                        }
+                        break None;
+                    }
                     bail!("This turn reached Chief’s context limit. Start a shorter request.");
                 };
                 let drop_count = oldest.messages.len().min(turn_start);
                 messages.drain(..drop_count);
                 turn_start -= drop_count;
+            };
+            let Some((request, input_tokens)) = built else {
+                telemetry.finish = StopReason::ContextLimit.as_str();
+                let spoken = speech.filter(|_| !silent_action);
+                return Ok(self.stop_long_turn(app, spoken, history, prompt, long, StopReason::ContextLimit, turn_saved).await);
             };
             let estimate = input_tokens + input_tokens / 10 + 128 + max_searches * 12_000;
             let reserved = {
@@ -1586,6 +1685,18 @@ impl Brain {
             }
             let reply = match result {
                 Ok(reply) => {
+                    let cost_usd = model.cost_usd(
+                        reply.usage,
+                        &app.state::<crate::config::LiveConfig>().get().budget.prices,
+                    );
+                    limits.add_cost(cost_usd);
+                    telemetry.turn_cost_usd += cost_usd;
+                    telemetry.turn_cache_read_tokens += reply.usage.cache_read;
+                    if model == super::budget::Model::Haiku {
+                        telemetry.haiku_rounds += 1;
+                    } else {
+                        telemetry.sonnet_rounds += 1;
+                    }
                     telemetry.usage = reply.usage;
                     telemetry.api_ttft_ms = telemetry.api_ttft_ms.or(reply.ttft_ms);
                     tracing::info!(
@@ -1601,10 +1712,7 @@ impl Brain {
                         count_tokens_ms,
                         estimated_tokens = input_tokens,
                         pre_tool_text = pre_tool_text(&reply.content),
-                        cost_usd = model.cost_usd(
-                            reply.usage,
-                            &app.state::<crate::config::LiveConfig>().get().budget.prices
-                        ),
+                        cost_usd,
                         "Anthropic response usage & prompt cache telemetry"
                     );
                     self.budget
@@ -1648,7 +1756,7 @@ impl Brain {
             match reply.stop_reason.as_str() {
                 "pause_turn" => {
                     messages.push(json!({"role": "assistant", "content": reply.content}));
-                    if sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds) {
+                    if sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds, long.is_active()) {
                         tracing::warn!(
                             sonnet_rounds = escalated_sonnet_rounds,
                             cap = MAX_ESCALATED_SONNET_ROUNDS,
@@ -1656,26 +1764,13 @@ impl Brain {
                             escalation = telemetry.escalation.unwrap_or("unknown"),
                             "sonnet_escalation_cap_reached"
                         );
-                        let cap_reply = sonnet_escalation_cap_reply(prompt, acted_ui);
-                        hud::emit(app, ChiefEvent::Progress { text: String::new() });
-                        hud::emit(
-                            app,
-                            ChiefEvent::Assistant {
-                                delta: cap_reply.clone(),
-                                reset: true,
-                            },
-                        );
-                        if !silent_action {
-                            if let Some(speech) = speech {
-                                speech.sentence(&cap_reply);
-                            }
-                        }
+                        telemetry.finish = "sonnet_cap";
+                        let reply = sonnet_escalation_cap_reply(prompt, acted_ui);
+                        let spoken = speech.filter(|_| !silent_action);
                         let mut turn_messages = messages[turn_start..].to_vec();
-                        turn_messages.push(json!({"role": "assistant", "content": cap_reply}));
-                        push_turn_history(&mut history, TurnRecord { messages: turn_messages });
-                        *self.history.lock().await = history;
-                        turn_saved.store(true, Ordering::Release);
-                        return Ok(cap_reply);
+                        turn_messages.push(json!({"role": "assistant", "content": reply}));
+                        self.close_turn(app, spoken, history, turn_messages, &reply, turn_saved).await;
+                        return Ok(reply);
                     }
                     continue;
                 }
@@ -1722,8 +1817,11 @@ impl Brain {
                         return Ok(NO_ACTION.into());
                     }
                     let rounds_remaining = max_rounds.saturating_sub(round_idx + 1);
-                    let sonnet_cap_hit =
-                        sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds);
+                    let sonnet_cap_hit = sonnet_escalation_cap_reached(
+                        mid_turn_escalated,
+                        escalated_sonnet_rounds,
+                        long.is_active(),
+                    );
                     if let Some(reason) = haiku_fallback_reason(haiku_gui_route, escalated, false, !acted_ui)
                         .filter(|_| rounds_remaining >= 2)
                     {
@@ -1780,13 +1878,20 @@ impl Brain {
                         continue;
                     }
                     if !sonnet_cap_hit && auto_nudges < 3 && rounds_remaining >= 2 {
-                        if let Some(nudge) = mid_task_continuation_nudge(
-                            &final_output,
-                            user_save_requested,
-                            saved_output_file,
-                            used_scroll_tool,
-                            rounds_remaining,
-                        ) {
+                        let long_without_file =
+                            long.is_active() && file_requested && !saved_output_file && auto_nudges == 0;
+                        let nudge = if long_without_file {
+                            Some(long_turn::LONG_UNSAVED_NUDGE)
+                        } else {
+                            mid_task_continuation_nudge(
+                                &final_output,
+                                user_save_requested,
+                                saved_output_file,
+                                used_scroll_tool || (long.is_active() && saved_output_file),
+                                rounds_remaining,
+                            )
+                        };
+                        if let Some(nudge) = nudge {
                             auto_nudges += 1;
                             stream_sentences.reset();
                             if streamed_any_sentence {
@@ -1823,8 +1928,14 @@ impl Brain {
 
                     // Persist the full turn (including tool_use/tool_result blocks) into history,
                     // compacting older turns to <=1KB and stripping old base64 images.
-                    let mut turn_messages = messages[turn_start..].to_vec();
-                    turn_messages.push(json!({"role": "assistant", "content": final_output}));
+                    telemetry.finish = "completed";
+                    let turn_messages = if long.is_active() {
+                        long.compact_history(prompt, &final_output)
+                    } else {
+                        let mut turn_messages = messages[turn_start..].to_vec();
+                        turn_messages.push(json!({"role": "assistant", "content": final_output}));
+                        turn_messages
+                    };
                     push_turn_history(&mut history, TurnRecord { messages: turn_messages });
                     *self.history.lock().await = history;
                     turn_saved.store(true, Ordering::Release);
@@ -1861,6 +1972,17 @@ impl Brain {
                         },
                     );
                 }
+                "max_tokens" if long.is_active() => {
+                    stream_sentences.reset();
+                    hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                    let said = match round_text.trim() {
+                        "" => "[reply cut at the output limit]",
+                        text => text,
+                    };
+                    messages.push(json!({"role": "assistant", "content": said}));
+                    messages.push(json!({"role": "user", "content": long_turn::LONG_CUT_NUDGE}));
+                    continue;
+                }
                 "max_tokens" => bail!("Claude reached the per-request output limit"),
                 "refusal" => bail!("Claude declined the request"),
                 _ => bail!("Claude stopped with an unsupported reason"),
@@ -1876,6 +1998,7 @@ impl Brain {
             let mut last_click = None;
             let mut loop_finished = false;
             let mut pre_action_frame = None;
+            let mut saved_texts: Vec<String> = Vec::new();
             for (id, name, args) in calls {
                 telemetry.tools_called.push(name.clone());
                 if name == "ui_act" && acted_ui && is_finish_signal(&args) {
@@ -1902,7 +2025,8 @@ impl Brain {
                         .get("mode")
                         .and_then(Value::as_str)
                         .is_some_and(|m| m.eq_ignore_ascii_case("clear"));
-                let ui_act_done = name == "ui_act"
+                let ui_act_done = !long.is_active()
+                    && name == "ui_act"
                     && args.get("done").and_then(Value::as_bool).unwrap_or(false);
                 let ui_act_typed = name == "ui_act"
                     && args
@@ -2013,13 +2137,27 @@ impl Brain {
                         action_class = ?prepared.action_class(),
                         "Prepared Chief tool call"
                     );
-                    if matches!(prepared.operation, Operation::Escalate) {
-                        if escalated || escalate {
+                    if let Operation::Escalate { long_task } = prepared.operation {
+                        let becomes_long = long_task && !long.is_active();
+                        let switches_model = !escalated && !escalate;
+                        if becomes_long && !(spoken_to_chief && may_be_declared_long(prompt)) {
+                            bail!("This is a short command: finish it directly, without long_task");
+                        }
+                        if !becomes_long && !switches_model {
                             bail!("An escalation is already in effect");
                         }
-                        escalate = true;
+                        let mut reply = Vec::new();
+                        if becomes_long {
+                            long.activate();
+                            tools.set_long_task();
+                            reply.push(long_turn::LONG_TASK_STARTED.to_owned());
+                        }
+                        if switches_model {
+                            escalate = true;
+                            reply.push(format!("Chief is switching this turn to {}.", config.brain.escalation.id()));
+                        }
                         return Ok(crate::tools::Output {
-                            content: vec![json!({"type": "text", "text": format!("Chief is switching this turn to {}.", config.brain.escalation.id())})],
+                            content: vec![json!({"type": "text", "text": reply.join(" ")})],
                             card: None,
                         });
                     }
@@ -2030,10 +2168,12 @@ impl Brain {
                         burst = None;
                         burst_starting = None;
                         pre_action_frame = None;
+                        telemetry.approvals_asked += 1;
                         let t_approval = std::time::Instant::now();
                         let approved = confirm(app, approval, speech, voice).await;
                         telemetry.approval_wait_ms += t_approval.elapsed().as_millis() as u64;
                         approved.map_err(anyhow::Error::from)?;
+                        tools.remember_approval(&prepared.operation);
                         crate::os::pointer_guard::note_user_approval();
                         if name == "ui_act" && crate::privacy::guard_frontmost().is_ok() {
                             let now = tokio::task::spawn_blocking(
@@ -2323,6 +2463,11 @@ impl Brain {
                         }
                         if name == "save_text_file" {
                             saved_output_file = true;
+                            telemetry.file_saves += 1;
+                            saved_texts.extend(args["content"].as_str().map(str::to_owned));
+                            if let Some(save) = tools.take_last_file_save() {
+                                long.note_save(save);
+                            }
                         }
                         if name == "ui_act" {
                             acted_ui = true;
@@ -2393,7 +2538,7 @@ impl Brain {
             // Single-Round Short-Circuit for Pure Overlay Turns:
             // When Round 1 executes ONLY `overlay` call(s) and all succeed, return immediately
             // with a crisp local confirmation instead of paying for a second Anthropic round-trip.
-            if round_idx == 0 {
+            if round_idx == 0 && !long.is_active() {
                 if let Some(short_reply) = try_pure_overlay_short_circuit(
                     &round_tool_records,
                     &round_text,
@@ -2428,7 +2573,7 @@ impl Brain {
             }
             let any_pending_confirmation = app.state::<Confirmations>().any_pending();
             // A finished loop gets one more, unforced round: the user wants the visible result.
-            if let Some(short_reply) = (!loop_finished)
+            if let Some(short_reply) = (!loop_finished && !long.is_active())
                 .then(|| {
                     try_action_short_circuit(&round_tool_records, prompt, any_pending_confirmation)
                 })
@@ -2460,9 +2605,16 @@ impl Brain {
                 turn_saved.store(true, Ordering::Release);
                 return Ok(short_reply);
             }
+            if long.is_active() {
+                max_rounds = long_turn::MAX_LONG_ROUNDS;
+                continuous_loop = false;
+            }
             let rounds_remaining_after = max_rounds.saturating_sub(round_idx + 1);
-            let sonnet_cap_hit =
-                sonnet_escalation_cap_reached(mid_turn_escalated, escalated_sonnet_rounds);
+            let sonnet_cap_hit = sonnet_escalation_cap_reached(
+                mid_turn_escalated,
+                escalated_sonnet_rounds,
+                long.is_active(),
+            );
             // Attach a fresh post-action screenshot + monotonic [Live ScreenIndex] directly inside
             // the continuing `ui_act` tool_result so the next round can act without `capture_screen`.
             // One-shot turns (`done: true` or `try_action_short_circuit`) returned above and pay 0ms.
@@ -2519,6 +2671,7 @@ impl Brain {
                 && ((continuous_loop && !wants_findings(prompt) && all_ui_act_continuing)
                     || only_capture_before_action);
             if user_save_requested
+                && !long.is_active()
                 && !saved_output_file
                 && used_scroll_tool
                 && rounds_remaining_after == 2
@@ -2528,6 +2681,23 @@ impl Brain {
                     "text": "[Budget notice: 2 tool rounds remaining. Immediately call save_text_file now with all items collected so far (including a clear note of the exact date range reached), then summarize concisely.]"
                 }));
             }
+            let mut long_stop = None;
+            if long.is_active() {
+                let after = limits.after_round(
+                    RoundSigns {
+                        saved: saved_texts.iter().map(String::as_str).collect(),
+                        result_texts: long_turn::texts_of_successful_results(&results),
+                        window_luma_grid: tools.last_window_grid().map(|(_, grid)| grid),
+                    },
+                    rounds_remaining_after,
+                    telemetry.started.elapsed(),
+                );
+                match after {
+                    AfterRound::Continue => {}
+                    AfterRound::TellModel(text) => results.push(json!({"type": "text", "text": text})),
+                    AfterRound::Stop(reason) => long_stop = Some(reason),
+                }
+            }
             if let Some(steer_msg) = pending_steer_injection {
                 results.push(json!({"type": "text", "text": steer_msg}));
             }
@@ -2535,6 +2705,11 @@ impl Brain {
             trim_images(&mut messages);
             if continuous_loop {
                 slide_loop_window(&mut messages, turn_start, LOOP_WINDOW_PAIRS, &mut loop_digest);
+            }
+            if let Some(reason) = long_stop {
+                telemetry.finish = reason.as_str();
+                let spoken = speech.filter(|_| !silent_action);
+                return Ok(self.stop_long_turn(app, spoken, history, prompt, long, reason, turn_saved).await);
             }
             if sonnet_cap_hit {
                 tracing::warn!(
@@ -2544,26 +2719,13 @@ impl Brain {
                     escalation = telemetry.escalation.unwrap_or("unknown"),
                     "sonnet_escalation_cap_reached"
                 );
-                let cap_reply = sonnet_escalation_cap_reply(prompt, acted_ui);
-                hud::emit(app, ChiefEvent::Progress { text: String::new() });
-                hud::emit(
-                    app,
-                    ChiefEvent::Assistant {
-                        delta: cap_reply.clone(),
-                        reset: true,
-                    },
-                );
-                if !silent_action {
-                    if let Some(speech) = speech {
-                        speech.sentence(&cap_reply);
-                    }
-                }
+                telemetry.finish = "sonnet_cap";
+                let reply = sonnet_escalation_cap_reply(prompt, acted_ui);
+                let spoken = speech.filter(|_| !silent_action);
                 let mut turn_messages = messages[turn_start..].to_vec();
-                turn_messages.push(json!({"role": "assistant", "content": cap_reply}));
-                push_turn_history(&mut history, TurnRecord { messages: turn_messages });
-                *self.history.lock().await = history;
-                turn_saved.store(true, Ordering::Release);
-                return Ok(cap_reply);
+                turn_messages.push(json!({"role": "assistant", "content": reply}));
+                self.close_turn(app, spoken, history, turn_messages, &reply, turn_saved).await;
+                return Ok(reply);
             }
             if escalate {
                 model = config.brain.escalation;
@@ -2584,7 +2746,47 @@ impl Brain {
             }
             set_phase(app, Phase::Thinking);
         }
+        if long.is_active() {
+            telemetry.finish = StopReason::RoundLimit.as_str();
+            let spoken = speech.filter(|_| !silent_action);
+            return Ok(self.stop_long_turn(app, spoken, history, prompt, long, StopReason::RoundLimit, turn_saved).await);
+        }
         bail!("Chief reached the tool round limit for this turn")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stop_long_turn(
+        &self,
+        app: &AppHandle,
+        speech: Option<&SpeechTurn>,
+        history: VecDeque<TurnRecord>,
+        prompt: &str,
+        long: &LongTurn,
+        reason: StopReason,
+        turn_saved: &AtomicBool,
+    ) -> String {
+        let report = long.report(reason, is_russian_prompt(prompt));
+        self.close_turn(app, speech, history, long.compact_history(prompt, &report), &report, turn_saved).await;
+        report
+    }
+
+    async fn close_turn(
+        &self,
+        app: &AppHandle,
+        speech: Option<&SpeechTurn>,
+        mut history: VecDeque<TurnRecord>,
+        turn_messages: Vec<Value>,
+        reply: &str,
+        turn_saved: &AtomicBool,
+    ) {
+        hud::emit(app, ChiefEvent::Progress { text: String::new() });
+        hud::emit(app, ChiefEvent::Assistant { delta: reply.to_owned(), reset: true });
+        if let Some(speech) = speech {
+            speech.sentence(reply);
+        }
+        push_turn_history(&mut history, TurnRecord { messages: turn_messages });
+        *self.history.lock().await = history;
+        turn_saved.store(true, Ordering::Release);
     }
 
     async fn wait_pointer_resume(
@@ -3218,8 +3420,9 @@ fn append_post_action_observation_to_results(
 pub(crate) fn sonnet_escalation_cap_reached(
     mid_turn_escalated: bool,
     escalated_sonnet_rounds: usize,
+    long_task: bool,
 ) -> bool {
-    mid_turn_escalated && escalated_sonnet_rounds >= MAX_ESCALATED_SONNET_ROUNDS
+    !long_task && mid_turn_escalated && escalated_sonnet_rounds >= MAX_ESCALATED_SONNET_ROUNDS
 }
 
 pub(crate) fn sonnet_escalation_cap_reply(prompt: &str, acted_ui: bool) -> String {
@@ -3268,6 +3471,38 @@ pub(crate) fn select_initial_model(
         return config.brain.escalation;
     }
     config.brain.primary
+}
+
+fn long_task_prompt(prompt: &str, history: &VecDeque<TurnRecord>) -> Option<String> {
+    let is_long = |text: &str| {
+        long_turn::is_long_collection(text, prompt_requests_file_save(text), is_continuous_loop_prompt(text))
+    };
+    if is_long(prompt) {
+        return Some(prompt.to_owned());
+    }
+    if !long_turn::is_continue_request(prompt) {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .filter_map(|turn| turn.messages.first().and_then(user_prompt_text))
+        .find(|earlier| !long_turn::is_continue_request(earlier))
+        .filter(|earlier| is_long(earlier))
+}
+
+fn may_be_declared_long(prompt: &str) -> bool {
+    let types_text = crate::tools::screen_index::requests_text_entry(prompt);
+    let only_clicks = is_continuous_loop_prompt(prompt) && !wants_findings(prompt);
+    prompt_requests_file_save(prompt) || !(types_text || only_clicks)
+}
+
+fn initial_model_for_long_task(config: &Config, task: &str, messaging_app_in_front: bool) -> super::budget::Model {
+    if messaging_app_in_front || long_turn::reads_chat_history(task) {
+        config.brain.primary
+    } else {
+        config.brain.escalation
+    }
 }
 
 pub(crate) const ACTION_VERBS: &[&str] = &[
@@ -3369,7 +3604,7 @@ pub(crate) fn wants_findings(prompt: &str) -> bool {
         "скажи", "расскаж", "сообщ", "запиш", "выпиш", "напиш", "назов", "прочит", "прочти", "читай",
         "собер", "собир", "перечисл", "сколько", "какой", "какая", "какое", "какие", "что ", "найд", "ищи",
         "запомн", "запомин", "посчит", "считай", "покаж", "резюм", "итог", "сохран", "отчёт", "отчет", "сравн",
-        "tell", "report", "list", "write", "note", "read", "collect", "gather", "how many", "how much",
+        "опиш", "describe", "tell", "report", "list", "write", "note", "read", "collect", "gather", "how many", "how much",
         "which", "what", "find", "look for", "search", "count", "summar", "remember", "record", "extract",
         "save", "show me", "give me", "compare", "each page",
     ];
@@ -4217,7 +4452,7 @@ fn normalized_command(text: &str) -> String {
 
 const READ_NAV_EXECUTION_HINT: &str = "Execution directive: the user requested or confirmed a read/navigation task. Execute the full chain immediately in this turn (focus/unhide app via open_app -> open target view via ui_act if needed -> for multi-page history call scan_scroll_ocr ONCE -> answer in 1–3 concise sentences). Do not pause or re-ask confirmation for reading, focusing, switching chats, or scanning; keep confirmation strictly for destructive, external, or state-mutating actions.";
 
-const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. Follow the fast 3-step workflow: (1) Open/focus the app and verify the target view or chat header is active (using open_app / capture_screen / ui_act sidebar click if needed). (2) Call scan_scroll_ocr ONCE (pass reset_to_bottom: true when collecting up to the present/latest posts, and set stop_patterns to the month/date markers just older than the requested start date, e.g. ['август', 'июль', 'august', 'july'] when asked for 'до начала сентября'). (3) From the stitched chronological OCR transcript, filter strictly to the requested range and call save_text_file right away. Never stop mid-way to ask 'Продолжить?' or 'скажи, и я продолжу'. Even if top-of-history or page cap is reached early, ALWAYS call save_text_file before ending to persist every collected item with the exact date range reached.";
+const COLLECT_SAVE_EXECUTION_HINT: &str = "Execution directive: the user explicitly asked to collect content and save it to an output file. For a chat history or one long feed of text follow the fast 3-step workflow: (1) Open/focus the app and verify the target view or chat header is active (using open_app / capture_screen / ui_act sidebar click if needed). (2) Call scan_scroll_ocr ONCE (pass reset_to_bottom: true when collecting up to the present/latest posts, and set stop_patterns to the month/date markers just older than the requested start date, e.g. ['август', 'июль', 'august', 'july'] when asked for 'до начала сентября'). (3) From the stitched chronological OCR transcript, filter strictly to the requested range and call save_text_file right away. Never stop mid-way to ask 'Продолжить?' or 'скажи, и я продолжу'. Even if top-of-history or page cap is reached early, ALWAYS call save_text_file before ending to persist every collected item with the exact date range reached.";
 
 /// Detects mid-task continuation/permission bailout phrases (e.g. `"скажи, и я продолжу"`,
 /// `"продолжить?"`, `"want me to keep scrolling?"`) when an autonomous read/scroll/save task
@@ -4364,7 +4599,7 @@ pub fn prompt_requests_file_save(prompt: &str) -> bool {
         " to desktop ",
         " to documents ",
     ];
-    if SAVE_CUES.iter().any(|cue| padded.contains(cue)) {
+    if SAVE_CUES.iter().any(|cue| padded.contains(cue)) || long_turn::names_output_file(prompt) {
         return true;
     }
     let lower = prompt.to_lowercase();
@@ -5728,6 +5963,8 @@ mod tests {
         for prompt in [
             "Click Next until the last page and tell me the code on each page",
             "Нажимай «Далее», пока не дойдёшь до конца, и выпиши код с каждой страницы",
+            "Click Next until the end and describe every slide",
+            "Нажимай «Далее» по порядку и опиши каждый слайд",
         ] {
             assert!(is_continuous_loop_prompt(prompt) && wants_findings(prompt), "{prompt}");
         }
@@ -5992,19 +6229,20 @@ mod tests {
     #[test]
     fn sonnet_escalation_round_cap_stops_mid_turn_escalation_cleanly_without_http400_shape() {
         // Initial Sonnet turns (not mid-turn escalated) are not affected by the mid-turn cap.
-        assert!(!sonnet_escalation_cap_reached(false, 4));
-        assert!(!sonnet_escalation_cap_reached(false, 8));
+        assert!(!sonnet_escalation_cap_reached(false, 4, false));
+        assert!(!sonnet_escalation_cap_reached(false, 8, false));
 
         // Mid-turn escalated turns allow 1..=MAX_ESCALATED_SONNET_ROUNDS-1 to continue and cap at MAX_ESCALATED_SONNET_ROUNDS.
         for r in 0..MAX_ESCALATED_SONNET_ROUNDS {
             assert!(
-                !sonnet_escalation_cap_reached(true, r),
+                !sonnet_escalation_cap_reached(true, r, false),
                 "round {r} should stay under cap {}",
                 MAX_ESCALATED_SONNET_ROUNDS
             );
         }
-        assert!(sonnet_escalation_cap_reached(true, MAX_ESCALATED_SONNET_ROUNDS));
-        assert!(sonnet_escalation_cap_reached(true, MAX_ESCALATED_SONNET_ROUNDS + 1));
+        assert!(sonnet_escalation_cap_reached(true, MAX_ESCALATED_SONNET_ROUNDS, false));
+        assert!(sonnet_escalation_cap_reached(true, MAX_ESCALATED_SONNET_ROUNDS + 1, false));
+        assert!(!sonnet_escalation_cap_reached(true, 70, true), "a long task has its own limits");
 
         let ru_reply = sonnet_escalation_cap_reply("Напиши привет", false);
         assert!(ru_reply.contains("лимит"));
@@ -6220,6 +6458,91 @@ mod tests {
         let text = serde_json::to_string(&messages).unwrap();
         assert!(text.contains("только красные") && text.contains("COLLECTED"));
         assert!(text.contains("call_9") && text.contains("call_8") && !text.contains("call_5"));
+    }
+
+    const LONG_TASK: &str = "В инстаграме найти rusty roaster и собери рецепты как заваривать кофе в текстовый файл по их адвент календарю";
+
+    fn turn(prompt: &str, reply: &str) -> TurnRecord {
+        TurnRecord {
+            messages: vec![
+                json!({"role": "user", "content": prompt}),
+                json!({"role": "assistant", "content": reply}),
+            ],
+        }
+    }
+
+    #[test]
+    fn long_tasks_start_on_the_strong_model_and_short_commands_keep_their_route() {
+        let cfg = Config::default();
+        let none = VecDeque::new();
+        for prompt in [
+            LONG_TASK,
+            "Find the account and extract the recipes from their calendar into a text file",
+            "Собери все виши Алисы с сентября и сохрани в ~/Desktop/wishes_alisa.md",
+        ] {
+            assert!(prompt_requests_file_save(prompt), "{prompt}");
+            assert_eq!(long_task_prompt(prompt, &none).as_deref(), Some(prompt));
+            assert_eq!(initial_model_for_long_task(&cfg, prompt, false), cfg.brain.escalation, "{prompt}");
+        }
+        assert!(crate::brain::fast_path::match_fast_path(LONG_TASK, None, &[]).is_none());
+        let chat = "Собери все сообщения из канала в файл";
+        assert_eq!(initial_model_for_long_task(&cfg, chat, false), cfg.brain.primary);
+        assert_eq!(initial_model_for_long_task(&cfg, LONG_TASK, true), cfg.brain.primary);
+
+        for prompt in [
+            "Напиши привет в Telegram",
+            "Напиши привет",
+            "Нажимай кнопку КЛИК каждый раз, когда она появляется, пока не остановится таймер",
+            "Нажимай кнопки от 1 до 6 по порядку, пока не остановится таймер",
+        ] {
+            assert_eq!(long_task_prompt(prompt, &none), None, "{prompt}");
+            assert!(!may_be_declared_long(prompt), "the model cannot make it long either: {prompt}");
+        }
+        for prompt in ["Посмотри, что нового у этой кофейни", "Go through their calendar", LONG_TASK] {
+            assert!(may_be_declared_long(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn continue_resumes_only_a_long_task_right_before_it() {
+        let mut history = VecDeque::from([turn(LONG_TASK, "Остановился."), turn("продолжай", "Остановился.")]);
+        assert_eq!(long_task_prompt("продолжай", &history).as_deref(), Some(LONG_TASK));
+        assert_eq!(long_task_prompt("ок", &history), None, "an acknowledgement does not restart it");
+        history.push_back(turn("Какая погода?", "Снег."));
+        assert_eq!(long_task_prompt("продолжай", &history), None);
+    }
+
+    #[test]
+    fn a_stopped_long_turn_is_one_small_exchange_in_history_that_can_be_continued() {
+        let long = LongTurn::default();
+        long.activate();
+        long.note_save(crate::brain::long_turn::FileSave {
+            path: "/Users/t/Desktop/recipes.txt".into(),
+            total_chars: 900,
+            total_lines: 40,
+            first_line_added: "День 1: V60".into(),
+        });
+        let report = long.report(StopReason::StallGuard, true);
+        let mut history = VecDeque::new();
+        push_turn_history(&mut history, TurnRecord { messages: long.compact_history(LONG_TASK, &report) });
+        let sent = flatten_history(&history);
+        assert_valid_for_the_api(&sent);
+        let text = serde_json::to_string(&sent).unwrap();
+        assert!(text.contains("recipes.txt") && text.contains("День 1: V60") && text.contains("Остановился"));
+        assert!(text.len() < 2_000, "{}", text.len());
+        assert!(history_has_outside_content(&sent), "titles from the screen stay marked as outside content");
+        assert_eq!(long_task_prompt("продолжай", &history).as_deref(), Some(LONG_TASK));
+    }
+
+    #[test]
+    fn dropping_old_rounds_of_a_long_turn_keeps_a_request_the_api_accepts() {
+        let mut messages = vec![json!({"role": "user", "content": LONG_TASK})];
+        for n in 0..12 {
+            loop_round(&mut messages, n);
+        }
+        assert!(LongTurn::default().drop_old_rounds(&mut messages, 0));
+        assert_valid_for_the_api(&messages);
+        assert!(messages.len() < 20 && messages[0].to_string().contains("rusty roaster"));
     }
 
     #[test]

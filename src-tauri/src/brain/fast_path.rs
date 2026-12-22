@@ -320,7 +320,7 @@ fn is_tier1_interactive_ui_control(
         return false;
     }
     match node.role.as_str() {
-        "button" | "input" | "menu" | "tab" | "dropdown" | "checkbox" | "radio" => true,
+        "button" | "input" | "searchfield" | "menu" | "tab" | "dropdown" | "checkbox" | "radio" => true,
         "link" => {
             if !window_rect.is_valid() {
                 return true;
@@ -375,7 +375,7 @@ fn score_node_against_terms(
         };
         if base > 0.0 {
             let interactive_bonus = if source != NodeSource::Ocr { 3.0 } else { 0.0 };
-            let control_bonus = if matches!(node_role, "button" | "input" | "menu" | "tab") {
+            let control_bonus = if matches!(node_role, "button" | "input" | "searchfield" | "menu" | "tab") {
                 6.0
             } else {
                 0.0

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::budget::{Model, Usage};
 
-pub const MAX_OUTPUT: u64 = 2048;
+pub const MAX_OUTPUT: u64 = 4096;
 
 const SYSTEM: &str = "You are Chief, a fast macOS desktop assistant.
 
@@ -20,7 +20,7 @@ const SYSTEM: &str = "You are Chief, a fast macOS desktop assistant.
 
 3. Vision-First GUI Execution: Use `ui_act` for clicks, typing, hotkeys, drags, scrolls, and macOS menu bar items (`ax_menu_invoke`). For plain clicks pass only `click_labels: [text, ...]`, the exact `[Live ScreenIndex]` labels in the order the task asks (the index itself is sorted by position); use `steps` when a label is missing or not unique, and for typing, keys, drags, scrolls and screenshot points. Batch up to 6 visible targets or click-and-type steps in one `ui_act` call WITHOUT `wait_settled` between them (use `wait_settled` only after switching windows or loading a new page, NEVER after ordinary clicks). Set `done: true` on `ui_act` when the final step completes the task. When a multi-step or repeating task continues (`done: false` or omitted), `ui_act` automatically returns a fresh screenshot and updated `[Live ScreenIndex]` with new `#node_id`s — do NOT call `capture_screen` after `ui_act`; act directly on the new targets until the condition finishes (e.g. 'каждый раз', 'пока не...', 'по порядку') and only stop once the finish condition is visible: then call `ui_act` with only `done: true` and click nothing. Use `capture_screen` (`front_window`, `full_screen`, or `region` for 2x zoom) only when you need the full display, another window, or higher resolution. If a target control (e.g. a web `contenteditable` composer like '+ Ask Gemini') is visible in the screenshot even when absent from `ScreenIndex`, target it directly by screenshot `(x, y)` or `rect_norm` — never refuse because of an incomplete AX tree. If `<user_steer>` arrives mid-sequence, adapt from the current screen without repeating completed steps.
 
-4. Messaging Safety & Long Feeds: In messaging apps (Telegram, Slack, WhatsApp, Discord, etc.), NEVER click message history bubbles; navigate via left sidebar or `open_url` (`tg://resolve?domain=...`). When asked to type/draft text, focus the composer if needed and call `ui_act` `type_text`, but NEVER press `Return` or click Send unless the user explicitly says to send. For reading/collecting multi-page feeds or channel history, call `scan_scroll_ocr` once (pass `reset_to_bottom: true` for latest posts, `stop_before_date` like `'2026-09-01'` when given a cutoff) — it returns strictly chronological `oldest_to_newest` text. Never stop mid-task to ask 'Продолжить?'; if saving to a file was requested, always call `save_text_file` with everything collected.
+4. Messaging Safety & Long Feeds: In messaging apps (Telegram, Slack, WhatsApp, Discord, etc.), NEVER click message history bubbles; navigate via left sidebar or `open_url` (`tg://resolve?domain=...`). When asked to type/draft text, focus the composer if needed and call `ui_act` `type_text`, but NEVER press `Return` or click Send unless the user explicitly says to send. For reading/collecting multi-page feeds or channel history, call `scan_scroll_ocr` once (pass `reset_to_bottom: true` for latest posts, `stop_before_date` like `'2026-09-01'` when given a cutoff) — it returns strictly chronological `oldest_to_newest` text. Never stop mid-task to ask 'Продолжить?'; if saving to a file was requested, always call `save_text_file`. When collecting from a series of posts, cards or pages, save each item with `append: true` right after reading it, before moving on; never hold items until the end and never write placeholders for items you could not read.
 
 5. Overlays, Cards & Memory: When asked to locate, show, or highlight anything on screen ('покажи', 'где', 'подсвети', 'where is', 'highlight'), ALWAYS invoke `overlay(mode='highlight'|'callout')` first (prefer `node_id`, `text_query`, or `image_point:{x,y}`) and NEVER recite raw pixel coordinates aloud; use `overlay(mode='clear')` to clear. Use `get_weather` for weather (omit location if unnamed) and `show_card` for structured lists/digests without narrating the card. Use `propose_memory` to offer saving useful user facts and `escalate` if a complex task needs Sonnet.
 
@@ -370,6 +370,34 @@ pub fn request_body_with_options(
     body
 }
 
+pub(crate) fn cache_finished_rounds(body: &mut Value, dynamic_block_of_first_round: &mut Option<Value>) {
+    if let Some(dynamic) = body["system"].as_array_mut().and_then(|blocks| blocks.last_mut()) {
+        *dynamic = dynamic_block_of_first_round.get_or_insert_with(|| dynamic.clone()).clone();
+    }
+    let Some(messages) = body["messages"].as_array_mut() else { return };
+    let changes_next_round = |block: &Value| {
+        block["type"] == "image"
+            || block["text"].as_str().is_some_and(|text| text.contains("[Live ScreenIndex]"))
+    };
+    let first_changing = messages
+        .iter()
+        .position(|message| {
+            message["content"].as_array().into_iter().flatten().any(|block| {
+                changes_next_round(block)
+                    || block["content"].as_array().into_iter().flatten().any(changes_next_round)
+            })
+        })
+        .unwrap_or(messages.len().saturating_sub(1));
+    let last_stable_block = first_changing
+        .checked_sub(1)
+        .and_then(|at| messages[at]["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|block| !matches!(block["type"].as_str(), Some("thinking" | "redacted_thinking")));
+    if let Some(block) = last_stable_block {
+        block["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
 /// Returns `true` when the active turn (messages after the latest non-`tool_result` user message)
 /// contains an assistant `tool_use` message that does not start with a `thinking` /
 /// `redacted_thinking` block — e.g. mid-turn escalation from Haiku to Sonnet.
@@ -712,8 +740,8 @@ mod tests {
             let haiku = model == Model::Haiku;
             assert_eq!(max_searches, u64::from(haiku));
             assert_eq!(tools.iter().any(|tool| tool["type"] == "web_search_20250305"), haiku);
-            assert_eq!(tools.iter().any(|tool| tool["name"] == "escalate"), haiku);
-            assert_eq!(tools.iter().filter(|tool| tool.get("type").is_none()).count(), if haiku { 16 } else { 15 });
+            assert!(tools.iter().any(|tool| tool["name"] == "escalate"));
+            assert_eq!(tools.iter().filter(|tool| tool.get("type").is_none()).count(), 16);
             let r1 = request_body_with_options(
                 model,
                 &[json!({"role": "user", "content": "[Live ScreenIndex] App: Dia\nГде поиск?"})],
@@ -749,6 +777,49 @@ mod tests {
     }
 
     #[test]
+    fn a_long_turn_caches_its_finished_rounds_and_keeps_everything_before_the_screenshot_identical() {
+        let round = |id: usize, screen: Value| {
+            [
+                json!({"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{id}"), "name": "ui_act", "input": {}}]}),
+                json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{id}"), "content": [screen]}]}),
+            ]
+        };
+        let old = json!({"type": "text", "text": "[previous screenshot omitted]"});
+        let shot = json!({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "AAAA"}});
+        let user = json!({"role": "user", "content": "collect"});
+        let two: Vec<Value> = [vec![user.clone()], round(1, old.clone()).to_vec(), round(2, shot.clone()).to_vec()].concat();
+        let three: Vec<Value> =
+            [vec![user], round(1, old.clone()).to_vec(), round(2, old).to_vec(), round(3, shot).to_vec()].concat();
+        let mut first_dynamic = None;
+        let mut build = |messages: &[Value], hint: &str| {
+            let tools = vec![json!({"name": "ui_act"})];
+            let mut body = request_body_with_options(Model::Sonnet, messages, tools, "memory", false, Some(hint), false);
+            cache_finished_rounds(&mut body, &mut first_dynamic);
+            body
+        };
+        let (a, b) = (build(&two, "12:01"), build(&three, "12:02"));
+        assert_eq!(a["system"], b["system"], "a new minute must not move the cached prefix");
+        let marked = |body: &Value| {
+            let messages = body["messages"].as_array().unwrap();
+            let marked: Vec<usize> = (0..messages.len())
+                .filter(|&at| messages[at].to_string().contains("cache_control"))
+                .collect();
+            marked
+        };
+        assert_eq!((marked(&a), marked(&b)), (vec![3], vec![5]));
+        let unmarked = |body: &Value, until: usize| {
+            serde_json::to_string(&body["messages"].as_array().unwrap()[..until])
+                .unwrap()
+                .replace(",\"cache_control\":{\"type\":\"ephemeral\"}", "")
+                .replace("\"cache_control\":{\"type\":\"ephemeral\"},", "")
+        };
+        assert_eq!(unmarked(&a, 4), unmarked(&b, 4));
+        for body in [&a, &b] {
+            assert!(body.to_string().matches("\"cache_control\"").count() <= 4, "the API takes four markers");
+        }
+    }
+
+    #[test]
     fn cached_tool_prefix_is_pinned_so_a_tool_edit_cannot_silently_bust_the_cache() {
         let dir = tempfile::tempdir().unwrap();
         let registry = crate::tools::Registry::new(dir.path()).unwrap();
@@ -756,7 +827,7 @@ mod tests {
             let body = request_body(model, &[], registry.definitions_for_model(model, true).0, "", false);
             serde_json::to_string(&body["tools"]).unwrap().len()
         }).collect();
-        assert_eq!(sizes, [8267, 8014], "tools JSON changed: the cached prefix is rebuilt on the next turn");
+        assert_eq!(sizes, [8480, 8416], "tools JSON changed: the cached prefix is rebuilt on the next turn");
     }
 
     #[test]
@@ -767,15 +838,15 @@ mod tests {
         let req = request_body_with_hint(Model::Haiku, &[], vec![], "", true, None);
         let static_system = req["system"][0]["text"].as_str().unwrap();
         let pinned = (static_system.chars().count(), fnv(static_system));
-        assert_eq!(pinned, (3989, 12_304_035_660_367_050_650), "static system prefix changed: every turn rebuilds the prompt cache");
+        assert_eq!(pinned, (4186, 10_472_441_927_887_059_684), "static system prefix changed: every turn rebuilds the prompt cache");
     }
 
     #[test]
     fn system_prompt_is_compact_and_preserves_core_rules_and_cache_boundary() {
         assert_eq!(
             SYSTEM.chars().count(),
-            3989,
-            "SYSTEM prompt is pinned at 3,989 chars; a change moves the cached prefix"
+            4186,
+            "SYSTEM prompt is pinned at 4,186 chars; a change moves the cached prefix"
         );
         assert!(
             VOICE_STYLE_DIRECTIVE.chars().count() <= 120,
@@ -881,7 +952,7 @@ mod tests {
         assert_eq!(auto["system"][1], any["system"][1], "memory block");
         let tools = any["tools"].to_string();
         assert!(tools.contains("click_labels") && !tools.contains("click_nodes"), "ids invite index order");
-        assert_eq!(serde_json::to_string(&any["tools"]).unwrap().len(), 8267, "Haiku tools pin unchanged");
+        assert_eq!(serde_json::to_string(&any["tools"]).unwrap().len(), 8480, "Haiku tools pin unchanged");
     }
 
     #[test]

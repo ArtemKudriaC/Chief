@@ -586,8 +586,74 @@ fn is_editable_screen_role(role: &str) -> bool {
     let low = role.trim().to_lowercase();
     matches!(
         low.as_str(),
-        "input" | "textarea" | "textfield" | "axtextarea" | "axtextfield" | "axsearchfield" | "axcombobox"
+        "input" | "searchfield" | "textarea" | "textfield" | "axtextarea" | "axtextfield" | "axsearchfield" | "axcombobox"
     )
+}
+
+fn is_browser(app_name: &str) -> bool {
+    matches!(
+        app_name.trim().to_lowercase().as_str(),
+        "safari" | "google chrome" | "chromium" | "arc" | "brave browser" | "dia" | "microsoft edge" | "firefox"
+            | "vivaldi" | "opera" | "orion" | "zen" | "zen browser" | "ego lite"
+    )
+}
+
+fn is_plain_search_text(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let before_path = lower.split([' ', '/', '?', '#']).next().unwrap_or_default();
+    let has_scheme = before_path.contains(':');
+    let web_address = lower.starts_with("https://") || lower.starts_with("http://");
+    !text.contains(['\n', '\r']) && text.chars().count() <= 200 && (!has_scheme || web_address)
+}
+
+pub(crate) fn steps_without_search_entry(
+    steps: &[UiStep],
+    index: Option<&ScreenIndex>,
+    som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
+) -> Vec<UiStep> {
+    let Some(index) = index.filter(|i| !crate::audio::always_on::is_messaging_or_mail_app(&i.app_name))
+    else {
+        return steps.to_vec();
+    };
+    let in_browser = is_browser(&index.app_name);
+    let mut in_search_field = false;
+    let mut typed = false;
+    let mut judged = Vec::with_capacity(steps.len());
+    for step in steps {
+        let key = match step {
+            UiStep::Hotkey { keys } => keys.trim().to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        let part_of_search = in_search_field
+            && match step {
+                UiStep::TypeText { text } => !text.trim().is_empty() && is_plain_search_text(text),
+                UiStep::Hotkey { .. } if key == "cmd+a" => true,
+                UiStep::Hotkey { .. } => typed && matches!(key.as_str(), "return" | "enter"),
+                _ => false,
+            };
+        if part_of_search {
+            typed |= matches!(step, UiStep::TypeText { .. });
+            in_search_field = !matches!(key.as_str(), "return" | "enter");
+            continue;
+        }
+        judged.push(step.clone());
+        if matches!(step, UiStep::WaitSettled { .. }) {
+            continue;
+        }
+        typed = false;
+        in_search_field = match step {
+            UiStep::Click { target } => {
+                resolve_step_target_with_frame(target, Some(index), som_tags, attached_frame)
+                    .ok()
+                    .and_then(|resolved| resolved.expected_node)
+                    .is_some_and(|node| node.role == "searchfield")
+            }
+            UiStep::Hotkey { .. } => in_browser && matches!(key.as_str(), "cmd+l" | "cmd+t"),
+            _ => false,
+        };
+    }
+    judged
 }
 
 pub fn classify_sequence_safety_with_frame(
@@ -2391,6 +2457,55 @@ mod tests {
             active_url: None,
             screen_text: None,
             open_windows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn search_entry_needs_no_card_in_a_long_task_and_everything_else_still_does() {
+        let field = |role: &str, y: f64| ScreenNode {
+            id: y as usize,
+            role: role.into(),
+            text: format!("{role} {y}"),
+            rect: LogicalRect::new(400.0, y, 200.0, 30.0),
+            source: NodeSource::Ax,
+        };
+        let nodes = || vec![field("searchfield", 100.0), field("input", 300.0), field("textarea", 500.0)];
+        let class = |app: &str, steps: serde_json::Value| {
+            let index = make_index(app, nodes());
+            let steps: Vec<UiStep> = serde_json::from_value(steps).unwrap();
+            let judged = steps_without_search_entry(&steps, Some(&index), &[], None);
+            classify_sequence_safety_with_frame(&judged, Some(&index), &[], None, false, false)
+        };
+        let click = |id: usize| json!({"op": "click", "target": {"node_id": id}});
+        let typed = |text: &str| json!({"op": "type_text", "text": text});
+        let key = |keys: &str| json!({"op": "hotkey", "keys": keys});
+        let safe = Some(ActionClass::ReadNavigation);
+
+        for steps in [
+            json!([click(100), typed("coffee"), key("Return")]),
+            json!([click(100), key("cmd+a"), typed("coffee")]),
+            json!([key("cmd+l"), typed("https://example.com/shop"), key("Return")]),
+            json!([key("cmd+t"), {"op": "wait_settled"}, typed("coffee"), key("Return")]),
+        ] {
+            assert_eq!(class("Google Chrome", steps.clone()).ok(), safe, "{steps}");
+        }
+        for steps in [
+            json!([typed("coffee")]),
+            json!([click(300), typed("coffee")]),
+            json!([click(500), typed("coffee"), key("Return")]),
+            json!([click(100), key("Return")]),
+            json!([click(100), typed("coffee"), key("Return"), key("Return")]),
+            json!([click(100), typed("coffee"), key("Return"), typed("more")]),
+            json!([click(100), typed("coffee"), key("delete")]),
+            json!([click(100), typed("coffee\nsend")]),
+            json!([click(100), typed("coffee"), click(300), typed("pay")]),
+            json!([key("cmd+l"), typed("javascript:alert(1)"), key("Return")]),
+        ] {
+            assert_ne!(class("Google Chrome", steps.clone()).ok(), safe, "{steps}");
+        }
+        assert_ne!(class("Notes", json!([key("cmd+l"), typed("x")])).ok(), safe, "no address bar there");
+        for app in ["Telegram", "Slack", "Mail", "Microsoft Outlook"] {
+            assert_ne!(class(app, json!([click(100), typed("hi"), key("Return")])).ok(), safe, "{app}");
         }
     }
 
