@@ -426,6 +426,46 @@ pub(crate) fn names_output_file(prompt: &str) -> bool {
         })
 }
 
+pub(crate) fn refuses_something(text: &str) -> bool {
+    words(text).iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "не" | "нет" | "нельзя" | "без" | "ни" | "вместо" | "хватит" | "стоп" | "no" | "not" | "never" | "without"
+                | "dont" | "cannot" | "nothing" | "instead" | "skip" | "avoid" | "stop"
+        ) || word.ends_with("n't")
+    })
+}
+
+pub(crate) fn asks_to_save_to_a_file(prompt: &str) -> bool {
+    let words = words(prompt);
+    let is_a_question = prompt.contains('?')
+        || words.first().is_some_and(|word| matches!(word.as_str(), "как" | "how" | "why" | "почему" | "зачем"));
+    if is_a_question || refuses_something(prompt) {
+        return false;
+    }
+    let does_something_else = |word: &String| {
+        ["зайди", "зайти", "перейд", "откро", "посмотр", "загляни", "нажми", "вернис", "встав"]
+            .iter()
+            .any(|stem| word.starts_with(stem))
+            || matches!(word.as_str(), "что" | "that" | "go" | "open" | "look" | "navigate" | "click" | "switch" | "type" | "paste")
+    };
+    let asks_from = |start: usize, target: usize| {
+        (is_collect_verb(&words[start]) || is_write_verb(&words[start]))
+            && !words[start..target].iter().any(does_something_else)
+    };
+    words.iter().enumerate().any(|(at, word)| {
+        matches!(word.as_str(), "в" | "to" | "into" | "as")
+            && words[at + 1..]
+                .iter()
+                .take(5)
+                .take_while(|word| {
+                    may_stand_before_file_noun(word) && !matches!(word.as_str(), "этот" | "тот" | "this" | "that")
+                })
+                .any(|word| matches!(word.as_str(), "файл" | "файлик" | "file"))
+            && (0..at).any(|start| asks_from(start, at))
+    })
+}
+
 fn names_a_series_of_items(words: &[String]) -> bool {
     const ITEM_STEMS: &[&str] = &[
         "пост", "карточ", "слайд", "страниц", "сообщен", "видео", "рилс", "сторис", "запис", "товар", "стат",
@@ -506,6 +546,43 @@ mod tests {
             "Что написано в этом файле?",
         ] {
             assert!(!names_output_file(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_request_for_a_file_lets_one_be_created_without_a_card() {
+        for prompt in [
+            "В инстаграме найти rusty roaster и собери рецепты как заваривать кофе в текстовый файл по их адвент календарю",
+            "Сохрани это в отдельный текстовый файл",
+            "Выпиши цены в md-файл",
+            "Extract the prices of every product into a file",
+            "Save the list to a new text file",
+        ] {
+            assert!(asks_to_save_to_a_file(prompt), "{prompt}");
+        }
+        for prompt in [
+            "Extract the dates in this document",
+            "Extract the dates in this file",
+            "Напиши привет в документ",
+            "Write the answer in json",
+            "Write the answer as json",
+            "Collect the names, no need to save to a file",
+            "Собери цены, не нужно ничего сохранять в файл",
+            "Собери цены, но в файл не сохраняй",
+            "Collect the names but don't save to a text file",
+            "Как сохранить рецепт в файл",
+            "Can you save this to a file?",
+            "Перейди в файл и собери даты",
+            "Собери вещи и зайди в файл",
+            "Copy the text and paste it into the file",
+            "Put my name into this file",
+            "Collect the prices, skip saving to a file",
+            "Instead of saving to a file, just tell me the prices",
+            "Собери цены, вместо сохранения в файл просто расскажи",
+            "Напиши Ивану, что я добавил правки в файл",
+            "Собери рецепты",
+        ] {
+            assert!(!asks_to_save_to_a_file(prompt), "{prompt}");
         }
     }
 

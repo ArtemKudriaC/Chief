@@ -616,8 +616,14 @@ pub(crate) fn search_entry_steps(
     else {
         return Vec::new();
     };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Field {
+        Other,
+        Search,
+        KnownOnceFocused,
+    }
     let in_browser = is_browser(&index.app_name);
-    let mut in_search_field = false;
+    let mut field = Field::KnownOnceFocused;
     let mut typed = false;
     let mut search_steps = Vec::new();
     for (at, step) in steps.iter().enumerate() {
@@ -625,16 +631,20 @@ pub(crate) fn search_entry_steps(
             UiStep::Hotkey { keys } => keys.trim().to_ascii_lowercase(),
             _ => String::new(),
         };
-        let part_of_search = in_search_field
+        let part_of_search = field != Field::Other
             && match step {
                 UiStep::TypeText { text } => !text.trim().is_empty() && is_plain_search_text(text),
                 UiStep::Hotkey { .. } if key == "cmd+a" => true,
-                UiStep::Hotkey { .. } => typed && matches!(key.as_str(), "return" | "enter"),
+                UiStep::Hotkey { .. } => {
+                    field == Field::Search && typed && matches!(key.as_str(), "return" | "enter")
+                }
                 _ => false,
             };
         if part_of_search {
             typed |= matches!(step, UiStep::TypeText { .. });
-            in_search_field = !matches!(key.as_str(), "return" | "enter");
+            if matches!(key.as_str(), "return" | "enter") {
+                field = Field::Other;
+            }
             search_steps.push(at);
             continue;
         }
@@ -642,15 +652,17 @@ pub(crate) fn search_entry_steps(
             continue;
         }
         typed = false;
-        in_search_field = match step {
+        field = match step {
             UiStep::Click { target } => {
-                resolve_step_target_with_frame(target, Some(index), som_tags, attached_frame)
-                    .ok()
-                    .and_then(|resolved| resolved.expected_node)
-                    .is_some_and(|node| node.role == "searchfield")
+                let known_search_field =
+                    resolve_step_target_with_frame(target, Some(index), som_tags, attached_frame)
+                        .ok()
+                        .and_then(|resolved| resolved.expected_node)
+                        .is_some_and(|node| node.role == "searchfield");
+                if known_search_field { Field::Search } else { Field::KnownOnceFocused }
             }
-            UiStep::Hotkey { .. } => in_browser && matches!(key.as_str(), "cmd+l" | "cmd+t"),
-            _ => false,
+            UiStep::Hotkey { .. } if in_browser && matches!(key.as_str(), "cmd+l" | "cmd+t") => Field::Search,
+            _ => Field::Other,
         };
     }
     search_steps
@@ -682,8 +694,33 @@ pub(crate) fn steps_shape(
     format!("{}: {}", index.map_or("no app", |i| i.app_name.as_str()), shapes.collect::<Vec<_>>().join(" > "))
 }
 
-pub(crate) fn without_steps(steps: &[UiStep], left_out: &[usize]) -> Vec<UiStep> {
-    steps.iter().enumerate().filter(|(at, _)| !left_out.contains(at)).map(|(_, step)| step.clone()).collect()
+pub(crate) fn classify_beyond_search(
+    steps: &[UiStep],
+    search_steps: &[usize],
+    index: Option<&ScreenIndex>,
+    som_tags: &[SomTag],
+    attached_frame: Option<&ImageFrameGeometry>,
+    user_requested_text_entry: bool,
+    user_requested_submit: bool,
+) -> Result<ActionClass> {
+    let others: Vec<UiStep> = steps
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !search_steps.contains(at))
+        .map(|(_, step)| step.clone())
+        .collect();
+    if others.is_empty() && !steps.is_empty() && steps.len() <= MAX_SEQUENCE_STEPS {
+        return Ok(ActionClass::ReadNavigation);
+    }
+    let judged = if steps.len() > MAX_SEQUENCE_STEPS { steps } else { &others };
+    classify_sequence_safety_with_frame(
+        judged,
+        index,
+        som_tags,
+        attached_frame,
+        user_requested_text_entry,
+        user_requested_submit,
+    )
 }
 
 pub(crate) const SEARCH_FOCUS_LOST: &str = "The search field does not hold the focus, so nothing was typed or sent there. \
@@ -2549,12 +2586,12 @@ mod tests {
             let index = make_index(app, nodes());
             let steps: Vec<UiStep> = serde_json::from_value(steps).unwrap();
             let search = search_entry_steps(&steps, Some(&index), &[], None);
-            let judged = without_steps(&steps, &search);
-            classify_sequence_safety_with_frame(&judged, Some(&index), &[], None, false, false)
+            classify_beyond_search(&steps, &search, Some(&index), &[], None, false, false)
         };
         let click = |id: usize| json!({"op": "click", "target": {"node_id": id}});
         let typed = |text: &str| json!({"op": "type_text", "text": text});
         let key = |keys: &str| json!({"op": "hotkey", "keys": keys});
+        let point = json!({"op": "click", "target": {"x": 50.0, "y": 50.0}});
         let safe = Some(ActionClass::ReadNavigation);
 
         for steps in [
@@ -2566,22 +2603,42 @@ mod tests {
             assert_eq!(class("Google Chrome", steps.clone()).ok(), safe, "{steps}");
         }
         for steps in [
+            json!([point, {"op": "wait_settled"}, typed("coffee"), {"op": "wait_settled"}]),
+            json!([click(300), key("cmd+a"), typed("coffee")]),
+            json!([click(500), typed("coffee")]),
             json!([typed("coffee")]),
-            json!([click(300), typed("coffee")]),
+        ] {
+            assert_eq!(class("Google Chrome", steps.clone()).ok(), safe, "{steps}");
+            let parsed: Vec<UiStep> = serde_json::from_value(steps.clone()).unwrap();
+            let checked = search_entry_steps(&parsed, Some(&make_index("Google Chrome", nodes())), &[], None);
+            let typing = parsed.iter().position(|step| matches!(step, UiStep::TypeText { .. })).unwrap();
+            assert!(checked.contains(&typing), "the focus decides right before typing: {steps}");
+        }
+        for steps in [
+            json!([typed("coffee"), key("Return")]),
+            json!([click(300), typed("coffee"), key("Return")]),
             json!([click(500), typed("coffee"), key("Return")]),
+            json!([point, typed("coffee"), key("Return")]),
+            json!([key("tab"), typed("coffee")]),
+            json!([{"op": "drag", "from": {"node_id": 100}, "to": {"node_id": 300}}, typed("coffee")]),
+            json!([point, typed("coffee\nsend")]),
             json!([click(100), key("Return")]),
             json!([click(100), typed("coffee"), key("Return"), key("Return")]),
             json!([click(100), typed("coffee"), key("Return"), typed("more")]),
             json!([click(100), typed("coffee"), key("delete")]),
             json!([click(100), typed("coffee\nsend")]),
-            json!([click(100), typed("coffee"), click(300), typed("pay")]),
+            json!([click(100), typed("coffee"), click(300), typed("pay"), key("Return")]),
             json!([key("cmd+l"), typed("javascript:alert(1)"), key("Return")]),
         ] {
             assert_ne!(class("Google Chrome", steps.clone()).ok(), safe, "{steps}");
         }
+        assert!(class("Google Chrome", json!([])).is_err());
+        assert!(class("Google Chrome", json!(vec![typed("coffee"); MAX_SEQUENCE_STEPS + 1])).is_err());
         assert_ne!(class("Notes", json!([key("cmd+l"), typed("x")])).ok(), safe, "no address bar there");
         for app in ["Telegram", "Slack", "Mail", "Microsoft Outlook"] {
             assert_ne!(class(app, json!([click(100), typed("hi"), key("Return")])).ok(), safe, "{app}");
+            assert_ne!(class(app, json!([click(300), typed("hi")])).ok(), safe, "{app}");
+            assert_ne!(class(app, json!([typed("hi")])).ok(), safe, "{app}");
         }
     }
 

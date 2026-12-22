@@ -113,6 +113,7 @@ pub enum Operation {
         path: PathBuf,
         content: String,
         append: bool,
+        must_be_new: bool,
     },
     GetWeather(Option<String>),
     ShowCard(Box<Card>),
@@ -162,6 +163,7 @@ pub struct ToolSession {
     search_focus_was_lost: bool,
     user_requested_text_entry: bool,
     user_requested_submit: bool,
+    user_requested_file: bool,
     input_source: crate::audio::always_on::InputSource,
     explicit_wake_word: bool,
     active_chat_target: Option<(String, String)>,
@@ -270,7 +272,21 @@ impl Registry {
             }
         }
         if let Operation::UiAct(ref steps) = prepared.operation {
-            let search_steps = if session.long_task && !session.search_focus_was_lost {
+            let judge = |search_steps: &[usize]| {
+                sequence::classify_beyond_search(
+                    steps,
+                    search_steps,
+                    session.live_screen_index.as_ref(),
+                    &session.som_tags,
+                    session.attached_image_frame.as_ref(),
+                    session.user_requested_text_entry,
+                    session.user_requested_submit,
+                )
+                .map_err(|error| anyhow::Error::from(sequence::UiActBlocked::before(input, format!("{error:#}"))))
+            };
+            let mut class = judge(&[])?;
+            let needs_a_card = class != ActionClass::ReadNavigation;
+            let search_steps = if needs_a_card && session.long_task && !session.search_focus_was_lost {
                 sequence::search_entry_steps(
                     steps,
                     session.live_screen_index.as_ref(),
@@ -280,16 +296,9 @@ impl Registry {
             } else {
                 Vec::new()
             };
-            let judged_steps = sequence::without_steps(steps, &search_steps);
-            let mut class = sequence::classify_sequence_safety_with_frame(
-                &judged_steps,
-                session.live_screen_index.as_ref(),
-                &session.som_tags,
-                session.attached_image_frame.as_ref(),
-                session.user_requested_text_entry,
-                session.user_requested_submit,
-            )
-            .map_err(|error| sequence::UiActBlocked::before(input, format!("{error:#}")))?;
+            if !search_steps.is_empty() {
+                class = judge(&search_steps)?;
+            }
             let target_app = session
                 .live_screen_index
                 .as_ref()
@@ -316,6 +325,9 @@ impl Registry {
                 prepared.approval = None;
                 session.unasked_search_steps_from_end = search_steps.iter().map(|at| steps.len() - at).collect();
             } else {
+                if steps.iter().any(|step| matches!(step, sequence::UiStep::TypeText { .. })) {
+                    session.search_focus_was_lost = false;
+                }
                 let summary_steps = steps
                     .iter()
                     .map(|step| sequence::step_label(step, session.live_screen_index.as_ref()))
@@ -379,8 +391,11 @@ impl Registry {
                 });
             }
         }
-        if let Operation::SaveTextFile { path, append, .. } = &prepared.operation {
+        if let Operation::SaveTextFile { path, append, must_be_new, .. } = &mut prepared.operation {
             if session.write_already_approved(path, *append) {
+                prepared.approval = None;
+            } else if dirs::home_dir().is_some_and(|home| session.may_create_without_a_card(path, &home)) {
+                *must_be_new = true;
                 prepared.approval = None;
             }
         }
@@ -479,11 +494,16 @@ impl Registry {
                 path,
                 content,
                 append,
+                must_be_new,
             } => {
                 let added = content.chars().count();
-                let save =
-                    tokio::task::spawn_blocking(move || write_output_file(&path, &content, append))
-                        .await??;
+                let save = tokio::task::spawn_blocking(move || {
+                    write_output_file(&path, &content, append, must_be_new)
+                })
+                .await??;
+                if must_be_new {
+                    session.approved_write_paths.insert(save.path.clone());
+                }
                 let reply = format!(
                     "{} {added} chars, total {} chars / {} lines in {}",
                     if append { "Appended" } else { "Saved" },
@@ -758,14 +778,31 @@ impl ToolSession {
         self.last_file_save.take()
     }
 
-    fn write_already_approved(&self, path: &Path, append: bool) -> bool {
-        let ambient_speech = crate::audio::always_on::always_on_requires_confirmation(
+    pub fn note_user_prompt(&mut self, prompt: &str) {
+        self.user_requested_file = crate::brain::long_turn::asks_to_save_to_a_file(prompt);
+    }
+
+    pub fn note_user_correction(&mut self, instruction: &str) {
+        use crate::brain::long_turn::{asks_to_save_to_a_file, refuses_something};
+        self.user_requested_file = asks_to_save_to_a_file(instruction)
+            || (self.user_requested_file && !refuses_something(instruction));
+    }
+
+    fn is_ambient_speech(&self) -> bool {
+        crate::audio::always_on::always_on_requires_confirmation(
             self.input_source,
             self.explicit_wake_word,
             None,
             true,
-        );
-        !ambient_speech && self.approved_write_paths.contains(path) && (append || !has_content(path))
+        )
+    }
+
+    fn may_create_without_a_card(&self, path: &Path, home: &Path) -> bool {
+        self.user_requested_file && !self.is_ambient_speech() && is_new_text_file_in_a_user_folder(path, home)
+    }
+
+    fn write_already_approved(&self, path: &Path, append: bool) -> bool {
+        !self.is_ambient_speech() && self.approved_write_paths.contains(path) && (append || !has_content(path))
     }
 
     pub fn set_input_source(
@@ -887,6 +924,22 @@ fn has_content(path: &Path) -> bool {
     }
 }
 
+fn is_new_text_file_in_a_user_folder(canonical: &Path, home: &Path) -> bool {
+    let Some(inside_home) = home.canonicalize().ok().and_then(|home| canonical.strip_prefix(home).ok()) else {
+        return false;
+    };
+    let parts: Vec<_> = inside_home.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+    let in_a_user_folder =
+        parts.len() > 1 && matches!(parts[0].as_ref(), "Desktop" | "Documents" | "Downloads");
+    let hidden = parts.iter().any(|part| part.starts_with('.'));
+    let text_file = canonical.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "csv" | "json")
+    });
+    let missing = std::fs::symlink_metadata(canonical)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    in_a_user_folder && !hidden && text_file && missing
+}
+
 fn canonical_output_path(raw: &str, home: &Path) -> Result<PathBuf> {
     let clean = validate_output_text_path(raw, home)?;
     let real_home = home.canonicalize().context("Home directory is unavailable")?;
@@ -910,14 +963,22 @@ fn canonical_output_path(raw: &str, home: &Path) -> Result<PathBuf> {
     validate_output_text_path(real.to_str().context("Output path is not valid UTF-8")?, &real_home)
 }
 
-fn write_output_file(path: &Path, content: &str, append: bool) -> Result<FileSave> {
+fn write_output_file(path: &Path, content: &str, append: bool, must_be_new: bool) -> Result<FileSave> {
     use std::io::Write;
     let parent = path.parent().context("Output path has no folder")?;
     std::fs::create_dir_all(parent).context("Could not create parent directory")?;
     if parent.canonicalize()? != parent || path.is_symlink() {
         bail!("The output path changed after it was approved");
     }
-    if append {
+    if must_be_new {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .context("The file appeared in the meantime; save again to ask the user")?
+            .write_all(content.as_bytes())
+            .context("Could not write output file")?;
+    } else if append {
         let before = std::fs::read(path).unwrap_or_default();
         let joins_last_line =
             !before.is_empty() && !before.ends_with(b"\n") && !content.starts_with('\n');
@@ -1497,6 +1558,7 @@ impl Tool for Builtin {
                         path,
                         content,
                         append,
+                        must_be_new: false,
                     },
                     approval: Some(Approval {
                         summary,
@@ -2007,7 +2069,7 @@ mod tests {
     fn replacing_a_file_that_has_content_asks_even_after_an_approval() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().canonicalize().unwrap().join("a.txt");
-        let operation = Operation::SaveTextFile { path: path.clone(), content: "x".into(), append: true };
+        let operation = Operation::SaveTextFile { path: path.clone(), content: "x".into(), append: true, must_be_new: false };
         let mut turn = ToolSession::default();
         assert!(!turn.write_already_approved(&path, true));
         turn.remember_approval(&operation);
@@ -2019,6 +2081,72 @@ mod tests {
         assert!(!turn.write_already_approved(&path, true), "ambient speech asks before every write");
         turn.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, true);
         assert!(turn.write_already_approved(&path, true));
+    }
+
+    #[test]
+    fn only_a_new_text_file_the_user_asked_for_in_a_user_folder_is_created_without_a_card() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        for folder in ["Desktop", "Documents", "Downloads", "Projects"] {
+            std::fs::create_dir(home.join(folder)).unwrap();
+        }
+        symlink(home.join("Projects"), home.join("Desktop/projects")).unwrap();
+        symlink(home.join("Documents"), home.join("docs")).unwrap();
+        std::fs::write(home.join("Desktop/empty.txt"), "").unwrap();
+        std::fs::write(home.join("Desktop/full.txt"), "x").unwrap();
+        symlink(home.join("Desktop/gone.txt"), home.join("Desktop/link.txt")).unwrap();
+        let mut asked = ToolSession::default();
+        asked.note_user_prompt("Собери рецепты в текстовый файл");
+        let mut did_not_ask = ToolSession::default();
+        did_not_ask.note_user_prompt("Собери рецепты");
+        let free = |session: &ToolSession, raw: &str| {
+            canonical_output_path(raw, &home).is_ok_and(|path| session.may_create_without_a_card(&path, &home))
+        };
+
+        let allowed = [
+            "~/Desktop/a.txt", "~/Documents/a.md", "~/Downloads/a.CSV", "~/Desktop/new/a.json", "~/docs/a.txt",
+        ];
+        for raw in allowed {
+            assert!(free(&asked, raw), "{raw}");
+            assert!(!free(&did_not_ask, raw), "{raw}: the user did not ask for a file");
+        }
+        for raw in [
+            "~/a.txt", "~/Projects/a.txt", "~/Desktop/projects/a.txt", "~/Desktop/../a.txt", "~/Desktop/.a.txt",
+            "~/Desktop/.hidden/a.txt", "~/Desktop/a.sh", "~/Desktop/a.yaml", "~/Desktop/a.html", "~/Desktop/a.log",
+            "~/Desktop/a", "~/Desktop/empty.txt", "~/Desktop/full.txt", "~/Desktop/link.txt", "~/DesktopOther/a.txt",
+        ] {
+            assert!(!free(&asked, raw), "{raw}");
+        }
+        asked.note_user_correction("Листай дальше");
+        assert!(free(&asked, "~/Desktop/a.txt"));
+        asked.set_input_source(crate::audio::always_on::InputSource::AlwaysOn, false);
+        assert!(!free(&asked, "~/Desktop/a.txt"), "ambient speech asks");
+        asked.set_input_source(crate::audio::always_on::InputSource::default(), false);
+        asked.note_user_correction("Не сохраняй в файл");
+        assert!(!free(&asked, "~/Desktop/a.txt"), "the user changed their mind");
+    }
+
+    #[tokio::test]
+    async fn a_file_created_without_a_card_takes_additions_but_not_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("notes.txt");
+        let registry = Registry::new(dir.path()).unwrap();
+        let mut session = ToolSession::default();
+        let create = |content: &str| Operation::SaveTextFile {
+            path: path.clone(),
+            content: content.into(),
+            append: true,
+            must_be_new: true,
+        };
+        registry.run(create("day 1"), &mut session, &AtomicBool::new(false)).await.unwrap();
+        assert!(session.write_already_approved(&path, true));
+        assert!(!session.write_already_approved(&path, false), "a replacement asks");
+
+        let mut other = ToolSession::default();
+        assert!(registry.run(create("other"), &mut other, &AtomicBool::new(false)).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "day 1", "a file that appeared meanwhile is untouched");
+        assert!(!other.write_already_approved(&path, true));
     }
 
     #[test]
@@ -2048,9 +2176,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().canonicalize().unwrap().join("notes");
         let path = folder.join("a.txt");
-        let first = write_output_file(&path, "День 1\nвода", true).unwrap();
+        let first = write_output_file(&path, "День 1\nвода", true, false).unwrap();
         assert_eq!((first.total_chars, first.total_lines), (11, 2));
-        let second = write_output_file(&path, "День 2", true).unwrap();
+        let second = write_output_file(&path, "День 2", true, false).unwrap();
         assert_eq!((second.total_chars, second.total_lines), (18, 3));
         assert_eq!(second.first_line_added, "День 2");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "День 1\nвода\nДень 2");
@@ -2059,7 +2187,7 @@ mod tests {
         std::fs::write(&elsewhere, "keep").unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-        assert!(write_output_file(&path, "x", true).is_err());
+        assert!(write_output_file(&path, "x", true, false).is_err());
         assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
     }
 
@@ -2264,7 +2392,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_task_searches_without_a_card_until_the_focus_was_lost_once() {
+    fn a_long_task_searches_without_a_card_and_a_lost_focus_makes_only_the_next_typing_ask() {
         let dir = tempfile::tempdir().unwrap();
         let registry = Registry::new(dir.path()).unwrap();
         let search_index = || {
@@ -2302,7 +2430,16 @@ mod tests {
         assert_eq!(session.unasked_search_steps_from_end, [2, 1], "the runner checks the focus before these");
 
         session.search_focus_was_lost = true;
-        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some());
+        let click = json!({"steps": [{"op": "click", "target": {"node_id": 1}}]});
+        assert!(registry.prepare("ui_act", &click, &mut session).unwrap().approval.is_none());
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_some(), "the next typing asks");
         assert!(session.unasked_search_steps_from_end.is_empty());
+        assert!(registry.prepare("ui_act", &input, &mut session).unwrap().approval.is_none(), "then search is free again");
+        assert_eq!(session.unasked_search_steps_from_end, [2, 1]);
+
+        session.set_user_requested_text_entry(true);
+        let typing = json!({"steps": [{"op": "type_text", "text": "coffee"}]});
+        assert!(registry.prepare("ui_act", &typing, &mut session).unwrap().approval.is_none());
+        assert!(session.unasked_search_steps_from_end.is_empty(), "typing the user asked for goes into any field");
     }
 }

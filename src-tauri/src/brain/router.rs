@@ -1128,6 +1128,7 @@ impl Brain {
         if long.is_active() {
             tools.set_long_task();
         }
+        tools.note_user_prompt(prompt);
         tools.set_user_requested_submit(crate::tools::screen_index::requests_submit(prompt));
         tools.set_user_requested_text_entry(
             crate::tools::screen_index::requests_text_entry(prompt)
@@ -2350,6 +2351,7 @@ impl Brain {
                     let steer_rx = crate::brain::steer::register_steer_waiter();
                     match tokio::time::timeout(Duration::from_secs(7), steer_rx).await {
                         Ok(Ok(crate::brain::steer::SteerDecision::Correction { instruction })) => {
+                            tools.note_user_correction(&instruction);
                             let fresh_ctx = crate::tools::screen_index::prestage_one_shot(app)
                                 .await
                                 .ok()
