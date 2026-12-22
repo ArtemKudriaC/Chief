@@ -2096,7 +2096,7 @@ impl Brain {
                                 spawn_screen_text(window, pre_action_frame.clone().filter(|_| covered))
                             }
                         };
-                        index.nodes.extend(finish_screen_text(task, &args).await?);
+                        index.nodes.extend(finish_screen_text(task, &args, long.is_active()).await?);
                         tools.set_live_screen_index(index);
                         tracing::info!(
                             screen_text_wait_ms = started.elapsed().as_millis() as u64,
@@ -2131,7 +2131,7 @@ impl Brain {
                             }
                             // New controls are judged by the text on the screen now.
                             let task = spawn_screen_text(window, None);
-                            fresh.nodes.extend(finish_screen_text(task, &args).await?);
+                            fresh.nodes.extend(finish_screen_text(task, &args, long.is_active()).await?);
                             tools.set_live_screen_index(fresh);
                             break;
                         }
@@ -3040,14 +3040,24 @@ fn spawn_screen_text(
     })
 }
 
+const SLOW_TEXT_RECOGNITION_START: Duration = Duration::from_secs(180);
+const TEXT_RECOGNITION_WORKS_NOW: &str = "text recognition was still starting. It works now and nothing was clicked or typed: call capture_screen, then repeat the step";
+
 /// Text unreadable, no click.
 async fn finish_screen_text(
-    task: crate::tools::PendingScreenText,
+    mut task: crate::tools::PendingScreenText,
     args: &Value,
+    long_task: bool,
 ) -> Result<Vec<crate::tools::screen_index::ScreenNode>> {
-    let text = match tokio::time::timeout(Duration::from_secs(3), task).await {
+    let text = match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
         Ok(Ok(read)) => read,
         Ok(Err(error)) => Err(error.into()),
+        Err(_) if long_task => {
+            let late = tokio::time::timeout(SLOW_TEXT_RECOGNITION_START, task).await;
+            let works_now = matches!(late, Ok(Ok(Ok(_))));
+            tracing::warn!(works_now, "Text recognition was slow to start");
+            Err(anyhow::anyhow!(if works_now { TEXT_RECOGNITION_WORKS_NOW } else { "text recognition timed out" }))
+        }
         Err(_) => Err(anyhow::anyhow!("text recognition timed out")),
     };
     text.map_err(|error| {
@@ -5090,6 +5100,34 @@ mod tests {
         assert_eq!(turn_audio_policy_for(true, false, false), (false, true));
         assert_eq!(turn_audio_policy_for(true, false, true), (true, true));
         assert_eq!(turn_audio_policy_for(true, true, true), (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_long_task_waits_for_slow_text_recognition_and_still_does_not_act_on_the_old_screen() {
+        let args = serde_json::json!({"steps": [{"type": "click", "x": 1, "y": 1}]});
+        let slow = || {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(3300)).await;
+                Ok(Vec::new())
+            })
+        };
+        let (long, short) = tokio::join!(
+            finish_screen_text(slow(), &args, true),
+            finish_screen_text(slow(), &args, false),
+        );
+        let long = long.expect_err("the old screen must be read again").to_string();
+        assert!(long.contains(TEXT_RECOGNITION_WORKS_NOW), "{long}");
+        let short = short.expect_err("a short command does not wait").to_string();
+        assert!(short.contains("timed out"), "{short}");
+
+        let broken = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(3300)).await;
+            anyhow::bail!("no recognizer")
+        });
+        let broken = finish_screen_text(broken, &args, true).await.expect_err("unreadable").to_string();
+        assert!(broken.contains("timed out"), "{broken}");
+        let quick = tokio::spawn(async { Ok(Vec::new()) });
+        assert!(finish_screen_text(quick, &args, true).await.is_ok());
     }
 
     #[tokio::test]
