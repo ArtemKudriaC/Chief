@@ -269,6 +269,7 @@ test("overlay.css enforces [hidden], removes reply cards/dividers, and styles DO
   const replyBlock = css.match(/^\.reply-overlay\s*\{[^}]*position:\s*fixed[^}]*\}/ms)?.[0] || "";
   assert.match(replyBlock, /background:\s*transparent/);
   assert.match(replyBlock, /border:\s*none/);
+  assert.match(replyBlock, /width:\s*fit-content/);
   assert.doesNotMatch(replyBlock, /backdrop-filter/);
 
   const anchoredBlock = css.match(/^\.anchored-reply\s*\{[^}]*position:\s*fixed[^}]*\}/ms)?.[0] || "";

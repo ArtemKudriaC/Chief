@@ -379,9 +379,7 @@ pub fn emit<R: Runtime>(app: &AppHandle<R>, ev: ChiefEvent) {
             crate::os::overlay::clear_reply(app);
         }
         ChiefEvent::State { phase, .. } => {
-            if *phase == Phase::Listening {
-                crate::os::overlay::clear_reply(app);
-            } else if *phase == Phase::Idle {
+            if *phase == Phase::Idle {
                 crate::os::overlay::hide_cursor(app);
             }
         }

@@ -241,7 +241,8 @@ html, body {
   top: 64px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(560px, 72vw);
+  width: fit-content;
+  max-width: min(560px, 72vw);
   padding: 0;
   display: flex;
   flex-direction: column;

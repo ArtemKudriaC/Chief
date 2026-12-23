@@ -1253,15 +1253,39 @@ pub fn match_clock_ocr_box(
     let mut best: Option<LogicalRect> = None;
     for b in boxes {
         let text = b.text.trim();
-        let matches_time = text.contains(expected_24h)
-            || (!expected_12h.is_empty() && text.contains(expected_12h));
-        if !matches_time {
+        let matched_token = if !expected_24h.is_empty() && text.contains(expected_24h) {
+            Some(expected_24h)
+        } else if !expected_12h.is_empty() && text.contains(expected_12h) {
+            Some(expected_12h)
+        } else {
+            None
+        };
+        let Some(token) = matched_token else {
             continue;
-        }
+        };
+        let full_x = strip_rect.x + b.x_left * strip_rect.width;
+        let full_w = (b.width * strip_rect.width).max(24.0);
+        // When Vision OCR merges the date and clock into one wide observation (e.g.
+        // "8 Wed 23 Dec 19:19 •"), narrow the target rect proportionally onto the HH:MM digits
+        // so the anchored caption and pointer line aim at the clock itself rather than the date.
+        let (x, width) = if full_w > 76.0 {
+            if let Some(byte_start) = text.rfind(token) {
+                let total_chars = text.chars().count().max(1) as f64;
+                let prefix_chars = text[..byte_start].chars().count() as f64;
+                let token_chars = token.chars().count().max(1) as f64;
+                let slice_x = full_x + (prefix_chars / total_chars) * full_w;
+                let slice_w = ((token_chars / total_chars) * full_w).clamp(32.0, full_w);
+                (slice_x, slice_w)
+            } else {
+                (full_x, full_w)
+            }
+        } else {
+            (full_x, full_w)
+        };
         let rect = LogicalRect::new(
-            strip_rect.x + b.x_left * strip_rect.width,
+            x,
             strip_rect.y + b.y_top * strip_rect.height,
-            (b.width * strip_rect.width).max(24.0),
+            width,
             (b.height * strip_rect.height).max(14.0),
         );
         if rect.is_valid() && best.is_none_or(|prev| rect.x > prev.x) {
@@ -3865,7 +3889,8 @@ mod tests {
             },
         ];
         let matched = match_clock_ocr_box(&boxes, strip, "17:40", "5:40").expect("clock box");
-        assert!(matched.x > 1350.0 && matched.y < 10.0 && matched.width > 100.0);
+        // Tightened onto the "17:40" digits at the right side of "Вт 23 дек. 17:40" (1449..1490).
+        assert!(matched.x > 1440.0 && matched.y < 10.0 && matched.width >= 32.0 && matched.width <= 60.0);
         assert!(match_clock_ocr_box(&boxes, strip, "18:05", "6:05").is_none());
     }
 }

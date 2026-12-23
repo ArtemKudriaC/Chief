@@ -329,7 +329,7 @@
       const availW = vw - margin * 2;
       const boxW = Math.min(estW, maxWCap);
       const rawLeft = nearRight
-        ? target.x - boxW * 0.65
+        ? target.x - boxW * 0.45
         : target.x + target.width / 2 - boxW / 2;
       pushCandidate("below", rawLeft, top, availW, availH, nearTop ? 620 : 140);
     }
