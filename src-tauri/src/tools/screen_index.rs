@@ -1064,14 +1064,24 @@ pub fn should_attach_screen_context_in_dialogue(
     frontmost_app: Option<&str>,
     prev_turn_used_screen: bool,
     same_screen_app_active: bool,
+    explicit_invocation: bool,
 ) -> bool {
+    if prompt.trim().is_empty() {
+        return false;
+    }
     if should_attach_screen_context_with_history(prompt, frontmost_app, prev_turn_used_screen) {
         return true;
     }
-    prev_turn_used_screen
-        && same_screen_app_active
-        && !prompt.trim().is_empty()
-        && !is_standalone_non_screen_query(prompt)
+    if is_standalone_non_screen_query(prompt) {
+        return false;
+    }
+    if explicit_invocation {
+        // Explicit PTT, typed, or wake-word turns default to screen-aware (Privacy Shield still
+        // guards password managers, excluded apps, and secure fields); only standalone non-screen
+        // queries above and cold bare affirmatives stay Screen-Off.
+        return prev_turn_used_screen || !is_short_affirmative_followup(prompt);
+    }
+    prev_turn_used_screen && same_screen_app_active
 }
 
 fn is_standalone_non_screen_query(prompt: &str) -> bool {
@@ -1083,6 +1093,7 @@ fn is_standalone_non_screen_query(prompt: &str) -> bool {
         "будильник",
         "напомни",
         "напоминани",
+        "в календаре",
         "который час",
         "сколько времени",
         "сколько секунд",
@@ -1092,12 +1103,14 @@ fn is_standalone_non_screen_query(prompt: &str) -> bool {
         "сколько будет",
         "умножить на",
         "разделить на",
+        "кто написал",
         "weather",
         "forecast",
         "timer",
         "alarm",
         "remind me",
         "reminder",
+        "my calendar",
         "what time is it",
         "how many seconds",
         "how many minutes",
@@ -3363,6 +3376,38 @@ mod tests {
 
     #[test]
     fn screen_dialogue_continuity_keeps_followups_grounded_without_leaking_unrelated_queries() {
+        // Explicit cold PTT/typed turns (no magic keywords like "тут"/"экран") default to
+        // screen-aware so natural inspection requests work on Turn 1.
+        for cold_explicit in [
+            "Э-э-э, посмотри курс и сравни, правильно ли я его за-заполнил на этот день .",
+            "Проверь сумму НДС.",
+            "Всё правильно в этой фактуре?",
+            "Какая дата выставления стоит?",
+        ] {
+            assert!(
+                should_attach_screen_context_in_dialogue(cold_explicit, Some("Dia"), false, false, true),
+                "explicit invocation must attach screen on Turn 1 for {cold_explicit:?}"
+            );
+            assert!(
+                !should_attach_screen_context_in_dialogue(cold_explicit, Some("Dia"), false, false, false),
+                "passive AlwaysOn without cues must not attach screen for {cold_explicit:?}"
+            );
+        }
+        assert!(
+            !should_attach_screen_context_in_dialogue("Да.", Some("Dia"), false, false, true),
+            "cold bare affirmative still skips screen"
+        );
+        assert!(
+            !should_attach_screen_context_in_dialogue(
+                "То, что он написал в посте, это правда ?",
+                Some("Dia"),
+                false,
+                false,
+                false
+            ),
+            "passive AlwaysOn side-talk stays Screen-Off"
+        );
+
         for followup in [
             "Ну, например, э-э-э, курс правильный ?",
             "Валюты, да.",
@@ -3370,16 +3415,16 @@ mod tests {
             "А итоговая сумма сходится?",
         ] {
             assert!(
-                should_attach_screen_context_in_dialogue(followup, Some("Dia"), true, true),
-                "active screen dialogue should stay grounded for {followup:?}"
+                should_attach_screen_context_in_dialogue(followup, Some("Dia"), true, true, false),
+                "active screen dialogue should stay grounded even in passive mode for {followup:?}"
             );
             assert!(
-                !should_attach_screen_context_in_dialogue(followup, Some("Dia"), true, false),
-                "app switch or expired dialogue must not blindly attach screen for {followup:?}"
+                !should_attach_screen_context_in_dialogue(followup, Some("Dia"), true, false, false),
+                "app switch or expired dialogue in passive mode must not attach screen for {followup:?}"
             );
             assert!(
-                !should_attach_screen_context_in_dialogue(followup, Some("Dia"), false, false),
-                "cold turn without cues must not attach screen for {followup:?}"
+                !should_attach_screen_context_in_dialogue(followup, Some("Dia"), false, false, false),
+                "cold passive turn without cues must not attach screen for {followup:?}"
             );
         }
 
@@ -3387,11 +3432,14 @@ mod tests {
             "Какая сегодня погода?",
             "Поставь таймер на 5 минут",
             "Сколько секунд в часе?",
+            "Сколько будет 17 умножить на 24?",
             "Напомни купить молоко завтра в 9",
             "What's the weather in Warsaw?",
+            "Who wrote War and Peace?",
+            "Что в календаре на сегодня?",
         ] {
             assert!(
-                !should_attach_screen_context_in_dialogue(non_screen, Some("Dia"), true, true),
+                !should_attach_screen_context_in_dialogue(non_screen, Some("Dia"), true, true, true),
                 "standalone non-screen query must not attach screen: {non_screen:?}"
             );
         }
