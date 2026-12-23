@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const pill = require("./pill.js");
+const replyOverlay = require("./reply_overlay.js");
 
 function run(events, start = pill.initial()) {
   return events.reduce((s, [event, now]) => pill.reduce(s, event, now ?? 0), start);
@@ -158,4 +159,49 @@ test("style.css isolates Always-On standby from open follow-up waiting and activ
     css,
     /\.hud\[data-voice-capture\]:not\(\[data-followup\]\):not\(\.muted\)\s+\.orb\b/,
   );
+});
+
+test("SkyDive reply overlay smoothly transitions mid-turn updates without keeping chat history", () => {
+  let s = replyOverlay.initial();
+  s = replyOverlay.reduce(s, { type: "stream", delta: "Проверяю курс NBP…", reset: true, surface: "light" });
+  assert.equal(s.visible, true);
+  assert.equal(s.surface, "light");
+  assert.equal(s.current, "Проверяю курс NBP…");
+  assert.equal(s.previous, "");
+  assert.equal(s.superseded, false);
+
+  // Mid-turn tool/escalation hold keeps previous text calmly dimmed instead of wiping instantly.
+  s = replyOverlay.reduce(s, { type: "hold" });
+  assert.equal(s.visible, true);
+  assert.equal(s.superseded, true);
+  assert.equal(s.current, "Проверяю курс NBP…");
+
+  // Updated reply arrives: old thought glides into muted previous slot, new answer takes focus.
+  const beforeSeq = s.swapSeq;
+  s = replyOverlay.reduce(s, { type: "stream", delta: "Курс 4,0958 ", reset: true, surface: "light" });
+  s = replyOverlay.reduce(s, { type: "stream", delta: "правильный для 09.12.2026.", reset: false });
+  assert.equal(s.swapSeq, beforeSeq + 1);
+  assert.equal(s.superseded, false);
+  assert.equal(s.previous, "Проверяю курс NBP…");
+  assert.equal(s.current, "Курс 4,0958 правильный для 09.12.2026.");
+
+  // After the short hold window expires, previous collapses cleanly leaving only the current answer.
+  s = replyOverlay.reduce(s, { type: "expire_previous" });
+  assert.equal(s.previous, "");
+  assert.equal(s.current, "Курс 4,0958 правильный для 09.12.2026.");
+
+  // Explicit clear (new turn / Esc) wipes immediately.
+  s = replyOverlay.reduce(s, { type: "clear" });
+  assert.equal(s.visible, false);
+  assert.equal(s.current, "");
+  assert.equal(s.previous, "");
+  assert.equal(s.surface, "light");
+});
+
+test("overlay.css ships adaptive frosted light theme for bright screens and light macOS", () => {
+  const css = fs.readFileSync(path.join(__dirname, "overlay.css"), "utf8");
+  assert.match(css, /\.reply-overlay\[data-surface="light"\]/);
+  assert.match(css, /@media\s*\(prefers-color-scheme:\s*light\)/);
+  assert.match(css, /\.reply-prev\.is-clearing/);
+  assert.match(css, /\.reply-text\.is-superseded/);
 });

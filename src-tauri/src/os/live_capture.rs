@@ -1025,6 +1025,17 @@ impl FrameRing {
         (age <= RING_FRESH && after_input).then(|| (held.frame.clone(), age.as_millis() as u64))
     }
 
+    /// Returns a recently captured frame for `display_id` (up to 30 s old) strictly for local
+    /// UI surface-brightness adaptation (light vs dark frosted overlay), never for LLM vision.
+    pub fn recent_frame_for_surface(&self, display_id: u32, now: Instant) -> Option<LiveFrame> {
+        const SURFACE_MAX_AGE: Duration = Duration::from_secs(30);
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let held = slot.as_ref()?;
+        let age = now.saturating_duration_since(held.at);
+        (age <= SURFACE_MAX_AGE && held.frame.display.display_id == display_id)
+            .then(|| held.frame.clone())
+    }
+
     /// The JPEG of the fresh frame cropped to `crop`, encoding only when this frame has not been
     /// encoded at this size before. `None` means no fresh frame: take a cold capture.
     pub fn encoded(

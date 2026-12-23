@@ -1939,7 +1939,7 @@ impl Brain {
                                 speech.stop_playback();
                             }
                         }
-                        hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                        crate::os::overlay::hold_reply(app);
                         messages.push(json!({"role": "assistant", "content": reply.content}));
                         messages.push(json!({"role": "user", "content": HAIKU_NO_ACTION_ESCALATION}));
                         set_phase(app, Phase::Thinking);
@@ -1965,13 +1965,7 @@ impl Brain {
                                 text: "Highlighting on screen…".into(),
                             },
                         );
-                        hud::emit(
-                            app,
-                            ChiefEvent::Assistant {
-                                delta: String::new(),
-                                reset: true,
-                            },
-                        );
+                        crate::os::overlay::hold_reply(app);
                         messages.push(json!({"role": "assistant", "content": reply.content}));
                         messages.push(json!({
                             "role": "user",
@@ -2008,13 +2002,7 @@ impl Brain {
                                     text: "Continuing collection…".into(),
                                 },
                             );
-                            hud::emit(
-                                app,
-                                ChiefEvent::Assistant {
-                                    delta: String::new(),
-                                    reset: true,
-                                },
-                            );
+                            crate::os::overlay::hold_reply(app);
                             messages.push(json!({"role": "assistant", "content": reply.content}));
                             messages.push(json!({"role": "user", "content": nudge}));
                             set_phase(app, Phase::Thinking);
@@ -2077,20 +2065,14 @@ impl Brain {
                     if !status.is_empty() {
                         hud::emit(app, ChiefEvent::Progress { text: status });
                     }
-                    hud::emit(
-                        app,
-                        ChiefEvent::Assistant {
-                            delta: String::new(),
-                            reset: true,
-                        },
-                    );
+                    crate::os::overlay::hold_reply(app);
                 }
                 "max_tokens" if long.is_active() => {
                     stream_sentences.reset();
                     if let Some(speech) = speech.filter(|_| streamed_any_sentence) {
                         speech.stop_playback();
                     }
-                    hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                    crate::os::overlay::hold_reply(app);
                     let said = match round_text.trim() {
                         "" => "[reply cut at the output limit]",
                         text => text,
