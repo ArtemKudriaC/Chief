@@ -100,6 +100,7 @@ struct TurnTelemetry<'a> {
     turn_cache_read_tokens: u64,
     file_saves: usize,
     approvals_asked: usize,
+    reply_preview: String,
 }
 
 impl TurnTelemetry<'_> {
@@ -168,6 +169,7 @@ impl Drop for TurnTelemetry<'_> {
             long_task = self.long_task,
             finish = self.finish,
             completed = self.saved.load(Ordering::Acquire),
+            reply_preview = %self.reply_preview,
             "Turn phase timing telemetry"
         );
     }
@@ -470,6 +472,11 @@ impl Brain {
         })?;
         crate::show_hud(app);
         hud::emit_state(app, Phase::Thinking);
+        if voice {
+            state.begin_thinking_prompt(prompt, std::time::Instant::now());
+        } else {
+            state.clear_thinking_prompt();
+        }
         hud::emit(
             app,
             ChiefEvent::Transcript {
@@ -987,6 +994,7 @@ impl Brain {
             turn_cache_read_tokens: 0,
             file_saves: 0,
             approvals_asked: 0,
+            reply_preview: String::new(),
         };
 
         let command_focus = {
@@ -1687,6 +1695,7 @@ impl Brain {
                         let reset = first_text;
                         if first_text {
                             first_text = false;
+                            app.state::<AppState>().lock_thinking_prompt();
                             if let Some(speech) = speech {
                                 speech.metrics().mark_llm_first_token();
                                 if !silent_action {
@@ -1850,6 +1859,16 @@ impl Brain {
                     tool_use_id = %error.tool_use_id,
                     error_code = %error.error_code,
                     "web_search_tool_result_error"
+                );
+            }
+            for summary in summarize_web_search_results(&reply.content) {
+                tracing::info!(
+                    tool_use_id = %summary.tool_use_id,
+                    status = summary.status,
+                    result_count = summary.result_count,
+                    domains = %summary.domains.join(","),
+                    error_code = summary.error_code.as_deref().unwrap_or(""),
+                    "web_search_result_summary"
                 );
             }
             if reply.content.iter().any(|block| block["type"] == "web_search_tool_result") {
@@ -2032,6 +2051,7 @@ impl Brain {
                     // Persist the full turn (including tool_use/tool_result blocks) into history,
                     // compacting older turns to <=1KB and stripping old base64 images.
                     telemetry.finish = "completed";
+                    telemetry.reply_preview = truncate_reply_preview(&final_output, 160);
                     let turn_messages = if long.is_active() {
                         long.compact_history(prompt, &final_output)
                     } else {
@@ -2700,6 +2720,7 @@ impl Brain {
                     let mut turn_messages = messages[turn_start..].to_vec();
                     turn_messages.push(json!({"role": "user", "content": results}));
                     turn_messages.push(json!({"role": "assistant", "content": short_reply}));
+                    telemetry.reply_preview = truncate_reply_preview(&short_reply, 160);
                     push_turn_history(&mut history, TurnRecord::new(turn_messages));
                     *self.history.lock().await = history;
                     turn_saved.store(true, Ordering::Release);
@@ -2735,6 +2756,7 @@ impl Brain {
                 let mut turn_messages = messages[turn_start..].to_vec();
                 turn_messages.push(json!({"role": "user", "content": results}));
                 turn_messages.push(json!({"role": "assistant", "content": short_reply}));
+                telemetry.reply_preview = truncate_reply_preview(&short_reply, 160);
                 push_turn_history(&mut history, TurnRecord::new(turn_messages));
                 *self.history.lock().await = history;
                 turn_saved.store(true, Ordering::Release);
@@ -3659,6 +3681,113 @@ pub(crate) fn select_initial_model(
 pub(crate) struct WebSearchResultError {
     pub tool_use_id: String,
     pub error_code: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebSearchResultSummary {
+    pub tool_use_id: String,
+    pub status: &'static str,
+    pub result_count: usize,
+    pub domains: Vec<String>,
+    pub error_code: Option<String>,
+}
+
+fn extract_url_domain(raw_url: &str) -> Option<String> {
+    let rest = raw_url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw_url.trim().strip_prefix("http://"))?;
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()?
+        .split('@')
+        .next_back()?
+        .split(':')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    let clean = host.strip_prefix("www.").unwrap_or(&host);
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+pub(crate) fn summarize_web_search_results(content: &[Value]) -> Vec<WebSearchResultSummary> {
+    let mut out = Vec::new();
+    for block in content {
+        if block["type"] != "web_search_tool_result" {
+            continue;
+        }
+        let tool_use_id = block["tool_use_id"].as_str().unwrap_or("unknown").to_owned();
+        if block["content"]["type"] == "web_search_tool_result_error" {
+            let code = block["content"]["error_code"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            out.push(WebSearchResultSummary {
+                tool_use_id,
+                status: "error",
+                result_count: 0,
+                domains: Vec::new(),
+                error_code: Some(code),
+            });
+        } else if block["is_error"] == true {
+            out.push(WebSearchResultSummary {
+                tool_use_id,
+                status: "error",
+                result_count: 0,
+                domains: Vec::new(),
+                error_code: Some("is_error".into()),
+            });
+        } else if let Some(items) = block["content"].as_array() {
+            if items.is_empty() {
+                out.push(WebSearchResultSummary {
+                    tool_use_id,
+                    status: "empty",
+                    result_count: 0,
+                    domains: Vec::new(),
+                    error_code: None,
+                });
+            } else {
+                let mut domains = Vec::new();
+                for item in items {
+                    if let Some(domain) = item["url"].as_str().and_then(extract_url_domain) {
+                        if domains.len() < 5 && !domains.iter().any(|d| d == &domain) {
+                            domains.push(domain);
+                        }
+                    }
+                }
+                out.push(WebSearchResultSummary {
+                    tool_use_id,
+                    status: "ok",
+                    result_count: items.len(),
+                    domains,
+                    error_code: None,
+                });
+            }
+        } else {
+            out.push(WebSearchResultSummary {
+                tool_use_id,
+                status: "unknown",
+                result_count: 0,
+                domains: Vec::new(),
+                error_code: None,
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn truncate_reply_preview(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut out: String = single_line
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        out.push('…');
+        out
+    }
 }
 
 pub(crate) fn inspect_web_search_errors(content: &[Value]) -> Vec<WebSearchResultError> {
@@ -7568,5 +7697,45 @@ mod tests {
         ]);
         sanitize_turn_for_history(&mut spoofed, false);
         assert!(!last_turn_executed_tool(&VecDeque::from([spoofed])));
+    }
+
+    #[test]
+    fn observability_summarizes_web_search_domains_errors_and_truncates_reply_preview() {
+        let blocks = vec![
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_ok",
+                "content": [
+                    {"type": "web_search_result", "url": "https://www.nbp.pl/statystyka/a"},
+                    {"type": "web_search_result", "url": "https://nbp.pl/statystyka/b"},
+                    {"type": "web_search_result", "url": "https://money.pl/waluty/usd?x=1"}
+                ]
+            }),
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_err",
+                "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}
+            }),
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srv_empty",
+                "content": []
+            }),
+        ];
+        let summaries = summarize_web_search_results(&blocks);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0].status, "ok");
+        assert_eq!(summaries[0].result_count, 3);
+        assert_eq!(summaries[0].domains, vec!["nbp.pl", "money.pl"]);
+        assert_eq!(summaries[0].error_code, None);
+        assert_eq!(summaries[1].status, "error");
+        assert_eq!(summaries[1].error_code.as_deref(), Some("max_uses_exceeded"));
+        assert_eq!(summaries[2].status, "empty");
+        assert_eq!(summaries[2].result_count, 0);
+
+        let long_reply = format!("Курс 4,0958\nправильный   {}", "а".repeat(220));
+        let preview = truncate_reply_preview(&long_reply, 160);
+        assert!(!preview.contains('\n'));
+        assert!(preview.chars().count() == 160 && preview.ends_with('…'));
     }
 }
