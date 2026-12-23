@@ -675,10 +675,13 @@ impl Brain {
             .get()
             .audio
             .voice_followup_secs;
-        let should_followup = arms_followup(
+        let keep_open_on_side_talk = input_source == crate::audio::always_on::InputSource::Hotkey
+            && !super::turn_gate::should_close_followup_on_no_action(prompt, voice);
+        let should_followup = arms_followup_for_turn(
             enable_followup && followup_secs > 0 && state.mic_enabled(),
             interrupted || state.cancel.load(Ordering::SeqCst),
             result.as_deref().ok(),
+            keep_open_on_side_talk,
         );
         let effective_followup_secs = match &result {
             Ok(reply) if expects_followup(reply, false) => followup_secs.max(7),
@@ -693,8 +696,8 @@ impl Brain {
                 * 1000) as u32;
             tauri::async_runtime::spawn(async move {
                 // Only pause briefly after speaker drain when TTS actually played; in silent mode
-                // arm follow-up immediately with zero artificial delay.
-                if enable_tts {
+                // or on NO_ACTION side-talk, re-arm follow-up immediately with zero artificial delay.
+                if enable_tts && !no_action {
                     tokio::time::sleep(Duration::from_millis(30)).await;
                 }
                 let state = app_handle.state::<AppState>();
@@ -3732,8 +3735,25 @@ pub(crate) fn sonnet_escalation_cap_reply(prompt: &str, acted_ui: bool) -> Strin
 ///   turn route directly to `config.brain.escalation` (`Sonnet`) on Round 1.
 /// - Pure Q&A, conversation, info queries, and fast pointing/highlight turns use `config.brain.primary`
 ///   (`Haiku`).
+pub(crate) fn arms_followup_for_turn(
+    listening_allowed: bool,
+    stopped: bool,
+    reply: Option<&str>,
+    keep_open_on_side_talk: bool,
+) -> bool {
+    if !listening_allowed || stopped {
+        return false;
+    }
+    match reply {
+        Some(reply) if reply != NO_ACTION => true,
+        Some(_) => keep_open_on_side_talk,
+        None => false,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn arms_followup(listening_allowed: bool, stopped: bool, reply: Option<&str>) -> bool {
-    listening_allowed && !stopped && reply.is_some_and(|reply| reply != NO_ACTION)
+    arms_followup_for_turn(listening_allowed, stopped, reply, false)
 }
 
 pub(crate) fn is_no_action_reply(reply: &str) -> bool {
@@ -5498,7 +5518,7 @@ pub fn turn_execution_hint_with_pointing(
     }
 }
 
-const ANCHORED_EXPLANATION_EXECUTION_HINT: &str = "Anchored on-screen reply: when answering about a specific visible block, forecast, chart, or widget on screen, call `overlay` (`mode: \"callout\"`, targeting that element via `node_id`, `text_query`, or `image_rect`) first, then stream your concise explanation right beside it without reciting pixel coordinates.";
+const ANCHORED_EXPLANATION_EXECUTION_HINT: &str = "Anchored on-screen reply: when answering about a specific visible block, video player, image, forecast, chart, or widget on screen, call `overlay` (`mode: \"callout\"`, targeting that element via `node_id`, `text_query`, or `image_rect`) first, then stream your concise explanation right beside it without reciting pixel coordinates.";
 
 fn prompts_anchored_element_explanation(prompt: &str) -> bool {
     let lower = prompt.trim().to_lowercase().replace('ё', "е");
@@ -5506,12 +5526,25 @@ fn prompts_anchored_element_explanation(prompt: &str) -> bool {
         "поясни",
         "объясни",
         "разбери",
+        "опиши",
         "что показывает",
         "что значит этот",
         "что тут за",
+        "что ты видишь",
+        "что видно",
+        "что на этом",
+        "что на этой",
+        "что на видео",
+        "что на картинке",
+        "что на фото",
         "explain",
         "clarify",
+        "describe",
         "what does this",
+        "what do you see",
+        "what is in this",
+        "what's in this",
+        "what's on this",
     ];
     const ELEMENT_CUES: &[&str] = &[
         "блок",
@@ -5522,6 +5555,12 @@ fn prompts_anchored_element_explanation(prompt: &str) -> bool {
         "карточк",
         "таблиц",
         "часы",
+        "видео",
+        "плеер",
+        "ролик",
+        "картинк",
+        "фото",
+        "изображен",
         "block",
         "forecast",
         "weather",
@@ -5530,6 +5569,11 @@ fn prompts_anchored_element_explanation(prompt: &str) -> bool {
         "card",
         "panel",
         "clock",
+        "video",
+        "player",
+        "image",
+        "photo",
+        "picture",
     ];
     EXPLAIN_CUES.iter().any(|c| lower.contains(c))
         && ELEMENT_CUES.iter().any(|c| lower.contains(c))
@@ -7894,7 +7938,21 @@ mod tests {
         )
         .expect("anchored explanation hint");
         assert!(safari_hint.contains("mode: \"callout\""));
+        let video_hint = turn_execution_hint_with_pointing(
+            "что ты видишь на видео?",
+            false,
+            false,
+            false,
+        )
+        .expect("anchored video hint");
+        assert!(video_hint.contains("mode: \"callout\""));
         assert!(turn_execution_hint_with_pointing("Какая погода завтра?", false, false, false).is_none());
+
+        // Hotkey open follow-up stays alive on involuntary NO_ACTION (sneeze/side-talk) but closes
+        // on explicit closure/acknowledgement or user stop.
+        assert!(arms_followup_for_turn(true, false, Some(NO_ACTION), true));
+        assert!(!arms_followup_for_turn(true, false, Some(NO_ACTION), false));
+        assert!(!arms_followup_for_turn(true, true, Some(NO_ACTION), true));
 
         // Tool-capable rounds never emit pre-tool narration, NO_ACTION, retries, or blank text to overlay.
         assert_eq!(confirmed_overlay_reply("tool_use", "Ищу прогноз...", false, false), None);
