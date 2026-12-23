@@ -56,6 +56,10 @@ const ASSISTANT_VERBS: &[&str] = &[
     "напомни", "запиши", "добавь", "создай", "поставь", "запланируй", "remind", "schedule", "add", "create",
 ];
 const CHIEF_NAMES: &[&str] = &["chief", "чиф", "шеф"];
+const VOCAL_NOISE_WORDS: &[&str] = &[
+    "апчхи", "ачхи", "чхи", "апч", "кхм", "хм", "хмм", "эм", "эмм", "ах", "ох", "ух",
+    "achoo", "atchoo", "ahem", "um", "umm", "uh", "uhh", "hm", "hmm", "er", "erm", "ah", "oh",
+];
 const SIDE_TALK_MIN_SIGNALS: usize = 2;
 
 pub fn is_bare_affirmative(prompt: &str) -> bool {
@@ -91,9 +95,46 @@ fn is_polite_closure(words: &[String]) -> bool {
     )
 }
 
+pub fn is_closing_phrase(prompt: &str) -> bool {
+    let words = words(prompt);
+    if is_polite_closure(&words) {
+        return true;
+    }
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["пока"]
+            | ["до", "свидания"]
+            | ["отбой"]
+            | ["хватит"]
+            | ["все", "хватит"]
+            | ["спасибо", "пока"]
+            | ["не", "надо"]
+            | ["забудь"]
+            | ["bye"]
+            | ["goodbye"]
+            | ["done"]
+            | ["all", "done"]
+            | ["we", "are", "done"]
+            | ["that", "will", "be", "all"]
+            | ["never", "mind"]
+            | ["nevermind"]
+    )
+}
+
+/// Returns true when a `NO_ACTION` turn should close an open follow-up voice session (explicit
+/// acknowledgements or polite wrap-up phrases), and false for involuntary vocal noises / sneezes
+/// or accidental side-talk so the open voice session stays alive.
+pub fn should_close_followup_on_no_action(prompt: &str, voice: bool) -> bool {
+    is_closing_phrase(prompt) || classify(prompt, voice, false) == Classification::Acknowledgement
+}
+
 pub fn classify(prompt: &str, voice: bool, awaiting_answer: bool) -> Classification {
     let words = words(prompt);
     if words.is_empty() {
+        return Classification::SideTalk;
+    }
+    if voice && words.len() <= 3 && words.iter().all(|w| VOCAL_NOISE_WORDS.contains(&w.as_str())) {
         return Classification::SideTalk;
     }
     if !awaiting_answer
@@ -472,6 +513,31 @@ mod tests {
                 classify(deictic, true, false),
                 Classification::Action,
                 "deictic prompt must not be swallowed as acknowledgement: {deictic:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sneezes_and_fillers_are_side_talk_and_keep_open_followup_alive() {
+        for noise in ["Апчхи!", "Апч!", "Кхм...", "Um...", "Uh", "Hmm", "Achoo!"] {
+            assert_eq!(
+                classify(noise, true, false),
+                Classification::SideTalk,
+                "expected zero-LLM SideTalk for vocal noise {noise:?}"
+            );
+            assert!(
+                !should_close_followup_on_no_action(noise, true),
+                "vocal noise {noise:?} must NOT close open follow-up session"
+            );
+        }
+        assert!(
+            !should_close_followup_on_no_action("А так?", true),
+            "accidental side-talk must NOT close open follow-up session"
+        );
+        for close in ["Спасибо, это всё.", "Спасибо.", "Понял.", "Хватит.", "Отбой.", "Пока.", "Thanks, that's all."] {
+            assert!(
+                should_close_followup_on_no_action(close, true),
+                "explicit closure/ack {close:?} MUST close open follow-up session"
             );
         }
     }
