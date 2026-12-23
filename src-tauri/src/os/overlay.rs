@@ -220,9 +220,6 @@ pub enum OverlayCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         surface: Option<String>,
     },
-    /// Gently dims the currently visible reply during a mid-turn tool call or escalation so the
-    /// previous text stays readable until the updated reply smoothly replaces it.
-    ReplyHold,
     /// Arms smooth auto-fadeout for the floating reply text after the reply finishes.
     ReplyFinish {
         auto_fade_ms: u64,
@@ -912,14 +909,30 @@ pub fn begin_anchored_reply<R: Runtime>(
     Ok(id)
 }
 
+/// Returns true when a reply delta carries no visible content and should not open or redraw
+/// the overlay.
+pub fn should_skip_reply_delta(delta: &str, reset: bool, already_visible: bool) -> bool {
+    if delta.is_empty() {
+        return true;
+    }
+    if (reset || !already_visible) && delta.trim().is_empty() {
+        return true;
+    }
+    false
+}
+
 /// Streams a text delta into an active anchored annotation on its bound display.
-/// Silently drops late updates if the annotation has already been closed or dismissed.
+/// Silently drops late updates if the annotation has already been closed or dismissed,
+/// and never renders empty or whitespace-only fragments.
 pub fn stream_anchored_reply<R: Runtime>(
     app: &AppHandle<R>,
     id: &str,
     delta: String,
     reset: bool,
 ) -> bool {
+    if delta.is_empty() || (reset && delta.trim().is_empty()) {
+        return false;
+    }
     let state = overlay_state();
     if is_anchored_closed(state, id) {
         return false;
@@ -957,7 +970,9 @@ pub fn finish_anchored_reply<R: Runtime>(app: &AppHandle<R>, id: &str, auto_fade
         let Some(meta) = guard.iter_mut().find(|a| a.id == id) else {
             return false;
         };
-        meta.expires_at = Some(Instant::now() + Duration::from_millis(fade_ms + 700));
+        // Give the WebView typewriter queue up to ~2.5 s to finish revealing graphemes before
+        // starting its own 12–20 s reading timer, so the Rust safety watcher never cuts off early.
+        meta.expires_at = Some(Instant::now() + Duration::from_millis(fade_ms + 2_500));
         meta.display
     };
     let _ = dispatch_to_overlay_nonblocking(
@@ -993,8 +1008,12 @@ pub fn dismiss_anchored_reply<R: Runtime>(app: &AppHandle<R>, id: &str) {
 
 /// Streams a floating Skydive-style reply delta directly onto the active display (click-through).
 pub fn stream_reply<R: Runtime>(app: &AppHandle<R>, delta: String, reset: bool) {
-    if reset && delta.is_empty() {
+    if reset && delta.trim().is_empty() {
         clear_reply(app);
+        return;
+    }
+    let already_visible = overlay_state().reply_visible.load(Ordering::Acquire);
+    if should_skip_reply_delta(&delta, reset, already_visible) {
         return;
     }
     let displays = crate::os::coords::active_displays();
@@ -1025,15 +1044,6 @@ pub fn stream_reply<R: Runtime>(app: &AppHandle<R>, delta: String, reset: bool) 
             surface,
         },
     );
-}
-
-/// Keeps the currently visible floating reply calmly dimmed while a mid-turn tool or escalation
-/// runs, so the user does not lose the previous thought before the updated reply replaces it.
-pub fn hold_reply<R: Runtime>(app: &AppHandle<R>) {
-    if !overlay_state().reply_visible.load(Ordering::Acquire) {
-        return;
-    }
-    let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::ReplyHold);
 }
 
 /// Arms smooth auto-fadeout for the currently displayed floating reply overlay.
@@ -1251,7 +1261,6 @@ fn dispatch_to_overlay<R: Runtime>(
         OverlayCommand::CursorMove { .. }
         | OverlayCommand::CursorHide
         | OverlayCommand::ReplyText { .. }
-        | OverlayCommand::ReplyHold
         | OverlayCommand::ReplyFinish { .. }
         | OverlayCommand::ReplyClear
         | OverlayCommand::AnchoredReplyStart { .. }
@@ -1399,5 +1408,15 @@ mod tests {
         assert_eq!(start["action"], "anchored_reply_start");
         assert_eq!(start["display_id"], 2);
         assert_eq!(start["initial_text"], "17:40");
+    }
+
+    #[test]
+    fn skips_empty_and_whitespace_only_overlay_deltas() {
+        assert!(should_skip_reply_delta("", true, false));
+        assert!(should_skip_reply_delta("   \n\t ", true, false));
+        assert!(should_skip_reply_delta("   ", false, false));
+        assert!(!should_skip_reply_delta(" ", false, true));
+        assert!(!should_skip_reply_delta("17:40", true, false));
+        assert!(!should_skip_reply_delta("Завтра +12", false, false));
     }
 }

@@ -1802,12 +1802,8 @@ pub async fn execute_overlay(
             )))
         }
         OverlayMode::Callout => {
-            let initial_text = req
-                .label
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            // Do not render an intermediate placeholder label during tool execution; bind the
+            // target once so the confirmed final reply reveals in-place beside this element.
             let id = crate::os::overlay::begin_anchored_reply(
                 app,
                 crate::os::overlay::AnchoredTargetSpec {
@@ -1819,7 +1815,7 @@ pub async fn execute_overlay(
                     is_system_menu_bar: false,
                     force_compact_pointer: false,
                 },
-                initial_text,
+                None,
                 true,
             )?;
             session.set_anchored_reply(AnchoredReplyBinding { id: id.clone() });

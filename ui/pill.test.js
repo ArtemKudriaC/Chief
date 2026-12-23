@@ -161,51 +161,128 @@ test("style.css isolates Always-On standby from open follow-up waiting and activ
   );
 });
 
-test("SkyDive reply overlay smoothly transitions mid-turn updates without keeping chat history", () => {
+test("SkyDive reply overlay stays single-reply, borderless, and ignores empty fragments", () => {
   let s = replyOverlay.initial();
-  s = replyOverlay.reduce(s, { type: "stream", delta: "Проверяю курс NBP…", reset: true, surface: "light" });
-  assert.equal(s.visible, true);
+  s = replyOverlay.reduce(s, { type: "stream", delta: "   \n  ", reset: true, surface: "light" });
+  assert.equal(s.visible, false);
+  assert.equal(s.current, "");
   assert.equal(s.surface, "light");
-  assert.equal(s.current, "Проверяю курс NBP…");
-  assert.equal(s.previous, "");
-  assert.equal(s.superseded, false);
 
-  // Mid-turn tool/escalation hold keeps previous text calmly dimmed instead of wiping instantly.
-  s = replyOverlay.reduce(s, { type: "hold" });
-  assert.equal(s.visible, true);
-  assert.equal(s.superseded, true);
-  assert.equal(s.current, "Проверяю курс NBP…");
-
-  // Updated reply arrives: old thought glides into muted previous slot, new answer takes focus.
-  const beforeSeq = s.swapSeq;
   s = replyOverlay.reduce(s, { type: "stream", delta: "Курс 4,0958 ", reset: true, surface: "light" });
   s = replyOverlay.reduce(s, { type: "stream", delta: "правильный для 09.12.2026.", reset: false });
-  assert.equal(s.swapSeq, beforeSeq + 1);
-  assert.equal(s.superseded, false);
-  assert.equal(s.previous, "Проверяю курс NBP…");
+  assert.equal(s.visible, true);
   assert.equal(s.current, "Курс 4,0958 правильный для 09.12.2026.");
+  assert.equal(s.fadingOut, false);
 
-  // After the short hold window expires, previous collapses cleanly leaving only the current answer.
-  s = replyOverlay.reduce(s, { type: "expire_previous" });
-  assert.equal(s.previous, "");
-  assert.equal(s.current, "Курс 4,0958 правильный для 09.12.2026.");
+  s = replyOverlay.reduce(s, { type: "fade_out" });
+  assert.equal(s.fadingOut, true);
 
-  // Explicit clear (new turn / Esc) wipes immediately.
   s = replyOverlay.reduce(s, { type: "clear" });
   assert.equal(s.visible, false);
   assert.equal(s.current, "");
-  assert.equal(s.previous, "");
   assert.equal(s.surface, "light");
 });
 
-test("overlay.css ships adaptive frosted light theme for bright screens and light macOS", () => {
+test("grapheme typewriter reveals single-chunk replies incrementally and delays finish timer until drained", () => {
+  // 1. Short clock answer ("17:40") arrives in one chunk with immediate finish -> still animates
+  //    quickly (~180 ms) and only triggers finish AFTER the last grapheme is shown.
+  const clockTw = replyOverlay.createTypewriter({ compact: true, reducedMotion: false });
+  replyOverlay.enqueueTypewriter(clockTw, { delta: "17:40", reset: true });
+  const immediate = replyOverlay.markTypewriterFinish(clockTw, 12180);
+  assert.equal(immediate.readyToFinish, false, "reading timer must wait for reveal");
+
+  let elapsed = 0;
+  let completed = null;
+  const seen = [];
+  while (!completed && elapsed < 2000) {
+    const step = replyOverlay.stepTypewriter(clockTw, 16);
+    elapsed += 16;
+    assert.equal(step.visibleText + step.remainingText, "17:40");
+    if (step.changed) seen.push(step.visibleText);
+    if (step.completedNow) completed = step;
+  }
+  assert.ok(completed, "clock typewriter finishes cleanly");
+  assert.equal(completed.autoFadeMs, 12180);
+  assert.ok(seen.length >= 3, `expected incremental reveal steps, got ${JSON.stringify(seen)}`);
+  assert.ok(elapsed >= 120 && elapsed <= 320, `clock reveal should be fast: ${elapsed} ms`);
+
+  // 2. Three-line forecast arriving as one single chunk reveals over ~1 s with locked text integrity.
+  const forecast = "Завтра в Варшаве переменная облачность, без осадков.\nДнём до +12°, вечером прохладнее около +6°.\nВетер слабый, зонт не понадобится.";
+  const forecastTw = replyOverlay.createTypewriter({ compact: false, reducedMotion: false });
+  replyOverlay.enqueueTypewriter(forecastTw, { delta: forecast, reset: true });
+  assert.equal(replyOverlay.markTypewriterFinish(forecastTw, 16500).readyToFinish, false);
+
+  let fElapsed = 0;
+  let fCompleted = null;
+  let fChanges = 0;
+  while (!fCompleted && fElapsed < 4000) {
+    const step = replyOverlay.stepTypewriter(forecastTw, 16);
+    fElapsed += 16;
+    assert.equal(step.visibleText + step.remainingText, forecast);
+    if (step.changed) fChanges += 1;
+    if (step.completedNow) fCompleted = step;
+  }
+  assert.ok(fCompleted, "forecast typewriter finishes");
+  assert.equal(fCompleted.autoFadeMs, 16500);
+  assert.ok(fChanges >= 20, `expected smooth multi-frame reveal, got ${fChanges} updates`);
+  assert.ok(fElapsed >= 800 && fElapsed <= 1350, `3-line forecast should take ~1 s, took ${fElapsed} ms`);
+  assert.ok(fElapsed > elapsed * 3, "short clock answer reveals noticeably faster than forecast");
+
+  // 3. Cancellation aborts remaining queue immediately.
+  const abortTw = replyOverlay.createTypewriter({ compact: false, reducedMotion: false });
+  replyOverlay.enqueueTypewriter(abortTw, { delta: forecast, reset: true });
+  replyOverlay.stepTypewriter(abortTw, 16);
+  replyOverlay.abortTypewriter(abortTw);
+  const afterAbort = replyOverlay.stepTypewriter(abortTw, 16);
+  assert.equal(afterAbort.visibleText, "");
+  assert.equal(afterAbort.typing, false);
+
+  // 4. Reduced motion reveals statically at once and finishes cleanly.
+  const rmTw = replyOverlay.createTypewriter({ compact: true, reducedMotion: true });
+  replyOverlay.enqueueTypewriter(rmTw, { delta: "17:40", reset: true });
+  const rmFinish = replyOverlay.markTypewriterFinish(rmTw, 12180);
+  assert.equal(rmFinish.readyToFinish, true);
+  assert.equal(rmFinish.autoFadeMs, 12180);
+});
+
+test("cursor approach start glides in from a short nearby offset inside the display", () => {
+  const viewport = { width: 1512, height: 982 };
+  const target = { x: 1380, y: 32 };
+  const start = replyOverlay.computeCursorApproachStart(target, viewport);
+  const dist = Math.hypot(target.x - start.x, target.y - start.y);
+  assert.ok(dist >= 40 && dist <= 70, `expected ~56 px approach offset, got ${dist}`);
+  assert.ok(start.x < target.x && start.y > target.y, "top-right target approaches from lower-left");
+  assert.ok(start.x >= 10 && start.x <= viewport.width - 26);
+  assert.ok(start.y >= 10 && start.y <= viewport.height - 26);
+});
+
+test("overlay.css enforces [hidden], removes reply cards/dividers, and styles DOM-tracked caret + animated connector", () => {
   const css = fs.readFileSync(path.join(__dirname, "overlay.css"), "utf8");
-  assert.match(css, /\.reply-overlay\[data-surface="light"\]/);
-  assert.match(css, /\.anchored-reply\[data-surface="light"\]/);
+  const html = fs.readFileSync(path.join(__dirname, "overlay.html"), "utf8");
+
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+  assert.doesNotMatch(css, /\.reply-prev\b/, "previous divider row removed from CSS");
+  assert.doesNotMatch(html, /reply-prev/, "previous divider row removed from HTML");
+  assert.doesNotMatch(css, /\.reply-typing-dot\b/, "inline dot replaced by separate caret layer");
+
+  // Borderless floating & anchored replies: transparent background, no border/backdrop-filter.
+  const replyBlock = css.match(/^\.reply-overlay\s*\{[^}]*position:\s*fixed[^}]*\}/ms)?.[0] || "";
+  assert.match(replyBlock, /background:\s*transparent/);
+  assert.match(replyBlock, /border:\s*none/);
+  assert.doesNotMatch(replyBlock, /backdrop-filter/);
+
+  const anchoredBlock = css.match(/^\.anchored-reply\s*\{[^}]*position:\s*fixed[^}]*\}/ms)?.[0] || "";
+  assert.match(anchoredBlock, /background:\s*transparent/);
+  assert.match(anchoredBlock, /border:\s*none/);
+  assert.doesNotMatch(anchoredBlock, /backdrop-filter/);
+  assert.match(anchoredBlock, /text-align:\s*left/);
+
+  // Adaptive contrast + separate caret + animated SVG connector.
+  assert.match(css, /\.reply-overlay\[data-surface="light"\],\s*\.anchored-reply\[data-surface="light"\]/);
+  assert.match(css, /\.typing-caret\[data-surface="light"\]/);
   assert.match(css, /@media\s*\(prefers-color-scheme:\s*light\)/);
-  assert.match(css, /\.reply-prev\.is-clearing/);
-  assert.match(css, /\.reply-text\.is-superseded/);
-  assert.match(css, /\.reply-typing-dot/);
+  assert.match(css, /\.anchored-connector\.is-drawn/);
+  assert.match(css, /stroke-dashoffset/);
 });
 
 test("anchored placement picks clear side around menu-bar clock, Safari weather block, and second concurrent annotation", () => {

@@ -2,6 +2,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -17,13 +21,19 @@ html, body {
 
 .overlay-root,
 .overlay-svg,
-.overlay-labels {
+.overlay-labels,
+.anchored-replies,
+.caret-layer {
   position: fixed;
   inset: 0;
   width: 100vw;
   height: 100vh;
   pointer-events: none;
   overflow: hidden;
+}
+
+.caret-layer {
+  z-index: 60;
 }
 
 .hl-group {
@@ -175,68 +185,40 @@ html, body {
   100% { opacity: 0; transform: scale(1.055); }
 }
 
-/* ---- Floating SkyDive-style reply capsule (adaptive frosted light/dark, click-through) ---- */
+/* ---- Borderless SkyDive floating & anchored reply typography (click-through) ---- */
 
-.reply-overlay {
-  --reply-bg: rgba(18, 20, 26, 0.86);
-  --reply-rim: rgba(255, 255, 255, 0.13);
-  --reply-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --reply-shadow: 0 18px 46px rgba(0, 0, 0, 0.42), 0 3px 10px rgba(0, 0, 0, 0.24);
+.reply-overlay,
+.anchored-reply {
   --reply-ink: rgba(255, 255, 255, 0.96);
-  --reply-prev-ink: rgba(255, 255, 255, 0.54);
-  --reply-divider: rgba(255, 255, 255, 0.10);
-  --reply-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-
-  position: fixed;
-  top: 64px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: fit-content;
-  min-width: 140px;
-  max-width: min(680px, 78vw);
-  padding: 13px 22px;
-  border-radius: 20px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 7px;
-  pointer-events: none;
-  background: var(--reply-bg);
-  border: 1px solid var(--reply-rim);
-  box-shadow: var(--reply-specular), var(--reply-shadow);
-  backdrop-filter: blur(28px) saturate(185%);
-  -webkit-backdrop-filter: blur(28px) saturate(185%);
-  opacity: 1;
-  transition: opacity 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 220ms ease-out,
-    border-color 220ms ease-out,
-    box-shadow 220ms ease-out;
-  animation: chief-reply-in 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  --reply-text-shadow: 0 1px 3px rgba(0, 0, 0, 0.72), 0 0 10px rgba(0, 0, 0, 0.40);
 }
 
-.reply-overlay[data-surface="light"] {
-  --reply-bg: rgba(252, 252, 254, 0.90);
-  --reply-rim: rgba(15, 23, 42, 0.10);
-  --reply-specular: inset 0 1px 0 rgba(255, 255, 255, 0.94);
-  --reply-shadow: 0 14px 38px rgba(15, 23, 42, 0.13), 0 2px 8px rgba(15, 23, 42, 0.06);
+.reply-overlay[data-surface="light"],
+.anchored-reply[data-surface="light"] {
   --reply-ink: rgba(15, 17, 23, 0.94);
-  --reply-prev-ink: rgba(15, 17, 23, 0.48);
-  --reply-divider: rgba(15, 23, 42, 0.08);
-  --reply-text-shadow: none;
+  --reply-text-shadow: 0 1px 2px rgba(255, 255, 255, 0.88), 0 0 10px rgba(255, 255, 255, 0.72);
+}
+
+.typing-caret {
+  --caret-bg: rgba(255, 255, 255, 0.96);
+  --caret-glow: 0 0 8px rgba(255, 255, 255, 0.68), 0 1px 3px rgba(0, 0, 0, 0.48);
+}
+
+.typing-caret[data-surface="light"] {
+  --caret-bg: rgba(14, 165, 233, 0.96);
+  --caret-glow: 0 0 6px rgba(14, 165, 233, 0.45), 0 0 2px rgba(255, 255, 255, 0.92);
 }
 
 @media (prefers-color-scheme: light) {
   .reply-overlay:not([data-surface="dark"]),
   .anchored-reply:not([data-surface="dark"]) {
-    --reply-bg: rgba(252, 252, 254, 0.92);
-    --reply-rim: rgba(15, 23, 42, 0.10);
-    --reply-specular: inset 0 1px 0 rgba(255, 255, 255, 0.94);
-    --reply-shadow: 0 14px 38px rgba(15, 23, 42, 0.13), 0 2px 8px rgba(15, 23, 42, 0.06);
     --reply-ink: rgba(15, 17, 23, 0.94);
-    --reply-prev-ink: rgba(15, 17, 23, 0.48);
-    --reply-divider: rgba(15, 23, 42, 0.08);
-    --reply-text-shadow: none;
+    --reply-text-shadow: 0 1px 2px rgba(255, 255, 255, 0.88), 0 0 10px rgba(255, 255, 255, 0.72);
+  }
+
+  .typing-caret:not([data-surface="dark"]) {
+    --caret-bg: rgba(14, 165, 233, 0.96);
+    --caret-glow: 0 0 6px rgba(14, 165, 233, 0.45), 0 0 2px rgba(255, 255, 255, 0.92);
   }
 
   .pill,
@@ -254,103 +236,66 @@ html, body {
   }
 }
 
+.reply-overlay {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, 72vw);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  pointer-events: none;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  opacity: 1;
+  transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .reply-overlay.is-fading {
   opacity: 0;
-  transform: translateX(-50%) translateY(-6px);
-}
-
-.reply-prev {
-  width: 100%;
-  max-height: 44px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--reply-divider);
-  text-align: center;
-  color: var(--reply-prev-ink);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-  font-size: 13px;
-  font-weight: 450;
-  line-height: 1.34;
-  letter-spacing: -0.008em;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  opacity: 1;
-  transition: opacity 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    max-height 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    padding-bottom 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    margin 380ms cubic-bezier(0.22, 1, 0.36, 1);
-  animation: chief-prev-in 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-.reply-prev.is-clearing {
-  opacity: 0;
-  max-height: 0;
-  padding-bottom: 0;
-  border-bottom-color: transparent;
+  transform: translateX(-50%) translateY(-4px);
 }
 
 .reply-text {
-  max-width: 100%;
-  text-align: center;
+  width: 100%;
+  text-align: left;
   color: var(--reply-ink);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", sans-serif;
-  font-size: 20px;
-  font-weight: 520;
-  line-height: 1.38;
-  letter-spacing: -0.018em;
+  font-size: 19px;
+  font-weight: 540;
+  line-height: 1.40;
+  letter-spacing: -0.016em;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-shadow: var(--reply-text-shadow);
-  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1), color 220ms ease-out;
+  transition: color 200ms ease-out;
 }
 
 .reply-text.is-long {
   font-size: 16.5px;
-  line-height: 1.44;
+  line-height: 1.45;
   letter-spacing: -0.01em;
-  text-align: left;
 }
 
-.reply-text.is-superseded {
-  opacity: 0.56;
+.tw-visible {
+  display: inline;
 }
 
-.reply-text.is-swapping {
-  animation: chief-reply-swap-in 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-@keyframes chief-reply-in {
-  from { opacity: 0; transform: translateX(-50%) translateY(5px) scale(0.985); }
-  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
-}
-
-@keyframes chief-prev-in {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-@keyframes chief-reply-swap-in {
-  from { opacity: 0; transform: translateY(5px); }
-  to { opacity: 1; transform: translateY(0); }
+.tw-ghost {
+  display: inline;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* ---- Element-anchored SkyDive replies (beside visible screen elements) ---- */
 
-.anchored-replies {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  height: 100vh;
-  pointer-events: none;
-  overflow: hidden;
-}
-
 .anchored-group {
   opacity: 1;
   transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
-  animation: chief-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .anchored-group.is-fading {
@@ -358,45 +303,57 @@ html, body {
 }
 
 .anchored-target-accent {
-  fill-opacity: 0.06;
-  stroke-width: 1.75;
-  stroke-opacity: 0.72;
+  fill-opacity: 0.04;
+  stroke-width: 1.5;
+  stroke-opacity: 0.55;
+  transition: opacity 220ms ease-out;
+}
+
+.anchored-target-accent.is-compact {
+  fill-opacity: 0.03;
+  stroke-width: 1.25;
+  stroke-opacity: 0.32;
 }
 
 .anchored-connector {
   fill: none;
   stroke-width: 2;
   stroke-linecap: round;
-  opacity: 0.92;
-  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.28));
+  opacity: 0;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.24));
+  transition: stroke-dashoffset 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 120ms ease-out;
+}
+
+.anchored-connector.is-visible {
+  opacity: 0.94;
+}
+
+.anchored-connector.is-drawn {
+  stroke-dashoffset: 0 !important;
 }
 
 .anchored-connector-dot {
-  opacity: 0.95;
+  opacity: 0;
   filter: drop-shadow(0 0 4px var(--accent, #38BDF8));
+  transition: opacity 180ms ease-out 180ms;
+}
+
+.anchored-connector-dot.is-drawn {
+  opacity: 0.95;
 }
 
 .anchored-reply {
-  --reply-bg: rgba(18, 20, 26, 0.88);
-  --reply-rim: rgba(255, 255, 255, 0.13);
-  --reply-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --reply-shadow: 0 14px 36px rgba(0, 0, 0, 0.38), 0 2px 8px rgba(0, 0, 0, 0.22);
-  --reply-ink: rgba(255, 255, 255, 0.96);
-  --reply-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.20);
-
   position: fixed;
   pointer-events: none;
-  padding: 11px 16px;
-  border-radius: 16px;
-  background: var(--reply-bg);
-  border: 1px solid var(--reply-rim);
-  box-shadow: var(--reply-specular), var(--reply-shadow);
-  backdrop-filter: blur(28px) saturate(185%);
-  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
   color: var(--reply-ink);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", sans-serif;
-  font-size: 15px;
-  font-weight: 470;
+  font-size: 15.5px;
+  font-weight: 500;
   line-height: 1.44;
   letter-spacing: -0.012em;
   text-align: left;
@@ -406,27 +363,15 @@ html, body {
   opacity: 1;
   transition: opacity 420ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 200ms ease-out;
-  animation: chief-anchored-in 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-.anchored-reply[data-surface="light"] {
-  --reply-bg: rgba(252, 252, 254, 0.92);
-  --reply-rim: rgba(15, 23, 42, 0.10);
-  --reply-specular: inset 0 1px 0 rgba(255, 255, 255, 0.94);
-  --reply-shadow: 0 12px 32px rgba(15, 23, 42, 0.13), 0 2px 8px rgba(15, 23, 42, 0.06);
-  --reply-ink: rgba(15, 17, 23, 0.94);
-  --reply-text-shadow: none;
+    color 200ms ease-out;
 }
 
 .anchored-reply.is-compact {
-  padding: 7px 14px;
-  border-radius: 13px;
-  font-size: 16.5px;
-  font-weight: 560;
-  line-height: 1.3;
-  letter-spacing: -0.016em;
-  text-align: center;
+  font-size: 17px;
+  font-weight: 580;
+  line-height: 1.28;
+  letter-spacing: -0.018em;
+  text-align: left;
 }
 
 .anchored-reply.is-fading {
@@ -438,26 +383,30 @@ html, body {
   display: inline;
 }
 
-.reply-typing-dot {
-  display: inline-block;
+/* ---- Separate DOM-tracked circular typing caret ---- */
+
+.typing-caret {
+  position: fixed;
+  top: 0;
+  left: 0;
   width: 7px;
   height: 7px;
-  margin-left: 6px;
-  vertical-align: middle;
   border-radius: 50%;
-  background: var(--accent, #38BDF8);
-  box-shadow: 0 0 8px var(--accent, #38BDF8);
-  animation: chief-typing-dot 1.0s ease-in-out infinite;
+  pointer-events: none;
+  background: var(--caret-bg);
+  box-shadow: var(--caret-glow);
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: transform 68ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms ease-out;
 }
 
-@keyframes chief-anchored-in {
-  from { opacity: 0; transform: translateY(4px) scale(0.985); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+.typing-caret.is-instant {
+  transition: none !important;
 }
 
-@keyframes chief-typing-dot {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.72); }
+.typing-caret.is-visible {
+  opacity: 1;
 }
 
 /* ---- Chief's virtual second cursor ---- */
@@ -471,8 +420,8 @@ html, body {
   pointer-events: none;
   opacity: 0;
   will-change: transform, opacity;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms ease-out;
+  transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease-out;
   z-index: 100;
 }
 
@@ -528,9 +477,24 @@ html, body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hl-pulse, .reply-typing-dot { animation: none; }
-  .hl-pulse { opacity: 0; }
-  .hl-group, .pill, .callout, .reply-overlay, .reply-prev, .reply-text.is-swapping, .anchored-group, .anchored-reply { animation-duration: 1ms; }
-  .reply-prev, .reply-text, .anchored-group, .anchored-reply { transition-duration: 1ms; }
-  .chief-cursor { transition-duration: 1ms; }
+  .hl-pulse { animation: none; opacity: 0; }
+  .hl-group,
+  .pill,
+  .callout,
+  .reply-overlay,
+  .anchored-group,
+  .anchored-reply {
+    animation-duration: 1ms !important;
+  }
+  .reply-overlay,
+  .reply-text,
+  .anchored-group,
+  .anchored-reply,
+  .anchored-connector,
+  .anchored-connector-dot,
+  .typing-caret,
+  .chief-cursor {
+    transition-duration: 1ms !important;
+    transition-delay: 0ms !important;
+  }
 }

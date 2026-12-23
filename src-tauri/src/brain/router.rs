@@ -1094,7 +1094,7 @@ impl Brain {
                         force_compact_pointer: true,
                     },
                     Some(hm_24.clone()),
-                    false,
+                    true,
                 ) {
                     Ok(anchor_id) => {
                         crate::os::overlay::finish_anchored_reply(
@@ -1669,7 +1669,6 @@ impl Brain {
         let mut used_scroll_tool = false;
         let mut used_overlay_tool = false;
         let mut active_anchor_id: Option<String> = None;
-        let mut active_anchor_streamed = false;
         let mut saved_output_file = false;
         let mut auto_nudges = 0usize;
         let mut unanswered_questions = 0usize;
@@ -1717,7 +1716,6 @@ impl Brain {
             };
             let mut round_text = String::new();
             let mut stream_sentences = IncrementalSentenceSplitter::new();
-            let mut streamed_any_sentence = false;
             let mut early_tool_results: std::collections::HashMap<String, crate::tools::Output> =
                 std::collections::HashMap::new();
 
@@ -1786,9 +1784,9 @@ impl Brain {
             };
             self.sync_spend(app).await;
 
-            // Stream each round fresh into the HUD and pipeline completed sentences straight
-            // into TTS on voice turns; execute safe read-only overlay tools immediately on SSE
-            // `content_block_stop` without waiting for `message_stop`.
+            // Buffer text during tool-capable rounds until the round outcome is known so
+            // pre-tool narration, escalations, nudges, or NO_ACTION never flash in the overlay.
+            // Safe read-only overlay tools still run immediately on SSE `content_block_stop`.
             let round_prep_ms = round_started.elapsed().as_millis() as u64;
             let t_api_round = std::time::Instant::now();
             let mut first_text = true;
@@ -1801,42 +1799,20 @@ impl Brain {
                 >,
             );
             let mut early_tool_tasks: Vec<EarlyOverlayTask> = Vec::new();
-            let round_anchor_id = active_anchor_id.clone();
             let result = self
                 .api
                 .stream_with_early_tools(
                     &key,
                     &request,
                     |delta| {
-                        let reset = first_text;
                         if first_text {
                             first_text = false;
                             app.state::<AppState>().lock_thinking_prompt();
                             if let Some(speech) = speech {
                                 speech.metrics().mark_llm_first_token();
-                                if !silent_action {
-                                    set_phase(app, Phase::Speaking);
-                                }
                             }
                         }
                         round_text.push_str(delta);
-                        if !silent_action {
-                            if let Some(speech) = speech {
-                                stream_sentences.push(delta, |sentence| {
-                                    streamed_any_sentence = true;
-                                    speech.sentence(&sentence);
-                                });
-                            }
-                        }
-                        if round_anchor_id.is_some() {
-                            active_anchor_streamed = true;
-                        }
-                        hud::emit_assistant_for_anchor(
-                            app,
-                            delta.into(),
-                            reset,
-                            round_anchor_id.as_deref(),
-                        );
                     },
                     |tool_block| {
                         let Some(id) = tool_block["id"].as_str().map(str::to_owned) else {
@@ -1903,7 +1879,6 @@ impl Brain {
                     }
                     if let Some(binding) = binding {
                         active_anchor_id = Some(binding.id.clone());
-                        active_anchor_streamed = false;
                         tools.set_anchored_reply(binding);
                     }
                     early_tool_results.insert(eid, out);
@@ -2029,13 +2004,10 @@ impl Brain {
                         bail!("Claude did not return any reply text");
                     }
                     if is_no_action_reply(&final_output) && !acted_ui {
-                        stream_sentences.reset();
-                        if streamed_any_sentence {
-                            if let Some(speech) = speech {
-                                speech.stop_playback();
-                            }
+                        if let Some(ref anchor_id) = active_anchor_id {
+                            crate::os::overlay::dismiss_anchored_reply(app, anchor_id);
                         }
-                        hud::emit(app, ChiefEvent::Assistant { delta: String::new(), reset: true });
+                        hud::emit_assistant_hud_only(app, String::new(), true);
                         hud::emit(app, ChiefEvent::Progress { text: String::new() });
                         telemetry.classification = Classification::SideTalk.as_str();
                         telemetry.side_talk_layer = "layer2_haiku";
@@ -2080,13 +2052,6 @@ impl Brain {
                         escalated = true;
                         mid_turn_escalated = true;
                         telemetry.escalation = Some(reason);
-                        stream_sentences.reset();
-                        if streamed_any_sentence {
-                            if let Some(speech) = speech {
-                                speech.stop_playback();
-                            }
-                        }
-                        crate::os::overlay::hold_reply(app);
                         messages.push(json!({"role": "assistant", "content": reply.content}));
                         messages.push(json!({"role": "user", "content": HAIKU_NO_ACTION_ESCALATION}));
                         set_phase(app, Phase::Thinking);
@@ -2100,19 +2065,12 @@ impl Brain {
                         && rounds_remaining >= 2
                     {
                         overlay_nudges += 1;
-                        stream_sentences.reset();
-                        if streamed_any_sentence {
-                            if let Some(speech) = speech {
-                                speech.stop_playback();
-                            }
-                        }
                         hud::emit(
                             app,
                             ChiefEvent::Progress {
                                 text: "Highlighting on screen…".into(),
                             },
                         );
-                        crate::os::overlay::hold_reply(app);
                         messages.push(json!({"role": "assistant", "content": reply.content}));
                         messages.push(json!({
                             "role": "user",
@@ -2137,19 +2095,12 @@ impl Brain {
                         };
                         if let Some(nudge) = nudge {
                             auto_nudges += 1;
-                            stream_sentences.reset();
-                            if streamed_any_sentence {
-                                if let Some(speech) = speech {
-                                    speech.stop_playback();
-                                }
-                            }
                             hud::emit(
                                 app,
                                 ChiefEvent::Progress {
                                     text: "Continuing collection…".into(),
                                 },
                             );
-                            crate::os::overlay::hold_reply(app);
                             messages.push(json!({"role": "assistant", "content": reply.content}));
                             messages.push(json!({"role": "user", "content": nudge}));
                             set_phase(app, Phase::Thinking);
@@ -2157,27 +2108,31 @@ impl Brain {
                         }
                     }
                     hud::emit(app, ChiefEvent::Progress { text: String::new() });
-                    // Flush any trailing partial sentence into pipelined TTS.
-                    if !silent_action {
-                        if let Some(speech) = speech {
-                            stream_sentences.flush(|sentence| speech.sentence(&sentence));
-                        }
-                    }
-
-                    if let Some(ref anchor_id) = active_anchor_id {
-                        if !active_anchor_streamed && !final_output.is_empty() {
-                            let _ = crate::os::overlay::stream_anchored_reply(
+                    if let Some(confirmed) =
+                        confirmed_overlay_reply(&reply.stop_reason, &final_output, false, false)
+                    {
+                        // Emit the confirmed reply once to its chosen target (anchored element or
+                        // floating overlay); WebView handles grapheme-level typewriter reveal.
+                        hud::emit_assistant_for_anchor(
+                            app,
+                            confirmed.clone(),
+                            true,
+                            active_anchor_id.as_deref(),
+                        );
+                        if let Some(ref anchor_id) = active_anchor_id {
+                            crate::os::overlay::finish_anchored_reply(
                                 app,
                                 anchor_id,
-                                final_output.clone(),
-                                true,
+                                crate::os::overlay::anchored_reply_fade_ms(&confirmed),
                             );
                         }
-                        crate::os::overlay::finish_anchored_reply(
-                            app,
-                            anchor_id,
-                            crate::os::overlay::anchored_reply_fade_ms(&final_output),
-                        );
+                        if !silent_action {
+                            if let Some(speech) = speech {
+                                set_phase(app, Phase::Speaking);
+                                stream_sentences.push(&confirmed, |sentence| speech.sentence(&sentence));
+                                stream_sentences.flush(|sentence| speech.sentence(&sentence));
+                            }
+                        }
                     }
 
                     // Persist the full turn (including tool_use/tool_result blocks) into history,
@@ -2217,26 +2172,14 @@ impl Brain {
                     return Ok(final_output);
                 }
                 "tool_use" => {
-                    stream_sentences.reset();
-                    if streamed_any_sentence {
-                        if let Some(speech) = speech {
-                            speech.stop_playback();
-                        }
-                    }
-                    // Move any pre-tool narration to the ephemeral HUD header status and clear
-                    // the HUD body so intermediate preambles never accumulate above the final reply.
+                    // Keep operational status in the indicator channel only; buffered text from
+                    // tool-calling rounds never flashes into the reply overlay.
                     let status = ephemeral_status_snippet(&round_text);
                     if !status.is_empty() {
                         hud::emit(app, ChiefEvent::Progress { text: status });
                     }
-                    crate::os::overlay::hold_reply(app);
                 }
                 "max_tokens" if long.is_active() => {
-                    stream_sentences.reset();
-                    if let Some(speech) = speech.filter(|_| streamed_any_sentence) {
-                        speech.stop_playback();
-                    }
-                    crate::os::overlay::hold_reply(app);
                     let said = match round_text.trim() {
                         "" => "[reply cut at the output limit]",
                         text => text,
@@ -2749,10 +2692,8 @@ impl Brain {
                         if name == "overlay" {
                             if let Some(binding) = tools.anchored_reply() {
                                 active_anchor_id = Some(binding.id.clone());
-                                active_anchor_streamed = false;
                             } else if args.get("mode").and_then(Value::as_str) == Some("clear") {
                                 active_anchor_id = None;
-                                active_anchor_streamed = false;
                             }
                         }
                         if name == "ui_act" {
@@ -3922,6 +3863,23 @@ pub(crate) fn truncate_reply_preview(raw: &str, max_chars: usize) -> String {
             .collect();
         out.push('…');
         out
+    }
+}
+
+pub(crate) fn confirmed_overlay_reply(
+    stop_reason: &str,
+    round_text: &str,
+    is_no_action: bool,
+    will_retry_round: bool,
+) -> Option<String> {
+    if !matches!(stop_reason, "end_turn" | "stop_sequence") || is_no_action || will_retry_round {
+        return None;
+    }
+    let trimmed = round_text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
@@ -7929,5 +7887,16 @@ mod tests {
         .expect("anchored explanation hint");
         assert!(safari_hint.contains("mode: \"callout\""));
         assert!(turn_execution_hint_with_pointing("Какая погода завтра?", false, false, false).is_none());
+
+        // Tool-capable rounds never emit pre-tool narration, NO_ACTION, retries, or blank text to overlay.
+        assert_eq!(confirmed_overlay_reply("tool_use", "Ищу прогноз...", false, false), None);
+        assert_eq!(confirmed_overlay_reply("pause_turn", "Секунду...", false, false), None);
+        assert_eq!(confirmed_overlay_reply("end_turn", "NO_ACTION", true, false), None);
+        assert_eq!(confirmed_overlay_reply("end_turn", "Попробую иначе", false, true), None);
+        assert_eq!(confirmed_overlay_reply("end_turn", "   \n  ", false, false), None);
+        assert_eq!(
+            confirmed_overlay_reply("end_turn", "  17:40  ", false, false).as_deref(),
+            Some("17:40")
+        );
     }
 }

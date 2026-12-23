@@ -11,14 +11,20 @@
     <svg id="overlay-svg" class="overlay-svg" xmlns="http://www.w3.org/2000/svg"></svg>
     <div id="overlay-labels" class="overlay-labels"></div>
 
-    <!-- Floating SkyDive-style reply capsule (adaptive frosted light/dark, click-through) -->
+    <!-- Borderless floating SkyDive reply directly over the active app (click-through) -->
     <div id="reply-overlay" class="reply-overlay" hidden>
-      <div id="reply-prev" class="reply-prev" dir="auto" hidden></div>
-      <div id="reply-text" class="reply-text" dir="auto"></div>
+      <div id="reply-text" class="reply-text" dir="auto">
+        <span id="reply-visible" class="tw-visible"></span><span id="reply-ghost" class="tw-ghost" aria-hidden="true"></span>
+      </div>
     </div>
 
     <!-- Element-anchored SkyDive replies (up to 2 concurrent annotations, click-through) -->
     <div id="anchored-replies" class="anchored-replies"></div>
+
+    <!-- Dedicated floating typing-caret layer so the marker never shifts text wrapping -->
+    <div id="caret-layer" class="caret-layer" aria-hidden="true">
+      <div id="reply-caret" class="typing-caret" hidden></div>
+    </div>
 
     <!-- Chief's virtual second cursor (hotspot ≈ 5.5, 5.0 in 28×28 viewBox) -->
     <div id="chief-cursor" class="chief-cursor" aria-hidden="true">
