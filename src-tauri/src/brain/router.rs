@@ -585,7 +585,13 @@ impl Brain {
             crate::os::overlay::clear_reply(app);
         } else if let Ok(reply) = result.as_ref() {
             let now = std::time::Instant::now();
-            let used_screen = last_turn_involved_screen(&*self.history.lock().await);
+            let (used_screen, acted_tool) = {
+                let history = self.history.lock().await;
+                (
+                    last_turn_involved_screen(&history),
+                    last_turn_executed_tool(&history),
+                )
+            };
             let front_app = if used_screen {
                 use crate::os::ax::AppAutomation;
                 let own_pid = std::process::id() as i32;
@@ -598,7 +604,7 @@ impl Brain {
             };
             {
                 let mut rolling = self.rolling_context();
-                rolling.note_reply(reply, now);
+                rolling.note_reply_with_action(reply, acted_tool, now);
                 if let Some(app_name) = front_app.as_deref() {
                     rolling.note_screen_app(app_name, now);
                 } else {
@@ -979,13 +985,14 @@ impl Brain {
                 command_focus.as_ref().map(|focus| focus.app.as_str()),
                 now,
             );
-            let active_screen_confirmation =
-                input_source != crate::audio::always_on::InputSource::AlwaysOn && same_screen_app;
+            let open_dialogue_confirmation = input_source
+                != crate::audio::always_on::InputSource::AlwaysOn
+                && (same_screen_app || rolling.open_dialogue_without_action(now));
             let classification = classify_turn(
                 prompt,
                 voice,
                 rolling.awaiting_answer(now),
-                active_screen_confirmation,
+                open_dialogue_confirmation,
             );
             let hint = turn_context_hint(prompt, &rolling, now);
             let active = !voice || rolling.followup_active(now);
@@ -1148,7 +1155,8 @@ impl Brain {
         };
         let post_screen_affirmative =
             prev_turn_used_screen && crate::tools::screen_index::is_short_affirmative_followup(prompt);
-        let haiku_gui_route = (gui_action || post_screen_affirmative) && model == config.brain.primary;
+        let haiku_gui_route =
+            (gui_action || post_screen_affirmative) && model == super::budget::Model::Haiku;
         telemetry.model = model.id();
         let mut messages = flatten_history(&history);
         let mut turn_start = messages.len();
@@ -1278,11 +1286,12 @@ impl Brain {
                     let dense_prompt = idx.to_dense_prompt();
                     let index_truncated = dense_prompt.is_truncated();
                     let decision =
-                        crate::tools::screen_index::decide_visual_attachment_with_truncation(
+                        crate::tools::screen_index::decide_visual_attachment_for_turn(
                             prompt,
                             &idx,
                             prev_turn_used_screen,
                             index_truncated,
+                            spoken_to_chief,
                         );
                     wants_vision = !matches!(
                         decision,
@@ -1346,9 +1355,16 @@ impl Brain {
                                 };
                                 let crop_grid =
                                     crate::tools::sequence::luma_grid_32x32(&frame, crop_rect);
-                                if let Some((b64, geom)) = register_round_one_crop(
-                                    &mut tools, frame, crop_rect, som_tags.clone(),
-                                ).await {
+                                if let Some((b64, geom)) = register_round_one_crop_with_options(
+                                    &mut tools,
+                                    frame,
+                                    crop_rect,
+                                    som_tags.clone(),
+                                    config.brain.effective_round_one_crop_max_dim(),
+                                    config.brain.effective_round_one_crop_jpeg_quality(),
+                                )
+                                .await
+                                {
                                     tools.set_last_window_grid(crop_rect, crop_grid);
                                     let (img_w, img_h) = (geom.image_width, geom.image_height);
                                     tracing::info!(
@@ -1530,8 +1546,8 @@ impl Brain {
 
         let (haiku_tools, haiku_max_searches) =
             self.tools.definitions_for_model(super::budget::Model::Haiku, config.brain.web_search);
-        let (action_tools, _) =
-            self.tools.definitions_for_model(super::budget::Model::Sonnet, false);
+        let (action_tools, action_max_searches) =
+            self.tools.definitions_for_model(super::budget::Model::Sonnet, config.brain.web_search);
 
         let mut max_rounds =
             if long.is_active() { long_turn::MAX_LONG_ROUNDS } else { max_rounds_for(continuous_loop) };
@@ -1564,7 +1580,7 @@ impl Brain {
             let (definitions, max_searches) = if model == super::budget::Model::Haiku {
                 (&haiku_tools, haiku_max_searches)
             } else {
-                (&action_tools, 0)
+                (&action_tools, action_max_searches)
             };
             let mut round_text = String::new();
             let mut stream_sentences = IncrementalSentenceSplitter::new();
@@ -1629,7 +1645,7 @@ impl Brain {
                 let spoken = speech.filter(|_| !silent_action);
                 return Ok(self.stop_long_turn(app, spoken, history, prompt, long, StopReason::ContextLimit, turn_saved).await);
             };
-            let estimate = input_tokens + input_tokens / 10 + 128 + max_searches * 12_000;
+            let estimate = input_tokens + input_tokens / 10 + 128 + max_searches.min(1) * 12_000;
             let reserved = {
                 let mut budget = self.budget.lock().await;
                 budget.set_limits(app.state::<crate::config::LiveConfig>().get().budget);
@@ -1795,6 +1811,12 @@ impl Brain {
                 if block["type"] == "server_tool_use" {
                     if let Some(name) = block["name"].as_str() {
                         telemetry.tools_called.push(name.into());
+                        if name == "web_search" {
+                            tracing::info!(
+                                query = block["input"]["query"].as_str().unwrap_or(""),
+                                "web_search_invoked"
+                            );
+                        }
                     }
                 }
                 if let Some(sources) = block["citations"].as_array() {
@@ -1809,6 +1831,13 @@ impl Brain {
                         }
                     }
                 }
+            }
+            for error in inspect_web_search_errors(&reply.content) {
+                tracing::warn!(
+                    tool_use_id = %error.tool_use_id,
+                    error_code = %error.error_code,
+                    "web_search_tool_result_error"
+                );
             }
             if reply.content.iter().any(|block| block["type"] == "web_search_tool_result") {
                 tools.mark_untrusted_content();
@@ -2285,7 +2314,7 @@ impl Brain {
                                         },
                                     );
                                 }
-                                if let Some(page) = self.tools.page_text_for_long_task(&mut tools, Duration::ZERO).await {
+                                if let Some(page) = self.tools.page_text_for_turn(&mut tools, Duration::ZERO).await {
                                     out.content.push(json!({"type": "text", "text": page}));
                                 }
                                 return Ok(out);
@@ -2982,9 +3011,28 @@ pub(crate) async fn register_round_one_crop(
     crop: crate::os::coords::LogicalRect,
     tags: Vec<crate::tools::screen_index::SomTag>,
 ) -> Option<(String, crate::os::coords::ImageFrameGeometry)> {
+    register_round_one_crop_with_options(
+        tools,
+        frame,
+        crop,
+        tags,
+        ROUND_ONE_CROP_EDGE,
+        crate::config::BrainConfig::DEFAULT_ROUND_ONE_CROP_JPEG_QUALITY,
+    )
+    .await
+}
+
+pub(crate) async fn register_round_one_crop_with_options(
+    tools: &mut ToolSession,
+    frame: crate::os::live_capture::LiveFrame,
+    crop: crate::os::coords::LogicalRect,
+    tags: Vec<crate::tools::screen_index::SomTag>,
+    max_dim: u32,
+    jpeg_quality: u8,
+) -> Option<(String, crate::os::coords::ImageFrameGeometry)> {
     let (jpeg, _, _, geometry) = tokio::task::spawn_blocking(move || {
-        crate::tools::screen_index::encode_logical_crop_with_som_jpeg(
-            &frame, crop, ROUND_ONE_CROP_EDGE, &tags,
+        crate::tools::screen_index::encode_logical_crop_with_som_jpeg_quality(
+            &frame, crop, max_dim, jpeg_quality, &tags,
         )
     })
     .await
@@ -3569,18 +3617,69 @@ pub(crate) fn select_initial_model(
     _prev_turn_used_screen: bool,
     other_apps: &[String],
 ) -> super::budget::Model {
+    let default_model = config.brain.effective_default_model();
     let other: Vec<&str> = other_apps.iter().map(String::as_str).collect();
     if crate::tools::screen_index::is_short_affirmative_followup(prompt)
         || crate::brain::input_fast_path::parse_input_command(prompt, &other).is_some()
     {
-        return config.brain.primary;
+        return default_model;
     }
     if crate::tools::screen_index::is_gui_action_prompt(prompt)
         && !is_single_intent_frontmost_action(prompt, other_apps)
     {
         return config.brain.escalation;
     }
-    config.brain.primary
+    default_model
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebSearchResultError {
+    pub tool_use_id: String,
+    pub error_code: String,
+}
+
+pub(crate) fn inspect_web_search_errors(content: &[Value]) -> Vec<WebSearchResultError> {
+    let mut errors = Vec::new();
+    for block in content {
+        if block["type"] != "web_search_tool_result" {
+            continue;
+        }
+        let tool_use_id = block["tool_use_id"].as_str().unwrap_or("unknown").to_owned();
+        if block["content"]["type"] == "web_search_tool_result_error" {
+            let error_code = block["content"]["error_code"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned();
+            errors.push(WebSearchResultError { tool_use_id, error_code });
+        } else if block["is_error"] == true {
+            errors.push(WebSearchResultError {
+                tool_use_id,
+                error_code: "is_error".into(),
+            });
+        } else if block["content"].as_array().is_some_and(Vec::is_empty) {
+            errors.push(WebSearchResultError {
+                tool_use_id,
+                error_code: "empty_results".into(),
+            });
+        }
+    }
+    errors
+}
+
+fn last_turn_executed_tool(history: &VecDeque<TurnRecord>) -> bool {
+    let Some(last) = history.back() else {
+        return false;
+    };
+    last.messages.iter().any(|msg| {
+        if msg["role"].as_str() != Some("assistant") {
+            return false;
+        }
+        msg["content"].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use")))
+        })
+    })
 }
 
 fn turn_succeeded_tool_ids(turn: &TurnRecord) -> std::collections::HashSet<&str> {
@@ -6966,5 +7065,113 @@ mod tests {
         assert!(!is_finish_signal(&json!({"done": true, "click_labels": ["3"]})));
         assert!(!is_finish_signal(&json!({"done": true, "steps": [{"op": "hotkey", "keys": "Return"}]})));
         assert!(!is_finish_signal(&json!({"click_nodes": []})));
+    }
+
+    #[test]
+    fn default_model_config_routes_normal_turns_to_sonnet_while_keeping_fast_path_local() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.brain.effective_default_model(), super::super::budget::Model::Haiku);
+        assert_eq!(cfg.brain.effective_round_one_crop_max_dim(), 960);
+        assert_eq!(cfg.brain.effective_round_one_crop_jpeg_quality(), 72);
+
+        cfg.brain.default_model = Some(super::super::budget::Model::Sonnet);
+        cfg.brain.round_one_crop_max_dim = Some(1280);
+        cfg.brain.round_one_crop_jpeg_quality = Some(82);
+        assert_eq!(cfg.brain.effective_default_model(), super::super::budget::Model::Sonnet);
+        assert_eq!(cfg.brain.effective_round_one_crop_max_dim(), 1280);
+        assert_eq!(cfg.brain.effective_round_one_crop_jpeg_quality(), 82);
+
+        // Normal hotkey queries route directly to Sonnet when brain.default_model is set.
+        for prompt in ["курс правильный?", "Валюты, да.", "Какая погода во Вроцлаве?"] {
+            assert_eq!(
+                select_initial_model(&cfg, prompt, false, &[]),
+                super::super::budget::Model::Sonnet,
+                "expected default_model Sonnet for {prompt:?}"
+            );
+        }
+        // Sonnet request uses adaptive thinking with effort: "low".
+        let req = super::super::anthropic::request_body_with_options(
+            super::super::budget::Model::Sonnet,
+            &[json!({"role": "user", "content": "курс правильный?"})],
+            vec![],
+            "",
+            true,
+            None,
+            false,
+        );
+        assert_eq!(req["output_config"]["effort"], "low");
+
+        // Instant fast_path ("Отправь.") still resolves locally before any LLM call.
+        assert_eq!(
+            crate::brain::input_fast_path::parse_input_command("Отправь.", &[]),
+            Some(crate::brain::input_fast_path::InputCommand::Submit)
+        );
+    }
+
+    #[test]
+    fn web_search_errors_are_detected_and_tool_execution_receipts_track_open_dialogue() {
+        let err_blocks = vec![
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "web_search_tool_result_error",
+                    "error_code": "max_uses_exceeded"
+                }
+            }),
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_2",
+                "is_error": true,
+                "content": "temporary failure"
+            }),
+            json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_3",
+                "content": []
+            }),
+        ];
+        let detected = inspect_web_search_errors(&err_blocks);
+        assert_eq!(
+            detected,
+            vec![
+                WebSearchResultError {
+                    tool_use_id: "srvtoolu_1".into(),
+                    error_code: "max_uses_exceeded".into(),
+                },
+                WebSearchResultError {
+                    tool_use_id: "srvtoolu_2".into(),
+                    error_code: "is_error".into(),
+                },
+                WebSearchResultError {
+                    tool_use_id: "srvtoolu_3".into(),
+                    error_code: "empty_results".into(),
+                },
+            ]
+        );
+
+        let ok_blocks = vec![json!({
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_4",
+            "content": [{"type": "web_search_result", "url": "https://nbp.pl", "title": "NBP"}]
+        })];
+        assert!(inspect_web_search_errors(&ok_blocks).is_empty());
+
+        // Tool-execution detection distinguishes text-only replies from acted turns.
+        let text_only = VecDeque::from([TurnRecord {
+            messages: vec![
+                json!({"role": "user", "content": "курс правильный?"}),
+                json!({"role": "assistant", "content": [{"type": "text", "text": "Вижу курс 4,0958. Проверить по NBP?"}]}),
+            ],
+        }]);
+        assert!(!last_turn_executed_tool(&text_only));
+
+        let with_tool = VecDeque::from([TurnRecord {
+            messages: vec![
+                json!({"role": "user", "content": "Проверь курс NBP"}),
+                json!({"role": "assistant", "content": [{"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "NBP USD 2026-12-09"}}]}),
+            ],
+        }]);
+        assert!(last_turn_executed_tool(&with_tool));
     }
 }

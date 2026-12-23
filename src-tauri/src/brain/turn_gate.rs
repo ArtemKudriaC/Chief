@@ -62,7 +62,7 @@ pub fn is_bare_affirmative(prompt: &str) -> bool {
     let words = words(prompt);
     matches!(
         words.as_slice(),
-        [w] if matches!(w.as_str(), "да" | "yes" | "yeah" | "yep")
+        [w] if matches!(w.as_str(), "да" | "ага" | "угу" | "yes" | "yeah" | "yep")
     ) || matches!(
         words.as_slice(),
         [a, b] if a == "да" && b == "да"
@@ -121,7 +121,7 @@ struct LastAction {
 pub struct RollingContext {
     utterances: VecDeque<Utterance>,
     last_action: Option<LastAction>,
-    last_reply: Option<(String, Instant)>,
+    last_reply: Option<(String, bool, Instant)>,
     last_screen_app: Option<(String, Instant)>,
 }
 
@@ -146,8 +146,19 @@ impl RollingContext {
         self.last_action = Some(LastAction { action: clip(action), app: app.to_owned(), ok, at: now });
     }
 
+    #[cfg(test)]
     pub fn note_reply(&mut self, reply: &str, now: Instant) {
-        self.last_reply = Some((reply.to_owned(), now));
+        self.note_reply_with_action(reply, false, now);
+    }
+
+    pub fn note_reply_with_action(&mut self, reply: &str, acted: bool, now: Instant) {
+        self.last_reply = Some((reply.to_owned(), acted, now));
+    }
+
+    pub fn open_dialogue_without_action(&self, now: Instant) -> bool {
+        self.last_reply
+            .as_ref()
+            .is_some_and(|(_, acted, at)| !acted && now.duration_since(*at) <= FOLLOWUP_ACTIVE_FOR)
     }
 
     pub fn note_screen_app(&mut self, app: &str, now: Instant) {
@@ -171,14 +182,14 @@ impl RollingContext {
     }
 
     pub fn awaiting_answer(&self, now: Instant) -> bool {
-        self.last_reply.as_ref().is_some_and(|(reply, at)| {
+        self.last_reply.as_ref().is_some_and(|(reply, _, at)| {
             now.duration_since(*at) <= FOLLOWUP_ACTIVE_FOR && crate::brain::router::expects_followup(reply, false)
         })
     }
 
     pub fn followup_active(&self, now: Instant) -> bool {
         let recent = |at: Instant| now.duration_since(at) <= FOLLOWUP_ACTIVE_FOR;
-        self.last_reply.as_ref().is_some_and(|(_, at)| recent(*at))
+        self.last_reply.as_ref().is_some_and(|(_, _, at)| recent(*at))
             || self.last_action.as_ref().is_some_and(|action| recent(action.at))
     }
 
@@ -365,7 +376,7 @@ mod tests {
         context.clear_screen_app();
         assert!(!context.same_screen_app(Some("Dia"), start));
 
-        for yes in ["Да.", "да", "Да, да", "Yes.", "yeah"] {
+        for yes in ["Да.", "да", "Да, да", "Ага.", "ага", "Угу.", "Yes.", "yeah"] {
             assert_eq!(
                 classify_turn(yes, true, false, true),
                 Classification::Action,
@@ -377,12 +388,48 @@ mod tests {
                 "cold or AlwaysOn {yes:?} stays silent when not awaiting an answer"
             );
         }
-        for ack in ["Ок.", "понял", "спасибо", "ага", "да сработал он", "ok thanks"] {
+        for ack in ["Ок.", "понял", "спасибо", "да сработал он", "ok thanks"] {
             assert_eq!(
                 classify_turn(ack, true, false, true),
                 Classification::Acknowledgement,
                 "closure acknowledgement {ack:?} stays silent even in screen dialogue"
             );
         }
+    }
+
+    #[test]
+    fn open_dialogue_without_action_keeps_short_confirmations_and_closes_after_action() {
+        let start = Instant::now();
+        let mut context = RollingContext::default();
+        assert!(!context.open_dialogue_without_action(start));
+
+        // After a text-only reply (no tool executed), short confirmations pass through.
+        context.note_reply_with_action("Могу проверить курс NBP за 10 декабря.", false, start);
+        let t1 = start + Duration::from_secs(6);
+        assert!(context.open_dialogue_without_action(t1));
+        for prompt in ["Да.", "да", "Ага.", "Проверь.", "Поищи.", "Yes."] {
+            assert_eq!(
+                classify_turn(prompt, true, false, context.open_dialogue_without_action(t1)),
+                Classification::Action,
+                "open dialogue after text-only reply must not drop {prompt:?}"
+            );
+        }
+
+        // After a turn that executed an action, open_dialogue_without_action is false, so bare
+        // acknowledgements like "Да." / "Ага." return to silent Acknowledgement when not awaiting.
+        let t2 = start + Duration::from_secs(12);
+        context.note_reply_with_action("Готово, сохранил.", true, t2);
+        assert!(!context.open_dialogue_without_action(t2 + Duration::from_secs(3)));
+        for ack in ["Да.", "Ага.", "Ок.", "Понятно."] {
+            assert_eq!(
+                classify_turn(ack, true, false, context.open_dialogue_without_action(t2 + Duration::from_secs(3))),
+                Classification::Acknowledgement,
+                "post-action {ack:?} should stay silent when not awaiting an answer"
+            );
+        }
+
+        // Expired text-only dialogue closes after FOLLOWUP_ACTIVE_FOR.
+        context.note_reply_with_action("Могу проверить.", false, t2);
+        assert!(!context.open_dialogue_without_action(t2 + FOLLOWUP_ACTIVE_FOR + Duration::from_secs(1)));
     }
 }

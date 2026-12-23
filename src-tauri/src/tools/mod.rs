@@ -209,14 +209,16 @@ impl Registry {
         guard.values().map(|tool| tool.definition()).collect()
     }
 
+    pub const WEB_SEARCH_MAX_USES: u64 = 3;
+
     pub fn definitions_for_model(
         &self,
         model: crate::brain::Model,
         web_search: bool,
     ) -> (Vec<Value>, u64) {
-        let haiku = model == crate::brain::Model::Haiku;
+        let _ = model;
         let mut tools = self.definitions();
-        let max_searches = u64::from(haiku && web_search);
+        let max_searches = if web_search { Self::WEB_SEARCH_MAX_USES } else { 0 };
         if max_searches != 0 {
             tools.insert(0, json!({
                 "type": "web_search_20250305",
@@ -413,7 +415,12 @@ impl Registry {
         let reply = match op {
             Operation::OpenUrl(url) => {
                 let opened = shell::open_url(url).await?;
-                match self.page_text_for_long_task(session, std::time::Duration::from_millis(1_500)).await {
+                let settle = if session.should_read_full_page_text() {
+                    std::time::Duration::from_millis(1_500)
+                } else {
+                    std::time::Duration::from_millis(1_000)
+                };
+                match self.page_text_for_turn(session, settle).await {
                     Some(page) => format!("{opened}\n{page}"),
                     None => opened,
                 }
@@ -535,13 +542,12 @@ impl Registry {
         Ok(Output::text(reply))
     }
 
-    /// In a long task or any file-collection/append turn the model gets the web page's text and
-    /// links directly instead of falling back to blind OCR.
-    pub async fn page_text_for_long_task(&self, session: &mut ToolSession, at_least: std::time::Duration) -> Option<String> {
-        if !session.should_read_page_text() {
-            return None;
-        }
-        let page = page_text::read_front_page(at_least, std::time::Duration::from_secs(6)).await?;
+    /// Reads browser AX page text and links after `open_url` or `capture_screen(FrontWindow)` on
+    /// both normal turns (capped at 8,000 chars / 3s wait) and long/file turns (16,000 chars / 6s).
+    /// Always enforces `privacy::guard_frontmost` and marks the session as carrying untrusted content.
+    pub async fn page_text_for_turn(&self, session: &mut ToolSession, at_least: std::time::Duration) -> Option<String> {
+        let (max_chars, limit) = session.page_text_budget();
+        let page = page_text::read_front_page_with_limit(at_least, limit, max_chars).await?;
         session.untrusted_content = true;
         Some(page)
     }
@@ -780,8 +786,16 @@ impl ToolSession {
         self.file_save_requested = requested;
     }
 
-    pub fn should_read_page_text(&self) -> bool {
+    pub fn should_read_full_page_text(&self) -> bool {
         self.long_task || self.user_requested_file || self.file_save_requested
+    }
+
+    pub fn page_text_budget(&self) -> (usize, std::time::Duration) {
+        if self.should_read_full_page_text() {
+            (page_text::MAX_PAGE_CHARS, std::time::Duration::from_secs(6))
+        } else {
+            (page_text::MAX_NORMAL_PAGE_CHARS, std::time::Duration::from_secs(3))
+        }
     }
 
     pub fn remember_approval(&mut self, operation: &Operation) {
@@ -2100,11 +2114,17 @@ mod tests {
             .unwrap_or_default();
         assert!(path_desc.contains("~/") && path_desc.contains("/"), "{path_desc}");
 
-        // ToolSession::should_read_page_text stays false for normal turns, true for file/long tasks.
+        // ToolSession::page_text_budget returns a bounded budget for normal turns and full budget for file/long tasks.
         let mut page_session = ToolSession::default();
-        assert!(!page_session.should_read_page_text());
+        assert!(!page_session.should_read_full_page_text());
+        assert_eq!(page_session.page_text_budget().0, page_text::MAX_NORMAL_PAGE_CHARS);
         page_session.set_file_save_requested(true);
-        assert!(page_session.should_read_page_text());
+        assert!(page_session.should_read_full_page_text());
+        assert_eq!(page_session.page_text_budget().0, page_text::MAX_PAGE_CHARS);
+        let mut long_page_session = ToolSession::default();
+        long_page_session.set_long_task();
+        assert!(long_page_session.should_read_full_page_text());
+        assert_eq!(long_page_session.page_text_budget().0, page_text::MAX_PAGE_CHARS);
 
         // Scenario 3 wording without the word "файл" auto-creates a new file in ~/Desktop,
         // while unsafe targets or existing files still require confirmation.
