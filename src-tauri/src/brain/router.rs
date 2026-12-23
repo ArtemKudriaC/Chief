@@ -1199,6 +1199,7 @@ impl Brain {
                 frontmost_app_name.as_deref(),
                 prev_turn_used_screen,
                 same_screen_app,
+                spoken_to_chief,
             );
 
         let privacy_block = needs_screen

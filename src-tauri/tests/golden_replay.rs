@@ -404,12 +404,29 @@ fn multi_turn_browser_form_dialogue_stays_grounded_and_accepts_confirmation() {
     let start = Instant::now();
     let mut rolling = RollingContext::default();
 
+    // Cold Turn 1 via hotkey (no magic screen keywords) on a dense Dia invoice form must attach
+    // both ScreenIndex and the active-window crop immediately.
+    let cold_invoice_check =
+        "Э-э-э, посмотри курс и сравни, правильно ли я его за-заполнил на этот день .";
+    assert!(should_attach_screen_context_in_dialogue(
+        cold_invoice_check,
+        Some("Dia"),
+        false,
+        false,
+        true
+    ));
+    assert_eq!(
+        decide_visual_attachment_with_truncation(cold_invoice_check, &index, false, true),
+        VisualAttachDecision::AttachLatestCrop { reason: "truncated_screen_index" }
+    );
+
     // Turn 1: user asks to check a dense Dia form (truncated ScreenIndex) -> screen + crop attached.
     assert!(should_attach_screen_context_in_dialogue(
         "Всё тут правильно запомнил я.",
         Some("Dia"),
         false,
-        false
+        false,
+        true
     ));
     assert_eq!(
         decide_visual_attachment_with_truncation("Всё тут правильно запомнил я.", &index, false, true),
@@ -428,7 +445,7 @@ fn multi_turn_browser_form_dialogue_stays_grounded_and_accepts_confirmation() {
         let same_app = rolling.same_screen_app(Some("Dia"), now);
         assert!(same_app, "Dia dialogue should remain active at +{offset_secs}s");
         assert!(
-            should_attach_screen_context_in_dialogue(prompt, Some("Dia"), true, same_app),
+            should_attach_screen_context_in_dialogue(prompt, Some("Dia"), true, same_app, true),
             "follow-up lost screen context: {prompt:?}"
         );
         assert_eq!(
