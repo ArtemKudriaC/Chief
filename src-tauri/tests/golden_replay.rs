@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::brain::fast_path::{match_fast_path, match_fast_path_with_running, FastPathPlan};
+use crate::brain::turn_gate::{classify_turn, Classification, RollingContext};
 use crate::brain::{
     build_user_message_with_context, last_turn_involved_screen, register_round_one_crop,
     request_body_with_options, select_initial_model, Model, TurnRecord,
@@ -18,8 +19,9 @@ use crate::os::coords::{DisplayGeometry, LogicalPoint, LogicalRect};
 use crate::os::live_capture::LiveFrame;
 use crate::tools::screen_index::{
     compact_ax_role, decide_visual_attachment, decide_visual_attachment_with_history,
-    should_attach_screen_context, should_attach_screen_context_with_history, ScreenIndex,
-    ScreenNode, VisualAttachDecision,
+    decide_visual_attachment_with_truncation, should_attach_screen_context,
+    should_attach_screen_context_in_dialogue, should_attach_screen_context_with_history,
+    ScreenIndex, ScreenNode, VisualAttachDecision,
 };
 use crate::tools::sequence::{replay_verified_undo_edit, UiActBlocked};
 use crate::tools::{Registry, ToolSession};
@@ -338,8 +340,8 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new(dir.path()).unwrap();
     for (model, tool_count, digest) in [
-        (Model::Haiku, 16, "2989fbed07a4e3b323c1a057b651c1b79e0620086b35e958113285f4071b3ed4"),
-        (Model::Sonnet, 16, "7671b5f902bd6432fb927e495c456102289bd69846785e09107f033752e7c18f"),
+        (Model::Haiku, 16, "9a772cc03ec468fbe16f81f4aae838da4f2f7d3882ad0d368d430f700a29546e"),
+        (Model::Sonnet, 16, "dffdb8c4ed17396f30799ef40ce5daf46d1ad8ff994b7d8d5d75885f9c0474ca"),
     ] {
         let build = |text, memory, voice, hint| {
             request_body_with_options(
@@ -356,7 +358,7 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
         let two = build("Ответь", "B", true, "Hint B");
         assert_eq!(
             one["system"][0]["text"].as_str().unwrap().chars().count(),
-            4186
+            4571
         );
         assert_eq!(
             one["tools"]
@@ -394,4 +396,77 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
             "{model:?}"
         );
     }
+}
+
+#[test]
+fn multi_turn_browser_form_dialogue_stays_grounded_and_accepts_confirmation() {
+    let index = dia().index();
+    let start = Instant::now();
+    let mut rolling = RollingContext::default();
+
+    // Turn 1: user asks to check a dense Dia form (truncated ScreenIndex) -> screen + crop attached.
+    assert!(should_attach_screen_context_in_dialogue(
+        "Всё тут правильно запомнил я.",
+        Some("Dia"),
+        false,
+        false
+    ));
+    assert_eq!(
+        decide_visual_attachment_with_truncation("Всё тут правильно запомнил я.", &index, false, true),
+        VisualAttachDecision::AttachLatestCrop { reason: "truncated_screen_index" }
+    );
+    rolling.note_screen_app("Dia", start);
+
+    // Turns 2-5: clarifying follow-ups on the same Dia window keep screen + crop attached.
+    for (offset_secs, prompt) in [
+        (9, "Ну, например, э-э-э, курс правильный ?"),
+        (13, "Валюты, да."),
+        (19, "Курс NBP на этот день."),
+        (24, "Так ты видишь ."),
+    ] {
+        let now = start + std::time::Duration::from_secs(offset_secs);
+        let same_app = rolling.same_screen_app(Some("Dia"), now);
+        assert!(same_app, "Dia dialogue should remain active at +{offset_secs}s");
+        assert!(
+            should_attach_screen_context_in_dialogue(prompt, Some("Dia"), true, same_app),
+            "follow-up lost screen context: {prompt:?}"
+        );
+        assert_eq!(
+            decide_visual_attachment_with_truncation(prompt, &index, true, true),
+            VisualAttachDecision::AttachLatestCrop { reason: "truncated_screen_index" },
+            "truncated form follow-up stayed blind TextOnly: {prompt:?}"
+        );
+        rolling.note_screen_app("Dia", now);
+    }
+
+    // Turn 6 -> Turn 7: Chief offers to verify or describes screen without trailing '?' and user says "Да.".
+    let t6 = start + std::time::Duration::from_secs(30);
+    let reply = "Да, вижу счёт в Dia. Могу проверить курс NBP на эту дату.";
+    rolling.note_reply(reply, t6);
+    rolling.note_screen_app("Dia", t6);
+
+    let t7 = start + std::time::Duration::from_secs(36);
+    assert!(rolling.awaiting_answer(t7));
+    assert_eq!(
+        classify_turn(
+            "Да.",
+            true,
+            rolling.awaiting_answer(t7),
+            rolling.same_screen_app(Some("Dia"), t7)
+        ),
+        Classification::Action
+    );
+
+    // Even if Chief's Turn 6 reply had no offer or '?', bare "Да." in an active non-AlwaysOn
+    // screen dialogue still passes through instead of being dropped as a silent acknowledgement.
+    rolling.note_reply("Да, вижу открытую страницу с инвойсом в Dia.", t6);
+    assert_eq!(
+        classify_turn(
+            "Да.",
+            true,
+            rolling.awaiting_answer(t7),
+            rolling.same_screen_app(Some("Dia"), t7)
+        ),
+        Classification::Action
+    );
 }

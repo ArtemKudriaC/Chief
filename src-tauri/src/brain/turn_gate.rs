@@ -58,6 +58,17 @@ const ASSISTANT_VERBS: &[&str] = &[
 const CHIEF_NAMES: &[&str] = &["chief", "чиф", "шеф"];
 const SIDE_TALK_MIN_SIGNALS: usize = 2;
 
+pub fn is_bare_affirmative(prompt: &str) -> bool {
+    let words = words(prompt);
+    matches!(
+        words.as_slice(),
+        [w] if matches!(w.as_str(), "да" | "yes" | "yeah" | "yep")
+    ) || matches!(
+        words.as_slice(),
+        [a, b] if a == "да" && b == "да"
+    )
+}
+
 pub fn classify(prompt: &str, voice: bool, awaiting_answer: bool) -> Classification {
     let words = words(prompt);
     if words.is_empty() {
@@ -78,6 +89,16 @@ pub fn classify(prompt: &str, voice: bool, awaiting_answer: bool) -> Classificat
     } else {
         Classification::Action
     }
+}
+
+pub fn classify_turn(
+    prompt: &str,
+    voice: bool,
+    awaiting_answer: bool,
+    active_screen_confirmation: bool,
+) -> Classification {
+    let answering = awaiting_answer || (active_screen_confirmation && is_bare_affirmative(prompt));
+    classify(prompt, voice, answering)
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +122,7 @@ pub struct RollingContext {
     utterances: VecDeque<Utterance>,
     last_action: Option<LastAction>,
     last_reply: Option<(String, Instant)>,
+    last_screen_app: Option<(String, Instant)>,
 }
 
 fn clip(text: &str) -> String {
@@ -126,6 +148,26 @@ impl RollingContext {
 
     pub fn note_reply(&mut self, reply: &str, now: Instant) {
         self.last_reply = Some((reply.to_owned(), now));
+    }
+
+    pub fn note_screen_app(&mut self, app: &str, now: Instant) {
+        let trimmed = app.trim();
+        if !trimmed.is_empty() {
+            self.last_screen_app = Some((trimmed.to_owned(), now));
+        }
+    }
+
+    pub fn clear_screen_app(&mut self) {
+        self.last_screen_app = None;
+    }
+
+    pub fn same_screen_app(&self, frontmost_app: Option<&str>, now: Instant) -> bool {
+        let Some(front) = frontmost_app.map(str::trim).filter(|a| !a.is_empty()) else {
+            return false;
+        };
+        self.last_screen_app.as_ref().is_some_and(|(app, at)| {
+            now.duration_since(*at) <= FOLLOWUP_ACTIVE_FOR && app.eq_ignore_ascii_case(front)
+        })
     }
 
     pub fn awaiting_answer(&self, now: Instant) -> bool {
@@ -305,5 +347,42 @@ mod tests {
         assert_eq!(join_hints(Some("a".into()), Some("b".into())).as_deref(), Some("a\n\nb"));
         assert_eq!(join_hints(None, Some("b".into())).as_deref(), Some("b"));
         assert_eq!(join_hints(None, None), None);
+    }
+
+    #[test]
+    fn active_screen_dialogue_passes_bare_affirmative_without_opening_acknowledgements() {
+        let start = Instant::now();
+        let mut context = RollingContext::default();
+        assert!(!context.same_screen_app(Some("Dia"), start));
+        context.note_screen_app("Dia", start);
+        assert!(context.same_screen_app(Some("Dia"), start));
+        assert!(context.same_screen_app(Some("dia"), start + Duration::from_secs(10)));
+        assert!(!context.same_screen_app(Some("Telegram"), start + Duration::from_secs(10)));
+        assert!(!context.same_screen_app(
+            Some("Dia"),
+            start + FOLLOWUP_ACTIVE_FOR + Duration::from_secs(1)
+        ));
+        context.clear_screen_app();
+        assert!(!context.same_screen_app(Some("Dia"), start));
+
+        for yes in ["Да.", "да", "Да, да", "Yes.", "yeah"] {
+            assert_eq!(
+                classify_turn(yes, true, false, true),
+                Classification::Action,
+                "active screen dialogue must not drop {yes:?}"
+            );
+            assert_eq!(
+                classify_turn(yes, true, false, false),
+                Classification::Acknowledgement,
+                "cold or AlwaysOn {yes:?} stays silent when not awaiting an answer"
+            );
+        }
+        for ack in ["Ок.", "понял", "спасибо", "ага", "да сработал он", "ok thanks"] {
+            assert_eq!(
+                classify_turn(ack, true, false, true),
+                Classification::Acknowledgement,
+                "closure acknowledgement {ack:?} stays silent even in screen dialogue"
+            );
+        }
     }
 }

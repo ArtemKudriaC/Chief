@@ -1158,7 +1158,7 @@ impl Tool for Builtin {
             ),
             Self::CaptureScreen => json!({
                 "name": self.name(),
-                "description": "Capture the active window ('front_window', default), full display ('full_screen'), or a 2x Retina crop ('region' with region_norm). Only needed for full display, another window, or higher resolution (continuing ui_act calls already return a fresh screenshot and [Live ScreenIndex]). clip_seconds records an MP4 clip instead and copies it to the clipboard.",
+                "description": "Capture the active window ('front_window', default), full display ('full_screen'), or a 2x Retina crop ('region' with region_norm). Call with 'front_window' whenever no screenshot/[Live ScreenIndex] is attached and you need to inspect the active window, or use 'full_screen'/'region' for the full display or 2x zoom (continuing ui_act calls already return a fresh screenshot). clip_seconds records an MP4 clip instead and copies it to the clipboard.",
                 "input_schema": {
                     "type": "object",
                     "properties": {
