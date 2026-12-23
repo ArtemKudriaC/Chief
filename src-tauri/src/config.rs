@@ -393,7 +393,7 @@ impl Default for AudioConfig {
             whisper_model_path: None,
             inactive_models: Vec::new(),
             stt_provider: "elevenlabs".into(),
-            stt_silence_ms: 350,
+            stt_silence_ms: 700,
             stt_keyterms: Vec::new(),
             tts_voice_replies: false,
             tts_temperature: crate::audio::qwen_tts::DEFAULT_TEMPERATURE,
@@ -735,7 +735,7 @@ mod tests {
         assert_eq!(cfg.budget.soft_monthly_usd, 15.0);
         assert_eq!(cfg.budget.stt_usd_per_hour, 0.22);
         assert_eq!(cfg.audio.stt_provider, "elevenlabs");
-        assert_eq!(cfg.audio.stt_silence_ms, 350);
+        assert_eq!(cfg.audio.stt_silence_ms, 700);
     }
 
     #[test]

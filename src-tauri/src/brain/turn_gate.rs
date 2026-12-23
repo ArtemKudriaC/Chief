@@ -69,12 +69,37 @@ pub fn is_bare_affirmative(prompt: &str) -> bool {
     )
 }
 
+fn is_polite_closure(words: &[String]) -> bool {
+    let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["спасибо", "это", "все"]
+            | ["все", "спасибо"]
+            | ["это", "все"]
+            | ["это", "все", "спасибо"]
+            | ["на", "этом", "все"]
+            | ["на", "этом", "все", "спасибо"]
+            | ["спасибо", "на", "этом", "все"]
+            | ["thanks", "that", "s", "all"]
+            | ["thanks", "thats", "all"]
+            | ["thanks", "that", "is", "all"]
+            | ["thank", "you", "that", "s", "all"]
+            | ["thank", "you", "that", "is", "all"]
+            | ["that", "s", "all"]
+            | ["thats", "all"]
+            | ["that", "is", "all"]
+    )
+}
+
 pub fn classify(prompt: &str, voice: bool, awaiting_answer: bool) -> Classification {
     let words = words(prompt);
     if words.is_empty() {
         return Classification::SideTalk;
     }
-    if !awaiting_answer && words.len() <= 6 && words.iter().all(|word| ACK_WORDS.contains(&word.as_str())) {
+    if !awaiting_answer
+        && (is_polite_closure(&words)
+            || (words.len() <= 6 && words.iter().all(|word| ACK_WORDS.contains(&word.as_str()))))
+    {
         return Classification::Acknowledgement;
     }
     if !voice
@@ -431,5 +456,23 @@ mod tests {
         // Expired text-only dialogue closes after FOLLOWUP_ACTIVE_FOR.
         context.note_reply_with_action("Могу проверить.", false, t2);
         assert!(!context.open_dialogue_without_action(t2 + FOLLOWUP_ACTIVE_FOR + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn polite_wrap_up_phrases_are_acknowledgements_while_deictic_phrases_stay_actions() {
+        for closure in ["Спасибо, это всё.", "Спасибо, это все", "На этом всё.", "Thanks, that's all."] {
+            assert_eq!(
+                classify(closure, true, false),
+                Classification::Acknowledgement,
+                "expected silent acknowledgement for {closure:?}"
+            );
+        }
+        for deictic in ["Вот это.", "Это что?", "Что это?"] {
+            assert_eq!(
+                classify(deictic, true, false),
+                Classification::Action,
+                "deictic prompt must not be swallowed as acknowledgement: {deictic:?}"
+            );
+        }
     }
 }

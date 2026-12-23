@@ -1492,12 +1492,22 @@ fn capture_loop(
                     if should_emit_audio_level(in_followup, endpoint.speech_started()) {
                         emit_level_throttled(&app, &mut rms_meter, &aec_frame, &mut level_at);
                     }
-                    if matches!(outcome, Utterance::Waiting)
-                        && matches!(target, Some(Target::Turn(_)))
-                        && endpoint.speech_started()
-                    {
-                        crate::os::live_capture::trigger_speech_onset_prestage(&app);
-                        maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
+                    if matches!(outcome, Utterance::Waiting) && endpoint.speech_started() {
+                        if matches!(target, Some(Target::Turn(_))) {
+                            crate::os::live_capture::trigger_speech_onset_prestage(&app);
+                            maybe_dispatch_partial(
+                                &mut partial_gate,
+                                &partials,
+                                endpoint.live_samples(),
+                            );
+                        } else if matches!(target, Some(Target::BargeIn)) {
+                            if let Some(cloud) = &partial_gate.cloud {
+                                cloud.feed(
+                                    partial_gate.generation.load(Ordering::Acquire),
+                                    endpoint.live_samples(),
+                                );
+                            }
+                        }
                     }
                     let outcome = if reflex_finish.swap(false, Ordering::AcqRel)
                         && matches!(target, Some(Target::Turn(_)))
@@ -1811,12 +1821,22 @@ fn capture_loop(
                     if should_emit_audio_level(in_followup, endpoint.speech_started()) {
                         emit_level_throttled(&app, &mut rms_meter, &frame.samples, &mut level_at);
                     }
-                    if matches!(outcome, Utterance::Waiting)
-                        && matches!(target, Some(Target::Turn(_)))
-                        && endpoint.speech_started()
-                    {
-                        crate::os::live_capture::trigger_speech_onset_prestage(&app);
-                        maybe_dispatch_partial(&mut partial_gate, &partials, endpoint.live_samples());
+                    if matches!(outcome, Utterance::Waiting) && endpoint.speech_started() {
+                        if matches!(target, Some(Target::Turn(_))) {
+                            crate::os::live_capture::trigger_speech_onset_prestage(&app);
+                            maybe_dispatch_partial(
+                                &mut partial_gate,
+                                &partials,
+                                endpoint.live_samples(),
+                            );
+                        } else if matches!(target, Some(Target::BargeIn)) {
+                            if let Some(cloud) = &partial_gate.cloud {
+                                cloud.feed(
+                                    partial_gate.generation.load(Ordering::Acquire),
+                                    endpoint.live_samples(),
+                                );
+                            }
+                        }
                     }
                     outcome
                 } else if barge_active {
@@ -2753,7 +2773,7 @@ fn transcribe(
                 let stt_started = Instant::now();
                 let brain = app.try_state::<Brain>();
                 let cloud_attempt = match (&cloud, &recording.target) {
-                    (Some(cloud), Target::Turn(_)) => {
+                    (Some(cloud), Target::Turn(_) | Target::BargeIn) => {
                         if let Some(brain) = &brain {
                             cloud.set_over_soft_cap(brain.over_soft_cap_blocking());
                         }
@@ -2978,6 +2998,43 @@ fn bill_cloud_seconds(app: &AppHandle, cloud: Option<&stt_cloud::CloudStt>, bill
     }
 }
 
+pub(crate) fn merge_barge_in_continuation(prefix: &str, tail: &str) -> String {
+    let head = prefix.trim();
+    let cont = tail.trim();
+    if head.is_empty() {
+        return cont.to_owned();
+    }
+    if cont.is_empty() {
+        return head.to_owned();
+    }
+    if cont.to_lowercase().starts_with(&head.to_lowercase()) {
+        return cont.to_owned();
+    }
+    format!("{head} {cont}")
+}
+
+fn dispatch_barge_in_turn(app: &AppHandle, playback: &Playback, text: &str) {
+    let merged_from = app
+        .state::<AppState>()
+        .take_mergeable_thinking_prompt(Instant::now());
+    let (reason, prompt) = match merged_from {
+        Some(prev_prompt) => {
+            let combined = merge_barge_in_continuation(&prev_prompt, text);
+            tracing::info!(
+                prev_prompt = %prev_prompt,
+                tail = %text,
+                merged_prompt = %combined,
+                "voice_barge_in_thinking_merged"
+            );
+            ("voice_barge_in_merge", combined)
+        }
+        None => ("voice_barge_in", text.to_owned()),
+    };
+    playback.halt_now();
+    crate::interrupt_turn(app, reason);
+    start_voice_turn_from_text(app, prompt, playback.clone());
+}
+
 fn resolve_barge_in_transcript(app: &AppHandle, playback: &Playback, text: &str) {
     use crate::brain::steer::{classify_barge_in_transcript, BargeInCommand};
     match classify_barge_in_transcript(text) {
@@ -3018,15 +3075,11 @@ fn resolve_barge_in_transcript(app: &AppHandle, playback: &Playback, text: &str)
                 };
                 hud::emit(app, ChiefEvent::Progress { text: label.into() });
             } else {
-                playback.halt_now();
-                crate::interrupt_turn(app, "voice_barge_in");
-                start_voice_turn_from_text(app, text.to_owned(), playback.clone());
+                dispatch_barge_in_turn(app, playback, text);
             }
         }
         BargeInCommand::NewTurn => {
-            playback.halt_now();
-            crate::interrupt_turn(app, "voice_barge_in");
-            start_voice_turn_from_text(app, text.to_owned(), playback.clone());
+            dispatch_barge_in_turn(app, playback, text);
         }
     }
 }
@@ -3769,5 +3822,21 @@ mod tests {
             ),
             FollowUpReopenDecision::Close("not_in_followup")
         );
+    }
+
+    #[test]
+    fn merge_barge_in_continuation_stitches_paused_utterances_without_duplicating_prefix() {
+        assert_eq!(
+            merge_barge_in_continuation(
+                "Можешь проверить курс, который я ввёл?",
+                "под дату в этом инвойсе"
+            ),
+            "Можешь проверить курс, который я ввёл? под дату в этом инвойсе"
+        );
+        assert_eq!(
+            merge_barge_in_continuation("Проверь курс", "Проверь курс на 9 декабря"),
+            "Проверь курс на 9 декабря"
+        );
+        assert_eq!(merge_barge_in_continuation("", "только хвост"), "только хвост");
     }
 }
