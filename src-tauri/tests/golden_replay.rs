@@ -340,8 +340,8 @@ fn haiku_and_sonnet_static_cache_prefixes_are_frozen() {
     let dir = tempfile::tempdir().unwrap();
     let registry = Registry::new(dir.path()).unwrap();
     for (model, tool_count, digest) in [
-        (Model::Haiku, 16, "9a772cc03ec468fbe16f81f4aae838da4f2f7d3882ad0d368d430f700a29546e"),
-        (Model::Sonnet, 16, "dffdb8c4ed17396f30799ef40ce5daf46d1ad8ff994b7d8d5d75885f9c0474ca"),
+        (Model::Haiku, 16, "594866ae9148bd80aae82125099d32bc33a51ed4638eeb390732c61f7970e869"),
+        (Model::Sonnet, 16, "594866ae9148bd80aae82125099d32bc33a51ed4638eeb390732c61f7970e869"),
     ] {
         let build = |text, memory, voice, hint| {
             request_body_with_options(
@@ -475,15 +475,28 @@ fn multi_turn_browser_form_dialogue_stays_grounded_and_accepts_confirmation() {
     );
 
     // Even if Chief's Turn 6 reply had no offer or '?', bare "Да." in an active non-AlwaysOn
-    // screen dialogue still passes through instead of being dropped as a silent acknowledgement.
-    rolling.note_reply("Да, вижу открытую страницу с инвойсом в Dia.", t6);
+    // screen dialogue or open text-only dialogue still passes through instead of being dropped.
+    rolling.note_reply_with_action("Да, вижу открытую страницу с инвойсом в Dia.", false, t6);
+    assert!(rolling.open_dialogue_without_action(t7));
     assert_eq!(
         classify_turn(
             "Да.",
             true,
             rolling.awaiting_answer(t7),
-            rolling.same_screen_app(Some("Dia"), t7)
+            rolling.same_screen_app(Some("Dia"), t7) || rolling.open_dialogue_without_action(t7)
         ),
         Classification::Action
     );
+    assert_eq!(
+        classify_turn(
+            "Ага.",
+            true,
+            rolling.awaiting_answer(t7),
+            rolling.open_dialogue_without_action(t7)
+        ),
+        Classification::Action
+    );
+
+    // Meta-commands like "Повтори." do not attach unnecessary screen captures.
+    assert!(!should_attach_screen_context_in_dialogue("Повтори.", Some("Dia"), true, true, true));
 }

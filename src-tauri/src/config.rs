@@ -270,6 +270,38 @@ pub struct BrainConfig {
     pub primary: crate::brain::Model,
     pub escalation: crate::brain::Model,
     pub web_search: bool,
+    /// Optional default model override for normal LLM turns (e.g. `claude-sonnet-5-5` for A/B
+    /// accuracy testing while keeping zero-token `fast_path` commands instant).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<crate::brain::Model>,
+    /// Optional max edge in pixels for Round-1 active-window JPEG crops (default 960, e.g. 1280
+    /// for dense tables/exchange rates).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_one_crop_max_dim: Option<u32>,
+    /// Optional JPEG quality for Round-1 active-window crops (default 72, e.g. 82).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub round_one_crop_jpeg_quality: Option<u8>,
+}
+
+impl BrainConfig {
+    pub const DEFAULT_ROUND_ONE_CROP_MAX_DIM: u32 = 960;
+    pub const DEFAULT_ROUND_ONE_CROP_JPEG_QUALITY: u8 = 72;
+
+    pub fn effective_default_model(&self) -> crate::brain::Model {
+        self.default_model.unwrap_or(self.primary)
+    }
+
+    pub fn effective_round_one_crop_max_dim(&self) -> u32 {
+        self.round_one_crop_max_dim
+            .unwrap_or(Self::DEFAULT_ROUND_ONE_CROP_MAX_DIM)
+            .clamp(480, 2048)
+    }
+
+    pub fn effective_round_one_crop_jpeg_quality(&self) -> u8 {
+        self.round_one_crop_jpeg_quality
+            .unwrap_or(Self::DEFAULT_ROUND_ONE_CROP_JPEG_QUALITY)
+            .clamp(50, 95)
+    }
 }
 
 impl Default for BrainConfig {
@@ -278,6 +310,9 @@ impl Default for BrainConfig {
             primary: crate::brain::Model::Haiku,
             escalation: crate::brain::Model::Sonnet,
             web_search: true,
+            default_model: None,
+            round_one_crop_max_dim: None,
+            round_one_crop_jpeg_quality: None,
         }
     }
 }

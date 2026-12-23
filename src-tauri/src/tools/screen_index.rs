@@ -1059,6 +1059,28 @@ pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -
     should_attach_screen_context_with_history(prompt, frontmost_app, false)
 }
 
+pub fn is_meta_conversation_command(prompt: &str) -> bool {
+    let norm: String = normalize_yo_lower(prompt)
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let compact = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        compact.as_str(),
+        "повтори"
+            | "повтори еще раз"
+            | "повтори пожалуйста"
+            | "еще раз повтори"
+            | "что ты сказал"
+            | "что ты сказала"
+            | "что ты ответил"
+            | "repeat"
+            | "repeat that"
+            | "say that again"
+            | "what did you say"
+    )
+}
+
 pub fn should_attach_screen_context_in_dialogue(
     prompt: &str,
     frontmost_app: Option<&str>,
@@ -1066,7 +1088,7 @@ pub fn should_attach_screen_context_in_dialogue(
     same_screen_app_active: bool,
     explicit_invocation: bool,
 ) -> bool {
-    if prompt.trim().is_empty() {
+    if prompt.trim().is_empty() || is_meta_conversation_command(prompt) {
         return false;
     }
     if should_attach_screen_context_with_history(prompt, frontmost_app, prev_turn_used_screen) {
@@ -1078,7 +1100,7 @@ pub fn should_attach_screen_context_in_dialogue(
     if explicit_invocation {
         // Explicit PTT, typed, or wake-word turns default to screen-aware (Privacy Shield still
         // guards password managers, excluded apps, and secure fields); only standalone non-screen
-        // queries above and cold bare affirmatives stay Screen-Off.
+        // queries above, meta-commands, and cold bare affirmatives stay Screen-Off.
         return prev_turn_used_screen || !is_short_affirmative_followup(prompt);
     }
     prev_turn_used_screen && same_screen_app_active
@@ -1541,9 +1563,30 @@ pub fn encode_logical_crop_with_som_jpeg(
     max_dim: u32,
     som_tags: &[SomTag],
 ) -> Option<(String, u32, u32, ImageFrameGeometry)> {
+    encode_logical_crop_with_som_jpeg_quality(
+        frame,
+        crop_logical,
+        max_dim,
+        crate::config::BrainConfig::DEFAULT_ROUND_ONE_CROP_JPEG_QUALITY,
+        som_tags,
+    )
+}
+
+pub fn encode_logical_crop_with_som_jpeg_quality(
+    frame: &LiveFrame,
+    crop_logical: LogicalRect,
+    max_dim: u32,
+    quality: u8,
+    som_tags: &[SomTag],
+) -> Option<(String, u32, u32, ImageFrameGeometry)> {
     let crop = render_logical_crop(frame, crop_logical, max_dim)?;
     let geom = crop.geometry;
-    Some((crop.into_jpeg(som_tags)?, geom.image_width, geom.image_height, geom))
+    Some((
+        crop.into_jpeg_with_quality(som_tags, quality)?,
+        geom.image_width,
+        geom.image_height,
+        geom,
+    ))
 }
 
 /// A cropped, downscaled screenshot before badges and JPEG. Rendering is the slow part and needs
@@ -1623,8 +1666,17 @@ pub fn render_logical_crop(
 
 impl RenderedCrop {
     /// Stamps compact Set-of-Mark badges on the tagged controls inside this crop and encodes it as
-    /// base64 JPEG.
-    pub fn into_jpeg(mut self, som_tags: &[SomTag]) -> Option<String> {
+    /// base64 JPEG with the default quality (72).
+    pub fn into_jpeg(self, som_tags: &[SomTag]) -> Option<String> {
+        self.into_jpeg_with_quality(
+            som_tags,
+            crate::config::BrainConfig::DEFAULT_ROUND_ONE_CROP_JPEG_QUALITY,
+        )
+    }
+
+    /// Stamps compact Set-of-Mark badges on the tagged controls inside this crop and encodes it as
+    /// base64 JPEG with the given `quality` (clamped to 50..=95).
+    pub fn into_jpeg_with_quality(mut self, som_tags: &[SomTag], quality: u8) -> Option<String> {
         use base64::Engine;
         let ImageFrameGeometry { container, image_width, image_height, .. } = self.geometry;
         let sx = f64::from(image_width) / container.width.max(1.0);
@@ -1638,7 +1690,7 @@ impl RenderedCrop {
             draw_som_badge(self.rgb.as_mut(), image_width, image_height, px, py, tag.id);
         }
         let mut jpeg = Vec::with_capacity(64 * 1024);
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 72)
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality.clamp(50, 95))
             .encode_image(&self.rgb)
             .ok()?;
         Some(base64::engine::general_purpose::STANDARD.encode(&jpeg))
@@ -1759,6 +1811,7 @@ pub fn decide_visual_attachment_with_truncation(
     let lower = normalize_yo_lower(prompt);
 
     if is_keyboard_only_command(prompt)
+        || is_meta_conversation_command(prompt)
         || (prev_turn_used_screen && is_short_affirmative_followup(prompt))
     {
         return VisualAttachDecision::TextOnly;
@@ -1869,6 +1922,43 @@ pub fn decide_visual_attachment_with_truncation(
     }
 
     VisualAttachDecision::TextOnly
+}
+
+/// Turn-level visual attachment policy: on explicit user turns (`hotkey` / `typed` / wake-word),
+/// attaches the active-window `round_one_crop` by default even when `ScreenIndex` is not truncated,
+/// skipping vision only for keyboard-only commands, matched pointing queries, meta-commands
+/// (`Повтори.`), or non-reading actions (window switch / send delegation).
+pub fn decide_visual_attachment_for_turn(
+    prompt: &str,
+    index: &ScreenIndex,
+    prev_turn_used_screen: bool,
+    index_truncated: bool,
+    attach_crop_by_default: bool,
+) -> VisualAttachDecision {
+    let base = decide_visual_attachment_with_truncation(
+        prompt,
+        index,
+        prev_turn_used_screen,
+        index_truncated,
+    );
+    if !matches!(base, VisualAttachDecision::TextOnly) || !attach_crop_by_default {
+        return base;
+    }
+    let lower = normalize_yo_lower(prompt);
+    if is_keyboard_only_command(prompt)
+        || is_pointing_or_highlight_query(prompt)
+        || is_meta_conversation_command(prompt)
+        || is_non_reading_command_on_truncated_index(prompt, &lower)
+    {
+        return VisualAttachDecision::TextOnly;
+    }
+    VisualAttachDecision::AttachLatestCrop {
+        reason: if index_truncated {
+            "truncated_screen_index"
+        } else {
+            "explicit_turn_default"
+        },
+    }
 }
 
 /// How a post-action index was built.
@@ -3443,5 +3533,97 @@ mod tests {
                 "standalone non-screen query must not attach screen: {non_screen:?}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_hotkey_turns_attach_round_one_crop_by_default_and_skip_meta_commands() {
+        let disp = sample_display();
+        let win = LogicalRect::new(0.0, 0.0, 1440.0, 900.0);
+        let compact = ScreenIndex {
+            captured_at: Instant::now(),
+            app_name: "Dia".into(),
+            pid: 42,
+            window_title: "ifirma.pl - Przychod uniwersalny VAT".into(),
+            display: disp,
+            window_rect: win,
+            frame_fingerprint: 1,
+            nodes: (1..=10)
+                .map(|id| ScreenNode {
+                    id,
+                    role: "text".into(),
+                    text: format!("Kurs NBP {id}"),
+                    rect: LogicalRect::new(40.0, 60.0 + (id as f64) * 28.0, 220.0, 22.0),
+                    source: NodeSource::Ocr,
+                })
+                .collect(),
+            ax_elapsed_ms: 8,
+            ax_timed_out: false,
+            ocr_elapsed_ms: 45,
+            delta: ScreenDelta::default(),
+            cursor: Some(LogicalPoint { x: 100.0, y: 100.0 }),
+            hovered_node_id: Some(1),
+            selected_text: None,
+            active_url: Some("https://www.ifirma.pl/app".into()),
+            screen_text: None,
+            open_windows: Vec::new(),
+        };
+        assert!(!compact.is_prompt_truncated());
+
+        // Real log phrases attach both ScreenIndex and round_one_crop on explicit turns even when
+        // ScreenIndex is compact (non-truncated).
+        for prompt in [
+            "курс правильный?",
+            "Валюты, да.",
+            "Курс NBP на этот день.",
+            "Так ты видишь.",
+        ] {
+            assert!(
+                should_attach_screen_context_in_dialogue(prompt, Some("Dia"), false, false, true),
+                "explicit turn must attach ScreenIndex for {prompt:?}"
+            );
+            assert!(
+                matches!(
+                    decide_visual_attachment_for_turn(prompt, &compact, false, false, true),
+                    VisualAttachDecision::AttachLatestCrop { .. }
+                ),
+                "explicit turn must attach round_one_crop for {prompt:?}"
+            );
+            assert!(
+                matches!(
+                    decide_visual_attachment_for_turn(prompt, &compact, true, true, true),
+                    VisualAttachDecision::AttachLatestCrop { .. }
+                ),
+                "truncated follow-up must attach round_one_crop for {prompt:?}"
+            );
+        }
+
+        // Short meta-commands that do not need the screen skip both ScreenIndex and round_one_crop.
+        for meta in ["Повтори.", "повтори.", "Повтори ещё раз", "Что ты сказал?", "Repeat"] {
+            assert!(is_meta_conversation_command(meta), "{meta:?}");
+            assert!(
+                !should_attach_screen_context_in_dialogue(meta, Some("Dia"), true, true, true),
+                "meta-command must not attach ScreenIndex: {meta:?}"
+            );
+            assert_eq!(
+                decide_visual_attachment_for_turn(meta, &compact, true, true, true),
+                VisualAttachDecision::TextOnly,
+                "meta-command must not attach crop: {meta:?}"
+            );
+        }
+
+        // Configurable crop dimensions and JPEG quality (960/q72 default vs 1280/q82 test override).
+        let frame = LiveFrame {
+            display: disp,
+            width: 2880,
+            height: 1800,
+            bgra: std::sync::Arc::new(vec![128u8; 2880 * 1800 * 4]),
+            fingerprint: 7,
+        };
+        let (_, w960, h960, _) =
+            encode_logical_crop_with_som_jpeg_quality(&frame, win, 960, 72, &[]).unwrap();
+        let (_, w1280, h1280, _) =
+            encode_logical_crop_with_som_jpeg_quality(&frame, win, 1280, 82, &[]).unwrap();
+        assert_eq!(w960.max(h960), 960);
+        assert_eq!(w1280.max(h1280), 1280);
     }
 }

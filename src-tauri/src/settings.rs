@@ -446,7 +446,18 @@ pub fn settings_save_brain(
     window
         .state::<LiveConfig>()
         .edit(|config| {
-            config.brain = brain;
+            config.brain.primary = brain.primary;
+            config.brain.escalation = brain.escalation;
+            config.brain.web_search = brain.web_search;
+            if brain.default_model.is_some() {
+                config.brain.default_model = brain.default_model;
+            }
+            if brain.round_one_crop_max_dim.is_some() {
+                config.brain.round_one_crop_max_dim = brain.round_one_crop_max_dim;
+            }
+            if brain.round_one_crop_jpeg_quality.is_some() {
+                config.brain.round_one_crop_jpeg_quality = brain.round_one_crop_jpeg_quality;
+            }
             config.budget.daily_cap_usd = budget.daily_cap_usd;
             config.budget.monthly_cap_usd = budget.monthly_cap_usd;
         })

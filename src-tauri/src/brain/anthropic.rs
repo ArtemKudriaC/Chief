@@ -737,9 +737,12 @@ mod tests {
         let registry = crate::tools::Registry::new(dir.path()).unwrap();
         for model in [Model::Haiku, Model::Sonnet] {
             let (tools, max_searches) = registry.definitions_for_model(model, true);
-            let haiku = model == Model::Haiku;
-            assert_eq!(max_searches, u64::from(haiku));
-            assert_eq!(tools.iter().any(|tool| tool["type"] == "web_search_20250305"), haiku);
+            assert_eq!(max_searches, 3);
+            let web_search = tools
+                .iter()
+                .find(|tool| tool["type"] == "web_search_20250305")
+                .expect("web_search enabled on both Haiku and Sonnet");
+            assert_eq!(web_search["max_uses"], 3);
             assert!(tools.iter().any(|tool| tool["name"] == "escalate"));
             assert_eq!(tools.iter().filter(|tool| tool.get("type").is_none()).count(), 16);
             let r1 = request_body_with_options(
@@ -859,7 +862,7 @@ mod tests {
             let body = request_body(model, &[], registry.definitions_for_model(model, true).0, "", false);
             serde_json::to_string(&body["tools"]).unwrap().len()
         }).collect();
-        assert_eq!(sizes, [8855, 8791], "tools JSON changed: the cached prefix is rebuilt on the next turn");
+        assert_eq!(sizes, [8855, 8855], "tools JSON changed: the cached prefix is rebuilt on the next turn");
     }
 
     #[test]
