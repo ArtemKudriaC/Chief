@@ -16,7 +16,7 @@ use super::{
         CONFIRM_LISTEN_GRACE_MS,
     },
     turn_gate::{
-        classify, join_hints, prompt_switches_window, stale_command_reason, turn_context_hint,
+        classify_turn, join_hints, prompt_switches_window, stale_command_reason, turn_context_hint,
         Classification, CommandFocus, RollingContext, NO_ACTION,
     },
 };
@@ -584,9 +584,28 @@ impl Brain {
         if cancelled || no_action {
             crate::os::overlay::clear_reply(app);
         } else if let Ok(reply) = result.as_ref() {
-            self.rolling_context().note_reply(reply, std::time::Instant::now());
+            let now = std::time::Instant::now();
+            let used_screen = last_turn_involved_screen(&*self.history.lock().await);
+            let front_app = if used_screen {
+                use crate::os::ax::AppAutomation;
+                let own_pid = std::process::id() as i32;
+                crate::os::current()
+                    .frontmost_app()
+                    .filter(|(pid, _)| *pid != own_pid)
+                    .map(|(_, app)| app)
+            } else {
+                None
+            };
+            {
+                let mut rolling = self.rolling_context();
+                rolling.note_reply(reply, now);
+                if let Some(app_name) = front_app.as_deref() {
+                    rolling.note_screen_app(app_name, now);
+                } else {
+                    rolling.clear_screen_app();
+                }
+            }
             if input_source == crate::audio::always_on::InputSource::AlwaysOn {
-                let now = std::time::Instant::now();
                 let mut rt = crate::audio::always_on::shared_runtime()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -954,13 +973,24 @@ impl Brain {
                 .map(|(pid, app)| CommandFocus { pid, app })
         };
         let now = std::time::Instant::now();
-        let (classification, context_hint, followup_active) = {
+        let (classification, context_hint, followup_active, same_screen_app_at_start) = {
             let mut rolling = self.rolling_context();
-            let classification = classify(prompt, voice, rolling.awaiting_answer(now));
+            let same_screen_app = rolling.same_screen_app(
+                command_focus.as_ref().map(|focus| focus.app.as_str()),
+                now,
+            );
+            let active_screen_confirmation =
+                input_source != crate::audio::always_on::InputSource::AlwaysOn && same_screen_app;
+            let classification = classify_turn(
+                prompt,
+                voice,
+                rolling.awaiting_answer(now),
+                active_screen_confirmation,
+            );
             let hint = turn_context_hint(prompt, &rolling, now);
             let active = !voice || rolling.followup_active(now);
             rolling.push_utterance(prompt, if voice { "mic" } else { "typed" }, classification, now);
-            (classification, hint, active)
+            (classification, hint, active, same_screen_app)
         };
         telemetry.classification = classification.as_str();
         if classification.is_silent() && image_base64.is_none() {
@@ -1157,11 +1187,18 @@ impl Brain {
                 .filter(|(pid, _)| *pid != own_pid)
                 .map(|(_, name)| name)
         };
+        let same_screen_app = same_screen_app_at_start
+            && command_focus.as_ref().map(|focus| focus.app.as_str()).is_some_and(|start_app| {
+                frontmost_app_name
+                    .as_deref()
+                    .is_some_and(|current_app| current_app.eq_ignore_ascii_case(start_app))
+            });
         let needs_screen = image_base64.is_none()
-            && crate::tools::screen_index::should_attach_screen_context_with_history(
+            && crate::tools::screen_index::should_attach_screen_context_in_dialogue(
                 prompt,
                 frontmost_app_name.as_deref(),
                 prev_turn_used_screen,
+                same_screen_app,
             );
 
         let privacy_block = needs_screen
@@ -3853,6 +3890,7 @@ pub(crate) fn last_turn_involved_screen(history: &VecDeque<TurnRecord>) -> bool 
                         if let Some(t) = block["text"].as_str() {
                             if t.contains("[prior screen snapshot omitted]")
                                 || t.contains("[previous image omitted]")
+                                || t.contains("[previous screenshot omitted]")
                                 || t.contains("[Live ScreenIndex]")
                                 || t.contains("[Screen context]")
                             {
@@ -4980,11 +5018,11 @@ pub fn expects_followup(reply: &str, has_active_confirm: bool) -> bool {
     if body.is_empty() {
         return false;
     }
-    let trimmed = body.trim_end_matches(['"', '\'', '”', '»', ')', ']']).trim_end();
-    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+    if body.contains('?') || body.contains('？') {
         return true;
     }
-    let lower = trimmed.to_lowercase();
+    let trimmed = body.trim_end_matches(['"', '\'', '”', '»', ')', ']']).trim_end();
+    let lower = trimmed.to_lowercase().replace('ё', "е");
     let tail = lower
         .rsplit(['.', '!', '\n'])
         .find(|part| !part.trim().is_empty())
@@ -5003,6 +5041,9 @@ pub fn expects_followup(reply: &str, has_active_confirm: bool) -> bool {
         "want me to",
         "shall i",
         "should i",
+        "if you want",
+        "if you'd like",
+        "if you need",
         "какой город",
         "в каком городе",
         "уточни",
@@ -5010,8 +5051,41 @@ pub fn expects_followup(reply: &str, has_active_confirm: bool) -> bool {
         "подскажите",
         "скажите",
         "назовите",
+        "если хочешь",
+        "если нужно",
+        "скажи, если",
+        "скажи если",
+        "подтверди",
+        "хочешь,",
     ];
-    CUES.iter().any(|cue| tail.contains(cue))
+    if CUES.iter().any(|cue| tail.contains(cue)) {
+        return true;
+    }
+    const OFFER_PREFIXES: &[&str] = &[
+        "могу проверить",
+        "могу посмотреть",
+        "могу сверить",
+        "могу найти",
+        "могу открыть",
+        "могу отправить",
+        "могу заполнить",
+        "могу сделать",
+        "i can check",
+        "i can look",
+        "i can verify",
+        "i can do that",
+        "i can open",
+        "i can send",
+    ];
+    OFFER_PREFIXES.iter().any(|offer| {
+        tail.find(offer).is_some_and(|idx| {
+            let before = tail[..idx].trim_end();
+            !before.ends_with("не")
+                && !before.ends_with("cannot")
+                && !before.ends_with("can't")
+                && !before.ends_with("don't")
+        })
+    })
 }
 
 fn tool_calls(content: &[Value]) -> Result<Vec<(String, String, Value)>> {
@@ -5219,6 +5293,34 @@ mod tests {
         assert!(expects_followup("Ready to run.", true));
         assert!(!expects_followup("It is 19°C and clear in Warsaw.", false));
         assert!(!expects_followup("Done, opened Terminal.", false));
+        assert!(expects_followup(
+            "Хочешь, проверю курс NBP? Могу сразу сверить с таблицей.",
+            false
+        ));
+        assert!(expects_followup(
+            "Да, вижу счёт в Dia. Могу проверить курс NBP на эту дату.",
+            false
+        ));
+        assert!(expects_followup(
+            "Вижу страницу, если хочешь, проверю курс.",
+            false
+        ));
+        assert!(expects_followup(
+            "I see the invoice. I can check the NBP rate if you want.",
+            false
+        ));
+        assert!(!expects_followup("Я не могу проверить этот курс.", false));
+        assert!(!expects_followup("I can't verify that rate.", false));
+    }
+
+    #[test]
+    fn last_turn_involved_screen_recognizes_omitted_screenshot_placeholder() {
+        let mut turn = TurnRecord {
+            messages: vec![build_user_message_with_context("Ты видишь экран?", Some("RAW_B64"), None)],
+        };
+        sanitize_turn_for_history(&mut turn, false);
+        let history = VecDeque::from([turn]);
+        assert!(last_turn_involved_screen(&history));
     }
 
     #[test]

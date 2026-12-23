@@ -1059,6 +1059,55 @@ pub fn should_attach_screen_context(prompt: &str, frontmost_app: Option<&str>) -
     should_attach_screen_context_with_history(prompt, frontmost_app, false)
 }
 
+pub fn should_attach_screen_context_in_dialogue(
+    prompt: &str,
+    frontmost_app: Option<&str>,
+    prev_turn_used_screen: bool,
+    same_screen_app_active: bool,
+) -> bool {
+    if should_attach_screen_context_with_history(prompt, frontmost_app, prev_turn_used_screen) {
+        return true;
+    }
+    prev_turn_used_screen
+        && same_screen_app_active
+        && !prompt.trim().is_empty()
+        && !is_standalone_non_screen_query(prompt)
+}
+
+fn is_standalone_non_screen_query(prompt: &str) -> bool {
+    let lower = normalize_yo_lower(prompt);
+    const NON_SCREEN_CUES: &[&str] = &[
+        "погод",
+        "прогноз",
+        "таймер",
+        "будильник",
+        "напомни",
+        "напоминани",
+        "который час",
+        "сколько времени",
+        "сколько секунд",
+        "сколько минут",
+        "сколько часов",
+        "сколько дней",
+        "сколько будет",
+        "умножить на",
+        "разделить на",
+        "weather",
+        "forecast",
+        "timer",
+        "alarm",
+        "remind me",
+        "reminder",
+        "what time is it",
+        "how many seconds",
+        "how many minutes",
+        "how many hours",
+        "who wrote",
+        "what is the capital",
+    ];
+    contains_any(&lower, NON_SCREEN_CUES)
+}
+
 pub fn should_attach_screen_context_with_history(
     prompt: &str,
     frontmost_app: Option<&str>,
@@ -1102,6 +1151,7 @@ pub fn should_attach_screen_context_with_history(
         "экран",
         "на экране",
         "в окне",
+        "видишь",
         "тут",
         "здесь",
         "ошибк",
@@ -1123,6 +1173,7 @@ pub fn should_attach_screen_context_with_history(
         "scan",
         "screen",
         "on screen",
+        "can you see",
         "in this window",
         "here",
         "this page",
@@ -1621,34 +1672,30 @@ fn is_screen_reading_or_positional_query(lower: &str) -> bool {
     contains_any(lower, POSITIONAL_REGION_CUES) || contains_any(lower, READING_CUES)
 }
 
-fn is_screen_content_query(prompt: &str, lower: &str) -> bool {
-    const EXTRA_CONTENT_CUES: &[&str] = &[
-        "что написано",
-        "о чем",
-        "прочитай",
-        "прочти",
-        "переведи",
-        "объясни",
-        "перескажи",
-        "суммариз",
-        "резюмир",
-        "что не так",
-        "ошибк",
-        "сообщен",
-        "текст",
-        "error",
-        "message",
-        "text",
-        "paragraph",
-        "explain",
-        "translate",
-        "summarize",
-        "what does",
-        "what is on",
-    ];
-    crate::tools::screen::should_preattach_screen(prompt)
-        || contains_any(lower, SCREEN_AREA_CUES)
-        || contains_any(lower, EXTRA_CONTENT_CUES)
+fn is_non_reading_command_on_truncated_index(prompt: &str, lower: &str) -> bool {
+    if crate::brain::turn_gate::prompt_switches_window(prompt) {
+        return true;
+    }
+    if lower.contains("убери подсветку")
+        || lower.contains("удали подсветку")
+        || lower.contains("clear overlay")
+        || lower.contains("clear highlight")
+    {
+        return true;
+    }
+    if !prompt.contains('?')
+        && lower
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|word| {
+                matches!(
+                    word,
+                    "отправь" | "отправить" | "перешли" | "переслать" | "send" | "forward"
+                )
+            })
+    {
+        return true;
+    }
+    false
 }
 
 /// Crops a compact `300x300` logical pt RAM micro-crop centered on `cursor` for deictic non-text
@@ -1801,8 +1848,8 @@ pub fn decide_visual_attachment_with_truncation(
     }
 
     // 5. Truncated ScreenIndex (nodes omitted at 3,400B cap or text trimmed at 88 chars) must not
-    //    stay blind TextOnly when the user asks about page/screen content.
-    if index_truncated && is_screen_content_query(prompt, &lower) {
+    //    stay blind TextOnly unless the command clearly does not inspect the current window.
+    if index_truncated && !is_non_reading_command_on_truncated_index(prompt, &lower) {
         return VisualAttachDecision::AttachLatestCrop {
             reason: "truncated_screen_index",
         };
@@ -3294,5 +3341,59 @@ mod tests {
             decide_visual_attachment_with_history("Напиши привет в Telegram", &compact, false),
             VisualAttachDecision::AttachLatestCrop { reason: "vision_on_action" }
         );
+
+        // 7. Regression: dense truncated browser form (Dia invoice / NBP rate check) must not stay
+        //    blind TextOnly on natural inspection/verification follow-ups.
+        for form_query in [
+            "Всё тут правильно запомнил я.",
+            "Всё тут правильно заполнил я?",
+            "Ну, например, э-э-э, курс правильный ?",
+            "Валюты, да.",
+            "Курс NBP на этот день.",
+            "Так ты видишь .",
+        ] {
+            assert_eq!(
+                decide_visual_attachment_with_history(form_query, &byte_truncated, true),
+                VisualAttachDecision::AttachLatestCrop { reason: "truncated_screen_index" },
+                "truncated ScreenIndex stayed blind TextOnly for {form_query:?}"
+            );
+        }
+        assert!(should_attach_screen_context("Так ты видишь .", Some("Dia")));
+    }
+
+    #[test]
+    fn screen_dialogue_continuity_keeps_followups_grounded_without_leaking_unrelated_queries() {
+        for followup in [
+            "Ну, например, э-э-э, курс правильный ?",
+            "Валюты, да.",
+            "Курс NBP на этот день.",
+            "А итоговая сумма сходится?",
+        ] {
+            assert!(
+                should_attach_screen_context_in_dialogue(followup, Some("Dia"), true, true),
+                "active screen dialogue should stay grounded for {followup:?}"
+            );
+            assert!(
+                !should_attach_screen_context_in_dialogue(followup, Some("Dia"), true, false),
+                "app switch or expired dialogue must not blindly attach screen for {followup:?}"
+            );
+            assert!(
+                !should_attach_screen_context_in_dialogue(followup, Some("Dia"), false, false),
+                "cold turn without cues must not attach screen for {followup:?}"
+            );
+        }
+
+        for non_screen in [
+            "Какая сегодня погода?",
+            "Поставь таймер на 5 минут",
+            "Сколько секунд в часе?",
+            "Напомни купить молоко завтра в 9",
+            "What's the weather in Warsaw?",
+        ] {
+            assert!(
+                !should_attach_screen_context_in_dialogue(non_screen, Some("Dia"), true, true),
+                "standalone non-screen query must not attach screen: {non_screen:?}"
+            );
+        }
     }
 }
