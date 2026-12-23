@@ -397,7 +397,7 @@ html, body {
   box-shadow: var(--caret-glow);
   opacity: 0;
   will-change: transform, opacity;
-  transition: transform 68ms cubic-bezier(0.22, 1, 0.36, 1),
+  transition: transform 28ms ease-out,
     opacity 240ms ease-out;
 }
 

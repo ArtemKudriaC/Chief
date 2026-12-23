@@ -181,7 +181,7 @@ function measureCaretPosition(visibleSpan, ghostSpan, tw) {
         const rects = range.getClientRects();
         const rect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
         if (rect && rect.height > 0 && (rect.width > 0 || startOff === 0)) {
-          return { x: rect.right + 5, y: rect.top + rect.height / 2 };
+          return { x: rect.right + 7, y: rect.top + rect.height / 2 };
         }
       }
       endOff = startOff;
@@ -191,7 +191,7 @@ function measureCaretPosition(visibleSpan, ghostSpan, tw) {
     if (spanRects.length > 0) {
       const last = spanRects[spanRects.length - 1];
       if (last.height > 0) {
-        return { x: last.right + 5, y: last.top + last.height / 2 };
+        return { x: last.right + 7, y: last.top + last.height / 2 };
       }
     }
   }
