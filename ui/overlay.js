@@ -7,9 +7,12 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const svg = document.getElementById("overlay-svg");
 const labelsRoot = document.getElementById("overlay-labels");
 const anchoredRoot = document.getElementById("anchored-replies");
+const caretLayer = document.getElementById("caret-layer");
 const replyOverlay = document.getElementById("reply-overlay");
-const replyPrevEl = document.getElementById("reply-prev");
 const replyTextEl = document.getElementById("reply-text");
+const replyVisibleEl = document.getElementById("reply-visible");
+const replyGhostEl = document.getElementById("reply-ghost");
+const replyCaretEl = document.getElementById("reply-caret");
 const cursorEl = document.getElementById("chief-cursor");
 const cursorSvg = cursorEl?.querySelector(".chief-cursor-svg");
 const cursorPulse = document.getElementById("chief-cursor-pulse");
@@ -20,15 +23,23 @@ const ReplyState = window.ChiefReplyOverlay;
 // Hotspot (5.5, 5.0) in viewBox="0 0 28 28" scaled to 24×24 pt rendered SVG.
 const CURSOR_HOTSPOT_X = (5.5 * 24) / 28;
 const CURSOR_HOTSPOT_Y = (5.0 * 24) / 28;
+const CARET_RADIUS = 3.5;
+
 let cursorVisible = false;
 let cursorPulseTimer = 0;
 let replyState = ReplyState.initial();
+let replyTw = ReplyState.createTypewriter({ compact: false, reducedMotion: prefersReducedMotion() });
 let replyFadeTimer = 0;
 let replyHideTimer = 0;
-let replyPrevFadeTimer = 0;
-let replyPrevClearTimer = 0;
-let replyHoldTimer = 0;
-let replySwapAnimTimer = 0;
+let replyCaretHideTimer = 0;
+let replyCaretShown = false;
+
+let twRafId = 0;
+let twLastTs = 0;
+
+function prefersReducedMotion() {
+  return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+}
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
@@ -81,13 +92,25 @@ function moveCursor({ point, pulse }) {
   const tx = point.x - CURSOR_HOTSPOT_X;
   const ty = point.y - CURSOR_HOTSPOT_Y;
   if (!cursorVisible) {
-    // First appearance: snap to target without flying in from (0, 0).
-    cursorEl.classList.add("is-instant");
-    cursorEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
-    // Force layout flush so the fade-in and subsequent glides animate smoothly.
-    void cursorEl.offsetWidth;
-    cursorEl.classList.remove("is-instant");
-    cursorEl.classList.add("is-visible");
+    if (prefersReducedMotion()) {
+      cursorEl.classList.add("is-instant");
+      cursorEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
+      void cursorEl.offsetWidth;
+      cursorEl.classList.remove("is-instant");
+      cursorEl.classList.add("is-visible");
+    } else {
+      // Smoothly glide into the target edge from a short nearby offset on the same display.
+      const start = ReplyState.computeCursorApproachStart(
+        { x: tx, y: ty },
+        { width: window.innerWidth, height: window.innerHeight },
+      );
+      cursorEl.classList.add("is-instant");
+      cursorEl.style.transform = `translate3d(${start.x.toFixed(2)}px, ${start.y.toFixed(2)}px, 0)`;
+      void cursorEl.offsetWidth;
+      cursorEl.classList.remove("is-instant");
+      cursorEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
+      cursorEl.classList.add("is-visible");
+    }
     cursorVisible = true;
   } else {
     cursorEl.style.transform = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0)`;
@@ -123,148 +146,297 @@ function hideCursor(animate = true) {
   }
 }
 
+/* ---- DOM-Range typing caret positioning ---- */
+
+function measureCaretPosition(visibleSpan, ghostSpan, tw) {
+  const visNode = visibleSpan?.firstChild;
+  const visText = visNode && visNode.nodeType === Node.TEXT_NODE ? visNode.nodeValue || "" : "";
+  const ghostNode = ghostSpan?.firstChild;
+  const ghostText = ghostNode && ghostNode.nodeType === Node.TEXT_NODE ? ghostNode.nodeValue || "" : "";
+
+  if (visText.length > 0) {
+    // When the just-revealed grapheme is a newline, place the caret cleanly at the start of the
+    // next line using the first grapheme of the ghost span.
+    if (visText.endsWith("\n") && ghostText.length > 0) {
+      const nextG = tw?.graphemes?.[tw.visibleCount] || ghostText[0];
+      const range = document.createRange();
+      range.setStart(ghostNode, 0);
+      range.setEnd(ghostNode, Math.min(nextG.length, ghostText.length));
+      const rect = range.getClientRects()[0] || range.getBoundingClientRect();
+      if (rect && rect.height > 0) {
+        return { x: rect.left + CARET_RADIUS, y: rect.top + rect.height / 2 };
+      }
+    }
+
+    // Measure the last visible grapheme via Range so wrapped lines & emoji resolve accurately.
+    let endOff = visText.length;
+    const count = tw ? Math.min(tw.visibleCount, tw.graphemes.length) : 0;
+    for (let gIdx = count - 1; gIdx >= Math.max(0, count - 4); gIdx -= 1) {
+      const g = tw.graphemes[gIdx];
+      const startOff = Math.max(0, endOff - g.length);
+      if (g !== "\n" && g !== "\r" && g !== "\r\n") {
+        const range = document.createRange();
+        range.setStart(visNode, startOff);
+        range.setEnd(visNode, endOff);
+        const rects = range.getClientRects();
+        const rect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+        if (rect && rect.height > 0 && (rect.width > 0 || startOff === 0)) {
+          return { x: rect.right + 5, y: rect.top + rect.height / 2 };
+        }
+      }
+      endOff = startOff;
+    }
+
+    const spanRects = visibleSpan.getClientRects();
+    if (spanRects.length > 0) {
+      const last = spanRects[spanRects.length - 1];
+      if (last.height > 0) {
+        return { x: last.right + 5, y: last.top + last.height / 2 };
+      }
+    }
+  }
+
+  if (ghostText.length > 0) {
+    const firstG = tw?.graphemes?.[0] || ghostText[0];
+    const range = document.createRange();
+    range.setStart(ghostNode, 0);
+    range.setEnd(ghostNode, Math.min(firstG.length, ghostText.length));
+    const rect = range.getClientRects()[0] || range.getBoundingClientRect();
+    if (rect && rect.height > 0) {
+      return { x: rect.left + CARET_RADIUS, y: rect.top + rect.height / 2 };
+    }
+  }
+  return null;
+}
+
+function syncCaretElement(caretEl, visibleSpan, ghostSpan, tw, surface, wasShown) {
+  if (!caretEl) return false;
+  if (surface === "light" || surface === "dark") {
+    caretEl.setAttribute("data-surface", surface);
+  } else {
+    caretEl.removeAttribute("data-surface");
+  }
+  const pos = measureCaretPosition(visibleSpan, ghostSpan, tw);
+  if (!pos) return wasShown;
+  const cx = clamp(pos.x - CARET_RADIUS, 2, window.innerWidth - CARET_RADIUS * 2 - 2);
+  const cy = clamp(pos.y - CARET_RADIUS, 2, window.innerHeight - CARET_RADIUS * 2 - 2);
+  if (!wasShown) {
+    caretEl.hidden = false;
+    caretEl.classList.add("is-instant");
+    caretEl.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+    void caretEl.offsetWidth;
+    caretEl.classList.remove("is-instant");
+    caretEl.classList.add("is-visible");
+    return true;
+  }
+  caretEl.hidden = false;
+  caretEl.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0)`;
+  caretEl.classList.add("is-visible");
+  return true;
+}
+
+function fadeOutCaret(caretEl, onHidden) {
+  if (!caretEl) return 0;
+  caretEl.classList.remove("is-visible");
+  return setTimeout(() => {
+    caretEl.hidden = true;
+    if (onHidden) onHidden();
+  }, prefersReducedMotion() ? 10 : 260);
+}
+
+function hideCaretImmediately(caretEl) {
+  if (!caretEl) return;
+  caretEl.classList.remove("is-visible");
+  caretEl.hidden = true;
+}
+
+/* ---- Shared rAF typewriter loop (runs only while at least one reply is revealing) ---- */
+
+function scheduleTypewriterTick() {
+  if (twRafId) return;
+  twLastTs = 0;
+  twRafId = requestAnimationFrame(runTypewriterFrame);
+}
+
+function runTypewriterFrame(ts) {
+  twRafId = 0;
+  const elapsed = twLastTs ? Math.max(4, ts - twLastTs) : 16;
+  twLastTs = ts;
+
+  let needsMore = false;
+
+  // 1. Floating reply typewriter
+  if (replyState.visible && !replyTw.aborted && !replyTw.completed && replyTw.graphemes.length > 0) {
+    const step = ReplyState.stepTypewriter(replyTw, elapsed);
+    if (step.changed || !replyCaretShown) {
+      replyVisibleEl.textContent = step.visibleText;
+      replyGhostEl.textContent = step.remainingText;
+      if (step.typing && !prefersReducedMotion()) {
+        clearTimeout(replyCaretHideTimer);
+        replyCaretHideTimer = 0;
+        replyCaretShown = syncCaretElement(
+          replyCaretEl,
+          replyVisibleEl,
+          replyGhostEl,
+          replyTw,
+          replyState.surface,
+          replyCaretShown,
+        );
+      }
+    }
+    if (step.completedNow) {
+      finishFloatingAfterTypewriter(step.autoFadeMs);
+    } else if (replyTw.visibleCount < replyTw.graphemes.length) {
+      needsMore = true;
+    }
+  }
+
+  // 2. Anchored replies typewriters
+  for (const entry of anchoredEntries.values()) {
+    if (entry.tw.aborted || entry.tw.completed || entry.tw.graphemes.length === 0) continue;
+    const step = ReplyState.stepTypewriter(entry.tw, elapsed);
+    if (step.changed || !entry.caretShown) {
+      entry.visibleSpan.textContent = step.visibleText;
+      entry.ghostSpan.textContent = step.remainingText;
+      if (entry.el.hidden) {
+        entry.el.hidden = false;
+      }
+      if (!entry.connectorTriggered) {
+        triggerAnchoredConnectorDraw(entry);
+      }
+      if (step.typing && !prefersReducedMotion()) {
+        clearTimeout(entry.caretHideTimer);
+        entry.caretHideTimer = 0;
+        entry.caretShown = syncCaretElement(
+          entry.caretEl,
+          entry.visibleSpan,
+          entry.ghostSpan,
+          entry.tw,
+          entry.surface,
+          entry.caretShown,
+        );
+      }
+    }
+    if (step.completedNow) {
+      finishAnchoredAfterTypewriter(entry, step.autoFadeMs);
+    } else if (entry.tw.visibleCount < entry.tw.graphemes.length) {
+      needsMore = true;
+    }
+  }
+
+  if (needsMore) {
+    twRafId = requestAnimationFrame(runTypewriterFrame);
+  } else {
+    twLastTs = 0;
+  }
+}
+
+/* ---- Floating borderless reply ---- */
+
 function clearReplyTimers() {
   clearTimeout(replyFadeTimer);
   clearTimeout(replyHideTimer);
-  clearTimeout(replyPrevFadeTimer);
-  clearTimeout(replyPrevClearTimer);
-  clearTimeout(replyHoldTimer);
-  clearTimeout(replySwapAnimTimer);
+  clearTimeout(replyCaretHideTimer);
   replyFadeTimer = 0;
   replyHideTimer = 0;
-  replyPrevFadeTimer = 0;
-  replyPrevClearTimer = 0;
-  replyHoldTimer = 0;
-  replySwapAnimTimer = 0;
+  replyCaretHideTimer = 0;
 }
 
-function schedulePreviousFade() {
-  clearTimeout(replyPrevFadeTimer);
-  clearTimeout(replyPrevClearTimer);
-  replyPrevFadeTimer = 0;
-  replyPrevClearTimer = 0;
-  if (!replyState.previous || !replyPrevEl) return;
-  replyPrevEl.classList.remove("is-clearing");
-  replyPrevFadeTimer = setTimeout(() => {
-    if (!replyPrevEl || replyPrevEl.hidden) return;
-    replyPrevEl.classList.add("is-clearing");
-    replyPrevClearTimer = setTimeout(() => {
-      replyState = ReplyState.reduce(replyState, { type: "expire_previous" });
-      if (replyPrevEl) {
-        replyPrevEl.hidden = true;
-        replyPrevEl.classList.remove("is-clearing");
-        replyPrevEl.textContent = "";
-      }
-    }, ReplyState.PREV_CLEAR_ANIM_MS);
-  }, ReplyState.PREV_HOLD_MS);
+function finishFloatingAfterTypewriter(autoFadeMs) {
+  if (!replyOverlay || replyOverlay.hidden || !replyState.current.trim()) return;
+  clearTimeout(replyCaretHideTimer);
+  replyCaretHideTimer = fadeOutCaret(replyCaretEl, () => {
+    replyCaretShown = false;
+  });
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  const delay = Number.isFinite(autoFadeMs) ? Math.max(2500, autoFadeMs) : 6000;
+  replyFadeTimer = setTimeout(() => {
+    replyState = ReplyState.reduce(replyState, { type: "fade_out" });
+    replyOverlay.classList.add("is-fading");
+    replyHideTimer = setTimeout(() => {
+      clearReply();
+    }, 460);
+  }, delay);
 }
 
-function paintReplyOverlay(swapped) {
-  if (!replyOverlay || !replyTextEl) return;
+function renderReplyText({ delta, reset, surface }) {
+  if (!replyOverlay || !replyTextEl || !replyVisibleEl || !replyGhostEl) return;
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  clearTimeout(replyCaretHideTimer);
+  replyFadeTimer = 0;
+  replyHideTimer = 0;
+  replyCaretHideTimer = 0;
+
+  replyState = ReplyState.reduce(replyState, { type: "stream", delta, reset, surface });
   if (replyState.surface) {
     replyOverlay.setAttribute("data-surface", replyState.surface);
   } else {
     replyOverlay.removeAttribute("data-surface");
   }
   if (!replyState.visible || !replyState.current.trim()) {
-    replyOverlay.hidden = true;
-    replyOverlay.classList.remove("is-fading");
-    replyTextEl.textContent = "";
-    replyTextEl.classList.remove("is-long", "is-superseded", "is-swapping");
-    if (replyPrevEl) {
-      replyPrevEl.hidden = true;
-      replyPrevEl.classList.remove("is-clearing");
-      replyPrevEl.textContent = "";
-    }
+    clearReply();
     return;
   }
 
-  const trimmed = replyState.current.trim();
-  replyOverlay.classList.toggle("is-fading", replyState.fadingOut);
+  replyOverlay.classList.remove("is-fading");
+  replyTextEl.classList.toggle("is-long", replyState.current.trim().length > 160);
+  if (reset) {
+    replyTw = ReplyState.createTypewriter({
+      compact: false,
+      reducedMotion: prefersReducedMotion(),
+    });
+    replyCaretShown = false;
+    hideCaretImmediately(replyCaretEl);
+  }
+  ReplyState.enqueueTypewriter(replyTw, { delta, reset });
   replyOverlay.hidden = false;
-  replyTextEl.textContent = trimmed;
-  replyTextEl.classList.toggle("is-long", trimmed.length > 160);
-  replyTextEl.classList.toggle("is-superseded", replyState.superseded);
 
-  if (replyPrevEl) {
-    if (replyState.previous) {
-      replyPrevEl.textContent = replyState.previous;
-      replyPrevEl.hidden = false;
-    } else {
-      replyPrevEl.hidden = true;
-      replyPrevEl.classList.remove("is-clearing");
-      replyPrevEl.textContent = "";
-    }
+  if (prefersReducedMotion()) {
+    const full = replyTw.graphemes.join("");
+    replyVisibleEl.textContent = full;
+    replyGhostEl.textContent = "";
+    hideCaretImmediately(replyCaretEl);
+    replyCaretShown = false;
+    return;
   }
 
-  if (swapped) {
-    clearTimeout(replySwapAnimTimer);
-    replyTextEl.classList.remove("is-swapping");
-    void replyTextEl.offsetWidth;
-    replyTextEl.classList.add("is-swapping");
-    replySwapAnimTimer = setTimeout(() => {
-      replyTextEl.classList.remove("is-swapping");
-    }, 260);
-    schedulePreviousFade();
-  }
-}
-
-function renderReplyText({ delta, reset, surface }) {
-  if (!replyOverlay || !replyTextEl) return;
-  clearTimeout(replyFadeTimer);
-  clearTimeout(replyHideTimer);
-  clearTimeout(replyHoldTimer);
-  replyFadeTimer = 0;
-  replyHideTimer = 0;
-  replyHoldTimer = 0;
-
-  const prevSwapSeq = replyState.swapSeq;
-  replyState = ReplyState.reduce(replyState, { type: "stream", delta, reset, surface });
-  if (!replyState.visible) {
-    clearReplyTimers();
-  }
-  paintReplyOverlay(replyState.swapSeq !== prevSwapSeq);
-}
-
-function holdReply() {
-  if (!replyOverlay || !replyState.visible || !replyState.current.trim()) return;
-  clearTimeout(replyFadeTimer);
-  clearTimeout(replyHideTimer);
-  clearTimeout(replyHoldTimer);
-  replyFadeTimer = 0;
-  replyHideTimer = 0;
-  replyState = ReplyState.reduce(replyState, { type: "hold" });
-  paintReplyOverlay(false);
-  replyHoldTimer = setTimeout(() => {
-    if (replyState.superseded) {
-      finishReply({ auto_fade_ms: 2500 });
-    }
-  }, ReplyState.HOLD_TIMEOUT_MS);
+  // Paint initial ghost layout immediately so wrapping is locked before the first rAF tick.
+  replyVisibleEl.textContent = replyTw.graphemes.slice(0, replyTw.visibleCount).join("");
+  replyGhostEl.textContent = replyTw.graphemes.slice(replyTw.visibleCount).join("");
+  scheduleTypewriterTick();
 }
 
 function finishReply({ auto_fade_ms }) {
-  if (!replyOverlay || replyOverlay.hidden || !replyState.current.trim()) return;
-  clearTimeout(replyFadeTimer);
-  clearTimeout(replyHideTimer);
-  clearTimeout(replyHoldTimer);
-  const delay = Number.isFinite(auto_fade_ms) ? Math.max(2500, auto_fade_ms) : 6000;
-  replyFadeTimer = setTimeout(() => {
-    replyState = ReplyState.reduce(replyState, { type: "fade_out" });
-    replyOverlay.classList.add("is-fading");
-    replyHideTimer = setTimeout(() => {
-      clearReply();
-    }, 560);
-  }, delay);
+  if (!replyOverlay || !replyState.visible || !replyState.current.trim()) return;
+  const res = ReplyState.markTypewriterFinish(replyTw, auto_fade_ms);
+  if (res.readyToFinish) {
+    finishFloatingAfterTypewriter(res.autoFadeMs);
+  } else {
+    scheduleTypewriterTick();
+  }
 }
 
 function clearReply() {
   clearReplyTimers();
+  ReplyState.abortTypewriter(replyTw);
   replyState = ReplyState.reduce(replyState, { type: "clear" });
-  paintReplyOverlay(false);
+  replyCaretShown = false;
+  hideCaretImmediately(replyCaretEl);
+  if (replyOverlay) {
+    replyOverlay.hidden = true;
+    replyOverlay.classList.remove("is-fading");
+  }
+  if (replyVisibleEl) replyVisibleEl.textContent = "";
+  if (replyGhostEl) replyGhostEl.textContent = "";
+  replyTextEl?.classList.remove("is-long");
 }
 
-function updateAnchoredConnector(entry) {
-  if (!entry || !entry.connectorLine || !entry.el) return;
+/* ---- Element-anchored SkyDive replies ---- */
+
+function updateAnchoredConnectorGeometry(entry) {
+  if (!entry || !entry.connectorLine || !entry.el) return 0;
   const domBox = entry.el.getBoundingClientRect();
   const captionBox =
     domBox.width > 4 && domBox.height > 4
@@ -279,6 +451,55 @@ function updateAnchoredConnector(entry) {
     entry.connectorDot.setAttribute("cx", seg.x2.toFixed(1));
     entry.connectorDot.setAttribute("cy", seg.y2.toFixed(1));
   }
+  const len = Math.max(1, Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1));
+  entry.connectorLine.style.strokeDasharray = `${len.toFixed(1)}`;
+  if (!entry.connectorDrawn) {
+    entry.connectorLine.style.strokeDashoffset = `${len.toFixed(1)}`;
+  }
+  return len;
+}
+
+function triggerAnchoredConnectorDraw(entry) {
+  if (!entry || entry.connectorTriggered) return;
+  entry.connectorTriggered = true;
+  clearTimeout(entry.connectorTimer);
+  updateAnchoredConnectorGeometry(entry);
+  if (prefersReducedMotion()) {
+    entry.connectorLine.classList.add("is-visible", "is-drawn");
+    entry.connectorDot.classList.add("is-drawn");
+    entry.connectorDrawn = true;
+    return;
+  }
+  const delayMs = entry.compact ? 140 : 80;
+  entry.connectorTimer = setTimeout(() => {
+    if (!anchoredEntries.has(entry.id)) return;
+    updateAnchoredConnectorGeometry(entry);
+    entry.connectorLine.classList.add("is-visible");
+    // Flush stroke-dashoffset before transitioning to 0 so the stroke visibly draws toward target.
+    void entry.connectorLine.getBoundingClientRect();
+    entry.connectorLine.classList.add("is-drawn");
+    entry.connectorDot.classList.add("is-drawn");
+    entry.connectorDrawn = true;
+  }, delayMs);
+}
+
+function finishAnchoredAfterTypewriter(entry, autoFadeMs) {
+  if (!entry || !anchoredEntries.has(entry.id)) return;
+  clearTimeout(entry.caretHideTimer);
+  entry.caretHideTimer = fadeOutCaret(entry.caretEl, () => {
+    entry.caretShown = false;
+  });
+  if (!entry.rawText.trim()) {
+    dismissAnchoredReply(entry.id, false);
+    return;
+  }
+  updateAnchoredConnectorGeometry(entry);
+  clearTimeout(entry.fadeTimer);
+  clearTimeout(entry.removeTimer);
+  const delay = Number.isFinite(autoFadeMs) ? Math.max(12000, autoFadeMs) : 12000;
+  entry.fadeTimer = setTimeout(() => {
+    dismissAnchoredReply(entry.id, true);
+  }, delay);
 }
 
 function dismissAnchoredReply(id, animate = true) {
@@ -286,11 +507,16 @@ function dismissAnchoredReply(id, animate = true) {
   if (!entry) return;
   clearTimeout(entry.fadeTimer);
   clearTimeout(entry.removeTimer);
+  clearTimeout(entry.connectorTimer);
+  clearTimeout(entry.caretHideTimer);
+  ReplyState.abortTypewriter(entry.tw);
+  hideCaretImmediately(entry.caretEl);
   anchoredEntries.delete(id);
 
   const cleanup = () => {
     entry.svgGroup?.remove();
     entry.el?.remove();
+    entry.caretEl?.remove();
   };
   if (!animate) {
     cleanup();
@@ -305,28 +531,44 @@ function startAnchoredReply({ id, display_id, rect, style, color, surface, initi
   if (!id || !rect || !anchoredRoot) return;
   const accent = color || "#38BDF8";
   const compact = style === "compact_pointer";
+  const initialTrimmed = typeof initial_text === "string" ? initial_text.trim() : "";
 
   const existing = anchoredEntries.get(id);
   if (existing) {
     // In-place update at the same target: preserve locked position & wrapping, reset timers.
     clearTimeout(existing.fadeTimer);
     clearTimeout(existing.removeTimer);
+    clearTimeout(existing.caretHideTimer);
     existing.fadeTimer = 0;
     existing.removeTimer = 0;
+    existing.caretHideTimer = 0;
     existing.svgGroup?.classList.remove("is-fading");
     existing.el?.classList.remove("is-fading");
     if (surface === "light" || surface === "dark") {
       existing.surface = surface;
       existing.el.setAttribute("data-surface", surface);
     }
-    existing.streaming = Boolean(streaming);
-    if (typeof initial_text === "string" && initial_text.trim()) {
-      existing.rawText = initial_text.trim();
-      existing.textSpan.textContent = existing.rawText;
+    if (initialTrimmed) {
+      existing.rawText = initialTrimmed;
+      existing.tw = ReplyState.createTypewriter({
+        compact: existing.compact,
+        reducedMotion: prefersReducedMotion(),
+      });
+      ReplyState.enqueueTypewriter(existing.tw, { delta: initialTrimmed, reset: true });
+      existing.caretShown = false;
+      hideCaretImmediately(existing.caretEl);
       existing.el.hidden = false;
+      existing.visibleSpan.textContent = existing.tw.graphemes.slice(0, existing.tw.visibleCount).join("");
+      existing.ghostSpan.textContent = existing.tw.graphemes.slice(existing.tw.visibleCount).join("");
+      if (!existing.connectorTriggered) {
+        triggerAnchoredConnectorDraw(existing);
+      } else {
+        updateAnchoredConnectorGeometry(existing);
+      }
+      if (!prefersReducedMotion()) {
+        scheduleTypewriterTick();
+      }
     }
-    existing.dotEl.hidden = !existing.streaming;
-    updateAnchoredConnector(existing);
     return;
   }
 
@@ -350,7 +592,7 @@ function startAnchoredReply({ id, display_id, rect, style, color, surface, initi
     avoidRects,
   });
 
-  // Build unified SVG group (soft accent around target + crisp connector line + endpoint dot).
+  // Build unified SVG group (soft accent around target + animated connector line + endpoint dot).
   const g = createSvgEl("g", { class: "anchored-group" });
   g.style.setProperty("--accent", accent);
 
@@ -362,7 +604,7 @@ function startAnchoredReply({ id, display_id, rect, style, color, surface, initi
   const rx = Math.min(compact ? 7 : 10, Math.min(aw, ah) / 4);
 
   const accentRect = createSvgEl("rect", {
-    class: "anchored-target-accent",
+    class: `anchored-target-accent${compact ? " is-compact" : ""}`,
     x: ax,
     y: ay,
     width: aw,
@@ -377,7 +619,7 @@ function startAnchoredReply({ id, display_id, rect, style, color, surface, initi
   });
   const connectorDot = createSvgEl("circle", {
     class: "anchored-connector-dot",
-    r: compact ? 3 : 2.5,
+    r: compact ? 2.8 : 2.4,
     fill: accent,
   });
   g.appendChild(accentRect);
@@ -385,7 +627,7 @@ function startAnchoredReply({ id, display_id, rect, style, color, surface, initi
   g.appendChild(connectorDot);
   svg.appendChild(g);
 
-  // Build locked caption container (pure textContent + inline luminous typing dot).
+  // Build borderless locked-origin caption container (textContent-only visible + ghost spans).
   const el = document.createElement("div");
   el.className = `anchored-reply${compact ? " is-compact" : ""}`;
   el.style.setProperty("--accent", accent);
@@ -399,86 +641,144 @@ function startAnchoredReply({ id, display_id, rect, style, color, surface, initi
   const textSpan = document.createElement("span");
   textSpan.className = "anchored-reply-text";
   textSpan.setAttribute("dir", "auto");
-  const initialTrimmed = typeof initial_text === "string" ? initial_text.trim() : "";
-  textSpan.textContent = initialTrimmed;
 
-  const dotEl = document.createElement("span");
-  dotEl.className = "reply-typing-dot";
-  dotEl.setAttribute("aria-hidden", "true");
-  dotEl.hidden = !streaming;
+  const visibleSpan = document.createElement("span");
+  visibleSpan.className = "tw-visible";
+  const ghostSpan = document.createElement("span");
+  ghostSpan.className = "tw-ghost";
+  ghostSpan.setAttribute("aria-hidden", "true");
 
+  textSpan.appendChild(visibleSpan);
+  textSpan.appendChild(ghostSpan);
   el.appendChild(textSpan);
-  el.appendChild(dotEl);
-  el.hidden = !initialTrimmed && !streaming;
+  el.hidden = !initialTrimmed;
   anchoredRoot.appendChild(el);
+
+  const caretEl = document.createElement("div");
+  caretEl.className = "typing-caret";
+  caretEl.hidden = true;
+  if (surface === "light" || surface === "dark") {
+    caretEl.setAttribute("data-surface", surface);
+  }
+  caretLayer?.appendChild(caretEl);
+
+  const tw = ReplyState.createTypewriter({
+    compact,
+    reducedMotion: prefersReducedMotion(),
+  });
 
   const entry = {
     id,
     displayId: display_id,
     target: rect,
     style,
+    compact,
     color: accent,
     surface: surface || null,
     placement,
     el,
     textSpan,
-    dotEl,
+    visibleSpan,
+    ghostSpan,
+    caretEl,
+    caretShown: false,
     svgGroup: g,
     connectorLine,
     connectorDot,
+    connectorTriggered: false,
+    connectorDrawn: false,
+    connectorTimer: 0,
     rawText: initialTrimmed,
-    streaming: Boolean(streaming),
+    tw,
     fadeTimer: 0,
     removeTimer: 0,
+    caretHideTimer: 0,
   };
   anchoredEntries.set(id, entry);
-  updateAnchoredConnector(entry);
+
+  if (initialTrimmed) {
+    ReplyState.enqueueTypewriter(entry.tw, { delta: initialTrimmed, reset: true });
+    entry.visibleSpan.textContent = entry.tw.graphemes.slice(0, entry.tw.visibleCount).join("");
+    entry.ghostSpan.textContent = entry.tw.graphemes.slice(entry.tw.visibleCount).join("");
+    triggerAnchoredConnectorDraw(entry);
+    if (!prefersReducedMotion() && (streaming || entry.tw.visibleCount < entry.tw.graphemes.length)) {
+      scheduleTypewriterTick();
+    }
+  }
 }
 
-function streamAnchoredReplyDelta({ id, delta, reset, streaming }) {
+function streamAnchoredReplyDelta({ id, delta, reset }) {
   const entry = anchoredEntries.get(id);
   if (!entry) return;
+  const raw = typeof delta === "string" ? delta : "";
+  if (!raw || (reset && !raw.trim())) return;
+
   clearTimeout(entry.fadeTimer);
   clearTimeout(entry.removeTimer);
+  clearTimeout(entry.caretHideTimer);
   entry.fadeTimer = 0;
   entry.removeTimer = 0;
+  entry.caretHideTimer = 0;
   entry.svgGroup?.classList.remove("is-fading");
   entry.el?.classList.remove("is-fading");
 
   if (reset) {
-    entry.rawText = typeof delta === "string" ? delta : "";
-  } else if (typeof delta === "string") {
-    entry.rawText += delta;
+    entry.rawText = raw.trim();
+    entry.tw = ReplyState.createTypewriter({
+      compact: entry.compact && entry.rawText.length <= 24 && !entry.rawText.includes("\n"),
+      reducedMotion: prefersReducedMotion(),
+    });
+    entry.caretShown = false;
+    hideCaretImmediately(entry.caretEl);
+  } else {
+    entry.rawText += raw;
   }
+
   const trimmed = entry.rawText.trim();
-  entry.streaming = Boolean(streaming);
-  entry.textSpan.textContent = trimmed;
-  entry.dotEl.hidden = !entry.streaming;
-  entry.el.hidden = !trimmed && !entry.streaming;
-  // Promote compact style to multi-line readable style only if text clearly becomes multi-line.
+  if (!trimmed) return;
   if (trimmed.length > 36 || trimmed.includes("\n")) {
     entry.el.classList.remove("is-compact");
+    entry.compact = false;
+    entry.tw.compact = false;
   }
-  updateAnchoredConnector(entry);
+
+  ReplyState.enqueueTypewriter(entry.tw, { delta: reset ? trimmed : raw, reset });
+  entry.el.hidden = false;
+  entry.visibleSpan.textContent = entry.tw.graphemes.slice(0, entry.tw.visibleCount).join("");
+  entry.ghostSpan.textContent = entry.tw.graphemes.slice(entry.tw.visibleCount).join("");
+
+  if (!entry.connectorTriggered) {
+    triggerAnchoredConnectorDraw(entry);
+  } else {
+    updateAnchoredConnectorGeometry(entry);
+  }
+
+  if (prefersReducedMotion()) {
+    entry.visibleSpan.textContent = entry.tw.graphemes.join("");
+    entry.ghostSpan.textContent = "";
+    hideCaretImmediately(entry.caretEl);
+    entry.caretShown = false;
+    return;
+  }
+  scheduleTypewriterTick();
 }
 
 function finishAnchoredReply({ id, auto_fade_ms }) {
   const entry = anchoredEntries.get(id);
   if (!entry) return;
-  entry.streaming = false;
-  entry.dotEl.hidden = true;
   if (!entry.rawText.trim()) {
     dismissAnchoredReply(id, false);
     return;
   }
-  updateAnchoredConnector(entry);
-  clearTimeout(entry.fadeTimer);
-  clearTimeout(entry.removeTimer);
-  const delay = Number.isFinite(auto_fade_ms) ? Math.max(12000, auto_fade_ms) : 12000;
-  entry.fadeTimer = setTimeout(() => {
-    dismissAnchoredReply(id, true);
-  }, delay);
+  const res = ReplyState.markTypewriterFinish(entry.tw, auto_fade_ms);
+  if (res.readyToFinish) {
+    finishAnchoredAfterTypewriter(entry, res.autoFadeMs);
+  } else {
+    scheduleTypewriterTick();
+  }
 }
+
+/* ---- Existing highlight / callout / preview / steps renderers ---- */
 
 function placeEdgeClampedBadge(el, rect, preferAbove = true) {
   const vw = window.innerWidth;
@@ -593,7 +893,6 @@ function renderCallout({ id, rect, text, color, ttl_ms }) {
 
   const placed = placeEdgeClampedBadge(calloutEl, { x, y, width: w, height: h }, true);
 
-  // Draw crisp directional arrow from callout badge edge to the target control edge.
   const startX = placed.left + placed.width / 2;
   const startY = placed.placedAbove ? placed.top + placed.height : placed.top;
   const endX = clamp(startX, x + 6, x + w - 6);
@@ -670,7 +969,6 @@ function renderActionPreview({ id, kind, from, to, label, color, ttl_ms }) {
     g.appendChild(outer);
     g.appendChild(inner);
   } else {
-    // Safe read-navigation 0ms click ripple
     const ripple = createSvgEl("circle", {
       class: "preview-ripple",
       cx: from.x,
@@ -806,9 +1104,6 @@ listen("chief:overlay", ({ payload }) => {
       break;
     case "reply_text":
       renderReplyText(payload);
-      break;
-    case "reply_hold":
-      holdReply();
       break;
     case "reply_finish":
       finishReply(payload);
