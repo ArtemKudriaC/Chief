@@ -6,6 +6,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 const svg = document.getElementById("overlay-svg");
 const labelsRoot = document.getElementById("overlay-labels");
+const anchoredRoot = document.getElementById("anchored-replies");
 const replyOverlay = document.getElementById("reply-overlay");
 const replyPrevEl = document.getElementById("reply-prev");
 const replyTextEl = document.getElementById("reply-text");
@@ -13,6 +14,7 @@ const cursorEl = document.getElementById("chief-cursor");
 const cursorSvg = cursorEl?.querySelector(".chief-cursor-svg");
 const cursorPulse = document.getElementById("chief-cursor-pulse");
 const active = new Map();
+const anchoredEntries = new Map();
 const ReplyState = window.ChiefReplyOverlay;
 
 // Hotspot (5.5, 5.0) in viewBox="0 0 28 28" scaled to 24×24 pt rendered SVG.
@@ -64,8 +66,12 @@ function clearAll() {
   for (const id of [...active.keys()]) {
     removeEntry(id, false);
   }
+  for (const id of [...anchoredEntries.keys()]) {
+    dismissAnchoredReply(id, false);
+  }
   svg.replaceChildren();
   labelsRoot.replaceChildren();
+  anchoredRoot?.replaceChildren();
   hideCursor(false);
   clearReply();
 }
@@ -255,6 +261,223 @@ function clearReply() {
   clearReplyTimers();
   replyState = ReplyState.reduce(replyState, { type: "clear" });
   paintReplyOverlay(false);
+}
+
+function updateAnchoredConnector(entry) {
+  if (!entry || !entry.connectorLine || !entry.el) return;
+  const domBox = entry.el.getBoundingClientRect();
+  const captionBox =
+    domBox.width > 4 && domBox.height > 4
+      ? { x: domBox.left, y: domBox.top, width: domBox.width, height: domBox.height }
+      : entry.placement.boxRect;
+  const seg = ReplyState.computeConnectorLine(entry.target, captionBox, entry.placement.side);
+  entry.connectorLine.setAttribute("x1", seg.x1.toFixed(1));
+  entry.connectorLine.setAttribute("y1", seg.y1.toFixed(1));
+  entry.connectorLine.setAttribute("x2", seg.x2.toFixed(1));
+  entry.connectorLine.setAttribute("y2", seg.y2.toFixed(1));
+  if (entry.connectorDot) {
+    entry.connectorDot.setAttribute("cx", seg.x2.toFixed(1));
+    entry.connectorDot.setAttribute("cy", seg.y2.toFixed(1));
+  }
+}
+
+function dismissAnchoredReply(id, animate = true) {
+  const entry = anchoredEntries.get(id);
+  if (!entry) return;
+  clearTimeout(entry.fadeTimer);
+  clearTimeout(entry.removeTimer);
+  anchoredEntries.delete(id);
+
+  const cleanup = () => {
+    entry.svgGroup?.remove();
+    entry.el?.remove();
+  };
+  if (!animate) {
+    cleanup();
+    return;
+  }
+  entry.svgGroup?.classList.add("is-fading");
+  entry.el?.classList.add("is-fading");
+  entry.removeTimer = setTimeout(cleanup, 440);
+}
+
+function startAnchoredReply({ id, display_id, rect, style, color, surface, initial_text, streaming }) {
+  if (!id || !rect || !anchoredRoot) return;
+  const accent = color || "#38BDF8";
+  const compact = style === "compact_pointer";
+
+  const existing = anchoredEntries.get(id);
+  if (existing) {
+    // In-place update at the same target: preserve locked position & wrapping, reset timers.
+    clearTimeout(existing.fadeTimer);
+    clearTimeout(existing.removeTimer);
+    existing.fadeTimer = 0;
+    existing.removeTimer = 0;
+    existing.svgGroup?.classList.remove("is-fading");
+    existing.el?.classList.remove("is-fading");
+    if (surface === "light" || surface === "dark") {
+      existing.surface = surface;
+      existing.el.setAttribute("data-surface", surface);
+    }
+    existing.streaming = Boolean(streaming);
+    if (typeof initial_text === "string" && initial_text.trim()) {
+      existing.rawText = initial_text.trim();
+      existing.textSpan.textContent = existing.rawText;
+      existing.el.hidden = false;
+    }
+    existing.dotEl.hidden = !existing.streaming;
+    updateAnchoredConnector(existing);
+    return;
+  }
+
+  // Avoid overlapping any other active anchored captions on this display.
+  const avoidRects = [];
+  for (const other of anchoredEntries.values()) {
+    if (other.el && !other.el.hidden) {
+      const r = other.el.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {
+        avoidRects.push({ x: r.left, y: r.top, width: r.width, height: r.height });
+        continue;
+      }
+    }
+    avoidRects.push(other.placement.boxRect);
+  }
+
+  const placement = ReplyState.chooseAnchoredPlacement({
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+    target: rect,
+    compact,
+    avoidRects,
+  });
+
+  // Build unified SVG group (soft accent around target + crisp connector line + endpoint dot).
+  const g = createSvgEl("g", { class: "anchored-group" });
+  g.style.setProperty("--accent", accent);
+
+  const pad = compact ? 3 : 4;
+  const ax = Math.max(1, rect.x - pad);
+  const ay = Math.max(1, rect.y - pad);
+  const aw = Math.max(12, rect.width + pad * 2);
+  const ah = Math.max(12, rect.height + pad * 2);
+  const rx = Math.min(compact ? 7 : 10, Math.min(aw, ah) / 4);
+
+  const accentRect = createSvgEl("rect", {
+    class: "anchored-target-accent",
+    x: ax,
+    y: ay,
+    width: aw,
+    height: ah,
+    rx,
+    fill: accent,
+    stroke: accent,
+  });
+  const connectorLine = createSvgEl("line", {
+    class: "anchored-connector",
+    stroke: accent,
+  });
+  const connectorDot = createSvgEl("circle", {
+    class: "anchored-connector-dot",
+    r: compact ? 3 : 2.5,
+    fill: accent,
+  });
+  g.appendChild(accentRect);
+  g.appendChild(connectorLine);
+  g.appendChild(connectorDot);
+  svg.appendChild(g);
+
+  // Build locked caption container (pure textContent + inline luminous typing dot).
+  const el = document.createElement("div");
+  el.className = `anchored-reply${compact ? " is-compact" : ""}`;
+  el.style.setProperty("--accent", accent);
+  el.style.left = `${placement.left}px`;
+  el.style.top = `${placement.top}px`;
+  el.style.maxWidth = `${placement.maxWidth}px`;
+  if (surface === "light" || surface === "dark") {
+    el.setAttribute("data-surface", surface);
+  }
+
+  const textSpan = document.createElement("span");
+  textSpan.className = "anchored-reply-text";
+  textSpan.setAttribute("dir", "auto");
+  const initialTrimmed = typeof initial_text === "string" ? initial_text.trim() : "";
+  textSpan.textContent = initialTrimmed;
+
+  const dotEl = document.createElement("span");
+  dotEl.className = "reply-typing-dot";
+  dotEl.setAttribute("aria-hidden", "true");
+  dotEl.hidden = !streaming;
+
+  el.appendChild(textSpan);
+  el.appendChild(dotEl);
+  el.hidden = !initialTrimmed && !streaming;
+  anchoredRoot.appendChild(el);
+
+  const entry = {
+    id,
+    displayId: display_id,
+    target: rect,
+    style,
+    color: accent,
+    surface: surface || null,
+    placement,
+    el,
+    textSpan,
+    dotEl,
+    svgGroup: g,
+    connectorLine,
+    connectorDot,
+    rawText: initialTrimmed,
+    streaming: Boolean(streaming),
+    fadeTimer: 0,
+    removeTimer: 0,
+  };
+  anchoredEntries.set(id, entry);
+  updateAnchoredConnector(entry);
+}
+
+function streamAnchoredReplyDelta({ id, delta, reset, streaming }) {
+  const entry = anchoredEntries.get(id);
+  if (!entry) return;
+  clearTimeout(entry.fadeTimer);
+  clearTimeout(entry.removeTimer);
+  entry.fadeTimer = 0;
+  entry.removeTimer = 0;
+  entry.svgGroup?.classList.remove("is-fading");
+  entry.el?.classList.remove("is-fading");
+
+  if (reset) {
+    entry.rawText = typeof delta === "string" ? delta : "";
+  } else if (typeof delta === "string") {
+    entry.rawText += delta;
+  }
+  const trimmed = entry.rawText.trim();
+  entry.streaming = Boolean(streaming);
+  entry.textSpan.textContent = trimmed;
+  entry.dotEl.hidden = !entry.streaming;
+  entry.el.hidden = !trimmed && !entry.streaming;
+  // Promote compact style to multi-line readable style only if text clearly becomes multi-line.
+  if (trimmed.length > 36 || trimmed.includes("\n")) {
+    entry.el.classList.remove("is-compact");
+  }
+  updateAnchoredConnector(entry);
+}
+
+function finishAnchoredReply({ id, auto_fade_ms }) {
+  const entry = anchoredEntries.get(id);
+  if (!entry) return;
+  entry.streaming = false;
+  entry.dotEl.hidden = true;
+  if (!entry.rawText.trim()) {
+    dismissAnchoredReply(id, false);
+    return;
+  }
+  updateAnchoredConnector(entry);
+  clearTimeout(entry.fadeTimer);
+  clearTimeout(entry.removeTimer);
+  const delay = Number.isFinite(auto_fade_ms) ? Math.max(12000, auto_fade_ms) : 12000;
+  entry.fadeTimer = setTimeout(() => {
+    dismissAnchoredReply(id, true);
+  }, delay);
 }
 
 function placeEdgeClampedBadge(el, rect, preferAbove = true) {
@@ -592,6 +815,18 @@ listen("chief:overlay", ({ payload }) => {
       break;
     case "reply_clear":
       clearReply();
+      break;
+    case "anchored_reply_start":
+      startAnchoredReply(payload);
+      break;
+    case "anchored_reply_delta":
+      streamAnchoredReplyDelta(payload);
+      break;
+    case "anchored_reply_finish":
+      finishAnchoredReply(payload);
+      break;
+    case "anchored_reply_dismiss":
+      dismissAnchoredReply(payload.id, true);
       break;
     case "clear":
       clearAll();

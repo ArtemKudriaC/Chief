@@ -201,7 +201,54 @@ test("SkyDive reply overlay smoothly transitions mid-turn updates without keepin
 test("overlay.css ships adaptive frosted light theme for bright screens and light macOS", () => {
   const css = fs.readFileSync(path.join(__dirname, "overlay.css"), "utf8");
   assert.match(css, /\.reply-overlay\[data-surface="light"\]/);
+  assert.match(css, /\.anchored-reply\[data-surface="light"\]/);
   assert.match(css, /@media\s*\(prefers-color-scheme:\s*light\)/);
   assert.match(css, /\.reply-prev\.is-clearing/);
   assert.match(css, /\.reply-text\.is-superseded/);
+  assert.match(css, /\.reply-typing-dot/);
+});
+
+test("anchored placement picks clear side around menu-bar clock, Safari weather block, and second concurrent annotation", () => {
+  const viewport = { width: 1512, height: 982 };
+
+  // 1. Menu-bar clock at top-right -> below and shifted left, never covering clock, menu bar, or Chief pill.
+  const clock = { x: 1384, y: 4, width: 112, height: 24 };
+  const clockPlace = replyOverlay.chooseAnchoredPlacement({
+    viewport,
+    target: clock,
+    compact: true,
+    avoidRects: [],
+  });
+  assert.equal(clockPlace.side, "below");
+  assert.ok(clockPlace.top >= 40, `below menu bar: got top=${clockPlace.top}`);
+  assert.ok(clockPlace.left < clock.x, "shifted slightly left of top-right clock");
+  assert.equal(clockPlace.overlap, 0);
+
+  // Connector line stops cleanly outside the clock rect so digits remain unobstructed.
+  const seg = replyOverlay.computeConnectorLine(clock, clockPlace.boxRect, clockPlace.side);
+  assert.ok(seg.y2 >= clock.y + clock.height + 3, "line stops below clock digits");
+
+  // 2. Safari weather block on left-center -> right side with locked maxWidth, zero overlap.
+  const weather = { x: 220, y: 200, width: 320, height: 260 };
+  const weatherPlace = replyOverlay.chooseAnchoredPlacement({
+    viewport,
+    target: weather,
+    compact: false,
+    avoidRects: [clockPlace.boxRect],
+  });
+  assert.equal(weatherPlace.side, "right");
+  assert.ok(weatherPlace.left >= weather.x + weather.width + 12);
+  assert.equal(weatherPlace.overlap, 0);
+
+  // 3. Target hugged against the right edge -> flips to left side without overlapping target.
+  const rightCard = { x: 1200, y: 320, width: 280, height: 180 };
+  const leftPlace = replyOverlay.chooseAnchoredPlacement({
+    viewport,
+    target: rightCard,
+    compact: false,
+    avoidRects: [],
+  });
+  assert.equal(leftPlace.side, "left");
+  assert.ok(leftPlace.left + leftPlace.boxRect.width <= rightCard.x - 10);
+  assert.equal(leftPlace.overlap, 0);
 });

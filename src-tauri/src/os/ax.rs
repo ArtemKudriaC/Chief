@@ -1544,6 +1544,89 @@ pub fn ax_menu_invoke(pid: i32, path: &[String]) -> Result<String> {
     }
 }
 
+/// Returns `true` when AX metadata belongs to the macOS menu-bar system clock item.
+pub fn is_clock_menu_item(identifier: &str, description: &str, title: &str, value: &str) -> bool {
+    let id_lower = identifier.trim().to_ascii_lowercase();
+    if id_lower.contains("clock") {
+        return true;
+    }
+    for field in [description, title, value] {
+        let lower = field.trim().to_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower.contains("clock")
+            || lower.contains("часы")
+            || lower.contains("date and time")
+            || lower.contains("дата и время")
+            || contains_clock_time_token(&lower)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `text` contains a `HH:MM` or `H:MM` clock token (0..=23 : 00..=59).
+pub fn contains_clock_time_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b':' || i == 0 || i + 2 >= bytes.len() {
+            continue;
+        }
+        let m1 = bytes[i + 1];
+        let m2 = bytes[i + 2];
+        if !m1.is_ascii_digit() || !m2.is_ascii_digit() {
+            continue;
+        }
+        let min = (m1 - b'0') * 10 + (m2 - b'0');
+        if min > 59 {
+            continue;
+        }
+        let h2 = bytes[i - 1];
+        if !h2.is_ascii_digit() {
+            continue;
+        }
+        let hour = if i >= 2 && bytes[i - 2].is_ascii_digit() {
+            (bytes[i - 2] - b'0') * 10 + (h2 - b'0')
+        } else {
+            h2 - b'0'
+        };
+        if hour <= 23 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that a candidate clock rect actually sits visibly inside `display`'s top menu bar.
+pub fn is_valid_menu_bar_clock_rect(rect: ScreenRect, display: ScreenRect) -> bool {
+    rect.is_valid()
+        && rect.width >= 18.0
+        && rect.width <= 320.0
+        && rect.height >= 12.0
+        && rect.height <= 46.0
+        && rect.x >= display.x - 2.0
+        && rect.right() <= display.right() + 2.0
+        && rect.y >= display.y - 2.0
+        && rect.bottom() <= display.y + 48.0
+}
+
+/// Locates the visible macOS menu-bar system clock on `display_bounds` via Accessibility APIs
+/// (`ControlCenter` / `SystemUIServer` `AXExtrasMenuBar` + top-right hit-test fallback).
+/// Returns `None` when the menu bar is auto-hidden or the clock rect cannot be verified.
+pub fn locate_menu_bar_clock_ax(display_bounds: ScreenRect) -> Option<ScreenRect> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::locate_menu_bar_clock_ax(display_bounds)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display_bounds;
+        None
+    }
+}
+
 /// Queries the UI element directly under global logical screen coordinates `(x, y)` via
 /// `AXUIElementCopyElementAtPosition` (used by Pre-Click Drift Guard).
 pub fn ax_element_at_point(x: f64, y: f64) -> Option<FocusedElementInfo> {
@@ -2505,6 +2588,118 @@ pub mod macos_impl {
             }
 
             best_splitter_right.or(best_scroll_x)
+        }
+    }
+
+    pub fn locate_menu_bar_clock_ax(display_bounds: ScreenRect) -> Option<ScreenRect> {
+        let mut candidate_pids: Vec<i32> = Vec::new();
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if ws.is_null() {
+                return;
+            }
+            let apps: *mut NSArray<AnyObject> = msg_send![ws, runningApplications];
+            if apps.is_null() {
+                return;
+            }
+            for app in (&*apps).iter() {
+                let bundle: *mut NSString = msg_send![&*app, bundleIdentifier];
+                let Some(bid) = bundle.as_ref().map(ToString::to_string) else {
+                    continue;
+                };
+                if bid == "com.apple.controlcenter" || bid == "com.apple.systemuiserver" {
+                    let pid: i32 = msg_send![&*app, processIdentifier];
+                    if pid > 0 && !candidate_pids.contains(&pid) {
+                        candidate_pids.push(pid);
+                    }
+                }
+            }
+        });
+
+        unsafe {
+            let mut best: Option<ScreenRect> = None;
+            for pid in candidate_pids {
+                let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
+                    continue;
+                };
+                AXUIElementSetMessagingTimeout(app_el.as_ptr(), 0.12);
+                for bar_attr in ["AXExtrasMenuBar", "AXMenuBar"] {
+                    let Some(bar) = ax_copy_attr(app_el.as_ptr(), bar_attr) else {
+                        continue;
+                    };
+                    let Some(children) = ax_copy_attr(bar.as_ptr(), "AXChildren") else {
+                        continue;
+                    };
+                    if CFGetTypeID(children.as_ptr()) != CFArrayGetTypeID() {
+                        continue;
+                    }
+                    let count = CFArrayGetCount(children.as_ptr()).min(48);
+                    for i in 0..count {
+                        let child = CFArrayGetValueAtIndex(children.as_ptr(), i);
+                        if child.is_null() || CFGetTypeID(child) != AXUIElementGetTypeID() {
+                            continue;
+                        }
+                        let Some(rect) = ax_element_rect_min(child, 6.0) else {
+                            continue;
+                        };
+                        if !is_valid_menu_bar_clock_rect(rect, display_bounds) {
+                            continue;
+                        }
+                        let identifier = ax_string_attr(child, "AXIdentifier").unwrap_or_default();
+                        let description =
+                            ax_string_attr(child, "AXDescription").unwrap_or_default();
+                        let title = ax_string_attr(child, "AXTitle").unwrap_or_default();
+                        let value = ax_string_attr(child, "AXValue").unwrap_or_default();
+                        if is_clock_menu_item(&identifier, &description, &title, &value) {
+                            // Prefer the rightmost matching clock item on this display.
+                            if best.is_none_or(|prev| rect.x > prev.x) {
+                                best = Some(rect);
+                            }
+                        }
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+
+            // Secondary-display fallback: probe the top-right menu-bar strip directly via
+            // system-wide AX hit-test (never moves the mouse).
+            let sys = CfRef::wrap_owned(AXUIElementCreateSystemWide())?;
+            AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.08);
+            let probe_y = (display_bounds.y + 12.0) as f32;
+            for offset in [32.0, 72.0, 118.0] {
+                let probe_x = (display_bounds.right() - offset).max(display_bounds.x + 12.0) as f32;
+                let mut hit: CFTypeRef = std::ptr::null();
+                if AXUIElementCopyElementAtPosition(sys.as_ptr(), probe_x, probe_y, &mut hit)
+                    != K_AX_ERROR_SUCCESS
+                    || hit.is_null()
+                {
+                    continue;
+                }
+                let Some(hit_ref) = CfRef::wrap_owned(hit) else {
+                    continue;
+                };
+                let role = ax_string_attr(hit_ref.as_ptr(), "AXRole").unwrap_or_default();
+                if role != "AXMenuBarItem" {
+                    continue;
+                }
+                let Some(rect) = ax_element_rect_min(hit_ref.as_ptr(), 6.0) else {
+                    continue;
+                };
+                if !is_valid_menu_bar_clock_rect(rect, display_bounds) {
+                    continue;
+                }
+                let identifier = ax_string_attr(hit_ref.as_ptr(), "AXIdentifier").unwrap_or_default();
+                let description =
+                    ax_string_attr(hit_ref.as_ptr(), "AXDescription").unwrap_or_default();
+                let title = ax_string_attr(hit_ref.as_ptr(), "AXTitle").unwrap_or_default();
+                let value = ax_string_attr(hit_ref.as_ptr(), "AXValue").unwrap_or_default();
+                if is_clock_menu_item(&identifier, &description, &title, &value) {
+                    return Some(rect);
+                }
+            }
+            None
         }
     }
 
@@ -5631,5 +5826,37 @@ mod tests {
         tree.refresh(page);
         assert!([header, field, new_clock, new_button].iter().all(|&id| !tree.is_live(id)));
         assert!(tree.is_live(page) && tree.is_live(window));
+    }
+
+    #[test]
+    fn menu_bar_clock_detection_matches_clock_extras_and_validates_visible_menu_bar() {
+        assert!(is_clock_menu_item("com.apple.menuextra.clock", "", "", ""));
+        assert!(is_clock_menu_item("", "Вт 23 дек. 17:40", "", ""));
+        assert!(is_clock_menu_item("", "", "5:40 PM", ""));
+        assert!(is_clock_menu_item("", "Часы", "", ""));
+        assert!(!is_clock_menu_item("com.apple.controlcenter.wifi", "Wi-Fi", "Wi-Fi", ""));
+        assert!(!is_clock_menu_item("com.apple.controlcenter.battery", "Battery 94%", "", ""));
+
+        // Primary display menu bar
+        let primary = ScreenRect { x: 0.0, y: 0.0, width: 1512.0, height: 982.0 };
+        assert!(is_valid_menu_bar_clock_rect(
+            ScreenRect { x: 1380.0, y: 4.0, width: 112.0, height: 24.0 },
+            primary
+        ));
+        // Secondary external display with positive X offset and different resolution
+        let external = ScreenRect { x: 1512.0, y: 0.0, width: 2560.0, height: 1440.0 };
+        assert!(is_valid_menu_bar_clock_rect(
+            ScreenRect { x: 3940.0, y: 2.0, width: 110.0, height: 24.0 },
+            external
+        ));
+        // Auto-hidden menu bar (y above screen) or content-area rect -> rejected
+        assert!(!is_valid_menu_bar_clock_rect(
+            ScreenRect { x: 1380.0, y: -24.0, width: 112.0, height: 24.0 },
+            primary
+        ));
+        assert!(!is_valid_menu_bar_clock_rect(
+            ScreenRect { x: 1380.0, y: 120.0, width: 112.0, height: 24.0 },
+            primary
+        ));
     }
 }

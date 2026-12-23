@@ -1034,6 +1034,116 @@ impl Brain {
             return Ok(NO_ACTION.into());
         }
 
+        // Local current-time scenario ("Сколько времени?" / "What time is it?"):
+        // Reads macOS system clock directly, locates the visible menu-bar clock on the active
+        // display (AX first, narrow top-right menu-bar strip OCR fallback if allowed), and renders
+        // a single anchored caption right below/left of the clock (or falls back to floating reply).
+        if image_base64.is_none() && crate::tools::screen_index::is_local_time_query(prompt) {
+            let t_time = std::time::Instant::now();
+            let now_local = chrono::Local::now();
+            let hm_24 = now_local.format("%H:%M").to_string();
+            let hm_12 = now_local.format("%-I:%M").to_string();
+            let displays = crate::os::coords::active_displays();
+            let active_display = {
+                use crate::os::ax::AppAutomation;
+                let front_rect = command_focus
+                    .as_ref()
+                    .and_then(|focus| crate::os::current().window_bounds_for_pid(focus.pid))
+                    .map(|r| crate::os::coords::LogicalRect::new(r.x, r.y, r.width, r.height));
+                front_rect
+                    .and_then(|rect| crate::os::coords::display_for_rect(&displays, rect))
+                    .or_else(|| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            crate::os::ax::macos_impl::current_cg_cursor_location()
+                                .map(|(x, y)| {
+                                    crate::os::coords::LogicalPoint::new(f64::from(x), f64::from(y))
+                                })
+                                .and_then(|pt| crate::os::coords::display_for_point(&displays, pt))
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(crate::os::coords::primary_display)
+            };
+            let hm_24_q = hm_24.clone();
+            let hm_12_q = hm_12.clone();
+            let clock_rect = tokio::task::spawn_blocking(move || {
+                crate::tools::screen_index::locate_menu_bar_clock(
+                    active_display,
+                    &hm_24_q,
+                    &hm_12_q,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+
+            let anchored_ok = if let Some(rect) = clock_rect {
+                match crate::os::overlay::begin_anchored_reply(
+                    app,
+                    crate::os::overlay::AnchoredTargetSpec {
+                        rect,
+                        display: active_display,
+                        color: Some("#38BDF8".into()),
+                        owner_pid: None,
+                        owner_window_rect: None,
+                        is_system_menu_bar: true,
+                        force_compact_pointer: true,
+                    },
+                    Some(hm_24.clone()),
+                    false,
+                ) {
+                    Ok(anchor_id) => {
+                        crate::os::overlay::finish_anchored_reply(
+                            app,
+                            &anchor_id,
+                            crate::os::overlay::anchored_reply_fade_ms(&hm_24),
+                        );
+                        hud::emit_assistant_hud_only(app, hm_24.clone(), true);
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Anchored clock reply failed; falling back to floating reply");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+
+            if !anchored_ok {
+                hud::emit(
+                    app,
+                    ChiefEvent::Assistant {
+                        delta: hm_24.clone(),
+                        reset: true,
+                    },
+                );
+            }
+            if !silent_action {
+                if let Some(speech) = speech {
+                    speech.sentence(&hm_24);
+                }
+            }
+            telemetry.model = "fast_path";
+            telemetry.fast_path_ms = Some(t_time.elapsed().as_millis() as u64);
+            telemetry.finish = "completed";
+            telemetry.reply_preview = hm_24.clone();
+            let mut h = self.history.lock().await;
+            push_turn_history(
+                &mut h,
+                TurnRecord::new(vec![
+                    json!({"role": "user", "content": prompt}),
+                    json!({"role": "assistant", "content": hm_24}),
+                ]),
+            );
+            turn_saved.store(true, Ordering::Release);
+            return Ok(hm_24);
+        }
+
         // -1. Partial-STT Fast-Path deduplication: if a reversible read-only Fast-Path command
         //     already committed during speech and the final VAD transcript matches that single-clause
         //     intent, skip duplicate execution. Multi-step continuations flow smoothly into Claude.
@@ -1558,6 +1668,8 @@ impl Brain {
         );
         let mut used_scroll_tool = false;
         let mut used_overlay_tool = false;
+        let mut active_anchor_id: Option<String> = None;
+        let mut active_anchor_streamed = false;
         let mut saved_output_file = false;
         let mut auto_nudges = 0usize;
         let mut unanswered_questions = 0usize;
@@ -1680,12 +1792,16 @@ impl Brain {
             let round_prep_ms = round_started.elapsed().as_millis() as u64;
             let t_api_round = std::time::Instant::now();
             let mut first_text = true;
-            let mut early_tool_tasks: Vec<(
+            type EarlyOverlayTask = (
                 String,
                 String,
                 bool,
-                tokio::task::JoinHandle<Result<crate::tools::Output>>,
-            )> = Vec::new();
+                tokio::task::JoinHandle<
+                    Result<(crate::tools::Output, Option<crate::tools::AnchoredReplyBinding>)>,
+                >,
+            );
+            let mut early_tool_tasks: Vec<EarlyOverlayTask> = Vec::new();
+            let round_anchor_id = active_anchor_id.clone();
             let result = self
                 .api
                 .stream_with_early_tools(
@@ -1712,12 +1828,14 @@ impl Brain {
                                 });
                             }
                         }
-                        hud::emit(
+                        if round_anchor_id.is_some() {
+                            active_anchor_streamed = true;
+                        }
+                        hud::emit_assistant_for_anchor(
                             app,
-                            ChiefEvent::Assistant {
-                                delta: delta.into(),
-                                reset,
-                            },
+                            delta.into(),
+                            reset,
+                            round_anchor_id.as_deref(),
                         );
                     },
                     |tool_block| {
@@ -1763,8 +1881,13 @@ impl Brain {
                                 }
                                 match prepared.operation {
                                     Operation::Overlay(req) => {
-                                        crate::tools::execute_overlay(req, &app_c, &mut ephemeral)
-                                            .await
+                                        let out = crate::tools::execute_overlay(
+                                            req,
+                                            &app_c,
+                                            &mut ephemeral,
+                                        )
+                                        .await?;
+                                        Ok((out, ephemeral.anchored_reply().cloned()))
                                     }
                                     _ => bail!("Not an early-exec tool"),
                                 }
@@ -1774,9 +1897,14 @@ impl Brain {
                 )
                 .await;
             for (eid, _ename, is_overlay_draw, handle) in early_tool_tasks {
-                if let Ok(Ok(out)) = handle.await {
+                if let Ok(Ok((out, binding))) = handle.await {
                     if is_overlay_draw {
                         used_overlay_tool = true;
+                    }
+                    if let Some(binding) = binding {
+                        active_anchor_id = Some(binding.id.clone());
+                        active_anchor_streamed = false;
+                        tools.set_anchored_reply(binding);
                     }
                     early_tool_results.insert(eid, out);
                 }
@@ -2034,6 +2162,22 @@ impl Brain {
                         if let Some(speech) = speech {
                             stream_sentences.flush(|sentence| speech.sentence(&sentence));
                         }
+                    }
+
+                    if let Some(ref anchor_id) = active_anchor_id {
+                        if !active_anchor_streamed && !final_output.is_empty() {
+                            let _ = crate::os::overlay::stream_anchored_reply(
+                                app,
+                                anchor_id,
+                                final_output.clone(),
+                                true,
+                            );
+                        }
+                        crate::os::overlay::finish_anchored_reply(
+                            app,
+                            anchor_id,
+                            crate::os::overlay::anchored_reply_fade_ms(&final_output),
+                        );
                     }
 
                     // Persist the full turn (including tool_use/tool_result blocks) into history,
@@ -2602,6 +2746,15 @@ impl Brain {
                             }
                         }
                         long.note_tool_call(&name, saved_path, true);
+                        if name == "overlay" {
+                            if let Some(binding) = tools.anchored_reply() {
+                                active_anchor_id = Some(binding.id.clone());
+                                active_anchor_streamed = false;
+                            } else if args.get("mode").and_then(Value::as_str) == Some("clear") {
+                                active_anchor_id = None;
+                                active_anchor_streamed = false;
+                            }
+                        }
                         if name == "ui_act" {
                             acted_ui = true;
                             tools.reset_vision_captures();
@@ -2675,7 +2828,7 @@ impl Brain {
             // Single-Round Short-Circuit for Pure Overlay Turns:
             // When Round 1 executes ONLY `overlay` call(s) and all succeed, return immediately
             // with a crisp local confirmation instead of paying for a second Anthropic round-trip.
-            if round_idx == 0 && !long.is_active() {
+            if round_idx == 0 && !long.is_active() && active_anchor_id.is_none() {
                 if let Some(short_reply) = try_pure_overlay_short_circuit(
                     &round_tool_records,
                     &round_text,
@@ -5363,12 +5516,57 @@ pub fn turn_execution_hint_with_pointing(
     pointing_overlay_required: bool,
 ) -> Option<String> {
     let base = turn_execution_hint(prompt, has_history, user_save_requested);
-    match (base, pointing_overlay_required) {
-        (Some(b), true) => Some(format!("{b}\n\n{POINTING_OVERLAY_EXECUTION_HINT}")),
-        (Some(b), false) => Some(b.to_owned()),
-        (None, true) => Some(POINTING_OVERLAY_EXECUTION_HINT.to_owned()),
-        (None, false) => None,
+    let anchored_hint = (!pointing_overlay_required
+        && prompts_anchored_element_explanation(prompt))
+    .then_some(ANCHORED_EXPLANATION_EXECUTION_HINT);
+    let extra = if pointing_overlay_required {
+        Some(POINTING_OVERLAY_EXECUTION_HINT)
+    } else {
+        anchored_hint
+    };
+    match (base, extra) {
+        (Some(b), Some(e)) => Some(format!("{b}\n\n{e}")),
+        (Some(b), None) => Some(b.to_owned()),
+        (None, Some(e)) => Some(e.to_owned()),
+        (None, None) => None,
     }
+}
+
+const ANCHORED_EXPLANATION_EXECUTION_HINT: &str = "Anchored on-screen reply: when answering about a specific visible block, forecast, chart, or widget on screen, call `overlay` (`mode: \"callout\"`, targeting that element via `node_id`, `text_query`, or `image_rect`) first, then stream your concise explanation right beside it without reciting pixel coordinates.";
+
+fn prompts_anchored_element_explanation(prompt: &str) -> bool {
+    let lower = prompt.trim().to_lowercase().replace('ё', "е");
+    const EXPLAIN_CUES: &[&str] = &[
+        "поясни",
+        "объясни",
+        "разбери",
+        "что показывает",
+        "что значит этот",
+        "что тут за",
+        "explain",
+        "clarify",
+        "what does this",
+    ];
+    const ELEMENT_CUES: &[&str] = &[
+        "блок",
+        "прогноз",
+        "погод",
+        "график",
+        "виджет",
+        "карточк",
+        "таблиц",
+        "часы",
+        "block",
+        "forecast",
+        "weather",
+        "chart",
+        "widget",
+        "card",
+        "panel",
+        "clock",
+    ];
+    EXPLAIN_CUES.iter().any(|c| lower.contains(c))
+        && ELEMENT_CUES.iter().any(|c| lower.contains(c))
 }
 
 pub fn turn_execution_hint(
@@ -7719,5 +7917,17 @@ mod tests {
         let preview = truncate_reply_preview(&long_reply, 160);
         assert!(!preview.contains('\n'));
         assert!(preview.chars().count() == 160 && preview.ends_with('…'));
+
+        // Anchored element explanation hint triggers for visible-block queries without affecting
+        // regular non-element queries.
+        let safari_hint = turn_execution_hint_with_pointing(
+            "Поясни видимый блок прогноза в Safari",
+            false,
+            false,
+            false,
+        )
+        .expect("anchored explanation hint");
+        assert!(safari_hint.contains("mode: \"callout\""));
+        assert!(turn_execution_hint_with_pointing("Какая погода завтра?", false, false, false).is_none());
     }
 }
