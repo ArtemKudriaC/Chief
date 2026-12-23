@@ -1149,6 +1149,183 @@ fn is_standalone_non_screen_query(prompt: &str) -> bool {
     contains_any(&lower, NON_SCREEN_CUES)
 }
 
+/// Returns `true` ONLY for plain local current-time queries ("Сколько времени?", "Который час?",
+/// "What time is it?"). Meeting times and other cities/timezones explicitly return `false` so they
+/// continue through their normal calendar/LLM routes.
+pub fn is_local_time_query(prompt: &str) -> bool {
+    let lower = normalize_yo_lower(prompt);
+    let trimmed = lower.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() > 8 {
+        return false;
+    }
+    const EXCLUSIONS: &[&str] = &[
+        "встреч",
+        "созвон",
+        "митинг",
+        "звонок",
+        "ужин",
+        "обед",
+        "поезд",
+        "рейс",
+        "самолет",
+        "таймер",
+        "будильник",
+        "календар",
+        "часовой пояс",
+        "поясе",
+        "москв",
+        "токио",
+        "лондон",
+        "нью-йорк",
+        "нью йорк",
+        "варшав",
+        "берлин",
+        "париж",
+        "дуба",
+        "киев",
+        "питер",
+        "санкт",
+        "калифорн",
+        "utc",
+        "gmt",
+        "pst",
+        "est",
+        "cet",
+        "meeting",
+        "standup",
+        "sync",
+        "flight",
+        "train",
+        "dinner",
+        "lunch",
+        "timer",
+        "alarm",
+        "calendar",
+        "timezone",
+        "time zone",
+        "until",
+        "tokyo",
+        "london",
+        "new york",
+        "moscow",
+        "berlin",
+        "warsaw",
+        "paris",
+        "dubai",
+        "california",
+    ];
+    if contains_any(trimmed, EXCLUSIONS) {
+        return false;
+    }
+    // Reject "в <city>" / "in <city>" / "по <zone>" patterns (except "в mac" / "in right now").
+    if trimmed.contains(" в ") || trimmed.contains(" in ") || trimmed.contains(" по ") {
+        return false;
+    }
+    const LOCAL_TIME_CUES: &[&str] = &[
+        "сколько времени",
+        "сколько сейчас времени",
+        "который час",
+        "который сейчас час",
+        "подскажи время",
+        "скажи время",
+        "какое сейчас время",
+        "текущее время",
+        "время на маке",
+        "время mac",
+        "what time is it",
+        "what's the time",
+        "whats the time",
+        "current time",
+        "time right now",
+        "tell me the time",
+    ];
+    contains_any(trimmed, LOCAL_TIME_CUES)
+}
+
+/// Matches a local Vision OCR box inside the narrow top-right menu-bar strip against the current
+/// local clock string (`expected_24h` like `"17:40"` or `expected_12h` like `"5:40"`).
+pub fn match_clock_ocr_box(
+    boxes: &[RawOcrBox],
+    strip_rect: LogicalRect,
+    expected_24h: &str,
+    expected_12h: &str,
+) -> Option<LogicalRect> {
+    let mut best: Option<LogicalRect> = None;
+    for b in boxes {
+        let text = b.text.trim();
+        let matches_time = text.contains(expected_24h)
+            || (!expected_12h.is_empty() && text.contains(expected_12h));
+        if !matches_time {
+            continue;
+        }
+        let rect = LogicalRect::new(
+            strip_rect.x + b.x_left * strip_rect.width,
+            strip_rect.y + b.y_top * strip_rect.height,
+            (b.width * strip_rect.width).max(24.0),
+            (b.height * strip_rect.height).max(14.0),
+        );
+        if rect.is_valid() && best.is_none_or(|prev| rect.x > prev.x) {
+            best = Some(rect);
+        }
+    }
+    best
+}
+
+/// Locates the visible macOS menu-bar system clock on `display`:
+/// 1. Native Accessibility geometry (`ControlCenter` / `SystemUIServer` `AXExtrasMenuBar`).
+/// 2. Narrow local top-right menu-bar strip OCR fallback ONLY when capture policy allows.
+///
+/// Returns `None` if the menu bar is hidden or the clock position cannot be verified.
+pub fn locate_menu_bar_clock(
+    display: DisplayGeometry,
+    expected_24h: &str,
+    expected_12h: &str,
+) -> Option<LogicalRect> {
+    let disp_rect = ax::ScreenRect {
+        x: display.bounds.x,
+        y: display.bounds.y,
+        width: display.bounds.width,
+        height: display.bounds.height,
+    };
+    if let Some(ax_rect) = ax::locate_menu_bar_clock_ax(disp_rect) {
+        return Some(LogicalRect::new(
+            ax_rect.x,
+            ax_rect.y,
+            ax_rect.width,
+            ax_rect.height,
+        ));
+    }
+
+    // Tier 2: narrow local OCR strip on the top-right menu bar, respecting capture & privacy policy.
+    if !crate::tools::screen::has_screen_recording_permission()
+        || crate::privacy::guard_frontmost().is_err()
+    {
+        return None;
+    }
+    let frame = live_capture::frame_ring()
+        .recent_frame_for_surface(display.display_id, Instant::now())
+        .or_else(|| live_capture::capture_display_once(display).ok())?;
+    let strip_w = 360.0_f64.min(display.bounds.width);
+    let strip_h = 44.0_f64.min(display.bounds.height);
+    let strip_logical = LogicalRect::new(
+        display.bounds.x + (display.bounds.width - strip_w).max(0.0),
+        display.bounds.y,
+        strip_w,
+        strip_h,
+    );
+    let scale_x = f64::from(frame.width) / display.bounds.width.max(1.0);
+    let scale_y = f64::from(frame.height) / display.bounds.height.max(1.0);
+    let crop = super::screen::PixelCropRect {
+        x: ((strip_logical.x - display.bounds.x) * scale_x).floor().max(0.0) as u32,
+        y: 0,
+        width: (strip_logical.width * scale_x).ceil().min(f64::from(frame.width)) as u32,
+        height: (strip_logical.height * scale_y).ceil().min(f64::from(frame.height)) as u32,
+    };
+    let boxes = crate::os::vision_ocr::ocr_bgra_boxes(&frame.bgra, frame.width, frame.height, Some(crop))
+        .ok()?;
+    match_clock_ocr_box(&boxes, strip_logical, expected_24h, expected_12h)
+}
+
 pub fn should_attach_screen_context_with_history(
     prompt: &str,
     frontmost_app: Option<&str>,
@@ -3634,5 +3811,61 @@ mod tests {
             encode_logical_crop_with_som_jpeg_quality(&frame, win, 1280, 82, &[]).unwrap();
         assert_eq!(w960.max(h960), 960);
         assert_eq!(w1280.max(h1280), 1280);
+    }
+
+    #[test]
+    fn local_time_query_matches_system_clock_questions_and_excludes_meetings_or_other_cities() {
+        for local_time in [
+            "Сколько времени?",
+            "Сколько сейчас времени?",
+            "Который час?",
+            "Подскажи время",
+            "Время на маке",
+            "What time is it?",
+            "What's the time?",
+            "Current time",
+        ] {
+            assert!(
+                is_local_time_query(local_time),
+                "expected local time match for {local_time:?}"
+            );
+        }
+        for other in [
+            "Во сколько встреча сегодня?",
+            "Сколько времени до созвона?",
+            "Сколько времени в Токио?",
+            "Который час в Нью-Йорке?",
+            "What time is it in London?",
+            "What time is my standup?",
+            "Текущее время по UTC",
+            "Поставь таймер на 5 минут",
+        ] {
+            assert!(
+                !is_local_time_query(other),
+                "must keep normal route for {other:?}"
+            );
+        }
+
+        // Narrow top-right menu-bar strip OCR maps matched time back to global logical coordinates.
+        let strip = LogicalRect::new(1152.0, 0.0, 360.0, 44.0);
+        let boxes = vec![
+            RawOcrBox {
+                text: "Wi-Fi".into(),
+                x_left: 0.10,
+                y_top: 0.15,
+                width: 0.15,
+                height: 0.55,
+            },
+            RawOcrBox {
+                text: "Вт 23 дек. 17:40".into(),
+                x_left: 0.58,
+                y_top: 0.12,
+                width: 0.36,
+                height: 0.58,
+            },
+        ];
+        let matched = match_clock_ocr_box(&boxes, strip, "17:40", "5:40").expect("clock box");
+        assert!(matched.x > 1350.0 && matched.y < 10.0 && matched.width > 100.0);
+        assert!(match_clock_ocr_box(&boxes, strip, "18:05", "6:05").is_none());
     }
 }

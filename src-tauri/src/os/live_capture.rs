@@ -816,6 +816,19 @@ impl Drop for BurstStream {
 
 /// Captures a single native-resolution display frame on demand via `SCScreenshotManager`
 /// (excluding Chief's own PID) with zero persistent stream and zero disk writes.
+/// Captures a single native-resolution frame for the specified `display` (in-memory BGRA).
+pub fn capture_display_once(display: DisplayGeometry) -> Result<LiveFrame> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_sc::capture_once(display)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = display;
+        bail!("Native display capture is only available on macOS")
+    }
+}
+
 pub fn capture_active_display_once() -> Result<LiveFrame> {
     if !crate::tools::screen::has_screen_recording_permission() {
         bail!("Screen Recording permission is not granted");

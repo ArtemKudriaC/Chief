@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,6 +18,10 @@ pub const OVERLAY_EVENT: &str = "chief:overlay";
 pub const DEFAULT_OVERLAY_TTL_MS: u64 = 6000;
 pub const MIN_OVERLAY_TTL_MS: u64 = 1200;
 pub const MAX_OVERLAY_TTL_MS: u64 = 30_000;
+pub const ANCHORED_REPLY_MIN_FADE_MS: u64 = 12_000;
+pub const ANCHORED_REPLY_MAX_FADE_MS: u64 = 20_000;
+pub const MAX_ANCHORED_ANNOTATIONS: usize = 2;
+const MAX_CLOSED_ANCHORED_IDS: usize = 64;
 
 static NEXT_ANNOTATION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -30,13 +35,40 @@ pub struct ActiveHighlightTarget {
     pub expires_at: Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct AnchoredTargetSpec {
+    pub rect: LogicalRect,
+    pub display: DisplayGeometry,
+    pub color: Option<String>,
+    pub owner_pid: Option<i32>,
+    pub owner_window_rect: Option<LogicalRect>,
+    pub is_system_menu_bar: bool,
+    pub force_compact_pointer: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AnchoredAnnotationMeta {
+    id: String,
+    display: DisplayGeometry,
+    rect: LogicalRect,
+    owner_pid: Option<i32>,
+    owner_window_rect: Option<LogicalRect>,
+    initial_ax_signature: Option<String>,
+    is_system_menu_bar: bool,
+    expires_at: Option<Instant>,
+}
+
 #[derive(Default)]
 struct OverlayRuntimeState {
     ready: AtomicBool,
     reply_visible: AtomicBool,
     cursor_visible: AtomicBool,
+    cursor_seq: AtomicU64,
+    watcher_running: AtomicBool,
     pending: Mutex<Vec<OverlayCommand>>,
     active_highlights: Mutex<Vec<ActiveHighlightTarget>>,
+    anchored: Mutex<Vec<AnchoredAnnotationMeta>>,
+    closed_anchored_ids: Mutex<VecDeque<String>>,
 }
 
 pub fn reply_visible() -> bool {
@@ -46,6 +78,56 @@ pub fn reply_visible() -> bool {
 pub fn reply_fade_ms(text: &str) -> u64 {
     let chars = text.trim().chars().count() as u64;
     (4_500 + chars * 35).clamp(4_500, 12_000)
+}
+
+/// Reading duration for an anchored reply after streaming finishes (12 s short .. 20 s multi-line).
+pub fn anchored_reply_fade_ms(text: &str) -> u64 {
+    let trimmed = text.trim();
+    let chars = trimmed.chars().count() as u64;
+    let lines = trimmed.lines().count().saturating_sub(1) as u64;
+    (ANCHORED_REPLY_MIN_FADE_MS + chars * 36 + lines * 1_400)
+        .clamp(ANCHORED_REPLY_MIN_FADE_MS, ANCHORED_REPLY_MAX_FADE_MS)
+}
+
+pub fn same_anchored_target(a: LogicalRect, b: LogicalRect) -> bool {
+    if a.iou(b) >= 0.30 {
+        return true;
+    }
+    let ca = a.center();
+    let cb = b.center();
+    let dist_sq = (ca.x - cb.x).powi(2) + (ca.y - cb.y).powi(2);
+    dist_sq <= 28.0 * 28.0 && (a.iou(b) > 0.0 || (a.width - b.width).abs() <= 40.0)
+}
+
+fn anchored_style_for(rect: LogicalRect, force_compact: bool) -> &'static str {
+    if force_compact || (rect.width <= 180.0 && rect.height <= 48.0) {
+        "compact_pointer"
+    } else {
+        "side_note"
+    }
+}
+
+fn pointer_edge_for_target(rect: LogicalRect, display: DisplayGeometry) -> LogicalPoint {
+    let local = rect.to_display_local(&display);
+    let near_right = local.x + local.width > display.bounds.width * 0.72;
+    let near_top = local.y <= 46.0;
+    if near_top && near_right {
+        // Menu-bar clock: hover gently at its lower-left outer edge without covering digits.
+        LogicalPoint::new(
+            (rect.x - 4.0).max(display.bounds.x + 6.0),
+            (rect.y + rect.height + 4.0).min(display.bounds.y + display.bounds.height - 6.0),
+        )
+    } else if near_right {
+        LogicalPoint::new(
+            (rect.x - 6.0).max(display.bounds.x + 6.0),
+            rect.y + (rect.height * 0.35).min(28.0),
+        )
+    } else {
+        LogicalPoint::new(
+            (rect.x + rect.width + 6.0).min(display.bounds.x + display.bounds.width - 6.0),
+            rect.y + (rect.height * 0.35).min(28.0),
+        )
+    }
 }
 
 pub fn single_active_highlight() -> Option<ActiveHighlightTarget> {
@@ -147,6 +229,36 @@ pub enum OverlayCommand {
     },
     /// Immediately clears the floating reply text (on new turn or Esc).
     ReplyClear,
+    /// Starts or updates an element-anchored SkyDive reply bound to a target rect on `display_id`.
+    AnchoredReplyStart {
+        id: String,
+        display_id: u32,
+        rect: DisplayLocalRect,
+        /// `"compact_pointer"` (small target like menu-bar clock) or `"side_note"` (block/card).
+        style: String,
+        color: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        initial_text: Option<String>,
+        streaming: bool,
+    },
+    /// Streams text updates into an active anchored annotation (drops silently if closed).
+    AnchoredReplyDelta {
+        id: String,
+        delta: String,
+        reset: bool,
+        streaming: bool,
+    },
+    /// Signals streaming completion and starts the 12–20 s reading timer before unified fadeout.
+    AnchoredReplyFinish {
+        id: String,
+        auto_fade_ms: u64,
+    },
+    /// Immediately dismisses one anchored annotation (stale target, evicted, or display lost).
+    AnchoredReplyDismiss {
+        id: String,
+    },
     Clear,
 }
 
@@ -370,6 +482,7 @@ pub fn show_action_preview<R: Runtime>(
 }
 
 /// Shows a directional pointer/callout badge anchored cleanly outside `rect` without covering it.
+#[allow(dead_code)]
 pub fn show_callout<R: Runtime>(
     app: &AppHandle<R>,
     rect: LogicalRect,
@@ -405,7 +518,18 @@ pub fn show_cursor<R: Runtime>(
         x: point.x - display.bounds.x,
         y: point.y - display.bounds.y,
     };
-    overlay_state().cursor_visible.store(true, Ordering::Release);
+    show_cursor_on_display(app, display, local, pulse)
+}
+
+fn show_cursor_on_display<R: Runtime>(
+    app: &AppHandle<R>,
+    display: DisplayGeometry,
+    local: DisplayLocalPoint,
+    pulse: bool,
+) -> Result<()> {
+    let state = overlay_state();
+    state.cursor_visible.store(true, Ordering::Release);
+    state.cursor_seq.fetch_add(1, Ordering::AcqRel);
     dispatch_to_overlay_nonblocking(
         app,
         display,
@@ -425,21 +549,27 @@ pub fn hide_cursor<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::CursorHide);
 }
 
-/// Samples the upper-center band of `frame` (where the floating reply sits: `x: 24%..76%`,
-/// `y: 60..170 pt`) and returns `"light"` when the underlying screen is bright (`luma >= 0.56`),
-/// or `"dark"` otherwise, so the SkyDive reply capsule always renders with clean contrast even
-/// when a light app/website runs under macOS Dark Mode.
-pub fn sample_reply_surface(frame: &crate::os::live_capture::LiveFrame) -> &'static str {
+/// Samples a display-local region of `frame` and returns `"light"` when mean Rec. 709 luma is
+/// `>= 0.56`, or `"dark"` otherwise.
+pub fn sample_surface_for_local_rect(
+    frame: &crate::os::live_capture::LiveFrame,
+    region: DisplayLocalRect,
+) -> &'static str {
     let w = frame.width as usize;
     let h = frame.height as usize;
     if w == 0 || h == 0 || frame.bgra.len() < w.saturating_mul(h).saturating_mul(4) {
         return "dark";
     }
+    let scale_x = f64::from(frame.width) / frame.display.bounds.width.max(1.0);
     let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
-    let x0 = ((w as f64) * 0.24).floor() as usize;
-    let x1 = ((w as f64) * 0.76).ceil() as usize;
-    let y0 = (60.0 * scale_y).floor().clamp(0.0, (h - 1) as f64) as usize;
-    let y1 = (170.0 * scale_y).ceil().clamp((y0 + 1) as f64, h as f64) as usize;
+    let x0 = (region.x * scale_x).floor().clamp(0.0, (w - 1) as f64) as usize;
+    let x1 = ((region.x + region.width) * scale_x)
+        .ceil()
+        .clamp((x0 + 1) as f64, w as f64) as usize;
+    let y0 = (region.y * scale_y).floor().clamp(0.0, (h - 1) as f64) as usize;
+    let y1 = ((region.y + region.height) * scale_y)
+        .ceil()
+        .clamp((y0 + 1) as f64, h as f64) as usize;
     if x1 <= x0 || y1 <= y0 {
         return "dark";
     }
@@ -464,6 +594,400 @@ pub fn sample_reply_surface(frame: &crate::os::live_capture::LiveFrame) -> &'sta
         "light"
     } else {
         "dark"
+    }
+}
+
+/// Samples the upper-center band of `frame` (where the unanchored floating reply sits).
+pub fn sample_reply_surface(frame: &crate::os::live_capture::LiveFrame) -> &'static str {
+    let dw = frame.display.bounds.width.max(1.0);
+    let dh = frame.display.bounds.height.max(1.0);
+    sample_surface_for_local_rect(
+        frame,
+        DisplayLocalRect {
+            x: dw * 0.24,
+            y: 60.0_f64.min(dh * 0.5),
+            width: dw * 0.52,
+            height: 110.0_f64.min(dh * 0.5),
+        },
+    )
+}
+
+fn sample_anchored_local_surface(
+    frame: &crate::os::live_capture::LiveFrame,
+    target_local: DisplayLocalRect,
+) -> &'static str {
+    let dw = frame.display.bounds.width.max(1.0);
+    let dh = frame.display.bounds.height.max(1.0);
+    // Sample the adjacent area where the caption will land (below-left for top-right menu bar,
+    // right side when space allows, otherwise left/below).
+    let sample = if target_local.y <= 46.0 && target_local.x + target_local.width > dw * 0.72 {
+        DisplayLocalRect {
+            x: (target_local.x - 160.0).max(16.0),
+            y: (target_local.y + target_local.height + 10.0).min(dh - 60.0),
+            width: 220.0,
+            height: 76.0,
+        }
+    } else if dw - (target_local.x + target_local.width) >= 240.0 {
+        DisplayLocalRect {
+            x: target_local.x + target_local.width + 12.0,
+            y: target_local.y.max(38.0),
+            width: 240.0,
+            height: target_local.height.clamp(70.0, 180.0),
+        }
+    } else if target_local.x >= 240.0 {
+        DisplayLocalRect {
+            x: (target_local.x - 252.0).max(12.0),
+            y: target_local.y.max(38.0),
+            width: 240.0,
+            height: target_local.height.clamp(70.0, 180.0),
+        }
+    } else {
+        DisplayLocalRect {
+            x: target_local.x.max(12.0),
+            y: (target_local.y + target_local.height + 12.0).min((dh - 80.0).max(0.0)),
+            width: target_local.width.clamp(160.0, 280.0),
+            height: 80.0,
+        }
+    };
+    sample_surface_for_local_rect(frame, sample)
+}
+
+fn mark_anchored_closed(state: &OverlayRuntimeState, id: &str) {
+    let mut closed = state
+        .closed_anchored_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !closed.iter().any(|existing| existing == id) {
+        closed.push_back(id.to_owned());
+        while closed.len() > MAX_CLOSED_ANCHORED_IDS {
+            closed.pop_front();
+        }
+    }
+    let mut pending = state.pending.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|cmd| !command_matches_anchored_id(cmd, id));
+}
+
+fn is_anchored_closed(state: &OverlayRuntimeState, id: &str) -> bool {
+    state
+        .closed_anchored_ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|existing| existing == id)
+}
+
+fn command_matches_anchored_id(cmd: &OverlayCommand, id: &str) -> bool {
+    match cmd {
+        OverlayCommand::AnchoredReplyStart { id: cid, .. }
+        | OverlayCommand::AnchoredReplyDelta { id: cid, .. }
+        | OverlayCommand::AnchoredReplyFinish { id: cid, .. }
+        | OverlayCommand::AnchoredReplyDismiss { id: cid } => cid == id,
+        _ => false,
+    }
+}
+
+fn ax_signature_at_point(point: LogicalPoint) -> Option<String> {
+    let info = crate::os::ax::ax_element_at_point(point.x, point.y)?;
+    let role = info.role.trim();
+    let label = if !info.label.trim().is_empty() {
+        info.label.trim()
+    } else {
+        info.value.as_deref().unwrap_or("").trim()
+    };
+    let clipped: String = label.chars().take(48).collect();
+    if role.is_empty() && clipped.is_empty() {
+        None
+    } else {
+        Some(format!("{role}:{clipped}"))
+    }
+}
+
+fn window_shifted_significantly(before: LogicalRect, now: crate::os::ax::ScreenRect) -> bool {
+    (before.x - now.x).abs() > 16.0
+        || (before.y - now.y).abs() > 16.0
+        || (before.width - now.width).abs() > 24.0
+        || (before.height - now.height).abs() > 24.0
+}
+
+fn ensure_anchored_watcher<R: Runtime>(app: &AppHandle<R>) {
+    let state = overlay_state();
+    if state.watcher_running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let snapshot: Vec<AnchoredAnnotationMeta> = {
+                let guard = overlay_state()
+                    .anchored
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            if snapshot.is_empty() {
+                overlay_state().watcher_running.store(false, Ordering::Release);
+                // Re-check once after clearing flag so a concurrent insert never misses a watcher.
+                let still_empty = overlay_state()
+                    .anchored
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if still_empty {
+                    break;
+                }
+                if overlay_state().watcher_running.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+                continue;
+            }
+            let now = Instant::now();
+            let displays = crate::os::coords::active_displays();
+            let front_pid = {
+                use crate::os::ax::AppAutomation;
+                let own_pid = std::process::id() as i32;
+                crate::os::current()
+                    .frontmost_app()
+                    .map(|(pid, _)| pid)
+                    .filter(|pid| *pid != own_pid)
+            };
+            let mut to_dismiss: Vec<String> = Vec::new();
+            for meta in snapshot {
+                if meta.expires_at.is_some_and(|exp| now >= exp) {
+                    to_dismiss.push(meta.id);
+                    continue;
+                }
+                if !displays.iter().any(|d| d.display_id == meta.display.display_id) {
+                    to_dismiss.push(meta.id);
+                    continue;
+                }
+                if meta.is_system_menu_bar {
+                    continue;
+                }
+                if let Some(owner_pid) = meta.owner_pid {
+                    if front_pid.is_some_and(|fp| fp != owner_pid) {
+                        to_dismiss.push(meta.id);
+                        continue;
+                    }
+                    if let Some(before_win) = meta.owner_window_rect {
+                        use crate::os::ax::AppAutomation;
+                        match crate::os::current().window_bounds_for_pid(owner_pid) {
+                            Some(now_win) if !window_shifted_significantly(before_win, now_win) => {}
+                            _ => {
+                                to_dismiss.push(meta.id);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(ref initial_sig) = meta.initial_ax_signature {
+                    let center = meta.rect.center();
+                    let moved = tokio::task::spawn_blocking(move || ax_signature_at_point(center))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(cur_sig) = moved {
+                        if &cur_sig != initial_sig {
+                            to_dismiss.push(meta.id);
+                        }
+                    }
+                }
+            }
+            for id in to_dismiss {
+                dismiss_anchored_reply(&handle, &id);
+            }
+        }
+    });
+}
+
+/// Starts or updates an element-anchored SkyDive reply bound to `spec.display` for its entire
+/// lifetime. Does NOT register in `active_highlights`, glides Chief's virtual cursor visually
+/// without a click pulse, and allows up to 2 simultaneous annotations on the same display.
+pub fn begin_anchored_reply<R: Runtime>(
+    app: &AppHandle<R>,
+    spec: AnchoredTargetSpec,
+    initial_text: Option<String>,
+    streaming: bool,
+) -> Result<String> {
+    let state = overlay_state();
+    let local = spec.rect.to_display_local(&spec.display);
+    let style = anchored_style_for(spec.rect, spec.force_compact_pointer).to_owned();
+    let color = sanitize_overlay_color(spec.color.as_deref());
+    let surface = crate::os::live_capture::frame_ring()
+        .recent_frame_for_surface(spec.display.display_id, Instant::now())
+        .map(|frame| sample_anchored_local_surface(&frame, local).to_owned());
+    let initial_ax_signature = if spec.is_system_menu_bar {
+        None
+    } else {
+        ax_signature_at_point(spec.rect.center())
+    };
+
+    let mut evicted_ids: Vec<String> = Vec::new();
+    let id = {
+        let mut guard = state.anchored.lock().unwrap_or_else(|e| e.into_inner());
+        // If switching to another display, dismiss prior display's anchored annotations cleanly.
+        let other_display_ids: Vec<String> = guard
+            .iter()
+            .filter(|a| a.display.display_id != spec.display.display_id)
+            .map(|a| a.id.clone())
+            .collect();
+        if !other_display_ids.is_empty() {
+            guard.retain(|a| a.display.display_id == spec.display.display_id);
+            evicted_ids.extend(other_display_ids);
+        }
+
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|a| same_anchored_target(a.rect, spec.rect))
+        {
+            existing.rect = spec.rect;
+            existing.display = spec.display;
+            existing.owner_pid = spec.owner_pid;
+            existing.owner_window_rect = spec.owner_window_rect;
+            existing.initial_ax_signature = initial_ax_signature;
+            existing.is_system_menu_bar = spec.is_system_menu_bar;
+            existing.expires_at = None;
+            existing.id.clone()
+        } else {
+            while guard.len() >= MAX_ANCHORED_ANNOTATIONS {
+                let oldest = guard.remove(0);
+                evicted_ids.push(oldest.id);
+            }
+            let new_id = format!("ar-{}", NEXT_ANNOTATION_ID.fetch_add(1, Ordering::Relaxed));
+            guard.push(AnchoredAnnotationMeta {
+                id: new_id.clone(),
+                display: spec.display,
+                rect: spec.rect,
+                owner_pid: spec.owner_pid,
+                owner_window_rect: spec.owner_window_rect,
+                initial_ax_signature,
+                is_system_menu_bar: spec.is_system_menu_bar,
+                expires_at: None,
+            });
+            new_id
+        }
+    };
+
+    for evicted in evicted_ids {
+        mark_anchored_closed(state, &evicted);
+        let _ = app.emit_to(
+            OVERLAY_LABEL,
+            OVERLAY_EVENT,
+            &OverlayCommand::AnchoredReplyDismiss { id: evicted },
+        );
+    }
+
+    let edge_pt = pointer_edge_for_target(spec.rect, spec.display);
+    let edge_local = DisplayLocalPoint {
+        x: edge_pt.x - spec.display.bounds.x,
+        y: edge_pt.y - spec.display.bounds.y,
+    };
+    let _ = show_cursor_on_display(app, spec.display, edge_local, false);
+    let seq_snapshot = state.cursor_seq.load(Ordering::Acquire);
+    let cursor_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        if overlay_state().cursor_seq.load(Ordering::Acquire) == seq_snapshot {
+            hide_cursor(&cursor_app);
+        }
+    });
+
+    dispatch_to_overlay_nonblocking(
+        app,
+        spec.display,
+        OverlayCommand::AnchoredReplyStart {
+            id: id.clone(),
+            display_id: spec.display.display_id,
+            rect: local,
+            style,
+            color,
+            surface,
+            initial_text: initial_text
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty()),
+            streaming,
+        },
+    )?;
+    ensure_anchored_watcher(app);
+    Ok(id)
+}
+
+/// Streams a text delta into an active anchored annotation on its bound display.
+/// Silently drops late updates if the annotation has already been closed or dismissed.
+pub fn stream_anchored_reply<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    delta: String,
+    reset: bool,
+) -> bool {
+    let state = overlay_state();
+    if is_anchored_closed(state, id) {
+        return false;
+    }
+    let display = {
+        let mut guard = state.anchored.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(meta) = guard.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        meta.expires_at = None;
+        meta.display
+    };
+    let _ = dispatch_to_overlay_nonblocking(
+        app,
+        display,
+        OverlayCommand::AnchoredReplyDelta {
+            id: id.to_owned(),
+            delta,
+            reset,
+            streaming: true,
+        },
+    );
+    true
+}
+
+/// Marks an active anchored annotation as finished streaming and starts its 12–20 s reading timer.
+pub fn finish_anchored_reply<R: Runtime>(app: &AppHandle<R>, id: &str, auto_fade_ms: u64) -> bool {
+    let state = overlay_state();
+    if is_anchored_closed(state, id) {
+        return false;
+    }
+    let fade_ms = auto_fade_ms.clamp(ANCHORED_REPLY_MIN_FADE_MS, ANCHORED_REPLY_MAX_FADE_MS);
+    let display = {
+        let mut guard = state.anchored.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(meta) = guard.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        meta.expires_at = Some(Instant::now() + Duration::from_millis(fade_ms + 700));
+        meta.display
+    };
+    let _ = dispatch_to_overlay_nonblocking(
+        app,
+        display,
+        OverlayCommand::AnchoredReplyFinish {
+            id: id.to_owned(),
+            auto_fade_ms: fade_ms,
+        },
+    );
+    ensure_anchored_watcher(app);
+    true
+}
+
+/// Dismisses one anchored annotation and records its ID as closed so late deltas are dropped.
+pub fn dismiss_anchored_reply<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    let state = overlay_state();
+    let removed = {
+        let mut guard = state.anchored.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|a| a.id != id);
+        guard.len() < before
+    };
+    mark_anchored_closed(state, id);
+    if removed {
+        let _ = app.emit_to(
+            OVERLAY_LABEL,
+            OVERLAY_EVENT,
+            &OverlayCommand::AnchoredReplyDismiss { id: id.to_owned() },
+        );
     }
 }
 
@@ -537,6 +1061,15 @@ pub fn clear_overlay<R: Runtime>(app: &AppHandle<R>) {
     let state = overlay_state();
     state.reply_visible.store(false, Ordering::Release);
     state.cursor_visible.store(false, Ordering::Release);
+    let anchored_ids: Vec<String> = {
+        let mut guard = state.anchored.lock().unwrap_or_else(|e| e.into_inner());
+        let ids = guard.iter().map(|a| a.id.clone()).collect();
+        guard.clear();
+        ids
+    };
+    for id in anchored_ids {
+        mark_anchored_closed(state, &id);
+    }
     state
         .pending
         .lock()
@@ -721,6 +1254,10 @@ fn dispatch_to_overlay<R: Runtime>(
         | OverlayCommand::ReplyHold
         | OverlayCommand::ReplyFinish { .. }
         | OverlayCommand::ReplyClear
+        | OverlayCommand::AnchoredReplyStart { .. }
+        | OverlayCommand::AnchoredReplyDelta { .. }
+        | OverlayCommand::AnchoredReplyFinish { .. }
+        | OverlayCommand::AnchoredReplyDismiss { .. }
         | OverlayCommand::Clear => {}
     }
 
@@ -784,5 +1321,83 @@ mod tests {
             fingerprint: 2,
         };
         assert_eq!(sample_reply_surface(&mixed_frame), "light");
+    }
+
+    #[test]
+    fn anchored_reply_timing_target_matching_local_surface_and_commands() {
+        // Reading timer: 12 s short .. up to 20 s multi-line.
+        assert_eq!(anchored_reply_fade_ms("17:40"), 12_180);
+        assert_eq!(anchored_reply_fade_ms(""), ANCHORED_REPLY_MIN_FADE_MS);
+        assert_eq!(
+            anchored_reply_fade_ms(&format!("{}\n{}\n{}", "a".repeat(120), "b".repeat(120), "c".repeat(120))),
+            ANCHORED_REPLY_MAX_FADE_MS
+        );
+
+        // Same-target detection reuses in-place annotation for overlapping targets and separates distinct ones.
+        let clock = LogicalRect::new(1340.0, 4.0, 88.0, 24.0);
+        let clock_shifted = LogicalRect::new(1344.0, 4.0, 84.0, 24.0);
+        let safari_weather = LogicalRect::new(220.0, 200.0, 320.0, 260.0);
+        assert!(same_anchored_target(clock, clock_shifted));
+        assert!(!same_anchored_target(clock, safari_weather));
+
+        assert_eq!(anchored_style_for(clock, false), "compact_pointer");
+        assert_eq!(anchored_style_for(safari_weather, false), "side_note");
+
+        // Local surface sampling adapts independently to the target's side of the screen.
+        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1440.0, 900.0), 1.0, 900.0);
+        let mut split = vec![0u8; 1440 * 900 * 4];
+        for y in 0..900 {
+            for x in 0..1440 {
+                let off = (y * 1440 + x) * 4;
+                // Left half dark, right half white
+                let v = if x < 720 { 22u8 } else { 248u8 };
+                split[off] = v;
+                split[off + 1] = v;
+                split[off + 2] = v;
+                split[off + 3] = 255;
+            }
+        }
+        let split_frame = crate::os::live_capture::LiveFrame {
+            display,
+            width: 1440,
+            height: 900,
+            bgra: std::sync::Arc::new(split),
+            fingerprint: 9,
+        };
+        assert_eq!(
+            sample_surface_for_local_rect(
+                &split_frame,
+                DisplayLocalRect { x: 800.0, y: 120.0, width: 220.0, height: 100.0 }
+            ),
+            "light"
+        );
+        assert_eq!(
+            sample_surface_for_local_rect(
+                &split_frame,
+                DisplayLocalRect { x: 80.0, y: 120.0, width: 220.0, height: 100.0 }
+            ),
+            "dark"
+        );
+
+        // Pointer hover edge stays outside clock digits and within display bounds.
+        let edge = pointer_edge_for_target(clock, display);
+        assert!(edge.x < clock.x && edge.y > clock.y + clock.height);
+        assert!(display.bounds.contains_point(edge));
+
+        // Anchored commands serialize cleanly with snake_case action tags.
+        let start = serde_json::to_value(OverlayCommand::AnchoredReplyStart {
+            id: "ar-1".into(),
+            display_id: 2,
+            rect: clock.to_display_local(&display),
+            style: "compact_pointer".into(),
+            color: "#38BDF8".into(),
+            surface: Some("light".into()),
+            initial_text: Some("17:40".into()),
+            streaming: false,
+        })
+        .unwrap();
+        assert_eq!(start["action"], "anchored_reply_start");
+        assert_eq!(start["display_id"], 2);
+        assert_eq!(start["initial_text"], "17:40");
     }
 }

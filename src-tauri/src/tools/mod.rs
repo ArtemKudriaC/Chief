@@ -149,6 +149,11 @@ impl Operation {
 
 pub type PendingScreenText = tokio::task::JoinHandle<Result<Vec<screen_index::ScreenNode>>>;
 
+#[derive(Clone, Debug)]
+pub struct AnchoredReplyBinding {
+    pub id: String,
+}
+
 #[derive(Default)]
 pub struct ToolSession {
     vision_captures: usize,
@@ -172,6 +177,7 @@ pub struct ToolSession {
     pending_unverified_chat: Option<(String, String)>,
     last_scan_scrolled: bool,
     untrusted_content: bool,
+    anchored_reply: Option<AnchoredReplyBinding>,
 }
 
 pub struct Output {
@@ -644,6 +650,18 @@ impl ToolSession {
 
     pub fn mark_untrusted_content(&mut self) {
         self.untrusted_content = true;
+    }
+
+    pub fn set_anchored_reply(&mut self, binding: AnchoredReplyBinding) {
+        self.anchored_reply = Some(binding);
+    }
+
+    pub fn anchored_reply(&self) -> Option<&AnchoredReplyBinding> {
+        self.anchored_reply.as_ref()
+    }
+
+    pub fn clear_anchored_reply(&mut self) {
+        self.anchored_reply = None;
     }
 
     pub fn set_live_screen_index(&mut self, index: screen_index::ScreenIndex) {
@@ -1741,6 +1759,7 @@ pub async fn execute_overlay(
 ) -> Result<Output> {
     if matches!(req.mode, OverlayMode::Clear) {
         crate::os::overlay::clear_overlay(app);
+        session.clear_anchored_reply();
         return Ok(Output::text("Cleared all active screen overlays."));
     }
     let idx = resolve_index_for_overlay(app, session).await?;
@@ -1783,20 +1802,29 @@ pub async fn execute_overlay(
             )))
         }
         OverlayMode::Callout => {
-            let text = req
+            let initial_text = req
                 .label
-                .or_else(|| target.matched_text.clone())
-                .unwrap_or_else(|| "Here".into());
-            let id = crate::os::overlay::show_callout(
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let id = crate::os::overlay::begin_anchored_reply(
                 app,
-                target.rect,
-                target.display,
-                text.clone(),
-                req.color.as_deref(),
-                req.ttl_ms,
+                crate::os::overlay::AnchoredTargetSpec {
+                    rect: target.rect,
+                    display: target.display,
+                    color: req.color.clone(),
+                    owner_pid: (idx.pid > 0).then_some(idx.pid),
+                    owner_window_rect: idx.window_rect.is_valid().then_some(idx.window_rect),
+                    is_system_menu_bar: false,
+                    force_compact_pointer: false,
+                },
+                initial_text,
+                true,
             )?;
+            session.set_anchored_reply(AnchoredReplyBinding { id: id.clone() });
             Ok(Output::text(format!(
-                "Displayed click-through callout {id}: “{text}”. Reply briefly without raw pixel coordinates."
+                "Anchored live reply {id} beside the target element. Stream your concise answer now without raw pixel coordinates — it renders directly beside the element."
             )))
         }
         OverlayMode::Clear => unreachable!(),

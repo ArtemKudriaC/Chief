@@ -395,6 +395,35 @@ pub fn emit<R: Runtime>(app: &AppHandle<R>, ev: ChiefEvent) {
     }
 }
 
+/// Emits a streaming assistant delta routed either to a specific anchored element annotation
+/// (`anchor_id = Some(id)`, never duplicating in the top-center floating overlay) or to the
+/// regular floating overlay (`anchor_id = None`). Always notifies the HUD pill state channel.
+pub fn emit_assistant_for_anchor<R: Runtime>(
+    app: &AppHandle<R>,
+    delta: String,
+    reset: bool,
+    anchor_id: Option<&str>,
+) {
+    if let Some(id) = anchor_id {
+        let _ = crate::os::overlay::stream_anchored_reply(app, id, delta.clone(), reset);
+    } else {
+        crate::os::overlay::stream_reply(app, delta.clone(), reset);
+    }
+    let ev = ChiefEvent::Assistant { delta, reset };
+    if let Err(e) = app.emit_to(HUD_LABEL, EVENT, &ev) {
+        tracing::warn!("emit failed: {e}");
+    }
+}
+
+/// Emits `ChiefEvent::Assistant` only to the HUD window (used when an anchored reply already
+/// rendered its complete text directly in `begin_anchored_reply`).
+pub fn emit_assistant_hud_only<R: Runtime>(app: &AppHandle<R>, delta: String, reset: bool) {
+    let ev = ChiefEvent::Assistant { delta, reset };
+    if let Err(e) = app.emit_to(HUD_LABEL, EVENT, &ev) {
+        tracing::warn!("emit failed: {e}");
+    }
+}
+
 pub fn emit_state<R: Runtime>(app: &AppHandle<R>, phase: Phase) {
     emit(app, ChiefEvent::State { phase, label: phase.label() });
 }
