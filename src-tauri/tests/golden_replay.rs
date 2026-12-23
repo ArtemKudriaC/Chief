@@ -254,13 +254,11 @@ async fn single_action_routes_to_haiku_chains_to_sonnet_and_registers_round_one_
 #[test]
 fn affirmative_immediately_after_a_screen_turn_starts_on_haiku_with_text_screen_context() {
     let index = dia().index();
-    let history = VecDeque::from([TurnRecord {
-        messages: vec![build_user_message_with_context(
-            "Подсвети поиск",
-            None,
-            Some("[Screen context] Local GUI action"),
-        )],
-    }]);
+    let history = VecDeque::from([TurnRecord::new(vec![build_user_message_with_context(
+        "Подсвети поиск",
+        None,
+        Some("[Screen context] Local GUI action"),
+    )])]);
     let previous_screen = last_turn_involved_screen(&history);
     assert!(previous_screen);
     let config = Config::default();
