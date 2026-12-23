@@ -77,7 +77,7 @@ pub fn reply_visible() -> bool {
 
 pub fn reply_fade_ms(text: &str) -> u64 {
     let chars = text.trim().chars().count() as u64;
-    (4_500 + chars * 35).clamp(4_500, 12_000)
+    (10_000 + chars * 45).clamp(10_000, 18_000)
 }
 
 /// Reading duration for an anchored reply after streaming finishes (12 s short .. 20 s multi-line).
@@ -1418,5 +1418,10 @@ mod tests {
         assert!(!should_skip_reply_delta(" ", false, true));
         assert!(!should_skip_reply_delta("17:40", true, false));
         assert!(!should_skip_reply_delta("Завтра +12", false, false));
+
+        // Floating replies hold for 10-18 s so short answers never disappear prematurely.
+        assert_eq!(reply_fade_ms(""), 10_000);
+        assert!(reply_fade_ms("Четыре.") >= 10_000);
+        assert_eq!(reply_fade_ms(&"a".repeat(500)), 18_000);
     }
 }

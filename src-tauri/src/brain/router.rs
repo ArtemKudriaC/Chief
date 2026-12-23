@@ -609,9 +609,10 @@ impl Brain {
             }
         }
         let no_action = matches!(&result, Ok(reply) if reply == NO_ACTION);
-        if cancelled || no_action {
+        if cancelled {
             crate::os::overlay::clear_reply(app);
-        } else if let Ok(reply) = result.as_ref() {
+        } else if !no_action {
+            if let Ok(reply) = result.as_ref() {
             let now = std::time::Instant::now();
             let (used_screen, acted_tool) = {
                 let history = self.history.lock().await;
@@ -647,6 +648,7 @@ impl Brain {
                 rt.budget_guard.record(stt_audio_sec, false, now);
             }
             crate::os::overlay::finish_reply(app, crate::os::overlay::reply_fade_ms(reply));
+            }
         }
         let _ = state.transition(Phase::Idle);
         hud::emit_state(app, Phase::Idle);
@@ -1081,6 +1083,12 @@ impl Brain {
             .ok()
             .flatten();
 
+            tracing::info!(
+                clock_rect = ?clock_rect.map(|r| (r.x.round(), r.y.round(), r.width.round(), r.height.round())),
+                display_id = active_display.display_id,
+                display_w = active_display.bounds.width.round(),
+                "Local time clock target lookup"
+            );
             let anchored_ok = if let Some(rect) = clock_rect {
                 match crate::os::overlay::begin_anchored_reply(
                     app,
