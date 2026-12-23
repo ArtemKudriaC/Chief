@@ -2607,7 +2607,12 @@ pub mod macos_impl {
                 let Some(bid) = bundle.as_ref().map(ToString::to_string) else {
                     continue;
                 };
-                if bid == "com.apple.controlcenter" || bid == "com.apple.systemuiserver" {
+                if matches!(
+                    bid.to_ascii_lowercase().as_str(),
+                    "com.apple.menubaragent"
+                        | "com.apple.controlcenter"
+                        | "com.apple.systemuiserver"
+                ) {
                     let pid: i32 = msg_send![&*app, processIdentifier];
                     if pid > 0 && !candidate_pids.contains(&pid) {
                         candidate_pids.push(pid);
@@ -2618,6 +2623,24 @@ pub mod macos_impl {
 
         unsafe {
             let mut best: Option<ScreenRect> = None;
+            let mut check_item = |elem: CFTypeRef| {
+                let Some(rect) = ax_element_rect_min(elem, 6.0) else {
+                    return;
+                };
+                if !is_valid_menu_bar_clock_rect(rect, display_bounds) {
+                    return;
+                }
+                let identifier = ax_string_attr(elem, "AXIdentifier").unwrap_or_default();
+                let description = ax_string_attr(elem, "AXDescription").unwrap_or_default();
+                let title = ax_string_attr(elem, "AXTitle").unwrap_or_default();
+                let value = ax_string_attr(elem, "AXValue").unwrap_or_default();
+                if is_clock_menu_item(&identifier, &description, &title, &value) {
+                    // Prefer the rightmost matching clock item on this display.
+                    if best.is_none_or(|prev| rect.x > prev.x) {
+                        best = Some(rect);
+                    }
+                }
+            };
             for pid in candidate_pids {
                 let Some(app_el) = CfRef::wrap_owned(AXUIElementCreateApplication(pid)) else {
                     continue;
@@ -2639,21 +2662,17 @@ pub mod macos_impl {
                         if child.is_null() || CFGetTypeID(child) != AXUIElementGetTypeID() {
                             continue;
                         }
-                        let Some(rect) = ax_element_rect_min(child, 6.0) else {
-                            continue;
-                        };
-                        if !is_valid_menu_bar_clock_rect(rect, display_bounds) {
-                            continue;
-                        }
-                        let identifier = ax_string_attr(child, "AXIdentifier").unwrap_or_default();
-                        let description =
-                            ax_string_attr(child, "AXDescription").unwrap_or_default();
-                        let title = ax_string_attr(child, "AXTitle").unwrap_or_default();
-                        let value = ax_string_attr(child, "AXValue").unwrap_or_default();
-                        if is_clock_menu_item(&identifier, &description, &title, &value) {
-                            // Prefer the rightmost matching clock item on this display.
-                            if best.is_none_or(|prev| rect.x > prev.x) {
-                                best = Some(rect);
+                        check_item(child);
+                        // macOS MenuBarAgent wraps each AXMenuBarItem inside an AXGroup container.
+                        if let Some(sub_children) = ax_copy_attr(child, "AXChildren") {
+                            if CFGetTypeID(sub_children.as_ptr()) == CFArrayGetTypeID() {
+                                let sub_count = CFArrayGetCount(sub_children.as_ptr()).min(12);
+                                for j in 0..sub_count {
+                                    let sub = CFArrayGetValueAtIndex(sub_children.as_ptr(), j);
+                                    if !sub.is_null() && CFGetTypeID(sub) == AXUIElementGetTypeID() {
+                                        check_item(sub);
+                                    }
+                                }
                             }
                         }
                     }
