@@ -135,7 +135,12 @@ pub enum OverlayCommand {
     ReplyText {
         delta: String,
         reset: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        surface: Option<String>,
     },
+    /// Gently dims the currently visible reply during a mid-turn tool call or escalation so the
+    /// previous text stays readable until the updated reply smoothly replaces it.
+    ReplyHold,
     /// Arms smooth auto-fadeout for the floating reply text after the reply finishes.
     ReplyFinish {
         auto_fade_ms: u64,
@@ -420,6 +425,48 @@ pub fn hide_cursor<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::CursorHide);
 }
 
+/// Samples the upper-center band of `frame` (where the floating reply sits: `x: 24%..76%`,
+/// `y: 60..170 pt`) and returns `"light"` when the underlying screen is bright (`luma >= 0.56`),
+/// or `"dark"` otherwise, so the SkyDive reply capsule always renders with clean contrast even
+/// when a light app/website runs under macOS Dark Mode.
+pub fn sample_reply_surface(frame: &crate::os::live_capture::LiveFrame) -> &'static str {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 || frame.bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return "dark";
+    }
+    let scale_y = f64::from(frame.height) / frame.display.bounds.height.max(1.0);
+    let x0 = ((w as f64) * 0.24).floor() as usize;
+    let x1 = ((w as f64) * 0.76).ceil() as usize;
+    let y0 = (60.0 * scale_y).floor().clamp(0.0, (h - 1) as f64) as usize;
+    let y1 = (170.0 * scale_y).ceil().clamp((y0 + 1) as f64, h as f64) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return "dark";
+    }
+    const COLS: usize = 16;
+    const ROWS: usize = 8;
+    let mut sum_luma = 0.0f64;
+    let mut count = 0usize;
+    for r in 0..ROWS {
+        let y = (y0 + ((y1 - y0) * (2 * r + 1)) / (2 * ROWS)).min(h - 1);
+        let row_off = y * w * 4;
+        for c in 0..COLS {
+            let x = (x0 + ((x1 - x0) * (2 * c + 1)) / (2 * COLS)).min(w - 1);
+            let off = row_off + x * 4;
+            let b = f64::from(frame.bgra[off]);
+            let g = f64::from(frame.bgra[off + 1]);
+            let r_ch = f64::from(frame.bgra[off + 2]);
+            sum_luma += (0.2126 * r_ch + 0.7152 * g + 0.0722 * b) / 255.0;
+            count += 1;
+        }
+    }
+    if count > 0 && (sum_luma / count as f64) >= 0.56 {
+        "light"
+    } else {
+        "dark"
+    }
+}
+
 /// Streams a floating Skydive-style reply delta directly onto the active display (click-through).
 pub fn stream_reply<R: Runtime>(app: &AppHandle<R>, delta: String, reset: bool) {
     if reset && delta.is_empty() {
@@ -437,12 +484,32 @@ pub fn stream_reply<R: Runtime>(app: &AppHandle<R>, delta: String, reset: bool) 
         .into_iter()
         .next()
         .unwrap_or_else(crate::os::coords::primary_display);
-    overlay_state().reply_visible.store(true, Ordering::Release);
+    let was_visible = overlay_state().reply_visible.swap(true, Ordering::AcqRel);
+    let surface = if reset || !was_visible {
+        crate::os::live_capture::frame_ring()
+            .recent_frame_for_surface(display.display_id, Instant::now())
+            .map(|frame| sample_reply_surface(&frame).to_owned())
+    } else {
+        None
+    };
     let _ = dispatch_to_overlay_nonblocking(
         app,
         display,
-        OverlayCommand::ReplyText { delta, reset },
+        OverlayCommand::ReplyText {
+            delta,
+            reset,
+            surface,
+        },
     );
+}
+
+/// Keeps the currently visible floating reply calmly dimmed while a mid-turn tool or escalation
+/// runs, so the user does not lose the previous thought before the updated reply replaces it.
+pub fn hold_reply<R: Runtime>(app: &AppHandle<R>) {
+    if !overlay_state().reply_visible.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = app.emit_to(OVERLAY_LABEL, OVERLAY_EVENT, &OverlayCommand::ReplyHold);
 }
 
 /// Arms smooth auto-fadeout for the currently displayed floating reply overlay.
@@ -651,6 +718,7 @@ fn dispatch_to_overlay<R: Runtime>(
         OverlayCommand::CursorMove { .. }
         | OverlayCommand::CursorHide
         | OverlayCommand::ReplyText { .. }
+        | OverlayCommand::ReplyHold
         | OverlayCommand::ReplyFinish { .. }
         | OverlayCommand::ReplyClear
         | OverlayCommand::Clear => {}
@@ -677,4 +745,44 @@ mod tests {
         assert_eq!(clamp_ttl_ms(Some(999_999)), MAX_OVERLAY_TTL_MS);
     }
 
+    #[test]
+    fn sample_reply_surface_distinguishes_light_and_dark_upper_center_screens() {
+        let display = DisplayGeometry::new(1, LogicalRect::new(0.0, 0.0, 1440.0, 900.0), 1.0, 900.0);
+        let solid = |r: u8, g: u8, b: u8| {
+            let mut bgra = Vec::with_capacity(1440 * 900 * 4);
+            for _ in 0..(1440 * 900) {
+                bgra.extend_from_slice(&[b, g, r, 255]);
+            }
+            crate::os::live_capture::LiveFrame {
+                display,
+                width: 1440,
+                height: 900,
+                bgra: std::sync::Arc::new(bgra),
+                fingerprint: 1,
+            }
+        };
+        assert_eq!(sample_reply_surface(&solid(250, 251, 253)), "light");
+        assert_eq!(sample_reply_surface(&solid(24, 26, 32)), "dark");
+
+        // Dark sidebar on the left (< 24%) with a white web page (like ifirma.pl) in the center -> "light".
+        let mut mixed = vec![0u8; 1440 * 900 * 4];
+        for y in 0..900 {
+            for x in 0..1440 {
+                let off = (y * 1440 + x) * 4;
+                let (r, g, b) = if x < 280 { (20, 22, 28) } else { (248, 250, 252) };
+                mixed[off] = b;
+                mixed[off + 1] = g;
+                mixed[off + 2] = r;
+                mixed[off + 3] = 255;
+            }
+        }
+        let mixed_frame = crate::os::live_capture::LiveFrame {
+            display,
+            width: 1440,
+            height: 900,
+            bgra: std::sync::Arc::new(mixed),
+            fingerprint: 2,
+        };
+        assert_eq!(sample_reply_surface(&mixed_frame), "light");
+    }
 }

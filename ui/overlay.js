@@ -7,20 +7,26 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const svg = document.getElementById("overlay-svg");
 const labelsRoot = document.getElementById("overlay-labels");
 const replyOverlay = document.getElementById("reply-overlay");
+const replyPrevEl = document.getElementById("reply-prev");
 const replyTextEl = document.getElementById("reply-text");
 const cursorEl = document.getElementById("chief-cursor");
 const cursorSvg = cursorEl?.querySelector(".chief-cursor-svg");
 const cursorPulse = document.getElementById("chief-cursor-pulse");
 const active = new Map();
+const ReplyState = window.ChiefReplyOverlay;
 
 // Hotspot (5.5, 5.0) in viewBox="0 0 28 28" scaled to 24×24 pt rendered SVG.
 const CURSOR_HOTSPOT_X = (5.5 * 24) / 28;
 const CURSOR_HOTSPOT_Y = (5.0 * 24) / 28;
 let cursorVisible = false;
 let cursorPulseTimer = 0;
-let replyRaw = "";
+let replyState = ReplyState.initial();
 let replyFadeTimer = 0;
 let replyHideTimer = 0;
+let replyPrevFadeTimer = 0;
+let replyPrevClearTimer = 0;
+let replyHoldTimer = 0;
+let replySwapAnimTimer = 0;
 
 function clamp(val, min, max) {
   return Math.max(min, Math.min(max, val));
@@ -111,60 +117,144 @@ function hideCursor(animate = true) {
   }
 }
 
-function renderReplyText({ delta, reset }) {
+function clearReplyTimers() {
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  clearTimeout(replyPrevFadeTimer);
+  clearTimeout(replyPrevClearTimer);
+  clearTimeout(replyHoldTimer);
+  clearTimeout(replySwapAnimTimer);
+  replyFadeTimer = 0;
+  replyHideTimer = 0;
+  replyPrevFadeTimer = 0;
+  replyPrevClearTimer = 0;
+  replyHoldTimer = 0;
+  replySwapAnimTimer = 0;
+}
+
+function schedulePreviousFade() {
+  clearTimeout(replyPrevFadeTimer);
+  clearTimeout(replyPrevClearTimer);
+  replyPrevFadeTimer = 0;
+  replyPrevClearTimer = 0;
+  if (!replyState.previous || !replyPrevEl) return;
+  replyPrevEl.classList.remove("is-clearing");
+  replyPrevFadeTimer = setTimeout(() => {
+    if (!replyPrevEl || replyPrevEl.hidden) return;
+    replyPrevEl.classList.add("is-clearing");
+    replyPrevClearTimer = setTimeout(() => {
+      replyState = ReplyState.reduce(replyState, { type: "expire_previous" });
+      if (replyPrevEl) {
+        replyPrevEl.hidden = true;
+        replyPrevEl.classList.remove("is-clearing");
+        replyPrevEl.textContent = "";
+      }
+    }, ReplyState.PREV_CLEAR_ANIM_MS);
+  }, ReplyState.PREV_HOLD_MS);
+}
+
+function paintReplyOverlay(swapped) {
+  if (!replyOverlay || !replyTextEl) return;
+  if (replyState.surface) {
+    replyOverlay.setAttribute("data-surface", replyState.surface);
+  } else {
+    replyOverlay.removeAttribute("data-surface");
+  }
+  if (!replyState.visible || !replyState.current.trim()) {
+    replyOverlay.hidden = true;
+    replyOverlay.classList.remove("is-fading");
+    replyTextEl.textContent = "";
+    replyTextEl.classList.remove("is-long", "is-superseded", "is-swapping");
+    if (replyPrevEl) {
+      replyPrevEl.hidden = true;
+      replyPrevEl.classList.remove("is-clearing");
+      replyPrevEl.textContent = "";
+    }
+    return;
+  }
+
+  const trimmed = replyState.current.trim();
+  replyOverlay.classList.toggle("is-fading", replyState.fadingOut);
+  replyOverlay.hidden = false;
+  replyTextEl.textContent = trimmed;
+  replyTextEl.classList.toggle("is-long", trimmed.length > 160);
+  replyTextEl.classList.toggle("is-superseded", replyState.superseded);
+
+  if (replyPrevEl) {
+    if (replyState.previous) {
+      replyPrevEl.textContent = replyState.previous;
+      replyPrevEl.hidden = false;
+    } else {
+      replyPrevEl.hidden = true;
+      replyPrevEl.classList.remove("is-clearing");
+      replyPrevEl.textContent = "";
+    }
+  }
+
+  if (swapped) {
+    clearTimeout(replySwapAnimTimer);
+    replyTextEl.classList.remove("is-swapping");
+    void replyTextEl.offsetWidth;
+    replyTextEl.classList.add("is-swapping");
+    replySwapAnimTimer = setTimeout(() => {
+      replyTextEl.classList.remove("is-swapping");
+    }, 260);
+    schedulePreviousFade();
+  }
+}
+
+function renderReplyText({ delta, reset, surface }) {
   if (!replyOverlay || !replyTextEl) return;
   clearTimeout(replyFadeTimer);
   clearTimeout(replyHideTimer);
+  clearTimeout(replyHoldTimer);
   replyFadeTimer = 0;
   replyHideTimer = 0;
-  replyOverlay.classList.remove("is-fading");
+  replyHoldTimer = 0;
 
-  if (reset) {
-    replyRaw = typeof delta === "string" ? delta : "";
-  } else if (typeof delta === "string") {
-    replyRaw += delta;
+  const prevSwapSeq = replyState.swapSeq;
+  replyState = ReplyState.reduce(replyState, { type: "stream", delta, reset, surface });
+  if (!replyState.visible) {
+    clearReplyTimers();
   }
-  const trimmed = replyRaw.trim();
-  if (!trimmed) {
-    replyOverlay.hidden = true;
-    replyTextEl.textContent = "";
-    return;
-  }
-  replyTextEl.textContent = trimmed;
-  replyTextEl.classList.toggle("is-long", trimmed.length > 180);
-  replyOverlay.hidden = false;
+  paintReplyOverlay(replyState.swapSeq !== prevSwapSeq);
+}
+
+function holdReply() {
+  if (!replyOverlay || !replyState.visible || !replyState.current.trim()) return;
+  clearTimeout(replyFadeTimer);
+  clearTimeout(replyHideTimer);
+  clearTimeout(replyHoldTimer);
+  replyFadeTimer = 0;
+  replyHideTimer = 0;
+  replyState = ReplyState.reduce(replyState, { type: "hold" });
+  paintReplyOverlay(false);
+  replyHoldTimer = setTimeout(() => {
+    if (replyState.superseded) {
+      finishReply({ auto_fade_ms: 2500 });
+    }
+  }, ReplyState.HOLD_TIMEOUT_MS);
 }
 
 function finishReply({ auto_fade_ms }) {
-  if (!replyOverlay || replyOverlay.hidden || !replyRaw.trim()) return;
+  if (!replyOverlay || replyOverlay.hidden || !replyState.current.trim()) return;
   clearTimeout(replyFadeTimer);
   clearTimeout(replyHideTimer);
-  const delay = Number.isFinite(auto_fade_ms) ? Math.max(2000, auto_fade_ms) : 6000;
+  clearTimeout(replyHoldTimer);
+  const delay = Number.isFinite(auto_fade_ms) ? Math.max(2500, auto_fade_ms) : 6000;
   replyFadeTimer = setTimeout(() => {
+    replyState = ReplyState.reduce(replyState, { type: "fade_out" });
     replyOverlay.classList.add("is-fading");
     replyHideTimer = setTimeout(() => {
-      replyOverlay.hidden = true;
-      replyOverlay.classList.remove("is-fading");
-      replyTextEl.textContent = "";
-      replyRaw = "";
-    }, 620);
+      clearReply();
+    }, 560);
   }, delay);
 }
 
 function clearReply() {
-  clearTimeout(replyFadeTimer);
-  clearTimeout(replyHideTimer);
-  replyFadeTimer = 0;
-  replyHideTimer = 0;
-  replyRaw = "";
-  if (replyOverlay) {
-    replyOverlay.classList.remove("is-fading");
-    replyOverlay.hidden = true;
-  }
-  if (replyTextEl) {
-    replyTextEl.textContent = "";
-    replyTextEl.classList.remove("is-long");
-  }
+  clearReplyTimers();
+  replyState = ReplyState.reduce(replyState, { type: "clear" });
+  paintReplyOverlay(false);
 }
 
 function placeEdgeClampedBadge(el, rect, preferAbove = true) {
@@ -493,6 +583,9 @@ listen("chief:overlay", ({ payload }) => {
       break;
     case "reply_text":
       renderReplyText(payload);
+      break;
+    case "reply_hold":
+      holdReply();
       break;
     case "reply_finish":
       finishReply(payload);
